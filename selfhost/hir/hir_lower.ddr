@@ -146,6 +146,7 @@ struct LowerCtx {
     cur_mod: i32,
     cur_ret_ty: i32,
     cur_in_unsafe: bool,
+    in_addr_of: bool,
     cur_scope_depth: i32,
     locals_env: []LocalScopeEntry,
     // Pending closure bodies collected while lowering a function
@@ -719,6 +720,19 @@ fn collect_all_items(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb
             mut req_caps := 0
             mut has_clone := false
             parse_item_attrs(&m, it.first_attr, it.attr_count, &mut fl, &mut req_caps, &mut has_clone)
+            for ai_r in 0..it.attr_count {
+                ar := &m.attrs[it.first_attr + ai_r]
+                if ar.name == "extern" {
+                    emit_err(&mut ctx, mi, "E1002", ar.span.start, ar.span.end,
+                        "@extern is removed; use '@link(...) extern \"C\" { ... }'")
+                } else if ar.name == "c_layout" {
+                    emit_err(&mut ctx, mi, "E1002", ar.span.start, ar.span.end,
+                        "@c_layout is removed; use '@repr(C)'")
+                } else if ar.name == "c_variadic" {
+                    emit_err(&mut ctx, mi, "E1002", ar.span.start, ar.span.end,
+                        "@c_variadic is removed; use '...' in an extern \"C\" { ... } parameter list")
+                }
+            }
             if it.is_opaque { fl = fl.bit_or(ht.TF_OPAQUE) }
             if it.is_extern { fl = fl.bit_or(ht.TF_EXTERN) }
 
@@ -763,6 +777,10 @@ fn collect_all_items(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb
                 cd_key := mi.str() + ":" + it.name
                 if !ctx.const_def_map.contains(cd_key) { ctx.const_def_map.put(move cd_key, i64(cd_idx)) }
             } else if it.kind == .ExternBlock {
+                if !mod_has_cap(&ctx, mi, CAP_UNSAFE) {
+                    emit_err(&mut ctx, mi, "E5001", it.span.start, it.span.end,
+                        "extern block requires 'capability unsafe'")
+                }
                 mut has_link := false
                 for ai in 0..it.attr_count {
                     if m.attrs[it.first_attr + ai].name == "link" { has_link = true; break }
@@ -1325,6 +1343,8 @@ fn lower_type_node(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
     if c_tail == "c_size_t" { return ht.TY_USIZE }
     if c_tail == "c_ssize_t" { return ht.TY_ISIZE }
     if c_tail == "c_void" { return ht.TY_UNIT }
+    if c_tail == "CStr" { return ht.TY_CSTR }
+    if c_tail == "WStr" { return ht.TY_WSTR }
 
     // Type param in scope?
     tp := lookup_tp(&ctx, name)
@@ -1552,7 +1572,7 @@ fn populate_concrete_type_defs(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, impo
 // Pass 3: Sendable/Sync validation, Function signatures, from-clauses & Iterator check
 // =========================================================================
 
-fn validate_send_sync_impls(ctx: &mut LowerCtx) {
+fn validate_send_sync_impls(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput) {
     // Provisional seal so field Sendable/Sync/origin_count are known
     ht.seal(&mut ctx.prog.types)
 
@@ -1644,7 +1664,45 @@ fn validate_send_sync_impls(ctx: &mut LowerCtx) {
         ctx.prog.types.sealed = false
     }
 
-    // Re-seal so explicit Sendable/Sync flags propagate transitively into wrapper structs/enums!
+    // Re-seal so explicit Sendable/Sync flags propagate transitively into wrapper structs/enums,
+    // then re-evaluate conditional generic Sendable/Sync impls (e.g. Sender<ActorReq>) now that all non-generic structs are sealed!
+    for _pass in 0..3 {
+        ht.seal(&mut ctx.prog.types)
+        mut any_changed := false
+        for ci in 0..ctx.inst_cache.len {
+            cdef := ctx.inst_cache[ci].def_id
+            cty := ctx.inst_cache[ci].ty_id
+            if cdef < 0 || cdef >= ctx.type_defs.len || cty < 0 || cty >= ctx.prog.types.entries.len { continue }
+            def_mod := ctx.type_defs[cdef].mod_id
+            if def_mod < 0 { continue }
+            dit := &mods[def_mod].ast.items[ctx.type_defs[cdef].item_idx]
+            mut gen_names: []string = []
+            for gi in 0..dit.gen_count {
+                gen_names.push(mods[def_mod].ast.generic_params[dit.first_gen + gi].name.clone())
+            }
+            mut arg_tys: []i32 = []
+            for ai in 0..ctx.inst_cache[ci].arg_count {
+                arg_tys.push(ctx.inst_arg_tys[ctx.inst_cache[ci].arg_start + ai])
+            }
+            for si in 0..ctx.send_sync_impls.len {
+                if ctx.send_sync_impls[si].target_def != cdef { continue }
+                if !ctx.send_sync_impls[si].is_unsafe { continue }
+                if !mod_has_cap(&ctx, ctx.send_sync_impls[si].mod_id, CAP_UNSAFE) { continue }
+                if !check_type_send_sync_where(&ctx, &mods, &ctx.send_sync_impls[si], &gen_names, &arg_tys) { continue }
+                ssi_trait := ctx.send_sync_impls[si].trait_name.clone()
+                if ssi_trait == "Sendable" && ctx.prog.types.entries[cty].flags.bit_and(ht.TF_EXPLICIT_SENDABLE) == 0 {
+                    ctx.prog.types.entries[cty].flags = ctx.prog.types.entries[cty].flags.bit_or(ht.TF_EXPLICIT_SENDABLE)
+                    ctx.prog.types.sealed = false
+                    any_changed = true
+                } else if ssi_trait == "Sync" && ctx.prog.types.entries[cty].flags.bit_and(ht.TF_EXPLICIT_SYNC) == 0 {
+                    ctx.prog.types.entries[cty].flags = ctx.prog.types.entries[cty].flags.bit_or(ht.TF_EXPLICIT_SYNC)
+                    ctx.prog.types.sealed = false
+                    any_changed = true
+                }
+            }
+        }
+        if !any_changed { break }
+    }
     ht.seal(&mut ctx.prog.types)
 }
 
@@ -1771,11 +1829,17 @@ fn lower_fn_signatures(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]
         m := &mods[mod_id].ast
         it := &m.items[item_idx]
 
-        // Validate `unsafe fn` requires `capability unsafe`
+        // Validate `unsafe fn` and `extern "C" fn` callback rules
         if is_unsafe && !is_extern && !mod_has_cap(&ctx, mod_id, CAP_UNSAFE) {
             sp := if mem_idx >= 0 { m.members[mem_idx].span } else { it.span }
             emit_err(&mut ctx, mod_id, "E5001", sp.start, sp.end,
                 "unsafe fn '" + fname + "' requires 'capability unsafe'")
+        }
+        if mem_idx < 0 && it.is_extern && !is_extern {
+            if !mod_has_cap(&ctx, mod_id, CAP_UNSAFE) {
+                emit_err(&mut ctx, mod_id, "E5001", it.span.start, it.span.end,
+                    "extern function '" + fname + "' requires 'capability unsafe'")
+            }
         }
 
         // Bind generic type params if generic template
@@ -1943,6 +2007,10 @@ fn lower_fn_signatures(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]
                     extract_link_attrs(&m, pit.first_attr, pit.attr_count, ctx.platform, &mut ext_lib, &mut ext_weak, &mut ext_delay)
                 }
                 extract_link_attrs(&m, it.first_attr, it.attr_count, ctx.platform, &mut ext_lib, &mut ext_weak, &mut ext_delay)
+                if is_variadic && ext_lib != "" && ext_lib != "__missing_link" && (ctx.platform == 3 || ctx.platform == 4) {
+                    emit_err(&mut ctx, mod_id, "E5001", sp.start, sp.end,
+                        "C variadic declarations require a native target")
+                }
                 hf.extern_lib = move ext_lib
                 hf.link_weak = ext_weak
                 hf.link_delay = ext_delay
@@ -2046,6 +2114,54 @@ fn find_free_fn(ctx: &LowerCtx, mod_id: i32, name: string) -> i32 {
 fn find_method_on_def(ctx: &LowerCtx, def_id: i32, name: string) -> i32 {
     if def_id < 0 { return -1 }
     i32(ctx.method_map.get_or(def_id.str() + ":" + name, -1))
+}
+
+fn find_trait_method_on_def(ctx: &LowerCtx, def_id: i32, trait_name: string, name: string) -> i32 {
+    if def_id < 0 { return -1 }
+    for i in 0..ctx.fn_defs.len {
+        fd := &ctx.fn_defs[i]
+        if fd.owner_def == def_id && fd.name == name {
+            tn := &fd.trait_name
+            if tn == trait_name || (tn.len > trait_name.len + 1 && tn[tn.len - trait_name.len - 1] == 46 && tn[(tn.len - trait_name.len)..tn.len] == trait_name) {
+                return i
+            }
+        }
+    }
+    -1
+}
+
+fn type_implements_eq(ctx: &LowerCtx, ty: i32) -> bool {
+    base := peel_ref(&ctx.prog.types, ty)
+    if base < 0 || base >= ctx.prog.types.entries.len { return true }
+    k := ctx.prog.types.entries[base].kind
+    if k == .Unit || k == .Bool || is_int_ty(base) || k == .Rune || k == .String || k == .FatStr || k == .TypeParam || k == .Error {
+        return true
+    }
+    if k == .Array || k == .FixedArr || k == .FatSlice || k == .RegionSlice {
+        return type_implements_eq(&ctx, ctx.prog.types.entries[base].inner_a)
+    }
+    if k == .Tuple {
+        te := &ctx.prog.types.entries[base]
+        for fi in 0..te.count {
+            if !type_implements_eq(&ctx, ctx.prog.types.fields[te.inner_a + fi].ty) { return false }
+        }
+        return true
+    }
+    if k == .Struct || k == .Enum {
+        def_id := find_type_def_for_ty(&ctx, base)
+        if def_id == ctx.opt_def || def_id == ctx.res_def {
+            te := &ctx.prog.types.entries[base]
+            for vi in 0..te.count {
+                v := &ctx.prog.types.variants[te.inner_a + vi]
+                for pi in 0..v.payload_count {
+                    if !type_implements_eq(&ctx, ctx.prog.types.fields[v.payload_start + pi].ty) { return false }
+                }
+            }
+            return true
+        }
+        return find_trait_method_on_def(&ctx, def_id, "Eq", "eq") >= 0
+    }
+    false
 }
 
 fn find_iterator_next_fn(ctx: &LowerCtx, iter_ty: i32) -> i32 {
@@ -2252,6 +2368,31 @@ fn coerce_expr(ctx: &mut LowerCtx, hf: &mut hb.HirFn, expr_id: i32, expected_ty:
         sp_e := hf.exprs[expr_id].span_end
         return hb.add_expr(&mut hf, hb.make_expr(.BytesView, expected_ty, expr_id, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
     }
+    // Compatible FnPtr -> FnPtr (e.g. `fn(move i32) -> i32` <-> `fn(i32) -> i32`, or implicit vs explicit `from` edges)
+    if exp_k == .FnPtr && got_k == .FnPtr {
+        if ht.callable_ret(&ctx.prog.types, got_ty) == ht.callable_ret(&ctx.prog.types, expected_ty) &&
+            ht.callable_param_count(&ctx.prog.types, got_ty) == ht.callable_param_count(&ctx.prog.types, expected_ty) {
+            g_ps := ht.callable_param_start(&ctx.prog.types, got_ty)
+            e_ps := ht.callable_param_start(&ctx.prog.types, expected_ty)
+            pc := ht.callable_param_count(&ctx.prog.types, expected_ty)
+            mut params_ok := true
+            ht.seal(&mut ctx.prog.types)
+            for pi in 0..pc {
+                gp := ctx.prog.types.params[g_ps + pi]
+                ep := ctx.prog.types.params[e_ps + pi]
+                if gp.ty != ep.ty { params_ok = false; break }
+                if gp.mode != ep.mode {
+                    both_val := (gp.mode == .MoveVal || gp.mode == .BorrowOrCopy) && (ep.mode == .MoveVal || ep.mode == .BorrowOrCopy)
+                    if !(both_val && ht.is_copy(&ctx.prog.types, gp.ty)) { params_ok = false; break }
+                }
+            }
+            if params_ok {
+                sp_s := hf.exprs[expr_id].span_start
+                sp_e := hf.exprs[expr_id].span_end
+                return hb.add_expr(&mut hf, hb.make_expr(.Cast, expected_ty, expr_id, expected_ty, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+            }
+        }
+    }
     // Concrete ClosureEnv / FnPtr / &ClosureEnv / &mut ClosureEnv -> abstract ClosureEnv (`Fn(...)` / `&Fn(...)` / `&mut FnMut(...)`)
     if exp_k == .ClosureEnv && (got_k == .ClosureEnv || got_k == .FnPtr) {
         if ht.callable_param_count(&ctx.prog.types, got_ty) == ht.callable_param_count(&ctx.prog.types, expected_ty) {
@@ -2337,6 +2478,27 @@ fn exp_k_inner(t: &ht.TypeTable, ty: i32) -> i32 {
     0
 }
 
+fn cap_names_for_mask(mask: i32) -> string {
+    mut out := ""
+    if mask.bit_and(CAP_FILESYSTEM) != 0 { out = if out == "" { "filesystem" } else { out + ", filesystem" } }
+    if mask.bit_and(CAP_NETWORK) != 0 { out = if out == "" { "network" } else { out + ", network" } }
+    if mask.bit_and(CAP_PROCESS) != 0 { out = if out == "" { "process" } else { out + ", process" } }
+    if mask.bit_and(CAP_UNSAFE) != 0 { out = if out == "" { "unsafe" } else { out + ", unsafe" } }
+    if out == "" { "unknown" } else { out }
+}
+
+fn check_fn_ref_caps(ctx: &mut LowerCtx, fdi: i32, start: i32, end: i32) {
+    if fdi < 0 || fdi >= ctx.fn_defs.len { return }
+    req := ctx.fn_defs[fdi].requires_caps
+    if req != 0 {
+        missing := req.bit_and(ctx.prog.mod_caps[ctx.cur_mod].bit_not())
+        if missing != 0 {
+            emit_err(&mut ctx, ctx.cur_mod, "E5002", start, end,
+                "reference to '" + ctx.fn_defs[fdi].name + "' requires capability " + cap_names_for_mask(missing))
+        }
+    }
+}
+
 fn check_call_safety(ctx: &mut LowerCtx, callee_mod: i32, is_unsafe: bool, req_caps: i32,
     name: string, start: i32, end: i32) {
     if is_unsafe && !ctx.cur_in_unsafe {
@@ -2347,7 +2509,7 @@ fn check_call_safety(ctx: &mut LowerCtx, callee_mod: i32, is_unsafe: bool, req_c
         missing := req_caps.bit_and(ctx.prog.mod_caps[ctx.cur_mod].bit_not())
         if missing != 0 {
             emit_err(&mut ctx, ctx.cur_mod, "E5002", start, end,
-                "call to '" + name + "' requires a module capability not declared in this module")
+                "call to '" + name + "' requires capability " + cap_names_for_mask(missing))
         }
     }
 }
@@ -2672,6 +2834,12 @@ fn has_type_param(t: &ht.TypeTable, ty: i32, depth: i32) -> bool {
             if has_type_param(&t, t.map_insts[mi].key_ty, depth + 1) { return true }
             if !t.map_insts[mi].is_set && has_type_param(&t, t.map_insts[mi].val_ty, depth + 1) { return true }
         }
+        gi := ht.find_gen_inst(&t, ty)
+        if gi >= 0 {
+            for ai in 0..t.gen_insts[gi].arg_count {
+                if has_type_param(&t, t.gen_inst_args[t.gen_insts[gi].arg_start + ai], depth + 1) { return true }
+            }
+        }
     } else if k == .FnPtr || k == .ExternFn {
         if has_type_param(&t, t.entries[ty].inner_a, depth + 1) { return true }
         for i in 0..t.entries[ty].count {
@@ -2841,7 +3009,71 @@ fn lower_ast_call_to_fndef(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports:
                 ae = hb.add_expr(&mut hf, hb.make_expr(.Ref, sub_pty, d_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, ca.span.start, ca.span.end))
             }
         }
+        if is_variadic && pidx >= p_cnt {
+            vt := hf.exprs[ae].ty
+            if vt == ht.TY_I8 || vt == ht.TY_I16 || vt == ht.TY_U8 || vt == ht.TY_U16 || vt == ht.TY_BOOL {
+                emit_err(&mut ctx, ctx.cur_mod, "E3001", ca.span.start, ca.span.end,
+                    "variadic C argument of type '" + ctx.prog.types.entries[vt].name + "' must be explicitly converted to i32 or u32")
+            } else if vt == ht.TY_F32 {
+                emit_err(&mut ctx, ctx.cur_mod, "E3001", ca.span.start, ca.span.end,
+                    "variadic C argument of type 'f32' must be explicitly converted to f64")
+            }
+        }
         args.push(ae)
+    }
+
+    // Enforce Sendable / Sync bounds on generic function calls (`where` clauses and inline `<T: Sendable>`)
+    if subst_from.len > 0 && fd_mod >= 0 && fd_mod < mods.len {
+        ht.seal(&mut ctx.prog.types)
+        dm := &mods[fd_mod].ast
+        f_item := ctx.fn_defs[fdi].item_idx
+        f_mem := ctx.fn_defs[fdi].member_idx
+        if f_item >= 0 && f_item < dm.items.len {
+            fit := &dm.items[f_item]
+            mut g_first := fit.first_gen
+            mut g_cnt := fit.gen_count
+            mut w_first := fit.first_where
+            mut w_cnt := fit.where_count
+            if f_mem >= 0 && f_mem < dm.members.len {
+                if dm.members[f_mem].gen_count > 0 {
+                    g_first = dm.members[f_mem].first_gen
+                    g_cnt = dm.members[f_mem].gen_count
+                }
+                if dm.members[f_mem].where_count > 0 {
+                    w_first = dm.members[f_mem].first_where
+                    w_cnt = dm.members[f_mem].where_count
+                }
+            }
+            mut g_names: []string = []
+            mut g_tys: []i32 = []
+            for gi in 0..g_cnt {
+                gp := &dm.generic_params[g_first + gi]
+                mut bound_c := -1
+                if gi < tp_count {
+                    bound_c = call_subst_find(&subst_from, &subst_to, ctx.fn_gen_tps[tp_start + gi])
+                }
+                g_names.push(gp.name.clone())
+                g_tys.push(bound_c)
+                if bound_c >= 0 && bound_c < ctx.prog.types.entries.len && ctx.prog.types.entries[bound_c].kind != .TypeParam {
+                    for bi in 0..gp.bound_count {
+                        bty_id := dm.id_lists[gp.first_bound + bi]
+                        if bty_id < 0 || bty_id >= dm.types.len { continue }
+                        bname := strip_generic_suffix(dm.types[bty_id].name)
+                        if bname == "Sendable" && !ht.is_sendable(&ctx.prog.types, bound_c) {
+                            emit_err(&mut ctx, ctx.cur_mod, "E5004", span_s, span_e,
+                                "type '" + ctx.prog.types.entries[bound_c].name + "' does not satisfy Sendable")
+                        } else if bname == "Sync" && !ht.is_sync(&ctx.prog.types, bound_c) {
+                            emit_err(&mut ctx, ctx.cur_mod, "E5004", span_s, span_e,
+                                "type '" + ctx.prog.types.entries[bound_c].name + "' does not satisfy Sync")
+                        }
+                    }
+                }
+            }
+            if w_cnt > 0 {
+                ht.seal(&mut ctx.prog.types)
+                check_where_bounds_for_inst(&mut ctx, &mods, fd_mod, w_first, w_cnt, &g_names, &g_tys, ctx.cur_mod, span_s, span_e)
+            }
+        }
     }
 
     // Substitute concrete ret_ty if generic template
@@ -3520,6 +3752,14 @@ fn lower_builtin_method(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[
         }
     }
 
+    // `@repr(int)` enum `.to_raw()` -> cast to underlying repr integer type
+    if bk == .Enum && mname == "to_raw" && arg_count == 0 {
+        rty := ctx.prog.types.entries[base_ty].repr_ty
+        if rty >= 0 {
+            return hb.add_expr(&mut hf, hb.make_expr(.Cast, rty, base_expr, rty, 0, 0, 0, 0, "to_raw", ctx.cur_in_unsafe, span_s, span_e))
+        }
+    }
+
     // Builtin `.eq(other)` on primitives, strings, views, arrays, structs, tuples, enums (when no user impl matched)
     if mname == "eq" && arg_count == 1 && (is_int_ty(base_ty) || is_float_ty(base_ty) ||
         base_ty == ht.TY_BOOL || base_ty == ht.TY_RUNE || base_ty == ht.TY_PTR || base_ty == ht.TY_STRING ||
@@ -3551,6 +3791,19 @@ fn lower_builtin_method(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[
         if found_prim_fd >= 0 {
             return lower_ast_call_to_fndef(&mut ctx, &mods, &imports, &mut hf, found_prim_fd,
                 arg_start, arg_count, recv_expr, false, expected_ty, ta_start, ta_count, span_s, span_e)
+        }
+    }
+
+    // Concrete non-Map/Set type with no matching user or builtin method: check whether a generic trait impl could match, else reject!
+    if base_ty >= 0 && base_ty < ctx.prog.types.entries.len && bk != .Error && bk != .TypeParam &&
+        !has_type_param(&ctx.prog.types, base_ty, 0) &&
+        ht.find_map_inst(&ctx.prog.types, base_ty) < 0 {
+        is_known_trait_m := mname == "encode_json" || mname == "cmp" || mname == "hash" ||
+            mname == "str" || mname == "eq" || mname == "clone" || mname == "next"
+        if !is_known_trait_m {
+            emit_err(&mut ctx, ctx.cur_mod, "E2002", span_s, span_e,
+                "unknown method '" + mname + "' on type '" + ctx.prog.types.entries[base_ty].name + "'")
+            return make_zero_expr(&mut ctx, &mut hf, ht.TY_ERROR, span_s, span_e)
         }
     }
 
@@ -3877,6 +4130,14 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
             if ctx.const_defs[ci].extern_static_id >= 0 {
                 es_id := ctx.const_defs[ci].extern_static_id
                 cty := ctx.const_defs[ci].ty
+                if !ctx.cur_in_unsafe {
+                    emit_err(&mut ctx, ctx.cur_mod, "E5001", sp_s, sp_e,
+                        "access to extern static '" + en.text + "' requires unsafe block")
+                }
+                if !ctx.in_addr_of && cty >= 0 && cty < ctx.prog.types.entries.len && ht.has_flag(&ctx.prog.types, cty, ht.TF_EXTERN) {
+                    emit_err(&mut ctx, ctx.cur_mod, "E3001", sp_s, sp_e,
+                        "cannot read opaque extern static '" + en.text + "'")
+                }
                 is_m := es_id >= 0 && es_id < ctx.prog.extern_statics.len && ctx.prog.extern_statics[es_id].is_mut
                 ptr_ty := ht.add_raw_ptr(&mut ctx.prog.types, cty, is_m)
                 addr_e := hb.add_expr(&mut hf, hb.make_expr(.ConstRef, ptr_ty, ci, 0, 0, 0, 0, i64(es_id), "__ext_static_addr", ctx.cur_in_unsafe, sp_s, sp_e))
@@ -3901,6 +4162,7 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
         // 3. Function reference in current module (with optional explicit `<T>` type args!)
         fdi := find_free_fn(&ctx, ctx.cur_mod, en.text)
         if fdi >= 0 {
+            check_fn_ref_caps(&mut ctx, fdi, sp_s, sp_e)
             fid := ctx.fn_defs[fdi].hir_fn_id
             mut sig := ctx.prog.fns[fid].sig_ty
             if en.ty_arg_count > 0 && ctx.fn_defs[fdi].gen_tp_count > 0 {
@@ -3923,6 +4185,7 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
                 tmod := imports[ii].target_mod
                 sfdi := find_free_fn(&ctx, tmod, sym)
                 if sfdi >= 0 {
+                    check_fn_ref_caps(&mut ctx, sfdi, sp_s, sp_e)
                     fid := ctx.fn_defs[sfdi].hir_fn_id
                     mut sig := ctx.prog.fns[fid].sig_ty
                     if en.ty_arg_count > 0 && ctx.fn_defs[sfdi].gen_tp_count > 0 {
@@ -4143,16 +4406,20 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
                 final_lty = rt2
             }
         }
-        // Promote untyped integer/float literal on LHS to match RHS type (e.g. `1812433253 * x_i64`!)
+        // Promote untyped integer/float literal on LHS to match RHS type (e.g. `1812433253 * x_i64` or `move 0.5 + narrow`!)
         if final_lty != hf.exprs[rhs].ty {
             rty_cur := hf.exprs[rhs].ty
-            if hf.exprs[lhs].kind == .LitInt && (is_int_ty(rty_cur) || is_float_ty(rty_cur)) &&
-                en.left >= 0 && m.exprs[en.left].kind == .Int {
-                lhs = coerce_expr(&mut ctx, &mut hf, lhs, rty_cur)
+            mut lit_e := lhs
+            if hf.exprs[lit_e].kind == .Move && hf.exprs[lit_e].a >= 0 { lit_e = hf.exprs[lit_e].a }
+            mut ast_l := en.left
+            if ast_l >= 0 && m.exprs[ast_l].kind == .Move && m.exprs[ast_l].left >= 0 { ast_l = m.exprs[ast_l].left }
+            if hf.exprs[lit_e].kind == .LitInt && (is_int_ty(rty_cur) || is_float_ty(rty_cur)) &&
+                ast_l >= 0 && m.exprs[ast_l].kind == .Int {
+                lhs = coerce_expr(&mut ctx, &mut hf, lit_e, rty_cur)
                 final_lty = hf.exprs[lhs].ty
-            } else if hf.exprs[lhs].kind == .LitFloat && is_float_ty(rty_cur) &&
-                en.left >= 0 && m.exprs[en.left].kind == .Float {
-                lhs = coerce_expr(&mut ctx, &mut hf, lhs, rty_cur)
+            } else if hf.exprs[lit_e].kind == .LitFloat && is_float_ty(rty_cur) &&
+                ast_l >= 0 && m.exprs[ast_l].kind == .Float {
+                lhs = coerce_expr(&mut ctx, &mut hf, lit_e, rty_cur)
                 final_lty = hf.exprs[lhs].ty
             }
         }
@@ -4358,6 +4625,7 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
                     }
                     fdi_a := find_method_on_def(&ctx, adef, en.text)
                     if fdi_a >= 0 {
+                        check_fn_ref_caps(&mut ctx, fdi_a, sp_s, sp_e)
                         fid := ctx.fn_defs[fdi_a].hir_fn_id
                         return hb.add_expr(&mut hf, hb.make_expr(.FnRef, ctx.prog.fns[fid].sig_ty, fid, 0, 0, 0, 0, 0, en.text, ctx.cur_in_unsafe, sp_s, sp_e))
                     }
@@ -4397,6 +4665,14 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
                     if ctx.const_defs[ci].extern_static_id >= 0 {
                         es_id := ctx.const_defs[ci].extern_static_id
                         cty := ctx.const_defs[ci].ty
+                        if !ctx.cur_in_unsafe {
+                            emit_err(&mut ctx, ctx.cur_mod, "E5001", sp_s, sp_e,
+                                "access to extern static '" + en.text + "' requires unsafe block")
+                        }
+                        if !ctx.in_addr_of && cty >= 0 && cty < ctx.prog.types.entries.len && ht.has_flag(&ctx.prog.types, cty, ht.TF_EXTERN) {
+                            emit_err(&mut ctx, ctx.cur_mod, "E3001", sp_s, sp_e,
+                                "cannot read opaque extern static '" + en.text + "'")
+                        }
                         is_m := es_id >= 0 && es_id < ctx.prog.extern_statics.len && ctx.prog.extern_statics[es_id].is_mut
                         ptr_ty := ht.add_raw_ptr(&mut ctx.prog.types, cty, is_m)
                         addr_e := hb.add_expr(&mut hf, hb.make_expr(.ConstRef, ptr_ty, ci, 0, 0, 0, 0, i64(es_id), "__ext_static_addr", ctx.cur_in_unsafe, sp_s, sp_e))
@@ -4420,6 +4696,7 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
                 }
                 fdi := find_free_fn(&ctx, tmod, en.text)
                 if fdi >= 0 {
+                    check_fn_ref_caps(&mut ctx, fdi, sp_s, sp_e)
                     fid := ctx.fn_defs[fdi].hir_fn_id
                     mut sig := ctx.prog.fns[fid].sig_ty
                     if en.ty_arg_count > 0 && ctx.fn_defs[fdi].gen_tp_count > 0 {
@@ -4658,6 +4935,9 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
         arr_ty := if expected_ty >= 0 && expected_ty < ctx.prog.types.entries.len &&
             (ctx.prog.types.entries[expected_ty].kind == .Array || ctx.prog.types.entries[expected_ty].kind == .FixedArr) {
             expected_ty
+        } else if elems.len > 0 && elem_ty >= 0 && elem_ty < ctx.prog.types.entries.len &&
+            ht.has_flag(&ctx.prog.types, elem_ty, ht.TF_C_LAYOUT) {
+            ht.add_fixed_array(&mut ctx.prog.types, elem_ty, elems.len)
         } else { ht.add_array(&mut ctx.prog.types, elem_ty) }
         alist := hb.push_expr_list(&mut hf, &elems)
         return hb.add_expr(&mut hf, hb.make_expr(.ArrayLit, arr_ty, 0, 0, 0, alist, elems.len, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
@@ -4756,8 +5036,10 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
         }
         mut then_e := lower_expr(&mut ctx, &mods, &imports, &mut hf, en.right, expected_ty)
         mut then_ty := hf.exprs[then_e].ty
+        then_tail := if hf.exprs[then_e].kind == .Block && hf.exprs[then_e].b >= 0 { hf.exprs[then_e].b } else { then_e }
+        then_explicit_ref := hf.exprs[then_tail].kind == .Ref || hf.exprs[then_tail].kind == .MutRef
         // If `expected_ty < 0` and `then_e` is a `&mut Copy` value (e.g. `if builtin { position } else { arr[i] }`), peel Copy ref!
-        if expected_ty < 0 && then_ty >= 0 && then_ty < ctx.prog.types.entries.len &&
+        if expected_ty < 0 && !then_explicit_ref && then_ty >= 0 && then_ty < ctx.prog.types.entries.len &&
             ctx.prog.types.entries[then_ty].kind == .MutRef {
             inner := ctx.prog.types.entries[then_ty].inner_a
             if ht.is_copy(&ctx.prog.types, inner) {
@@ -4773,6 +5055,8 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
             }
         }
         mut else_e := lower_expr(&mut ctx, &mods, &imports, &mut hf, en.extra, if expected_ty >= 0 { expected_ty } else { then_ty })
+        else_tail := if hf.exprs[else_e].kind == .Block && hf.exprs[else_e].b >= 0 { hf.exprs[else_e].b } else { else_e }
+        else_explicit_ref := hf.exprs[else_tail].kind == .Ref || hf.exprs[else_tail].kind == .MutRef
         if expected_ty >= 0 {
             then_e = coerce_expr(&mut ctx, &mut hf, then_e, expected_ty)
             else_e = coerce_expr(&mut ctx, &mut hf, else_e, expected_ty)
@@ -4780,7 +5064,8 @@ fn lower_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.Import
             else_e = coerce_expr(&mut ctx, &mut hf, else_e, then_ty)
         }
         res_ty := if expected_ty >= 0 { expected_ty } else { then_ty }
-        if res_ty >= 0 && res_ty < ctx.prog.types.entries.len && ctx.prog.types.entries[res_ty].kind == .MutRef {
+        if then_explicit_ref || else_explicit_ref || (res_ty >= 0 && res_ty < ctx.prog.types.entries.len &&
+            (ctx.prog.types.entries[res_ty].kind == .MutRef || ctx.prog.types.entries[res_ty].kind == .Ref)) {
             emit_err(&mut ctx, ctx.cur_mod, "E4003", sp_s, sp_e,
                 "if branch cannot return a borrow")
         }
@@ -5046,6 +5331,36 @@ fn lower_call_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
                 }
                 return hb.add_expr(&mut hf, hb.make_expr(.Cast, cast_ty, sub, cast_ty, 0, 0, 0, 0, cname, ctx.cur_in_unsafe, sp_s, sp_e))
             }
+            // Fieldless enum-from-integer cast `Kind(n)`
+            if en.child_count == 1 && lookup_local(&ctx, cname) < 0 {
+                enum_td := find_type_def_by_name(&ctx, &imports, ctx.cur_mod, cname)
+                if enum_td >= 0 && ctx.type_defs[enum_td].kind == .Enum {
+                    ety := def_resolved_ty(&ctx, enum_td)
+                    if ety >= 0 && ety < ctx.prog.types.entries.len && ctx.prog.types.entries[ety].kind == .Enum {
+                        mut all_unit := true
+                        ve := &ctx.prog.types.entries[ety]
+                        for vi in 0..ve.count {
+                            if ctx.prog.types.variants[ve.inner_a + vi].payload_count > 0 { all_unit = false; break }
+                        }
+                        if all_unit {
+                            val := lower_expr(&mut ctx, &mods, &imports, &mut hf, m.call_args[en.first_child].expr, ht.TY_I32)
+                            return hb.add_expr(&mut hf, hb.make_expr(.Cast, ety, val, ety, 0, 0, 0, 0, cname, ctx.cur_in_unsafe, sp_s, sp_e))
+                        }
+                    }
+                }
+            }
+
+            // Removed legacy `cstr(...)` / `ref_at(...)` builtins
+            if cname == "cstr" && lookup_local(&ctx, cname) < 0 && find_free_fn(&ctx, ctx.cur_mod, cname) < 0 {
+                emit_err(&mut ctx, ctx.cur_mod, "E1002", sp_s, sp_e,
+                    "cstr(...) is removed; use a C string literal c\"...\"")
+                return make_zero_expr(&mut ctx, &mut hf, ht.TY_ERROR, sp_s, sp_e)
+            }
+            if cname == "ref_at" && lookup_local(&ctx, cname) < 0 && find_free_fn(&ctx, ctx.cur_mod, cname) < 0 {
+                emit_err(&mut ctx, ctx.cur_mod, "E1002", sp_s, sp_e,
+                    "ref_at(...) is removed; use '*const T' / '*mut T' with '.as_ref(&owner)' / '.as_mut(&mut owner)'")
+                return make_zero_expr(&mut ctx, &mut hf, ht.TY_ERROR, sp_s, sp_e)
+            }
 
             // Builtin `len(x)` on arrays, slices, strings, &str, fixed arrays
             if cname == "len" && en.child_count == 1 && lookup_local(&ctx, cname) < 0 && find_free_fn(&ctx, ctx.cur_mod, cname) < 0 {
@@ -5084,7 +5399,10 @@ fn lower_call_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
                     place_ast = m.exprs[arg_ast].left
                     unwrapped_ref = true
                 }
+                saved_addr := ctx.in_addr_of
+                ctx.in_addr_of = true
                 mut pe := lower_expr(&mut ctx, &mods, &imports, &mut hf, place_ast, -1)
+                ctx.in_addr_of = saved_addr
                 if unwrapped_ref {
                     pty := hf.exprs[pe].ty
                     if pty >= 0 && pty < ctx.prog.types.entries.len &&
@@ -5125,6 +5443,41 @@ fn lower_call_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
             }
 
             // Unsafe raw memory intrinsics `load_*` / `store_*`
+            if cname == "load_f32" || cname == "load_f64" || cname == "store_f32" || cname == "store_f64" {
+                if !ctx.cur_in_unsafe {
+                    emit_err(&mut ctx, ctx.cur_mod, "E5001", sp_s, sp_e,
+                        "call to unsafe intrinsic '" + cname + "' requires unsafe block")
+                }
+                is_f64 := cname == "load_f64" || cname == "store_f64"
+                fty := if is_f64 { ht.TY_F64 } else { ht.TY_F32 }
+                ity := if is_f64 { ht.TY_I64 } else { ht.TY_I32 }
+                if cname == "load_f32" || cname == "load_f64" {
+                    mut p_args: []i32 = []
+                    for ai in 0..en.child_count {
+                        p_args.push(lower_expr(&mut ctx, &mods, &imports, &mut hf, m.call_args[en.first_child + ai].expr, -1))
+                    }
+                    palist := hb.push_expr_list(&mut hf, &p_args)
+                    raw_i := hb.add_expr(&mut hf, hb.make_expr(.Call, ity, -1, -1, 3, palist, p_args.len, 0, if is_f64 { "load_i64" } else { "load_i32" }, ctx.cur_in_unsafe, sp_s, sp_e))
+                    fb_args: []i32 = [raw_i]
+                    fbalist := hb.push_expr_list(&mut hf, &fb_args)
+                    return hb.add_expr(&mut hf, hb.make_expr(.Call, fty, -1, -1, 3, fbalist, 1, 0, "from_bits", ctx.cur_in_unsafe, sp_s, sp_e))
+                } else {
+                    mut s_args: []i32 = []
+                    if en.child_count >= 1 {
+                        s_args.push(lower_expr(&mut ctx, &mods, &imports, &mut hf, m.call_args[en.first_child].expr, -1))
+                    }
+                    if en.child_count >= 2 {
+                        mut fv := lower_expr(&mut ctx, &mods, &imports, &mut hf, m.call_args[en.first_child + 1].expr, fty)
+                        fv = coerce_expr(&mut ctx, &mut hf, fv, fty)
+                        tb_args: []i32 = [fv]
+                        tbalist := hb.push_expr_list(&mut hf, &tb_args)
+                        bits_e := hb.add_expr(&mut hf, hb.make_expr(.Call, ity, -1, -1, 3, tbalist, 1, 0, "to_bits", ctx.cur_in_unsafe, sp_s, sp_e))
+                        s_args.push(bits_e)
+                    }
+                    salist := hb.push_expr_list(&mut hf, &s_args)
+                    return hb.add_expr(&mut hf, hb.make_expr(.Call, ht.TY_UNIT, -1, -1, 3, salist, s_args.len, 0, if is_f64 { "store_i64" } else { "store_i32" }, ctx.cur_in_unsafe, sp_s, sp_e))
+                }
+            }
             if cname == "load_ptr" || cname == "load_i8" || cname == "load_i16" || cname == "load_i32" || cname == "load_i64" ||
                 cname == "load_u8" || cname == "load_u16" || cname == "load_u32" || cname == "load_u64" ||
                 cname == "store_ptr" || cname == "store_i8" || cname == "store_i16" || cname == "store_i32" || cname == "store_i64" ||
@@ -5480,6 +5833,8 @@ fn lower_call_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
                         arg_tys.push(lower_type_node(&mut ctx, &mods, &imports, ctx.cur_mod, m.id_lists[ta_start + ti]))
                     }
                     owner_ty = instantiate_type_def(&mut ctx, &mods, &imports, def_id, &arg_tys, ctx.cur_mod, sp_s, sp_e)
+                } else if type_name == "Self" && ctx.self_ty >= 0 {
+                    owner_ty = ctx.self_ty
                 } else if ctx.type_defs[def_id].concrete_ty >= 0 {
                     owner_ty = ctx.type_defs[def_id].concrete_ty
                 }
@@ -5726,10 +6081,67 @@ fn lower_method_call_expr(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: 
     }
 
     // 2. Receiver method call `recv.method(args)`
-    recv_e := lower_expr(&mut ctx, &mods, &imports, &mut hf, en.left, -1)
+    recv_hint := if en.left >= 0 && en.left < m.exprs.len && m.exprs[en.left].kind == .Float && is_float_ty(expected_ty) &&
+        (mname == "abs" || mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round" || mname == "round_ties_even" || mname == "trunc") {
+        expected_ty
+    } else { -1 }
+    recv_e := lower_expr(&mut ctx, &mods, &imports, &mut hf, en.left, recv_hint)
     recv_ty := hf.exprs[recv_e].ty
     base_ty := peel_ref(&ctx.prog.types, recv_ty)
     def_id := find_type_def_for_ty(&ctx, base_ty)
+
+    if mname == "__derived_eq" && en.child_count >= 1 {
+        mut desc := ""
+        if en.child_count >= 2 {
+            desc_node := m.call_args[en.first_child + 1].expr
+            if desc_node >= 0 && desc_node < m.exprs.len && m.exprs[desc_node].kind == .String {
+                desc = m.exprs[desc_node].text.clone()
+            }
+        }
+        if !type_implements_eq(&ctx, base_ty) {
+            tname := if base_ty >= 0 && base_ty < ctx.prog.types.entries.len { ctx.prog.types.entries[base_ty].name.clone() } else { "<unknown>" }
+            msg := if desc != "" { "cannot derive Eq for " + desc + ": type '" + tname + "' does not implement Eq" }
+                else { "type '" + tname + "' does not implement Eq" }
+            emit_err(&mut ctx, ctx.cur_mod, "E3004", sp_s, sp_e, msg)
+            return hb.add_expr(&mut hf, hb.make_expr(.LitBool, ht.TY_BOOL, 0, 0, 0, 0, 0, 0, "false", ctx.cur_in_unsafe, sp_s, sp_e))
+        }
+        if base_ty >= 0 && base_ty < ctx.prog.types.entries.len && ctx.prog.types.entries[base_ty].kind == .TypeParam {
+            other_e := lower_expr(&mut ctx, &mods, &imports, &mut hf, m.call_args[en.first_child].expr, -1)
+            mut r_arg := recv_e
+            if recv_ty == base_ty {
+                rty_ref := ht.add_ref(&mut ctx.prog.types, base_ty)
+                r_arg = hb.add_expr(&mut hf, hb.make_expr(.Ref, rty_ref, recv_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+            }
+            args: []i32 = [r_arg, other_e]
+            alist := hb.push_expr_list(&mut hf, &args)
+            return hb.add_expr(&mut hf, hb.make_expr(.Call, ht.TY_BOOL, -1, -1, 3, alist, 2, 0, "eq", ctx.cur_in_unsafe, sp_s, sp_e))
+        }
+        eq_fdi := find_trait_method_on_def(&ctx, def_id, "Eq", "eq")
+        if eq_fdi >= 0 {
+            mut actual_recv := recv_e
+            if ctx.prog.types.entries[recv_ty].kind == .MutRef {
+                d := hb.add_expr(&mut hf, hb.make_expr(.Deref, base_ty, recv_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+                rty_ref := ht.add_ref(&mut ctx.prog.types, base_ty)
+                actual_recv = hb.add_expr(&mut hf, hb.make_expr(.Ref, rty_ref, d, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+            } else if ctx.prog.types.entries[recv_ty].kind != .Ref {
+                rty_ref := ht.add_ref(&mut ctx.prog.types, base_ty)
+                actual_recv = hb.add_expr(&mut hf, hb.make_expr(.Ref, rty_ref, recv_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+            }
+            return lower_ast_call_to_fndef(&mut ctx, &mods, &imports, &mut hf, eq_fdi,
+                en.first_child, 1, actual_recv, false, ht.TY_BOOL, 0, 0, sp_s, sp_e)
+        }
+        mut lhs_v := recv_e
+        if recv_ty != base_ty {
+            lhs_v = hb.add_expr(&mut hf, hb.make_expr(.Deref, base_ty, recv_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+        }
+        mut rhs_v := lower_expr(&mut ctx, &mods, &imports, &mut hf, m.call_args[en.first_child].expr, -1)
+        r_ty := hf.exprs[rhs_v].ty
+        if r_ty >= 0 && r_ty < ctx.prog.types.entries.len &&
+            (ctx.prog.types.entries[r_ty].kind == .Ref || ctx.prog.types.entries[r_ty].kind == .MutRef) {
+            rhs_v = hb.add_expr(&mut hf, hb.make_expr(.Deref, ctx.prog.types.entries[r_ty].inner_a, rhs_v, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+        }
+        return hb.add_expr(&mut hf, hb.make_expr(.Binary, ht.TY_BOOL, lhs_v, rhs_v, hb.BINOP_EQ, 0, 0, 0, "==", ctx.cur_in_unsafe, sp_s, sp_e))
+    }
 
     if def_id >= 0 {
         fdi := find_method_on_def(&ctx, def_id, mname)
@@ -6346,7 +6758,17 @@ fn lower_stmt_into(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
             if hf.exprs[rhs_probe].ty == inner {
                 lhs = hb.add_expr(&mut hf, hb.make_expr(.Deref, inner, lhs, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
                 lty = inner
-                if !is_hir_place_mutable(&ctx, &hf, lhs) {
+                if hf.exprs[lhs].kind == .Deref {
+            d_base := hf.exprs[lhs].a
+            if d_base >= 0 && d_base < hf.exprs.len && hf.exprs[d_base].kind == .ConstRef && hf.exprs[d_base].text == "__ext_static_addr" {
+                es_id := i32(hf.exprs[d_base].int_val)
+                if es_id >= 0 && es_id < ctx.prog.extern_statics.len && !ctx.prog.extern_statics[es_id].is_mut {
+                    emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
+                        "cannot assign to immutable extern static '" + ctx.prog.extern_statics[es_id].name + "'")
+                }
+            }
+        }
+        if !is_hir_place_mutable(&ctx, &hf, lhs) {
                     emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
                         "cannot assign through immutable borrow")
                 }
@@ -6357,7 +6779,17 @@ fn lower_stmt_into(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
                 out.push(hb.add_stmt(&mut hf, hb.make_stmt(.Assign, -1, lhs, rhs_probe, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
                 return
             }
-            if !is_hir_place_mutable(&ctx, &hf, lhs) {
+            if hf.exprs[lhs].kind == .Deref {
+            d_base := hf.exprs[lhs].a
+            if d_base >= 0 && d_base < hf.exprs.len && hf.exprs[d_base].kind == .ConstRef && hf.exprs[d_base].text == "__ext_static_addr" {
+                es_id := i32(hf.exprs[d_base].int_val)
+                if es_id >= 0 && es_id < ctx.prog.extern_statics.len && !ctx.prog.extern_statics[es_id].is_mut {
+                    emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
+                        "cannot assign to immutable extern static '" + ctx.prog.extern_statics[es_id].name + "'")
+                }
+            }
+        }
+        if !is_hir_place_mutable(&ctx, &hf, lhs) {
                 emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
                     "assignment requires a mutable stored value (cannot assign to immutable binding")
             }
@@ -6374,13 +6806,33 @@ fn lower_stmt_into(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
                     "cannot assign through immutable '&' reference")
                 return
             }
-            if !is_hir_place_mutable(&ctx, &hf, lhs) {
+            if hf.exprs[lhs].kind == .Deref {
+            d_base := hf.exprs[lhs].a
+            if d_base >= 0 && d_base < hf.exprs.len && hf.exprs[d_base].kind == .ConstRef && hf.exprs[d_base].text == "__ext_static_addr" {
+                es_id := i32(hf.exprs[d_base].int_val)
+                if es_id >= 0 && es_id < ctx.prog.extern_statics.len && !ctx.prog.extern_statics[es_id].is_mut {
+                    emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
+                        "cannot assign to immutable extern static '" + ctx.prog.extern_statics[es_id].name + "'")
+                }
+            }
+        }
+        if !is_hir_place_mutable(&ctx, &hf, lhs) {
                 emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
                     "assignment requires a mutable stored value (cannot assign to immutable binding")
             }
             rhs_probe = coerce_expr(&mut ctx, &mut hf, rhs_probe, lty)
             out.push(hb.add_stmt(&mut hf, hb.make_stmt(.Assign, -1, lhs, rhs_probe, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
             return
+        }
+        if hf.exprs[lhs].kind == .Deref {
+            d_base := hf.exprs[lhs].a
+            if d_base >= 0 && d_base < hf.exprs.len && hf.exprs[d_base].kind == .ConstRef && hf.exprs[d_base].text == "__ext_static_addr" {
+                es_id := i32(hf.exprs[d_base].int_val)
+                if es_id >= 0 && es_id < ctx.prog.extern_statics.len && !ctx.prog.extern_statics[es_id].is_mut {
+                    emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
+                        "cannot assign to immutable extern static '" + ctx.prog.extern_statics[es_id].name + "'")
+                }
+            }
         }
         if !is_hir_place_mutable(&ctx, &hf, lhs) {
             emit_err(&mut ctx, ctx.cur_mod, "E4002", sp_s, sp_e,
@@ -6595,19 +7047,94 @@ fn lower_stmt_into(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
             return
         }
 
-        // Case B: Iterator struct (`for g in text.graphemes(s.as_str())` / `for x in scan(&v)` / `for x in &mut it` — S-4!)
+        // Case B: Iterator struct (`for g in text.graphemes(s.as_str())` / `for x in scan(&v)` / `for x in &mut it` / generic `I: Iterator` — S-4!)
         iter_e := lower_expr(&mut ctx, &mods, &imports, &mut hf, for_src, -1)
         iter_ty := hf.exprs[iter_e].ty
         iter_base_ty := peel_ref(&ctx.prog.types, iter_ty)
         next_fid := find_iterator_next_fn(&ctx, iter_base_ty)
-        if next_fid >= 0 {
-            next_sig := ctx.prog.fns[next_fid].sig_ty
-            opt_ty := ht.callable_ret(&ctx.prog.types, next_sig)
-            item_ty := ht.variant_payload_type(&ctx.prog.types, opt_ty, 0, 0)
-            final_item_ty := if item_ty >= 0 { item_ty } else { ht.TY_I32 }
+        is_tp_iter := iter_base_ty >= 0 && iter_base_ty < ctx.prog.types.entries.len &&
+            ctx.prog.types.entries[iter_base_ty].kind == .TypeParam
+        if next_fid >= 0 || is_tp_iter {
+            mut final_item_ty := ht.TY_I32
+            if next_fid >= 0 {
+                next_sig := ctx.prog.fns[next_fid].sig_ty
+                mut opt_ty := ht.callable_ret(&ctx.prog.types, next_sig)
+                // Substitute generic struct type params (e.g. `Repeat<string>::next` returning `Option<T>`)
+                if ctx.prog.fns[next_fid].is_generic_template {
+                    gi := ht.find_gen_inst(&ctx.prog.types, iter_base_ty)
+                    if gi >= 0 && ctx.prog.fns[next_fid].gen_tps.len == ctx.prog.types.gen_insts[gi].arg_count {
+                        mut sf: []i32 = []
+                        mut st: []i32 = []
+                        for k2 in 0..ctx.prog.fns[next_fid].gen_tps.len {
+                            sf.push(ctx.prog.fns[next_fid].gen_tps[k2])
+                            st.push(ctx.prog.types.gen_inst_args[ctx.prog.types.gen_insts[gi].arg_start + k2])
+                        }
+                        opt_ty = call_subst_tp(&mut ctx.prog.types, opt_ty, &sf, &st)
+                    }
+                }
+                item_ty := ht.variant_payload_type(&ctx.prog.types, opt_ty, 0, 0)
+                if item_ty >= 0 { final_item_ty = item_ty }
+            }
+            has_pat := sn.pat >= 0 && sn.pat < m.pats.len && (m.pats[sn.pat].kind == .Tuple || m.pats[sn.pat].kind == .Struct)
+            item_is_pair := final_item_ty >= 0 && final_item_ty < ctx.prog.types.entries.len &&
+                ctx.prog.types.entries[final_item_ty].kind == .Tuple && ctx.prog.types.entries[final_item_ty].count == 2
+            is_iter_enum := sn.pat >= 0 && sn.pat < m.pats.len &&
+                m.pats[sn.pat].kind == .Tuple && m.pats[sn.pat].child_count == 2 &&
+                (is_enum_for || !item_is_pair)
+            mut enum_cnt_l := -1
+            if is_iter_enum {
+                enum_cnt_l = hb.add_local(&mut hf, "_iter_idx", ht.TY_I32, .CopyVal, true, false, sp_s, sp_e)
+                z_e := hb.add_expr(&mut hf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", ctx.cur_in_unsafe, sp_s, sp_e))
+                out.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, enum_cnt_l, z_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+            }
             push_local_scope(&mut ctx)
             mut lid := -1
-            if sn.name != "_" && sn.name != "" {
+            mut pre_stmts: []i32 = []
+            if is_iter_enum {
+                lid = hb.add_local(&mut hf, "_iter_item", final_item_ty, .MoveVal, false, false, sp_s, sp_e)
+                p0 := &m.pats[m.id_lists[m.pats[sn.pat].first_child]]
+                p1 := &m.pats[m.id_lists[m.pats[sn.pat].first_child + 1]]
+                if p0.kind != .Wildcard && p0.name != "_" && p0.name != "" {
+                    i_lid := hb.add_local(&mut hf, p0.name.clone(), ht.TY_I32, .CopyVal, p0.is_mut, false, p0.span.start, p0.span.end)
+                    ctx.locals_env.push(LocalScopeEntry {
+                        name: p0.name.clone(), local_id: i_lid, ty: ht.TY_I32, is_mut: p0.is_mut,
+                        is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth,
+                    })
+                    cnt_r := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, ht.TY_I32, enum_cnt_l, 0, 0, 0, 0, 0, "_iter_idx", ctx.cur_in_unsafe, sp_s, sp_e))
+                    pre_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, i_lid, cnt_r, -1, 0, 0, ctx.cur_in_unsafe, p0.span.start, p0.span.end)))
+                }
+                cnt_r2 := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, ht.TY_I32, enum_cnt_l, 0, 0, 0, 0, 0, "_iter_idx", ctx.cur_in_unsafe, sp_s, sp_e))
+                one_i := hb.add_expr(&mut hf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 1, "1", ctx.cur_in_unsafe, sp_s, sp_e))
+                inc_c := hb.add_expr(&mut hf, hb.make_expr(.Binary, ht.TY_I32, cnt_r2, one_i, hb.BINOP_ADD, 0, 0, 0, "+", ctx.cur_in_unsafe, sp_s, sp_e))
+                pre_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Assign, -1, cnt_r2, inc_c, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                if p1.kind != .Wildcard && p1.name != "_" && p1.name != "" {
+                    v_lid := hb.add_local(&mut hf, p1.name.clone(), final_item_ty, .MoveVal, p1.is_mut, false, p1.span.start, p1.span.end)
+                    ctx.locals_env.push(LocalScopeEntry {
+                        name: p1.name.clone(), local_id: v_lid, ty: final_item_ty, is_mut: p1.is_mut,
+                        is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth,
+                    })
+                    it_r := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, final_item_ty, lid, 0, 0, 0, 0, 0, "_iter_item", ctx.cur_in_unsafe, sp_s, sp_e))
+                    pre_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, v_lid, it_r, -1, 0, 0, ctx.cur_in_unsafe, p1.span.start, p1.span.end)))
+                }
+            } else if has_pat && m.pats[sn.pat].kind == .Tuple {
+                lid = hb.add_local(&mut hf, "_iter_item", final_item_ty, .MoveVal, false, false, sp_s, sp_e)
+                it_r := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, final_item_ty, lid, 0, 0, 0, 0, 0, "_iter_item", ctx.cur_in_unsafe, sp_s, sp_e))
+                pat := &m.pats[sn.pat]
+                for ci in 0..pat.child_count {
+                    cp := &m.pats[m.id_lists[pat.first_child + ci]]
+                    if cp.kind == .Wildcard || cp.kind == .Rest || cp.name == "_" { continue }
+                    fty := ht.field_type(&ctx.prog.types, final_item_ty, ci)
+                    if fty >= 0 {
+                        fe := hb.add_expr(&mut hf, hb.make_expr(.Field, fty, it_r, ci, 0, 0, 0, 0, ci.str(), ctx.cur_in_unsafe, cp.span.start, cp.span.end))
+                        flid := hb.add_local(&mut hf, cp.name.clone(), fty, .MoveVal, cp.is_mut, false, cp.span.start, cp.span.end)
+                        ctx.locals_env.push(LocalScopeEntry {
+                            name: cp.name.clone(), local_id: flid, ty: fty, is_mut: cp.is_mut,
+                            is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth,
+                        })
+                        pre_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, flid, fe, -1, 0, 0, ctx.cur_in_unsafe, cp.span.start, cp.span.end)))
+                    }
+                }
+            } else if sn.name != "_" && sn.name != "" {
                 lid = hb.add_local(&mut hf, sn.name.clone(), final_item_ty, .MoveVal, false, false, sp_s, sp_e)
                 ctx.locals_env.push(LocalScopeEntry {
                     name: sn.name.clone(), local_id: lid, ty: final_item_ty, is_mut: false,
@@ -6615,9 +7142,10 @@ fn lower_stmt_into(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
                 })
             }
             b_stmts := lower_block_stmts_list(&mut ctx, &mods, &imports, &mut hf, sn.body)
+            for bi in 0..b_stmts.len { pre_stmts.push(b_stmts[bi]) }
             pop_local_scope(&mut ctx)
-            blist := hb.push_stmt_list(&mut hf, &b_stmts)
-            blk := hb.add_stmt(&mut hf, hb.make_stmt(.Block, -1, -1, -1, blist, b_stmts.len, ctx.cur_in_unsafe, sp_s, sp_e))
+            blist := hb.push_stmt_list(&mut hf, &pre_stmts)
+            blk := hb.add_stmt(&mut hf, hb.make_stmt(.Block, -1, -1, -1, blist, pre_stmts.len, ctx.cur_in_unsafe, sp_s, sp_e))
             flist := hb.push_stmt_list(&mut hf, &[blk])
             out.push(hb.add_stmt(&mut hf, hb.make_stmt(.ForIter, lid, iter_e, next_fid, flist, 1, ctx.cur_in_unsafe, sp_s, sp_e)))
             return
@@ -6736,9 +7264,238 @@ fn lower_stmt_into(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.I
             return
         }
 
-        // Case C: Array / Slice iteration (`for x in &xs` or `for x in xs`) -> ForRange 0..xs.len + element binding
+        // Case B.7: Map<K, V> and Set<K> iteration (`for (k, v) in &m`, `for (k, v) in move m`, `for x in &s`, `for (i, x) in s.enumerate()`, `for x in move s`)
         ht.seal(&mut ctx.prog.types)
         base_iter_ty := peel_ref(&ctx.prog.types, iter_ty)
+        map_inst_id := ht.find_map_inst(&ctx.prog.types, base_iter_ty)
+        if map_inst_id >= 0 {
+            mi_e := ctx.prog.types.map_insts[map_inst_id]
+            is_set_for := mi_e.is_set
+            k_ty := mi_e.key_ty
+            v_ty := mi_e.val_ty
+            is_move_map := sn.is_move || (for_src >= 0 && m.exprs[for_src].kind == .Move)
+            if !is_set_for {
+                if is_enum_for {
+                    emit_err(&mut ctx, ctx.cur_mod, "E3099", sp_s, sp_e, "enumerate() is not supported directly on Map")
+                }
+                if iter_ty >= 0 && iter_ty < ctx.prog.types.entries.len && ctx.prog.types.entries[iter_ty].kind == .MutRef {
+                    emit_err(&mut ctx, ctx.cur_mod, "E3099", sp_s, sp_e, "for loop requires & rather than &mut")
+                }
+                if !(sn.pat >= 0 && sn.pat < m.pats.len && m.pats[sn.pat].kind == .Tuple && m.pats[sn.pat].child_count == 2) {
+                    emit_err(&mut ctx, ctx.cur_mod, "E3099", sp_s, sp_e, "iterating a Map binds key and value")
+                }
+            }
+            if is_move_map {
+                mut own_e := iter_e
+                if hf.exprs[iter_e].kind != .Move {
+                    own_e = hb.add_expr(&mut hf, hb.make_expr(.Move, base_iter_ty, iter_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+                }
+                map_l := hb.add_local(&mut hf, "_for_map", base_iter_ty, .MoveVal, true, false, sp_s, sp_e)
+                out.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, map_l, own_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                map_r := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, base_iter_ty, map_l, 0, 0, 0, 0, 0, "_for_map", ctx.cur_in_unsafe, sp_s, sp_e))
+                mref_ty := ht.add_ref(&mut ctx.prog.types, base_iter_ty)
+                mmut_ty := ht.add_mut_ref(&mut ctx.prog.types, base_iter_ty)
+                ref_m := hb.add_expr(&mut hf, hb.make_expr(.Ref, mref_ty, map_r, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+                len_al := hb.push_expr_list(&mut hf, &[ref_m])
+                len_e := hb.add_expr(&mut hf, hb.make_expr(.Call, ht.TY_I32, -1, -1, 3, len_al, 1, 0, "__map_len", ctx.cur_in_unsafe, sp_s, sp_e))
+                zero_e := hb.add_expr(&mut hf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", ctx.cur_in_unsafe, sp_s, sp_e))
+                cond_e := hb.add_expr(&mut hf, hb.make_expr(.Binary, ht.TY_BOOL, len_e, zero_e, hb.BINOP_GT, 0, 0, 0, ">", ctx.cur_in_unsafe, sp_s, sp_e))
+                k_is_pair := k_ty >= 0 && k_ty < ctx.prog.types.entries.len &&
+                    ctx.prog.types.entries[k_ty].kind == .Tuple && ctx.prog.types.entries[k_ty].count == 2
+                set_enum_pat := is_set_for && sn.pat >= 0 && sn.pat < m.pats.len &&
+                    m.pats[sn.pat].kind == .Tuple && m.pats[sn.pat].child_count == 2 && (is_enum_for || !k_is_pair)
+                mut cnt_l := -1
+                if set_enum_pat {
+                    cnt_l = hb.add_local(&mut hf, "_set_idx", ht.TY_I32, .CopyVal, true, false, sp_s, sp_e)
+                    out.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, cnt_l, zero_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                }
+                push_local_scope(&mut ctx)
+                mut w_stmts: []i32 = []
+                if !is_set_for {
+                    // Map: read key at 0, then take value at 0
+                    ref_m2 := hb.add_expr(&mut hf, hb.make_expr(.Ref, mref_ty, map_r, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+                    ka_al := hb.push_expr_list(&mut hf, &[ref_m2, zero_e])
+                    key_e := hb.add_expr(&mut hf, hb.make_expr(.Call, k_ty, -1, -1, 3, ka_al, 2, 0, "__map_key_at", ctx.cur_in_unsafe, sp_s, sp_e))
+                    mut_m := hb.add_expr(&mut hf, hb.make_expr(.MutRef, mmut_ty, map_r, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+                    opt_v := ht.add_option(&mut ctx.prog.types, v_ty)
+                    ta_al := hb.push_expr_list(&mut hf, &[mut_m, zero_e])
+                    take_e := hb.add_expr(&mut hf, hb.make_expr(.Call, opt_v, -1, -1, 3, ta_al, 2, 0, "__map_take_at", ctx.cur_in_unsafe, sp_s, sp_e))
+                    uw_al := hb.push_expr_list(&mut hf, &[take_e])
+                    val_e := hb.add_expr(&mut hf, hb.make_expr(.Call, v_ty, -1, -1, 3, uw_al, 1, 0, "unwrap", ctx.cur_in_unsafe, sp_s, sp_e))
+                    if sn.pat >= 0 && sn.pat < m.pats.len && m.pats[sn.pat].kind == .Tuple && m.pats[sn.pat].child_count == 2 {
+                        p0 := &m.pats[m.id_lists[m.pats[sn.pat].first_child]]
+                        p1 := &m.pats[m.id_lists[m.pats[sn.pat].first_child + 1]]
+                        if p0.kind != .Wildcard && p0.name != "_" && p0.name != "" {
+                            kl := hb.add_local(&mut hf, p0.name.clone(), k_ty, .MoveVal, p0.is_mut, false, p0.span.start, p0.span.end)
+                            ctx.locals_env.push(LocalScopeEntry { name: p0.name.clone(), local_id: kl, ty: k_ty, is_mut: p0.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, kl, key_e, -1, 0, 0, ctx.cur_in_unsafe, p0.span.start, p0.span.end)))
+                        } else {
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Expr, -1, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                        }
+                        if p1.kind != .Wildcard && p1.name != "_" && p1.name != "" {
+                            vl := hb.add_local(&mut hf, p1.name.clone(), v_ty, .MoveVal, p1.is_mut, false, p1.span.start, p1.span.end)
+                            ctx.locals_env.push(LocalScopeEntry { name: p1.name.clone(), local_id: vl, ty: v_ty, is_mut: p1.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, vl, val_e, -1, 0, 0, ctx.cur_in_unsafe, p1.span.start, p1.span.end)))
+                        } else {
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Expr, -1, val_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                        }
+                    }
+                } else {
+                    // Set: take key at 0
+                    mut_m := hb.add_expr(&mut hf, hb.make_expr(.MutRef, mmut_ty, map_r, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+                    opt_k := ht.add_option(&mut ctx.prog.types, k_ty)
+                    ta_al := hb.push_expr_list(&mut hf, &[mut_m, zero_e])
+                    take_e := hb.add_expr(&mut hf, hb.make_expr(.Call, opt_k, -1, -1, 3, ta_al, 2, 0, "__map_take_at", ctx.cur_in_unsafe, sp_s, sp_e))
+                    uw_al := hb.push_expr_list(&mut hf, &[take_e])
+                    key_e := hb.add_expr(&mut hf, hb.make_expr(.Call, k_ty, -1, -1, 3, uw_al, 1, 0, "unwrap", ctx.cur_in_unsafe, sp_s, sp_e))
+                    if set_enum_pat {
+                        p0 := &m.pats[m.id_lists[m.pats[sn.pat].first_child]]
+                        p1 := &m.pats[m.id_lists[m.pats[sn.pat].first_child + 1]]
+                        if p0.kind != .Wildcard && p0.name != "_" && p0.name != "" {
+                            il := hb.add_local(&mut hf, p0.name.clone(), ht.TY_I32, .CopyVal, p0.is_mut, false, p0.span.start, p0.span.end)
+                            ctx.locals_env.push(LocalScopeEntry { name: p0.name.clone(), local_id: il, ty: ht.TY_I32, is_mut: p0.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                            cr := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, ht.TY_I32, cnt_l, 0, 0, 0, 0, 0, "_set_idx", ctx.cur_in_unsafe, sp_s, sp_e))
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, il, cr, -1, 0, 0, ctx.cur_in_unsafe, p0.span.start, p0.span.end)))
+                        }
+                        cr2 := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, ht.TY_I32, cnt_l, 0, 0, 0, 0, 0, "_set_idx", ctx.cur_in_unsafe, sp_s, sp_e))
+                        one_e := hb.add_expr(&mut hf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 1, "1", ctx.cur_in_unsafe, sp_s, sp_e))
+                        inc_e := hb.add_expr(&mut hf, hb.make_expr(.Binary, ht.TY_I32, cr2, one_e, hb.BINOP_ADD, 0, 0, 0, "+", ctx.cur_in_unsafe, sp_s, sp_e))
+                        w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Assign, -1, cr2, inc_e, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                        if p1.kind != .Wildcard && p1.name != "_" && p1.name != "" {
+                            vl := hb.add_local(&mut hf, p1.name.clone(), k_ty, .MoveVal, p1.is_mut, false, p1.span.start, p1.span.end)
+                            ctx.locals_env.push(LocalScopeEntry { name: p1.name.clone(), local_id: vl, ty: k_ty, is_mut: p1.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, vl, key_e, -1, 0, 0, ctx.cur_in_unsafe, p1.span.start, p1.span.end)))
+                        } else {
+                            w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Expr, -1, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                        }
+                    } else if sn.pat >= 0 && sn.pat < m.pats.len && m.pats[sn.pat].kind == .Tuple {
+                        tmp_k := hb.add_local(&mut hf, "_set_pat", k_ty, .MoveVal, false, false, sp_s, sp_e)
+                        w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, tmp_k, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                        kr := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, k_ty, tmp_k, 0, 0, 0, 0, 0, "_set_pat", ctx.cur_in_unsafe, sp_s, sp_e))
+                        pat := &m.pats[sn.pat]
+                        for ci in 0..pat.child_count {
+                            cp := &m.pats[m.id_lists[pat.first_child + ci]]
+                            if cp.kind == .Wildcard || cp.kind == .Rest || cp.name == "_" { continue }
+                            fty := ht.field_type(&ctx.prog.types, k_ty, ci)
+                            if fty >= 0 {
+                                fe := hb.add_expr(&mut hf, hb.make_expr(.Field, fty, kr, ci, 0, 0, 0, 0, ci.str(), ctx.cur_in_unsafe, cp.span.start, cp.span.end))
+                                flid := hb.add_local(&mut hf, cp.name.clone(), fty, .MoveVal, cp.is_mut, false, cp.span.start, cp.span.end)
+                                ctx.locals_env.push(LocalScopeEntry { name: cp.name.clone(), local_id: flid, ty: fty, is_mut: cp.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                                w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, flid, fe, -1, 0, 0, ctx.cur_in_unsafe, cp.span.start, cp.span.end)))
+                            }
+                        }
+                    } else if sn.name != "_" && sn.name != "" {
+                        kl := hb.add_local(&mut hf, sn.name.clone(), k_ty, .MoveVal, false, false, sp_s, sp_e)
+                        ctx.locals_env.push(LocalScopeEntry { name: sn.name.clone(), local_id: kl, ty: k_ty, is_mut: false, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                        w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, kl, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                    } else {
+                        w_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Expr, -1, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                    }
+                }
+                b_stmts := lower_block_stmts_list(&mut ctx, &mods, &imports, &mut hf, sn.body)
+                for bi in 0..b_stmts.len { w_stmts.push(b_stmts[bi]) }
+                pop_local_scope(&mut ctx)
+                blist := hb.push_stmt_list(&mut hf, &w_stmts)
+                blk := hb.add_stmt(&mut hf, hb.make_stmt(.Block, -1, -1, -1, blist, w_stmts.len, ctx.cur_in_unsafe, sp_s, sp_e))
+                wlist := hb.push_stmt_list(&mut hf, &[blk])
+                out.push(hb.add_stmt(&mut hf, hb.make_stmt(.While, -1, cond_e, -1, wlist, 1, ctx.cur_in_unsafe, sp_s, sp_e)))
+                return
+            }
+            // Borrowed Map / Set iteration via ForRange 0..len
+            mut map_seq_e := iter_e
+            mut map_seq_ty := iter_ty
+            if ctx.prog.types.entries[iter_ty].kind != .Ref &&
+                (hf.exprs[iter_e].kind == .LocalRef || hf.exprs[iter_e].kind == .Field ||
+                 hf.exprs[iter_e].kind == .Deref || hf.exprs[iter_e].kind == .Index) {
+                map_seq_ty = ht.add_ref(&mut ctx.prog.types, iter_ty)
+                map_seq_e = hb.add_expr(&mut hf, hb.make_expr(.Ref, map_seq_ty, iter_e, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e))
+            }
+            tmp_m := hb.add_local(&mut hf, "_for_map", map_seq_ty, .CopyVal, false, false, sp_s, sp_e)
+            out.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, tmp_m, map_seq_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+            m_loc_r := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, map_seq_ty, tmp_m, 0, 0, 0, 0, 0, "_for_map", ctx.cur_in_unsafe, sp_s, sp_e))
+            mref_ty := ht.add_ref(&mut ctx.prog.types, base_iter_ty)
+            m_arg_e := if map_seq_ty == mref_ty { m_loc_r }
+                else if ctx.prog.types.entries[map_seq_ty].kind == .Ref { m_loc_r }
+                else { hb.add_expr(&mut hf, hb.make_expr(.Ref, mref_ty, m_loc_r, 0, 0, 0, 0, 0, "", ctx.cur_in_unsafe, sp_s, sp_e)) }
+            len_al := hb.push_expr_list(&mut hf, &[m_arg_e])
+            lo := hb.add_expr(&mut hf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", ctx.cur_in_unsafe, sp_s, sp_e))
+            hi := hb.add_expr(&mut hf, hb.make_expr(.Call, ht.TY_I32, -1, -1, 3, len_al, 1, 0, "__map_len", ctx.cur_in_unsafe, sp_s, sp_e))
+            idx_l := hb.add_local(&mut hf, "_for_i", ht.TY_I32, .CopyVal, true, false, sp_s, sp_e)
+            push_local_scope(&mut ctx)
+            mut m_stmts: []i32 = []
+            idx_e := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, ht.TY_I32, idx_l, 0, 0, 0, 0, 0, "_for_i", ctx.cur_in_unsafe, sp_s, sp_e))
+            ka_al := hb.push_expr_list(&mut hf, &[m_arg_e, idx_e])
+            key_e := hb.add_expr(&mut hf, hb.make_expr(.Call, k_ty, -1, -1, 3, ka_al, 2, 0, "__map_key_at", ctx.cur_in_unsafe, sp_s, sp_e))
+            if !is_set_for {
+                if sn.pat >= 0 && sn.pat < m.pats.len && m.pats[sn.pat].kind == .Tuple && m.pats[sn.pat].child_count == 2 {
+                    p0 := &m.pats[m.id_lists[m.pats[sn.pat].first_child]]
+                    p1 := &m.pats[m.id_lists[m.pats[sn.pat].first_child + 1]]
+                    if p0.kind != .Wildcard && p0.name != "_" && p0.name != "" {
+                        kl := hb.add_local(&mut hf, p0.name.clone(), k_ty, .CopyVal, p0.is_mut, false, p0.span.start, p0.span.end)
+                        ctx.locals_env.push(LocalScopeEntry { name: p0.name.clone(), local_id: kl, ty: k_ty, is_mut: p0.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                        m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, kl, key_e, -1, 0, 0, ctx.cur_in_unsafe, p0.span.start, p0.span.end)))
+                    }
+                    if p1.kind != .Wildcard && p1.name != "_" && p1.name != "" {
+                        use_v_ref := !ht.is_copy(&ctx.prog.types, v_ty) && v_ty != ht.TY_STRING
+                        vb_ty := if use_v_ref { ht.add_ref(&mut ctx.prog.types, v_ty) } else { v_ty }
+                        va_al := hb.push_expr_list(&mut hf, &[m_arg_e, idx_e])
+                        val_e := hb.add_expr(&mut hf, hb.make_expr(.Call, vb_ty, -1, -1, 3, va_al, 2, 0, if use_v_ref { "__map_value_at_ref" } else { "__map_value_at" }, ctx.cur_in_unsafe, p1.span.start, p1.span.end))
+                        vl := hb.add_local(&mut hf, p1.name.clone(), vb_ty, .CopyVal, p1.is_mut, false, p1.span.start, p1.span.end)
+                        ctx.locals_env.push(LocalScopeEntry { name: p1.name.clone(), local_id: vl, ty: vb_ty, is_mut: p1.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                        m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, vl, val_e, -1, 0, 0, ctx.cur_in_unsafe, p1.span.start, p1.span.end)))
+                    }
+                }
+            } else {
+                k_is_pair := k_ty >= 0 && k_ty < ctx.prog.types.entries.len &&
+                    ctx.prog.types.entries[k_ty].kind == .Tuple && ctx.prog.types.entries[k_ty].count == 2
+                set_enum_pat := sn.pat >= 0 && sn.pat < m.pats.len &&
+                    m.pats[sn.pat].kind == .Tuple && m.pats[sn.pat].child_count == 2 && (is_enum_for || !k_is_pair)
+                if set_enum_pat {
+                    p0 := &m.pats[m.id_lists[m.pats[sn.pat].first_child]]
+                    p1 := &m.pats[m.id_lists[m.pats[sn.pat].first_child + 1]]
+                    if p0.kind != .Wildcard && p0.name != "_" && p0.name != "" {
+                        il := hb.add_local(&mut hf, p0.name.clone(), ht.TY_I32, .CopyVal, p0.is_mut, false, p0.span.start, p0.span.end)
+                        ctx.locals_env.push(LocalScopeEntry { name: p0.name.clone(), local_id: il, ty: ht.TY_I32, is_mut: p0.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                        m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, il, idx_e, -1, 0, 0, ctx.cur_in_unsafe, p0.span.start, p0.span.end)))
+                    }
+                    if p1.kind != .Wildcard && p1.name != "_" && p1.name != "" {
+                        vl := hb.add_local(&mut hf, p1.name.clone(), k_ty, .CopyVal, p1.is_mut, false, p1.span.start, p1.span.end)
+                        ctx.locals_env.push(LocalScopeEntry { name: p1.name.clone(), local_id: vl, ty: k_ty, is_mut: p1.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                        m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, vl, key_e, -1, 0, 0, ctx.cur_in_unsafe, p1.span.start, p1.span.end)))
+                    }
+                } else if sn.pat >= 0 && sn.pat < m.pats.len && m.pats[sn.pat].kind == .Tuple {
+                    tmp_k := hb.add_local(&mut hf, "_set_pat", k_ty, .CopyVal, false, false, sp_s, sp_e)
+                    m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, tmp_k, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                    kr := hb.add_expr(&mut hf, hb.make_expr(.LocalRef, k_ty, tmp_k, 0, 0, 0, 0, 0, "_set_pat", ctx.cur_in_unsafe, sp_s, sp_e))
+                    pat := &m.pats[sn.pat]
+                    for ci in 0..pat.child_count {
+                        cp := &m.pats[m.id_lists[pat.first_child + ci]]
+                        if cp.kind == .Wildcard || cp.kind == .Rest || cp.name == "_" { continue }
+                        fty := ht.field_type(&ctx.prog.types, k_ty, ci)
+                        if fty >= 0 {
+                            fe := hb.add_expr(&mut hf, hb.make_expr(.Field, fty, kr, ci, 0, 0, 0, 0, ci.str(), ctx.cur_in_unsafe, cp.span.start, cp.span.end))
+                            flid := hb.add_local(&mut hf, cp.name.clone(), fty, .CopyVal, cp.is_mut, false, cp.span.start, cp.span.end)
+                            ctx.locals_env.push(LocalScopeEntry { name: cp.name.clone(), local_id: flid, ty: fty, is_mut: cp.is_mut, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                            m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, flid, fe, -1, 0, 0, ctx.cur_in_unsafe, cp.span.start, cp.span.end)))
+                        }
+                    }
+                } else if sn.name != "_" && sn.name != "" {
+                    kl := hb.add_local(&mut hf, sn.name.clone(), k_ty, .CopyVal, false, false, sp_s, sp_e)
+                    ctx.locals_env.push(LocalScopeEntry { name: sn.name.clone(), local_id: kl, ty: k_ty, is_mut: false, is_region: false, is_task_scope: false, depth: ctx.cur_scope_depth })
+                    m_stmts.push(hb.add_stmt(&mut hf, hb.make_stmt(.Let, kl, key_e, -1, 0, 0, ctx.cur_in_unsafe, sp_s, sp_e)))
+                }
+            }
+            b_stmts := lower_block_stmts_list(&mut ctx, &mods, &imports, &mut hf, sn.body)
+            for bi in 0..b_stmts.len { m_stmts.push(b_stmts[bi]) }
+            pop_local_scope(&mut ctx)
+            blist := hb.push_stmt_list(&mut hf, &m_stmts)
+            blk := hb.add_stmt(&mut hf, hb.make_stmt(.Block, -1, -1, -1, blist, m_stmts.len, ctx.cur_in_unsafe, sp_s, sp_e))
+            flist := hb.push_stmt_list(&mut hf, &[blk])
+            out.push(hb.add_stmt(&mut hf, hb.make_stmt(.ForRange, idx_l, lo, hi, flist, 1, ctx.cur_in_unsafe, sp_s, sp_e)))
+            return
+        }
+
+        // Case C: Array / Slice iteration (`for x in &xs` or `for x in xs`) -> ForRange 0..xs.len + element binding
         bk := ctx.prog.types.entries[base_iter_ty].kind
         elem_ty := if bk == .Array || bk == .FixedArr || bk == .FatSlice || bk == .RegionSlice {
             ctx.prog.types.entries[base_iter_ty].inner_a
@@ -7272,6 +8029,7 @@ pub fn lower_modules(mods: &[]hb.ModuleInput, imports: &[]hb.ImportEdge, platfor
         cur_mod: 0,
         cur_ret_ty: ht.TY_UNIT,
         cur_in_unsafe: false,
+        in_addr_of: false,
         cur_scope_depth: 0,
         locals_env: [],
         pending_closures: [],
@@ -7284,7 +8042,7 @@ pub fn lower_modules(mods: &[]hb.ModuleInput, imports: &[]hb.ImportEdge, platfor
     }
     collect_all_items(&mut ctx, &mods, &imports)
     populate_concrete_type_defs(&mut ctx, &mods, &imports)
-    validate_send_sync_impls(&mut ctx)
+    validate_send_sync_impls(&mut ctx, &mods)
     lower_fn_signatures(&mut ctx, &mods, &imports)
     lower_all_fn_bodies(&mut ctx, &mods, &imports)
 

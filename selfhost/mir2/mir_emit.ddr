@@ -1145,7 +1145,8 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
 
         // Structural equality (`==` / `!=`) on compound types (Struct, Tuple, Enum, Array, FixedArr, FatSlice, RegionSlice)
         if (stmt_aux == hb.BINOP_EQ || stmt_aux == hb.BINOP_NE) &&
-            lty >= 0 && lty < h.eq_labels.len && h.eq_labels[lty] >= 0 {
+            lty >= 0 && lty < h.eq_labels.len && h.eq_labels[lty] >= 0 &&
+            !(lty < h.custom_eq_fns.len && h.custom_eq_fns[lty] == fc.fn_id) {
             if helpers.is_inline_agg(&prog.types, lty) || helpers.is_fat_pair(&prog.types, lty) {
                 cnt := helpers.local_slot_count(&prog.types, lty)
                 b1 := alloc_slots(&mut fc, cnt)
@@ -1177,6 +1178,61 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
             return
         }
 
+        // Custom Ord::cmp dispatch (`<`, `<=`, `>`, `>=`) on Struct / Enum types (e.g. generic Reverse<T>)
+        if (stmt_aux == hb.BINOP_LT || stmt_aux == hb.BINOP_LE || stmt_aux == hb.BINOP_GT || stmt_aux == hb.BINOP_GE) &&
+            lty >= 0 && lty < h.custom_cmp_fns.len && h.custom_cmp_fns[lty] >= 0 && h.custom_cmp_fns[lty] != fc.fn_id {
+            cmp_fid := h.custom_cmp_fns[lty]
+            hf_cmp := &prog.fns[cmp_fid]
+            pstart := ht.callable_param_start(&prog.types, hf_cmp.sig_ty)
+            p0_k := prog.types.entries[prog.types.params[pstart].ty].kind
+            p1_k := prog.types.entries[prog.types.params[pstart + 1].ty].kind
+            p0_is_ref := p0_k == .Ref || p0_k == .MutRef
+            p1_is_ref := p1_k == .Ref || p1_k == .MutRef
+            ord_s := alloc_slot(&mut fc)
+            if helpers.is_inline_agg(&prog.types, lty) || helpers.is_fat_pair(&prog.types, lty) {
+                cnt := helpers.local_slot_count(&prog.types, lty)
+                b1 := alloc_slots(&mut fc, cnt)
+                b2 := alloc_slots(&mut fc, cnt)
+                a1 := alloc_slot(&mut fc)
+                a2 := alloc_slot(&mut fc)
+                emit_slots_addr(&mut code, b1, cnt, 0); arm.store(&mut code, a1, 0)
+                emit_slots_addr(&mut code, b2, cnt, 0); arm.store(&mut code, a2, 0)
+                emit_copy_op_to_addr_slot(&mut code, &prog, &body, &mut fc, &mut h, rv.a, a1)
+                emit_copy_op_to_addr_slot(&mut code, &prog, &body, &mut fc, &mut h, rv.b, a2)
+                if helpers.is_inline_agg(&prog.types, hf_cmp.ret_ty) {
+                    emit_slots_addr(&mut code, ord_s, 1, 8) // x8 = sret slot (set BEFORE x0/x1!)
+                }
+                arm.load_into(&mut code, a1, 0)
+                arm.load_into(&mut code, a2, 1)
+            } else {
+                s1 := alloc_slot(&mut fc)
+                s2 := alloc_slot(&mut fc)
+                emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, rv.a, 0)
+                arm.store(&mut code, s1, 0)
+                emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, rv.b, 0)
+                arm.store(&mut code, s2, 0)
+                if helpers.is_inline_agg(&prog.types, hf_cmp.ret_ty) {
+                    emit_slots_addr(&mut code, ord_s, 1, 8) // x8 = sret slot (set BEFORE x0/x1!)
+                }
+                if p1_is_ref { emit_slots_addr(&mut code, s2, 1, 1) } else { arm.load_into(&mut code, s2, 1) }
+                if p0_is_ref { emit_slots_addr(&mut code, s1, 1, 0) } else { arm.load_into(&mut code, s1, 0) }
+            }
+            arm.branch(&mut code, h.fn_labels[cmp_fid], 1)
+            if helpers.is_inline_agg(&prog.types, hf_cmp.ret_ty) {
+                arm.load_into(&mut code, ord_s, 0)
+                arm.bitfield(&mut code, false, true, 0, 0, 0, 31)
+            }
+            // Ordering: 0=Less, 1=Equal, 2=Greater -> compare against 1 (Equal)
+            mut cc := 11 // lt
+            if stmt_aux == hb.BINOP_LE { cc = 13 }
+            else if stmt_aux == hb.BINOP_GT { cc = 12 }
+            else if stmt_aux == hb.BINOP_GE { cc = 10 }
+            arm.compare_immediate(&mut code, 0, 1, false)
+            arm.set_condition(&mut code, 0, cc)
+            emit_store_dest(&mut code, &prog.types, rv.ty, direct_slot, dst_addr_slot, 0)
+            return
+        }
+
         if is_simple_scalar_op(&body, &fc, rv.a) && is_simple_scalar_op(&body, &fc, rv.b) {
             emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, rv.a, 1)
             emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, rv.b, 0)
@@ -1198,9 +1254,15 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
             } else { h.trap_overflow }
             _ := unsigned.binary(&mut code, op_s, helpers.legacy_ty_id(lty), ov, h.trap_zero)
         } else if lk == .Enum && helpers.is_inline_agg(&prog.types, lty) {
-            // Inline tag-only enum comparison (==, !=)
+            // Inline tag-only enum comparison (==, !=, <, <=, >, >=)
+            mut cc := 0 // eq
+            if stmt_aux == hb.BINOP_NE { cc = 1 }
+            else if stmt_aux == hb.BINOP_LT { cc = 11 }
+            else if stmt_aux == hb.BINOP_LE { cc = 13 }
+            else if stmt_aux == hb.BINOP_GT { cc = 12 }
+            else if stmt_aux == hb.BINOP_GE { cc = 10 }
             arm.compare_register(&mut code, 1, 0)
-            arm.set_condition(&mut code, 0, if stmt_aux == hb.BINOP_NE { 1 } else { 0 })
+            arm.set_condition(&mut code, 0, cc)
         } else {
             op_s := binop_to_str(stmt_aux)
             op_b := if op_s.len > 0 { op_s[0] } else { u8(0) }
@@ -1284,7 +1346,7 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
                 emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, rv.a, 0)
                 arm.store(&mut code, fn_slot, 0)
                 arm.imm(&mut code, 0, 16)
-                arm.branch(&mut code, h.rt.alloc, 1)
+                arm.branch(&mut code, h.rt.alloc_record, 1)
                 arm.load_into(&mut code, fn_slot, 1)
                 helpers.store_mem(&mut code, 1, 0, 0)
                 helpers.store_mem(&mut code, 31, 0, 8)
@@ -1351,7 +1413,7 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
                             }
                         }
                     }
-                    f_off := if k == .Union { 0 } else { prog.types.fields[te.inner_a + fi].offset }
+                    f_off := if k == .Union { 0 } else { helpers.struct_field_offset(&prog.types, rv.ty, fi) }
                     arm.load_into(&mut code, tmp_addr, 10)
                     emit_add_imm(&mut code, 0, 10, f_off)
                     arm.store(&mut code, f_addr_slot, 0)
@@ -1364,7 +1426,7 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
                 alloc_sz := helpers.struct_alloc_size(&prog.types, rv.ty)
                 obj_slot := alloc_slot(&mut fc)
                 arm.imm(&mut code, 0, i64(alloc_sz))
-                arm.branch(&mut code, h.rt.alloc, 1)
+                arm.branch(&mut code, h.rt.alloc_record, 1)
                 arm.store(&mut code, obj_slot, 0)
                 helpers.zero_bytes(&mut code, 0, alloc_sz)
                 f_addr_slot := alloc_slot(&mut fc)
@@ -1408,7 +1470,7 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
                 alloc_sz := helpers.enum_alloc_size(&prog.types, rv.ty)
                 obj_slot := alloc_slot(&mut fc)
                 arm.imm(&mut code, 0, i64(alloc_sz))
-                arm.branch(&mut code, h.rt.alloc, 1)
+                arm.branch(&mut code, h.rt.alloc_record, 1)
                 arm.store(&mut code, obj_slot, 0)
                 helpers.zero_bytes(&mut code, 0, alloc_sz)
                 arm.imm(&mut code, 1, v.tag_value)
@@ -1599,7 +1661,7 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
         }
         env_obj := alloc_slot(&mut fc)
         arm.imm(&mut code, 0, i64(total_bytes))
-        arm.branch(&mut code, h.rt.alloc, 1)
+        arm.branch(&mut code, h.rt.alloc_record, 1)
         arm.store(&mut code, env_obj, 0)
 
         // [env + 0] = closure body fn address
@@ -1611,8 +1673,8 @@ fn emit_rvalue(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
         arm.load_into(&mut code, env_obj, 10)
         helpers.store_mem(&mut code, 1, 10, 0)
 
-        // [env + 8] = concrete drop fn address (or 0)
-        if rv.ty >= 0 && rv.ty < h.drop_labels.len && h.drop_labels[rv.ty] >= 0 {
+        // [env + 8] = concrete drop fn address (or 0 if no captures)
+        if te.count > 0 && rv.ty >= 0 && rv.ty < h.drop_labels.len && h.drop_labels[rv.ty] >= 0 && h.drop_labels[rv.ty] != h.closure_drop {
             helpers.load_label_addr(&mut code, h.drop_labels[rv.ty], 1)
         } else {
             arm.imm(&mut code, 1, 0)
@@ -1734,6 +1796,76 @@ fn emit_print_value(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody
         arm.branch(&mut code, if to_stderr { h.eprint_text } else { h.print_text }, 1)
         arm.load(&mut code, s_tmp)
         arm.branch(&mut code, h.rt.release, 1)
+    }
+}
+
+fn extract_assert_cond(src: string, sp_s: i32, sp_e: i32) -> string {
+    if sp_s < 0 || sp_e <= sp_s || sp_e > src.len { return "" }
+    mut lo := -1
+    mut i := sp_s
+    while i < sp_e {
+        if src[i] == b'(' { lo = i + 1; break }
+        i += 1
+    }
+    if lo < 0 { return "" }
+    mut hi := sp_e - 1
+    while hi >= lo && (src[hi] == b' ' || src[hi] == b'\t' || src[hi] == b'\n' || src[hi] == b'\r') { hi -= 1 }
+    if hi >= lo && src[hi] == b')' { hi -= 1 }
+    while lo <= hi && (src[lo] == b' ' || src[lo] == b'\t') { lo += 1 }
+    while hi >= lo && (src[hi] == b' ' || src[hi] == b'\t') { hi -= 1 }
+    if hi < lo { return "" }
+    src[lo..(hi + 1)]
+}
+
+fn emit_val_addr_to_str(code: &mut arm.Code, prog: &hb.HirProgram, fc: &mut FnEmitCtx,
+    h: &mut helpers.EmitHelpers, ty: i32, val_addr_slot: i32) {
+    // Expects val_addr_slot holds address of value of type `ty`. Returns owned string ptr in x0.
+    if ty == ht.TY_UNIT {
+        lbl := helpers.intern_string(&mut code, &mut h, "()")
+        helpers.load_label_addr(&mut code, lbl, 0)
+        return
+    }
+    k := prog.types.entries[ty].kind
+    if ty >= 0 && ty < h.custom_str_fns.len && h.custom_str_fns[ty] >= 0 && h.custom_str_fns[ty] != fc.fn_id {
+        sfid := h.custom_str_fns[ty]
+        hf_s := &prog.fns[sfid]
+        pstart := ht.callable_param_start(&prog.types, hf_s.sig_ty)
+        p0_k := prog.types.entries[prog.types.params[pstart].ty].kind
+        p0_is_ref := p0_k == .Ref || p0_k == .MutRef
+        arm.load(&mut code, val_addr_slot)
+        if !p0_is_ref && !helpers.is_inline_agg(&prog.types, ty) && !helpers.is_fat_pair(&prog.types, ty) {
+            helpers.load_typed_at(&mut code, &prog.types, ty, 0, 0, 0)
+        }
+        arm.branch(&mut code, h.fn_labels[sfid], 1)
+        return
+    }
+    if k == .String {
+        arm.load_into(&mut code, val_addr_slot, 10)
+        helpers.load_mem(&mut code, 0, 10, 0)
+        arm.branch(&mut code, h.rt.retain, 1)
+    } else if k == .FatStr {
+        arm.load(&mut code, val_addr_slot)
+        arm.branch(&mut code, h.rt.str_view_to_string, 1)
+    } else if k == .Bool {
+        arm.load_into(&mut code, val_addr_slot, 10)
+        helpers.load_typed_at(&mut code, &prog.types, ty, 0, 10, 0)
+        arm.branch(&mut code, h.rt.string_bool, 1)
+    } else if k == .Rune {
+        arm.load_into(&mut code, val_addr_slot, 10)
+        helpers.load_typed_at(&mut code, &prog.types, ty, 0, 10, 0)
+        arm.branch(&mut code, h.rt.string_rune, 1)
+    } else if helpers.is_float_ty(ty) && h.fmt_float_label >= 0 {
+        arm.load_into(&mut code, val_addr_slot, 10)
+        helpers.load_typed_at(&mut code, &prog.types, ty, 0, 10, 0)
+        if ty == ht.TY_F32 { arm.bitfield(&mut code, false, true, 0, 0, 0, 31) }
+        arm.imm(&mut code, 1, if ty == ht.TY_F32 { 1 } else { 0 })
+        arm.imm(&mut code, 2, -1)
+        arm.branch(&mut code, h.fmt_float_label, 1)
+    } else {
+        arm.load_into(&mut code, val_addr_slot, 10)
+        helpers.load_typed_at(&mut code, &prog.types, ty, 0, 10, 0)
+        arm.imm(&mut code, 2, if helpers.is_unsigned_int(ty) { 1 } else { 0 })
+        arm.branch(&mut code, h.rt.string_integer, 1)
     }
 }
 
@@ -1873,6 +2005,19 @@ fn emit_intrinsic_call(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirB
             arm.branch(&mut code, ok_lbl, 19) // cbnz x0, ok
             if tm.arg_len >= 2 && operand_type(&body, body.call_args[tm.arg_start + 1]) == ht.TY_STRING {
                 emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, body.call_args[tm.arg_start + 1], 0)
+                arm.branch(&mut code, h.rt.assert_report, 1)
+                arm.branch(&mut code, h.trap_assert, 0)
+            } else if !fc.dbg_enabled && code.platform != 3 && code.platform != 4 &&
+                fc.dbg_src != "" && tm.span_start >= 0 {
+                lc := diag.line_col(fc.dbg_src.clone(), tm.span_start)
+                cond_s := extract_assert_cond(fc.dbg_src.clone(), tm.span_start, tm.span_end)
+                msg := if cond_s != "" {
+                    f"{fc.dbg_path}:{lc.line}: assertion failed: {cond_s}\n"
+                } else {
+                    f"{fc.dbg_path}:{lc.line}: assertion failed\n"
+                }
+                lbl := helpers.intern_string(&mut code, &mut h, msg)
+                helpers.load_label_addr(&mut code, lbl, 0)
                 arm.branch(&mut code, h.rt.assert_report, 1)
                 arm.branch(&mut code, h.trap_assert, 0)
             } else {
@@ -2098,7 +2243,100 @@ fn emit_intrinsic_call(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirB
         is_ref := prog.types.entries[raw_aty].kind == .Ref || prog.types.entries[raw_aty].kind == .MutRef
         aty := if is_ref { prog.types.entries[raw_aty].inner_a } else { raw_aty }
         ak := prog.types.entries[aty].kind
-        if ak == .String {
+        e_name := prog.types.entries[aty].name.clone()
+        is_opt_res := ak == .Enum && e_name.len >= 7 && (e_name[0..7] == "Option<" || e_name[0..7] == "Result<")
+        if aty >= 0 && aty < h.custom_str_fns.len && h.custom_str_fns[aty] >= 0 && h.custom_str_fns[aty] != fc.fn_id {
+            sfid := h.custom_str_fns[aty]
+            hf_s := &prog.fns[sfid]
+            pstart := ht.callable_param_start(&prog.types, hf_s.sig_ty)
+            p0_k := prog.types.entries[prog.types.params[pstart].ty].kind
+            p0_is_ref := p0_k == .Ref || p0_k == .MutRef
+            if is_ref {
+                emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, arg_op, 0)
+                if !p0_is_ref && !helpers.is_inline_agg(&prog.types, aty) && !helpers.is_fat_pair(&prog.types, aty) {
+                    helpers.load_typed_at(&mut code, &prog.types, aty, 0, 0, 0)
+                }
+            } else if helpers.is_inline_agg(&prog.types, aty) || helpers.is_fat_pair(&prog.types, aty) {
+                cnt := helpers.local_slot_count(&prog.types, aty)
+                sb := alloc_slots(&mut fc, cnt); sa := alloc_slot(&mut fc)
+                emit_slots_addr(&mut code, sb, cnt, 0); arm.store(&mut code, sa, 0)
+                emit_copy_op_to_addr_slot(&mut code, &prog, &body, &mut fc, &mut h, arg_op, sa)
+                arm.load(&mut code, sa)
+            } else {
+                s_val := alloc_slot(&mut fc)
+                emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, arg_op, 0)
+                if p0_is_ref { arm.store(&mut code, s_val, 0); emit_slots_addr(&mut code, s_val, 1, 0) }
+            }
+            arm.branch(&mut code, h.fn_labels[sfid], 1)
+        } else if is_opt_res && prog.types.entries[aty].count >= 2 {
+            is_opt := e_name[0..7] == "Option<"
+            e_addr := alloc_slot(&mut fc)
+            op := body.ops[arg_op]
+            emit_place_addr(&mut code, &prog, &body, &mut fc, &mut h, op.id, 10)
+            if is_ref { helpers.load_mem(&mut code, 10, 10, 0) }
+            if helpers.is_boxed_heap(&prog.types, aty) { helpers.load_mem(&mut code, 10, 10, 0) }
+            arm.store(&mut code, e_addr, 10)
+            is_v1 := arm.label(&mut code); s_done := arm.label(&mut code)
+            arm.transfer(&mut code, true, 0, 10, 4, 0)
+            arm.branch(&mut code, is_v1, 19) // tag != 0 -> variant 1 (None / Err)
+            // Variant 0: Some(x) / Ok(x)
+            v0 := &prog.types.variants[prog.types.entries[aty].inner_a]
+            p0_ty := if v0.payload_count > 0 { prog.types.fields[v0.payload_start].ty } else { ht.TY_UNIT }
+            if v0.payload_count > 0 && p0_ty != ht.TY_UNIT {
+                p_addr := alloc_slot(&mut fc)
+                arm.load_into(&mut code, e_addr, 10)
+                emit_add_imm(&mut code, 10, 10, helpers.enum_payload_offset(&prog.types, aty, 0, 0))
+                arm.store(&mut code, p_addr, 10)
+                emit_val_addr_to_str(&mut code, &prog, &mut fc, &mut h, p0_ty, p_addr)
+                ps := alloc_slot(&mut fc); arm.store(&mut code, ps, 0)
+                pre_lbl := helpers.intern_string(&mut code, &mut h, if is_opt { "Some(" } else { "Ok(" })
+                suf_lbl := helpers.intern_string(&mut code, &mut h, ")")
+                helpers.load_label_addr(&mut code, pre_lbl, 0)
+                arm.load_into(&mut code, ps, 1)
+                arm.branch(&mut code, h.rt.string_concat, 1)
+                t1 := alloc_slot(&mut fc); arm.store(&mut code, t1, 0)
+                helpers.load_label_addr(&mut code, suf_lbl, 1)
+                arm.load(&mut code, t1)
+                arm.branch(&mut code, h.rt.string_concat, 1)
+                res_s := alloc_slot(&mut fc); arm.store(&mut code, res_s, 0)
+                arm.load(&mut code, ps); arm.branch(&mut code, h.rt.release, 1)
+                arm.load(&mut code, t1); arm.branch(&mut code, h.rt.release, 1)
+                arm.load(&mut code, res_s)
+            } else {
+                lbl0 := helpers.intern_string(&mut code, &mut h, if is_opt { "Some" } else { "Ok" })
+                helpers.load_label_addr(&mut code, lbl0, 0)
+            }
+            arm.branch(&mut code, s_done, 0)
+            // Variant 1: None / Err(e)
+            arm.mark(&mut code, is_v1)
+            v1 := &prog.types.variants[prog.types.entries[aty].inner_a + 1]
+            p1_ty := if v1.payload_count > 0 { prog.types.fields[v1.payload_start].ty } else { ht.TY_UNIT }
+            if !is_opt && v1.payload_count > 0 && p1_ty != ht.TY_UNIT {
+                p_addr := alloc_slot(&mut fc)
+                arm.load_into(&mut code, e_addr, 10)
+                emit_add_imm(&mut code, 10, 10, helpers.enum_payload_offset(&prog.types, aty, 1, 0))
+                arm.store(&mut code, p_addr, 10)
+                emit_val_addr_to_str(&mut code, &prog, &mut fc, &mut h, p1_ty, p_addr)
+                ps := alloc_slot(&mut fc); arm.store(&mut code, ps, 0)
+                pre_lbl := helpers.intern_string(&mut code, &mut h, "Err(")
+                suf_lbl := helpers.intern_string(&mut code, &mut h, ")")
+                helpers.load_label_addr(&mut code, pre_lbl, 0)
+                arm.load_into(&mut code, ps, 1)
+                arm.branch(&mut code, h.rt.string_concat, 1)
+                t1 := alloc_slot(&mut fc); arm.store(&mut code, t1, 0)
+                helpers.load_label_addr(&mut code, suf_lbl, 1)
+                arm.load(&mut code, t1)
+                arm.branch(&mut code, h.rt.string_concat, 1)
+                res_s := alloc_slot(&mut fc); arm.store(&mut code, res_s, 0)
+                arm.load(&mut code, ps); arm.branch(&mut code, h.rt.release, 1)
+                arm.load(&mut code, t1); arm.branch(&mut code, h.rt.release, 1)
+                arm.load(&mut code, res_s)
+            } else {
+                lbl1 := helpers.intern_string(&mut code, &mut h, if is_opt { "None" } else { "Err" })
+                helpers.load_label_addr(&mut code, lbl1, 0)
+            }
+            arm.mark(&mut code, s_done)
+        } else if ak == .String {
             emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, arg_op, 0)
             if is_ref { helpers.load_mem(&mut code, 0, 0, 0) }
             arm.branch(&mut code, h.rt.retain, 1)
@@ -2284,7 +2522,24 @@ fn emit_intrinsic_call(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirB
         is_ref := prog.types.entries[raw_aty].kind == .Ref || prog.types.entries[raw_aty].kind == .MutRef
         aty := if is_ref { prog.types.entries[raw_aty].inner_a } else { raw_aty }
         ak := prog.types.entries[aty].kind
-        if ak == .String {
+        if aty >= 0 && aty < h.hash_labels.len && h.hash_labels[aty] >= 0 {
+            if is_ref {
+                emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, arg_op, 0)
+                if !helpers.is_inline_agg(&prog.types, aty) && !helpers.is_fat_pair(&prog.types, aty) {
+                    helpers.load_typed_at(&mut code, &prog.types, aty, 0, 0, 0)
+                }
+            } else if helpers.is_inline_agg(&prog.types, aty) || helpers.is_fat_pair(&prog.types, aty) {
+                cnt := helpers.local_slot_count(&prog.types, aty)
+                hb := alloc_slots(&mut fc, cnt)
+                ha := alloc_slot(&mut fc)
+                emit_slots_addr(&mut code, hb, cnt, 0); arm.store(&mut code, ha, 0)
+                emit_copy_op_to_addr_slot(&mut code, &prog, &body, &mut fc, &mut h, arg_op, ha)
+                arm.load(&mut code, ha)
+            } else {
+                emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, arg_op, 0)
+            }
+            arm.branch(&mut code, h.hash_labels[aty], 1)
+        } else if ak == .String {
             emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, arg_op, 0)
             if is_ref { helpers.load_mem(&mut code, 0, 0, 0) }
             arm.imm(&mut code, 1, 1)
@@ -2769,12 +3024,19 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
     dst_addr := alloc_slot(&mut fc)
     emit_place_addr(&mut code, &prog, &body, &mut fc, &mut h, dest_pl, 0); arm.store(&mut code, dst_addr, 0)
     arg_op := body.call_args[tm.arg_start]
-    aty := operand_type(&body, arg_op)
+    raw_aty := operand_type(&body, arg_op)
+    is_ref := prog.types.entries[raw_aty].kind == .Ref || prog.types.entries[raw_aty].kind == .MutRef
+    aty := if is_ref { prog.types.entries[raw_aty].inner_a } else { raw_aty }
+    if aty < 0 || aty >= prog.types.entries.len || prog.types.entries[aty].kind != .Enum {
+        return
+    }
     op := body.ops[arg_op]
     e_addr := alloc_slot(&mut fc)
     emit_place_addr(&mut code, &prog, &body, &mut fc, &mut h, op.id, 10)
+    if is_ref { helpers.load_mem(&mut code, 10, 10, 0) }
     if helpers.is_boxed_heap(&prog.types, aty) { helpers.load_mem(&mut code, 10, 10, 0) }
     arm.store(&mut code, e_addr, 10)
+    move_out := !is_ref && is_true_move(&body, arg_op)
 
     if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_RES_IS_OK ||
         id == hb.INTRINSIC_OPT_IS_NONE || id == hb.INTRINSIC_RES_IS_ERR {
@@ -2788,6 +3050,7 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
     }
     if id == hb.INTRINSIC_UNWRAP || id == hb.INTRINSIC_UNWRAP_ERR {
         want_v := if id == hb.INTRINSIC_UNWRAP { 0 } else { 1 }
+        if want_v >= prog.types.entries[aty].count { return }
         ok_lbl := arm.label(&mut code)
         arm.transfer(&mut code, true, 0, 10, 4, 0)
         arm.compare_immediate(&mut code, 0, i64(want_v), false)
@@ -2797,12 +3060,27 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
         v := &prog.types.variants[prog.types.entries[aty].inner_a + want_v]
         if v.payload_count > 0 {
             arm.load_into(&mut code, e_addr, 11)
-            emit_add_imm(&mut code, 11, 11, helpers.enum_payload_offset(&prog.types, aty, want_v, 0))
-            emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, dest_ty, 11, dst_addr)
+            poff := helpers.enum_payload_offset(&prog.types, aty, want_v, 0)
+            emit_add_imm(&mut code, 11, 11, poff)
+            if move_out || helpers.type_contains_resource(&prog.types, dest_ty) {
+                emit_read_raw_to_addr(&mut code, &prog.types, dest_ty, 11, dst_addr)
+                if helpers.type_needs_drop(&prog.types, dest_ty) {
+                    arm.load_into(&mut code, e_addr, 11)
+                    emit_add_imm(&mut code, 11, 11, poff)
+                    if helpers.is_inline_agg(&prog.types, dest_ty) || helpers.is_fat_pair(&prog.types, dest_ty) {
+                        helpers.zero_bytes(&mut code, 11, helpers.type_byte_size(&prog.types, dest_ty))
+                    } else {
+                        helpers.store_typed_at(&mut code, &prog.types, dest_ty, 31, 11, 0)
+                    }
+                }
+            } else {
+                emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, dest_ty, 11, dst_addr)
+            }
         }
         return
     }
     if id == hb.INTRINSIC_UNWRAP_OR && tm.arg_len >= 2 {
+        if prog.types.entries[aty].count < 1 { return }
         is_none := arm.label(&mut code); done := arm.label(&mut code)
         arm.load_into(&mut code, e_addr, 10)
         arm.transfer(&mut code, true, 0, 10, 4, 0)
@@ -2810,8 +3088,22 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
         v := &prog.types.variants[prog.types.entries[aty].inner_a]
         if v.payload_count > 0 {
             arm.load_into(&mut code, e_addr, 11)
-            emit_add_imm(&mut code, 11, 11, helpers.enum_payload_offset(&prog.types, aty, 0, 0))
-            emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, dest_ty, 11, dst_addr)
+            poff := helpers.enum_payload_offset(&prog.types, aty, 0, 0)
+            emit_add_imm(&mut code, 11, 11, poff)
+            if move_out || helpers.type_contains_resource(&prog.types, dest_ty) {
+                emit_read_raw_to_addr(&mut code, &prog.types, dest_ty, 11, dst_addr)
+                if helpers.type_needs_drop(&prog.types, dest_ty) {
+                    arm.load_into(&mut code, e_addr, 11)
+                    emit_add_imm(&mut code, 11, 11, poff)
+                    if helpers.is_inline_agg(&prog.types, dest_ty) || helpers.is_fat_pair(&prog.types, dest_ty) {
+                        helpers.zero_bytes(&mut code, 11, helpers.type_byte_size(&prog.types, dest_ty))
+                    } else {
+                        helpers.store_typed_at(&mut code, &prog.types, dest_ty, 31, 11, 0)
+                    }
+                }
+            } else {
+                emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, dest_ty, 11, dst_addr)
+            }
         }
         arm.branch(&mut code, done, 0)
         arm.mark(&mut code, is_none)
@@ -2820,6 +3112,7 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
         return
     }
     if id == hb.INTRINSIC_UNWRAP_OR_DEFAULT {
+        if prog.types.entries[aty].count < 1 { return }
         is_none := arm.label(&mut code); done := arm.label(&mut code)
         arm.load_into(&mut code, e_addr, 10)
         arm.transfer(&mut code, true, 0, 10, 4, 0)
@@ -2827,8 +3120,22 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
         v := &prog.types.variants[prog.types.entries[aty].inner_a]
         if v.payload_count > 0 {
             arm.load_into(&mut code, e_addr, 11)
-            emit_add_imm(&mut code, 11, 11, helpers.enum_payload_offset(&prog.types, aty, 0, 0))
-            emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, dest_ty, 11, dst_addr)
+            poff := helpers.enum_payload_offset(&prog.types, aty, 0, 0)
+            emit_add_imm(&mut code, 11, 11, poff)
+            if move_out || helpers.type_contains_resource(&prog.types, dest_ty) {
+                emit_read_raw_to_addr(&mut code, &prog.types, dest_ty, 11, dst_addr)
+                if helpers.type_needs_drop(&prog.types, dest_ty) {
+                    arm.load_into(&mut code, e_addr, 11)
+                    emit_add_imm(&mut code, 11, 11, poff)
+                    if helpers.is_inline_agg(&prog.types, dest_ty) || helpers.is_fat_pair(&prog.types, dest_ty) {
+                        helpers.zero_bytes(&mut code, 11, helpers.type_byte_size(&prog.types, dest_ty))
+                    } else {
+                        helpers.store_typed_at(&mut code, &prog.types, dest_ty, 31, 11, 0)
+                    }
+                }
+            } else {
+                emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, dest_ty, 11, dst_addr)
+            }
         }
         arm.branch(&mut code, done, 0)
         arm.mark(&mut code, is_none)
@@ -2838,6 +3145,7 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
     }
     if id == hb.INTRINSIC_RES_OK || id == hb.INTRINSIC_RES_ERR {
         want_v := if id == hb.INTRINSIC_RES_OK { 0 } else { 1 }
+        if want_v >= prog.types.entries[aty].count { return }
         is_miss := arm.label(&mut code); done := arm.label(&mut code)
         arm.load_into(&mut code, e_addr, 10)
         arm.transfer(&mut code, true, 0, 10, 4, 0)
@@ -2845,6 +3153,7 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
         arm.branch(&mut code, is_miss, 3)
         v_src := &prog.types.variants[prog.types.entries[aty].inner_a + want_v]
         p_ty := if v_src.payload_count > 0 { prog.types.fields[v_src.payload_start].ty } else { ht.TY_UNIT }
+        take_raw := move_out || helpers.type_contains_resource(&prog.types, p_ty)
         if helpers.is_inline_agg(&prog.types, dest_ty) {
             arm.load_into(&mut code, dst_addr, 10)
             helpers.zero_bytes(&mut code, 10, helpers.type_byte_size(&prog.types, dest_ty))
@@ -2854,13 +3163,27 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
                 emit_add_imm(&mut code, 10, 10, helpers.enum_payload_offset(&prog.types, dest_ty, 0, 0))
                 arm.store(&mut code, p_dst, 10)
                 arm.load_into(&mut code, e_addr, 11)
-                emit_add_imm(&mut code, 11, 11, helpers.enum_payload_offset(&prog.types, aty, want_v, 0))
-                emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, p_ty, 11, p_dst)
+                poff := helpers.enum_payload_offset(&prog.types, aty, want_v, 0)
+                emit_add_imm(&mut code, 11, 11, poff)
+                if take_raw {
+                    emit_read_raw_to_addr(&mut code, &prog.types, p_ty, 11, p_dst)
+                    if helpers.type_needs_drop(&prog.types, p_ty) {
+                        arm.load_into(&mut code, e_addr, 11)
+                        emit_add_imm(&mut code, 11, 11, poff)
+                        if helpers.is_inline_agg(&prog.types, p_ty) || helpers.is_fat_pair(&prog.types, p_ty) {
+                            helpers.zero_bytes(&mut code, 11, helpers.type_byte_size(&prog.types, p_ty))
+                        } else {
+                            helpers.store_typed_at(&mut code, &prog.types, p_ty, 31, 11, 0)
+                        }
+                    }
+                } else {
+                    emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, p_ty, 11, p_dst)
+                }
             }
         } else {
             alloc_sz := helpers.enum_alloc_size(&prog.types, dest_ty)
             obj_s := alloc_slot(&mut fc)
-            arm.imm(&mut code, 0, i64(alloc_sz)); arm.branch(&mut code, h.rt.alloc, 1)
+            arm.imm(&mut code, 0, i64(alloc_sz)); arm.branch(&mut code, h.rt.alloc_record, 1)
             arm.store(&mut code, obj_s, 0); helpers.zero_bytes(&mut code, 0, alloc_sz)
             if v_src.payload_count > 0 {
                 p_dst := alloc_slot(&mut fc)
@@ -2868,8 +3191,22 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
                 emit_add_imm(&mut code, 10, 10, helpers.enum_payload_offset(&prog.types, dest_ty, 0, 0))
                 arm.store(&mut code, p_dst, 10)
                 arm.load_into(&mut code, e_addr, 11)
-                emit_add_imm(&mut code, 11, 11, helpers.enum_payload_offset(&prog.types, aty, want_v, 0))
-                emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, p_ty, 11, p_dst)
+                poff := helpers.enum_payload_offset(&prog.types, aty, want_v, 0)
+                emit_add_imm(&mut code, 11, 11, poff)
+                if take_raw {
+                    emit_read_raw_to_addr(&mut code, &prog.types, p_ty, 11, p_dst)
+                    if helpers.type_needs_drop(&prog.types, p_ty) {
+                        arm.load_into(&mut code, e_addr, 11)
+                        emit_add_imm(&mut code, 11, 11, poff)
+                        if helpers.is_inline_agg(&prog.types, p_ty) || helpers.is_fat_pair(&prog.types, p_ty) {
+                            helpers.zero_bytes(&mut code, 11, helpers.type_byte_size(&prog.types, p_ty))
+                        } else {
+                            helpers.store_typed_at(&mut code, &prog.types, p_ty, 31, 11, 0)
+                        }
+                    }
+                } else {
+                    emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, p_ty, 11, p_dst)
+                }
             }
             arm.load(&mut code, obj_s); arm.load_into(&mut code, dst_addr, 10); helpers.store_mem(&mut code, 0, 10, 0)
         }
@@ -2881,7 +3218,7 @@ fn emit_opt_res_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.M
             arm.imm(&mut code, 0, 1); arm.transfer(&mut code, false, 0, 10, 2, 0)
         } else {
             alloc_sz := helpers.enum_alloc_size(&prog.types, dest_ty)
-            arm.imm(&mut code, 0, i64(alloc_sz)); arm.branch(&mut code, h.rt.alloc, 1)
+            arm.imm(&mut code, 0, i64(alloc_sz)); arm.branch(&mut code, h.rt.alloc_record, 1)
             obj_s := alloc_slot(&mut fc); arm.store(&mut code, obj_s, 0)
             helpers.zero_bytes(&mut code, 0, alloc_sz)
             arm.imm(&mut code, 1, 1); arm.transfer(&mut code, false, 1, 0, 2, 0)
@@ -3404,6 +3741,21 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
         arm.imm(&mut code, 1, i64(vl))
         arm.imm(&mut code, 6, kk)
         arm.branch(&mut code, h.map_new, 1)
+        if helpers.map_key_needs_hooks(&prog.types, &h, k_ty) {
+            hdr_t := alloc_slot(&mut fc)
+            arm.store(&mut code, hdr_t, 0)
+            if k_ty >= 0 && k_ty < h.hash_labels.len && h.hash_labels[k_ty] >= 0 {
+                helpers.load_label_addr(&mut code, h.hash_labels[k_ty], 1)
+                arm.load_into(&mut code, hdr_t, 10)
+                helpers.store_mem(&mut code, 1, 10, 48)
+            }
+            if k_ty >= 0 && k_ty < h.eq_labels.len && h.eq_labels[k_ty] >= 0 {
+                helpers.load_label_addr(&mut code, h.eq_labels[k_ty], 1)
+                arm.load_into(&mut code, hdr_t, 10)
+                helpers.store_mem(&mut code, 1, 10, 56)
+            }
+            arm.load(&mut code, hdr_t)
+        }
         arm.load_into(&mut code, dst_addr, 10)
         helpers.store_mem(&mut code, 0, 10, 0)
         return
@@ -3496,6 +3848,7 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
         arm.load(&mut code, hdr_s)
         arm.load_into(&mut code, k_s, 1)
         if id == hb.INTRINSIC_MAP_REMOVE {
+            arm.imm(&mut code, 2, 3)
             arm.branch(&mut code, h.map_remove, 1)
             arm.load_into(&mut code, dst_addr, 10)
             helpers.store_typed_at(&mut code, &prog.types, dest_ty, 0, 10, 0)
@@ -3614,6 +3967,9 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
                 arm.load_into(&mut code, elem_ptr_s, 0)
                 arm.load_into(&mut code, p_dst, 10)
                 helpers.store_mem(&mut code, 0, 10, 0)
+            } else if id == hb.INTRINSIC_MAP_TAKE {
+                arm.load_into(&mut code, elem_ptr_s, 11)
+                emit_read_raw_to_addr(&mut code, &prog.types, pay_ty, 11, p_dst)
             } else {
                 arm.load_into(&mut code, elem_ptr_s, 11)
                 emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, pay_ty, 11, p_dst)
@@ -3631,6 +3987,9 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
                 arm.load_into(&mut code, elem_ptr_s, 0)
                 arm.load_into(&mut code, p_dst, 10)
                 helpers.store_mem(&mut code, 0, 10, 0)
+            } else if id == hb.INTRINSIC_MAP_TAKE {
+                arm.load_into(&mut code, elem_ptr_s, 11)
+                emit_read_raw_to_addr(&mut code, &prog.types, pay_ty, 11, p_dst)
             } else {
                 arm.load_into(&mut code, elem_ptr_s, 11)
                 emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, pay_ty, 11, p_dst)
@@ -3640,6 +3999,7 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
         if id == hb.INTRINSIC_MAP_TAKE {
             arm.load(&mut code, hdr_s)
             arm.load_into(&mut code, k_s, 1)
+            arm.imm(&mut code, 2, if is_set { 0 } else { 1 })
             arm.branch(&mut code, h.map_remove, 1)
         }
         arm.branch(&mut code, done_l, 0)
@@ -3730,7 +4090,7 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
             emit_add_imm(&mut code, 10, 10, helpers.enum_payload_offset(&prog.types, dest_ty, 0, 0))
             arm.store(&mut code, p_dst, 10)
             arm.load_into(&mut code, elem_ptr_s, 11)
-            emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, pay_ty, 11, p_dst)
+            emit_read_raw_to_addr(&mut code, &prog.types, pay_ty, 11, p_dst)
         } else {
             alloc_sz := helpers.enum_alloc_size(&prog.types, dest_ty)
             obj_s := alloc_slot(&mut fc)
@@ -3741,11 +4101,12 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
             emit_add_imm(&mut code, 10, 10, helpers.enum_payload_offset(&prog.types, dest_ty, 0, 0))
             arm.store(&mut code, p_dst, 10)
             arm.load_into(&mut code, elem_ptr_s, 11)
-            emit_read_and_clone_to_addr(&mut code, &prog.types, &mut fc, &h, pay_ty, 11, p_dst)
+            emit_read_raw_to_addr(&mut code, &prog.types, pay_ty, 11, p_dst)
             arm.load(&mut code, obj_s); arm.load_into(&mut code, dst_addr, 10); helpers.store_mem(&mut code, 0, 10, 0)
         }
         arm.load(&mut code, hdr_s)
         arm.load_into(&mut code, k_s, 1)
+        arm.imm(&mut code, 2, if is_set { 0 } else { 1 })
         arm.branch(&mut code, h.map_remove, 1)
         arm.branch(&mut code, done_l, 0)
         arm.mark(&mut code, miss_l)
@@ -3772,6 +4133,21 @@ fn emit_map_intrinsic(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBo
         arm.load_into(&mut code, dst_addr, 10)
         helpers.store_mem(&mut code, 0, 10, 0)
         return
+    }
+}
+
+fn emit_read_raw_to_addr(code: &mut arm.Code, types: &ht.TypeTable,
+    ty: i32, src_addr_reg: i32, dst_addr_slot: i32) {
+    if helpers.is_fat_pair(&types, ty) {
+        arm.load_into(&mut code, dst_addr_slot, 10)
+        helpers.copy_bytes(&mut code, 10, src_addr_reg, 16)
+    } else if helpers.is_inline_agg(&types, ty) {
+        arm.load_into(&mut code, dst_addr_slot, 10)
+        helpers.copy_bytes(&mut code, 10, src_addr_reg, helpers.type_byte_size(&types, ty))
+    } else {
+        helpers.load_typed_at(&mut code, &types, ty, 0, src_addr_reg, 0)
+        arm.load_into(&mut code, dst_addr_slot, 10)
+        helpers.store_typed_at(&mut code, &types, ty, 0, 10, 0)
     }
 }
 
@@ -4108,11 +4484,21 @@ fn emit_call_term(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
     // 1. Evaluate callee (if Indirect) into callee_slot
     mut callee_slot := -1
     mut callee_is_closure := false
+    mut callee_is_once := false
+    mut callee_ty := -1
     if tm.call_kind == .Indirect {
         callee_slot = alloc_slot(&mut fc)
         cty := operand_type(&body, tm.callee)
+        callee_ty = cty
         callee_is_closure = prog.types.entries[cty].kind == .ClosureEnv
-        emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, tm.callee, 0)
+        callee_is_once = callee_is_closure &&
+            ht.has_flag(&prog.types, cty, ht.TF_CLOSURE_ONCE) &&
+            !ht.has_flag(&prog.types, cty, ht.TF_CLOSURE_BORROWED)
+        if callee_is_once {
+            emit_take_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, tm.callee, 0)
+        } else {
+            emit_load_scalar_op(&mut code, &prog, &body, &mut fc, &mut h, tm.callee, 0)
+        }
         arm.store(&mut code, callee_slot, 0)
     }
 
@@ -4258,6 +4644,16 @@ fn emit_call_term(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
             arm.load_into(&mut code, dest_addr_slot, 10)
             arm.load_into(&mut code, r0, 0)
             helpers.store_typed_at(&mut code, &prog.types, dest_ty, 0, 10, 0)
+        }
+    }
+
+    // 8. Drop consumed FnOnce closure environment after call completes (return value already stored)
+    if callee_is_once && callee_slot >= 0 {
+        arm.load(&mut code, callee_slot)
+        if callee_ty >= 0 && callee_ty < h.drop_labels.len && h.drop_labels[callee_ty] >= 0 {
+            arm.branch(&mut code, h.drop_labels[callee_ty], 1)
+        } else {
+            arm.branch(&mut code, h.closure_drop, 1)
         }
     }
 }
@@ -4544,8 +4940,8 @@ fn emit_function(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
     for i in 0..ext_static_slots.len { es_copy.push(ext_static_slots[i]) }
     mut ef_copy: []i32 = []
     for i in 0..ext_fn_slots.len { ef_copy.push(ext_fn_slots[i]) }
-    dbg_path := if dbg.enabled && hf.owner_mod >= 0 && hf.owner_mod < prog.mod_paths.len { prog.mod_paths[hf.owner_mod].clone() } else { "" }
-    dbg_src := if dbg.enabled && hf.owner_mod >= 0 && hf.owner_mod < mod_sources.len { mod_sources[hf.owner_mod].clone() } else { "" }
+    dbg_path := if hf.owner_mod >= 0 && hf.owner_mod < prog.mod_paths.len { prog.mod_paths[hf.owner_mod].clone() } else { "" }
+    dbg_src := if hf.owner_mod >= 0 && hf.owner_mod < mod_sources.len { mod_sources[hf.owner_mod].clone() } else { "" }
     mut fc := FnEmitCtx {
         fn_id: fid,
         ret_ty: body.ret_ty,
@@ -4958,7 +5354,7 @@ fn emit_function(code: &mut arm.Code, prog: &hb.HirProgram, body: &mb.MirBody,
 // Public Entry Point
 // =========================================================================
 
-fn mark_ty_reachable(prog: &hb.HirProgram, root_ty: i32, used_tys: &mut []bool,
+fn mark_ty_reachable(prog: &hb.HirProgram, h: &helpers.EmitHelpers, root_ty: i32, used_tys: &mut []bool,
     fn_to_body: &[]i32, reach: &mut []bool, work: &mut []i32) {
     if root_ty < 0 || root_ty >= used_tys.len || used_tys[root_ty] { return }
     mut q: []i32 = [root_ty]
@@ -4972,6 +5368,22 @@ fn mark_ty_reachable(prog: &hb.HirProgram, root_ty: i32, used_tys: &mut []bool,
         if df >= 0 && df < reach.len && fn_to_body[df] >= 0 && !reach[df] {
             reach[df] = true
             work.push(df)
+        }
+        if ty < h.custom_eq_fns.len {
+            ef := h.custom_eq_fns[ty]
+            if ef >= 0 && ef < reach.len && fn_to_body[ef] >= 0 && !reach[ef] { reach[ef] = true; work.push(ef) }
+        }
+        if ty < h.custom_hash_fns.len {
+            hf_id := h.custom_hash_fns[ty]
+            if hf_id >= 0 && hf_id < reach.len && fn_to_body[hf_id] >= 0 && !reach[hf_id] { reach[hf_id] = true; work.push(hf_id) }
+        }
+        if ty < h.custom_cmp_fns.len {
+            cf := h.custom_cmp_fns[ty]
+            if cf >= 0 && cf < reach.len && fn_to_body[cf] >= 0 && !reach[cf] { reach[cf] = true; work.push(cf) }
+        }
+        if ty < h.custom_str_fns.len {
+            sf := h.custom_str_fns[ty]
+            if sf >= 0 && sf < reach.len && fn_to_body[sf] >= 0 && !reach[sf] { reach[sf] = true; work.push(sf) }
         }
         if te.kind == .Struct || te.kind == .Tuple {
             mi := ht.find_map_inst(&prog.types, ty)
@@ -5007,7 +5419,7 @@ fn mark_ty_reachable(prog: &hb.HirProgram, root_ty: i32, used_tys: &mut []bool,
     }
 }
 
-fn collect_reachable_fns(prog: &hb.HirProgram, bodies: &[]mb.MirBody, platform: i32, fmt_float_fid: i32) -> []bool {
+fn collect_reachable_fns(prog: &hb.HirProgram, h: &helpers.EmitHelpers, bodies: &[]mb.MirBody, platform: i32, fmt_float_fid: i32) -> []bool {
     n_fns := prog.fns.len
     mut fn_to_body: []i32 = []
     mut reach: []bool = []
@@ -5031,7 +5443,7 @@ fn collect_reachable_fns(prog: &hb.HirProgram, bodies: &[]mb.MirBody, platform: 
         if bi < 0 { continue }
         b := &bodies[bi]
         for li in 0..b.locals.len {
-            mark_ty_reachable(&prog, b.locals[li].ty, &mut used_tys, &fn_to_body, &mut reach, &mut work)
+            mark_ty_reachable(&prog, &h, b.locals[li].ty, &mut used_tys, &fn_to_body, &mut reach, &mut work)
         }
         bb_live := compute_live_blocks(&b, platform)
         for bb in 0..b.blocks.len {
@@ -5189,6 +5601,10 @@ pub fn emit_program_with_jobs(prog: &hb.HirProgram, bodies: &[]mb.MirBody, platf
 }
 
 pub fn emit_program_with_sources(prog: &hb.HirProgram, bodies: &[]mb.MirBody, platform: i32, debug_info: bool, jobs: i32, mod_sources: &[]string) -> EmitResult {
+    emit_program_configured(&prog, &bodies, platform, debug_info, jobs, &mod_sources, false)
+}
+
+pub fn emit_program_configured(prog: &hb.HirProgram, bodies: &[]mb.MirBody, platform: i32, debug_info: bool, jobs: i32, mod_sources: &[]string, runtime_profile: bool) -> EmitResult {
     if !prog.ok {
         return fail_emit("HIR/MIR verification failed")
     }
@@ -5197,6 +5613,7 @@ pub fn emit_program_with_sources(prog: &hb.HirProgram, bodies: &[]mb.MirBody, pl
     }
 
     mut code := arm.new_for(platform)
+    code.profile = runtime_profile && platform != 3 && platform != 4
     mut h := helpers.new_helpers(&mut code, &prog)
     mut ffi := ffi_emit.new_ffi()
     mut ts := task_emit.new_task_state(&mut code, &prog)
@@ -5217,12 +5634,13 @@ pub fn emit_program_with_sources(prog: &hb.HirProgram, bodies: &[]mb.MirBody, pl
         }
     }
 
-    // Pre-scan live blocks of reachable bodies for ExternFn callbacks, sys.envp, extern statics, and structural `==`/`!=`
-    reachable := collect_reachable_fns(&prog, &bodies, platform, fmt_float_fid)
+    // Pre-scan live blocks of reachable bodies for ExternFn callbacks, sys.envp, extern statics, structural `==`/`!=`, and compound hash/map keys
+    reachable := collect_reachable_fns(&prog, &h, &bodies, platform, fmt_float_fid)
     mut cb_fn_labels: []i32 = []
     for _ in 0..prog.fns.len { cb_fn_labels.push(-1) }
     mut eq_needed: []bool = []
-    for _ in 0..prog.types.entries.len { eq_needed.push(false) }
+    mut hash_needed: []bool = []
+    for _ in 0..prog.types.entries.len { eq_needed.push(false); hash_needed.push(false) }
     mut used_ext_static: []bool = []
     for _ in 0..prog.extern_statics.len { used_ext_static.push(false) }
     mut used_ext_fn: []bool = []
@@ -5240,6 +5658,30 @@ pub fn emit_program_with_sources(prog: &hb.HirProgram, bodies: &[]mb.MirBody, pl
                 tm := b.terms[blk.term_id]
                 if tm.kind == .Call && tm.call_kind == .Intrinsic && tm.callee == hb.INTRINSIC_SYS_ENVP {
                     needs_envp = true
+                }
+                if tm.kind == .Call && tm.call_kind == .Intrinsic &&
+                    (tm.callee == hb.INTRINSIC_MAP_NEW || tm.callee == hb.INTRINSIC_SET_NEW) {
+                    dest_ty := if tm.place_or_op >= 0 && tm.place_or_op < b.places.len { b.places[tm.place_or_op].ty } else { -1 }
+                    m_ty := if tm.sig_ty >= 0 && ht.find_map_inst(&prog.types, tm.sig_ty) >= 0 { tm.sig_ty }
+                        else if ht.find_map_inst(&prog.types, dest_ty) >= 0 { dest_ty } else { -1 }
+                    mi := ht.find_map_inst(&prog.types, m_ty)
+                    if mi >= 0 {
+                        kt := prog.types.map_insts[mi].key_ty
+                        if kt >= 0 && kt < eq_needed.len && helpers.map_key_needs_hooks(&prog.types, &h, kt) {
+                            eq_needed[kt] = true
+                            hash_needed[kt] = true
+                        }
+                    }
+                }
+                if tm.kind == .Call && tm.call_kind == .Intrinsic && tm.callee == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
+                    raw_aty := operand_type(&b, b.call_args[tm.arg_start])
+                    aty := if raw_aty >= 0 && raw_aty < prog.types.entries.len &&
+                        (prog.types.entries[raw_aty].kind == .Ref || prog.types.entries[raw_aty].kind == .MutRef) {
+                        prog.types.entries[raw_aty].inner_a
+                    } else { raw_aty }
+                    if aty >= 0 && aty < hash_needed.len && helpers.map_key_needs_hooks(&prog.types, &h, aty) {
+                        hash_needed[aty] = true
+                    }
                 }
                 if tm.kind == .Call {
                     for ai in 0..tm.arg_len {
@@ -5313,6 +5755,7 @@ pub fn emit_program_with_sources(prog: &hb.HirProgram, bodies: &[]mb.MirBody, pl
         }
     }
     helpers.ensure_eq_labels(&mut code, &prog.types, &mut h, &eq_needed)
+    helpers.ensure_hash_labels(&mut code, &prog.types, &mut h, &hash_needed)
     mut ext_static_slots: []i32 = []
     for ei in 0..prog.extern_statics.len {
         if used_ext_static[ei] {

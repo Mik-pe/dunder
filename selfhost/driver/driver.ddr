@@ -8,8 +8,11 @@ import agent
 import cli
 import fmt
 import ..bundled as bundled
+import ..frontend.ast as ast
 import ..frontend.compile as compiler
+import ..frontend.derive as derive
 import ..frontend.diagnostics as diag
+import ..frontend.lexer as lexer
 import ..frontend.parser as parser
 import ..hir.hir_body as hir_body
 import ..hir.hir_lower as hir_lower
@@ -339,10 +342,17 @@ struct ParseChunkIn {
     paths: []string,
     sources: []string,
     caps: []i32,
+    has_json: bool,
 }
 
 struct ParseChunkOut {
     mods: []hir_body.ModuleInput,
+}
+
+fn parse_one_v2(path: string, source: string, has_json: bool) -> ast.Module {
+    mut toks := lexer.scan(source.clone(), false)
+    derive.expand_v2(&mut toks, has_json)
+    parser.parse_tokens(path, &toks)
 }
 
 fn parse_chunk_worker(move chunk: ParseChunkIn) -> ParseChunkOut {
@@ -351,7 +361,7 @@ fn parse_chunk_worker(move chunk: ParseChunkIn) -> ParseChunkOut {
     for k in 0..chunk.indices.len {
         p := chunk.paths[k].clone()
         s := chunk.sources[k].clone()
-        tree := parser.parse_source(p.clone(), s.clone())
+        tree := parse_one_v2(p.clone(), s.clone(), chunk.has_json)
         out.push(hir_body.ModuleInput {
             mod_id: chunk.indices[k],
             path: move p,
@@ -363,14 +373,28 @@ fn parse_chunk_worker(move chunk: ParseChunkIn) -> ParseChunkOut {
     ParseChunkOut { mods: move out }
 }
 
+fn find_json_mod_id(loaded: &modules.Loaded) -> i32 {
+    if loaded.json_symbols.len == 0 { return -1 }
+    for i in 0..loaded.paths.len {
+        p := &loaded.paths[i]
+        if p == "<stdlib/json.ddr>" || (p.len >= 16 && p[(p.len - 16)..p.len] == "/stdlib/json.ddr") ||
+           (p.len >= 9 && p[(p.len - 9)..p.len] == "/json.ddr") {
+            return i
+        }
+    }
+    -1
+}
+
 fn parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge, jobs: i32) {
     n := loaded.paths.len
+    json_mod := find_json_mod_id(&loaded)
+    has_json := json_mod >= 0
     if jobs > 1 && n >= 16 {
         mut n_chunks := jobs * 2
         if n_chunks > n { n_chunks = n }
         mut chunks: []ParseChunkIn = []
         for _ in 0..n_chunks {
-            chunks.push(ParseChunkIn { indices: [], paths: [], sources: [], caps: [] })
+            chunks.push(ParseChunkIn { indices: [], paths: [], sources: [], caps: [], has_json: has_json })
         }
         for i in 0..n {
             c := i % n_chunks
@@ -383,7 +407,7 @@ fn parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInput, 
         task scope parse_workers(jobs) {
             mut tasks: []Task<ParseChunkOut> = []
             for ci in 0..n_chunks {
-                ch := replace(&mut chunks[ci], ParseChunkIn { indices: [], paths: [], sources: [], caps: [] })
+                ch := replace(&mut chunks[ci], ParseChunkIn { indices: [], paths: [], sources: [], caps: [], has_json: has_json })
                 tasks.push(parse_workers.spawn(parse_chunk_worker, move ch))
             }
             for _ in 0..n_chunks {
@@ -401,6 +425,9 @@ fn parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInput, 
                 mod_id: 0, path: "", source: "", caps_mask: 0,
                 ast: parser.parse_source("", ""),
             })
+            if has_json {
+                edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
+            }
             for ii in 0..m_in.ast.items.len {
                 it := &m_in.ast.items[ii]
                 if it.kind == .Import && it.name != "" {
@@ -429,7 +456,10 @@ fn parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInput, 
             path := loaded.paths[i].clone()
             source := if i < loaded.sources.len { loaded.sources[i].clone() } else { "" }
             caps := if i < loaded.module_caps.len { loaded.module_caps[i] } else { 0 }
-            tree := parser.parse_source(path.clone(), source.clone())
+            tree := parse_one_v2(path.clone(), source.clone(), has_json)
+            if has_json {
+                edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
+            }
             for ii in 0..tree.items.len {
                 it := &tree.items[ii]
                 if it.kind == .Import && it.name != "" {
@@ -546,8 +576,29 @@ fn run_check_v2(loaded: &modules.Loaded, options: &cli.Options, platform: i32, c
         return 1
     }
     if options.agent {
-        empty_records := compiler.bindings()
-        agent.report_result(&loaded, &empty_records, &items, true)
+        mut records := compiler.bindings()
+        mut mod_flat_base: []i32 = []
+        for _ in 0..loaded.paths.len { mod_flat_base.push(0) }
+        for mi in 0..loaded.map_files.len {
+            mf := loaded.map_files[mi]
+            if mf >= 0 && mf < mod_flat_base.len && mod_flat_base[mf] == 0 && loaded.map_starts[mi] > 0 {
+                mod_flat_base[mf] = loaded.map_starts[mi]
+            }
+        }
+        for fi in 0..prog.fns.len {
+            f := &prog.fns[fi]
+            if f.is_generic_template || f.owner_mod < 0 || f.owner_mod >= loaded.paths.len { continue }
+            base := mod_flat_base[f.owner_mod]
+            for li in 0..f.locals.len {
+                loc := &f.locals[li]
+                if loc.name == "" || loc.name[0] == b'_' || loc.span_start < 0 { continue }
+                tname := if loc.ty >= 0 && loc.ty < prog.types.entries.len { prog.types.entries[loc.ty].name.clone() } else { "" }
+                records.offsets.push(base + loc.span_start)
+                records.names.push(loc.name.clone())
+                records.types.push(move tname)
+            }
+        }
+        agent.report_result(&loaded, &records, &items, true)
     } else {
         if !options.timings_json { _ := emit_human_diagnostics(&loaded, &items, false) }
         print(f"checked (v2) {options.input} ({loaded.paths.len} modules)")
@@ -570,6 +621,30 @@ fn run_build_v2(loaded: &modules.Loaded, options: &cli.Options, platform: i32,
     t2 := if options.timings { time.monotonic_ns() } else { 0 }
     mut items: []diag.Diagnostic = []
     for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
+    if !options.tests && !options.list_groups && prog.entry_fn < 0 {
+        root_path := if loaded.paths.len > 0 { loaded.paths[0].clone() } else { options.input.clone() }
+        root_src := if loaded.sources.len > 0 { loaded.sources[0].clone() } else { "" }
+        sp := diag.resolve_span(root_src, 0, -1)
+        mut main_items: []diag.Diagnostic = [diag.Diagnostic {
+            severity: .Error,
+            code: "E2006",
+            path: root_path,
+            start: sp.start,
+            end: sp.end,
+            message: "program needs main",
+            note_path: "",
+            note_start: -1,
+            note_end: -1,
+            note_message: "",
+        }]
+        if options.agent {
+            empty_records := compiler.bindings()
+            agent.report_result(&loaded, &empty_records, &main_items, false)
+        } else {
+            _ := emit_human_diagnostics(&loaded, &main_items, false)
+        }
+        return 1
+    }
     if !prog.ok {
         if options.agent {
             empty_records := compiler.bindings()
@@ -601,7 +676,7 @@ fn run_build_v2(loaded: &modules.Loaded, options: &cli.Options, platform: i32,
         return 1
     }
 
-    emitted := mir_emit.emit_program_with_sources(&prog, &chk.bodies, platform, options.debug_info, compile_jobs, &loaded.sources)
+    emitted := mir_emit.emit_program_configured(&prog, &chk.bodies, platform, options.debug_info, compile_jobs, &loaded.sources, options.runtime_profile)
     t5 := if options.timings { time.monotonic_ns() } else { 0 }
     if !emitted.ok {
         return failure("build-v2 emit failed: " + emitted.error)
@@ -639,6 +714,33 @@ fn run_build_v2(loaded: &modules.Loaded, options: &cli.Options, platform: i32,
         }
     }
 
+    // Restore raw library keys on emitted FFI specs so backend image emitters (PE/Mach-O/ELF)
+    // can apply manifest overrides (delay-load, weak dylib, soname, musl libc) via imports.resolve_table!
+    mut raw_specs := move emitted.imports_specs
+    for si in 0..raw_specs.len {
+        sym := &raw_specs[si].name
+        mut matched := ""
+        for fi in 0..prog.fns.len {
+            if prog.fns[fi].is_extern && prog.fns[fi].extern_lib != "" && prog.fns[fi].extern_lib != "__missing_link" {
+                is_hit := if prog.fns[fi].extern_symbol != "" { prog.fns[fi].extern_symbol == sym } else { prog.fns[fi].name == sym }
+                if is_hit { matched = prog.fns[fi].extern_lib.clone(); break }
+            }
+        }
+        if matched == "" {
+            for ei in 0..prog.extern_statics.len {
+                if prog.extern_statics[ei].extern_lib != "" && prog.extern_statics[ei].extern_lib != "__missing_link" {
+                    is_hit := if prog.extern_statics[ei].extern_symbol != "" { prog.extern_statics[ei].extern_symbol == sym } else { prog.extern_statics[ei].name == sym }
+                    if is_hit { matched = prog.extern_statics[ei].extern_lib.clone(); break }
+                }
+            }
+        }
+        if matched != "" {
+            raw_specs[si].library = move matched
+        } else if raw_specs[si].library == "libc.so.6" || raw_specs[si].library == "/usr/lib/libSystem.B.dylib" {
+            raw_specs[si].library = "c"
+        }
+    }
+
     result := compiler.Result {
         ok: true,
         error: "",
@@ -648,7 +750,7 @@ fn run_build_v2(loaded: &modules.Loaded, options: &cli.Options, platform: i32,
             globals: emitted.imports_globals,
             libraries: move emitted.imports_libraries,
             symbols: move emitted.imports_symbols,
-            specs: move emitted.imports_specs,
+            specs: move raw_specs,
             sites: move emitted.imports_sites,
             slots: move emitted.imports_slots,
             env_source_slot: emitted.env_source_slot,
