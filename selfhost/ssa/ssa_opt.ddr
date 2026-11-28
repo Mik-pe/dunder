@@ -213,6 +213,7 @@ struct RenameCtx {
     slot_stacks: []i32,
     slot_stack_prev: []i32,
     slot_top: []i32,
+    pushed_slots: []i32,    // undo log of slots pushed during dfs (O(I) instead of O(B*S)!)
     val_to_slot: []i32,     // for inserted block params: maps val_id -> slot_id (-1 otherwise)
     val_addr_slot: []i32,   // for SlotAddr vals: maps val_id -> slot_id (-1 otherwise)
     rep: []i32,             // replacement map for eliminated Loads
@@ -224,6 +225,7 @@ fn push_slot_def(rc: &mut RenameCtx, slot: i32, val: i32) {
     rc.slot_stacks.push(val)
     rc.slot_stack_prev.push(rc.slot_top[slot])
     rc.slot_top[slot] = node
+    rc.pushed_slots.push(slot)
 }
 
 fn get_slot_def(rc: &mut RenameCtx, f: &mut ssa.SsaFunc, types: &ht.TypeTable, slot: i32) -> i32 {
@@ -241,9 +243,8 @@ fn get_slot_def(rc: &mut RenameCtx, f: &mut ssa.SsaFunc, types: &ht.TypeTable, s
 
 fn rename_walk(f: &mut ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree,
     rc: &mut RenameCtx, bb: i32) {
-    // Save stack tops for all promotable slots so we pop on exit
-    mut saved_tops: []i32 = []
-    for s in 0..rc.n_slots { saved_tops.push(rc.slot_top[s]) }
+    // Record undo log mark so we pop only slots pushed in this block in O(pushes)
+    undo_mark := rc.pushed_slots.len
 
     // 1. Bind inserted block params of `bb`
     ps := f.blocks[bb].params_start
@@ -318,8 +319,14 @@ fn rename_walk(f: &mut ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree,
         rename_walk(&mut f, &types, &dom, &mut rc, child)
     }
 
-    // 6. Restore stacks
-    for s in 0..rc.n_slots { rc.slot_top[s] = saved_tops[s] }
+    // 6. Restore stacks via undo log
+    while rc.pushed_slots.len > undo_mark {
+        sl := rc.pushed_slots.pop()
+        top := rc.slot_top[sl]
+        if top >= 0 {
+            rc.slot_top[sl] = rc.slot_stack_prev[top]
+        }
+    }
 }
 
 pub fn pass_mem2reg(types: &ht.TypeTable, f: &mut ssa.SsaFunc) -> bool {
@@ -428,34 +435,127 @@ pub fn pass_mem2reg(types: &ht.TypeTable, f: &mut ssa.SsaFunc) -> bool {
         can_phi_bb.push(ok)
     }
 
-    // Step 3: Find defining blocks per promotable slot & insert block parameters at IDF
+    // Step 3: Pruned SSA — collect defining AND live-use-before-def blocks per promotable slot
+    // in ONE linear pass (O(I + S + B)), then filter IDF by backward slot liveness!
     mut val_to_slot: []i32 = []
     for _ in 0..f.vals.len { val_to_slot.push(-1) }
 
+    mut def_pair_slot: []i32 = []
+    mut def_pair_bb: []i32 = []
+    mut slot_def_cnt: []i32 = []
+    mut slot_last_def_bb: []i32 = []
+    mut use_pair_slot: []i32 = []
+    mut use_pair_bb: []i32 = []
+    mut slot_use_cnt: []i32 = []
+    mut slot_last_use_bb: []i32 = []
+    for _ in 0..n_slots {
+        slot_def_cnt.push(0); slot_last_def_bb.push(-1)
+        slot_use_cnt.push(0); slot_last_use_bb.push(-1)
+    }
+    for ri in 0..dom.rpo_order.len {
+        bb := dom.rpo_order[ri]
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            ins := f.insts[f.block_insts[is0 + i]]
+            if ins.kind == .Load && ins.op_a >= 0 {
+                s := val_addr_slot[ins.op_a]
+                if s >= 0 && promotable[s] && slot_last_def_bb[s] != bb && slot_last_use_bb[s] != bb {
+                    slot_last_use_bb[s] = bb
+                    use_pair_slot.push(s)
+                    use_pair_bb.push(bb)
+                    slot_use_cnt[s] += 1
+                }
+            } else if ins.kind == .Store && ins.op_a >= 0 {
+                s := val_addr_slot[ins.op_a]
+                if s >= 0 && promotable[s] && slot_last_def_bb[s] != bb {
+                    slot_last_def_bb[s] = bb
+                    def_pair_slot.push(s)
+                    def_pair_bb.push(bb)
+                    slot_def_cnt[s] += 1
+                }
+            }
+        }
+    }
+    mut slot_def_start: []i32 = []
+    mut slot_def_len: []i32 = []
+    mut tot_defs := 0
+    mut slot_use_start: []i32 = []
+    mut slot_use_len: []i32 = []
+    mut tot_uses := 0
+    for s in 0..n_slots {
+        slot_def_start.push(tot_defs); slot_def_len.push(0); tot_defs += slot_def_cnt[s]
+        slot_use_start.push(tot_uses); slot_use_len.push(0); tot_uses += slot_use_cnt[s]
+    }
+    mut slot_def_bbs: []i32 = []
+    for _ in 0..tot_defs { slot_def_bbs.push(0) }
+    for pi in 0..def_pair_slot.len {
+        s := def_pair_slot[pi]
+        pos := slot_def_start[s] + slot_def_len[s]
+        slot_def_bbs[pos] = def_pair_bb[pi]
+        slot_def_len[s] += 1
+    }
+    mut slot_use_bbs: []i32 = []
+    for _ in 0..tot_uses { slot_use_bbs.push(0) }
+    for pi in 0..use_pair_slot.len {
+        s := use_pair_slot[pi]
+        pos := slot_use_start[s] + slot_use_len[s]
+        slot_use_bbs[pos] = use_pair_bb[pi]
+        slot_use_len[s] += 1
+    }
+
+    // Reusable timestamp arrays for per-slot backward liveness & IDF worklist
+    mut in_work_stamp: []i32 = []
+    mut has_phi_stamp: []i32 = []
+    mut def_bb_stamp: []i32 = []
+    mut live_in_stamp: []i32 = []
+    for _ in 0..n_bbs {
+        in_work_stamp.push(0); has_phi_stamp.push(0)
+        def_bb_stamp.push(0); live_in_stamp.push(0)
+    }
+    mut worklist: []i32 = []
+    mut live_q: []i32 = []
+    mut phi_bbs: []i32 = []
+
     for s in 0..n_slots {
         if !promotable[s] { continue }
-        mut worklist: []i32 = []
-        mut in_work: []bool = []
-        mut has_phi: []bool = []
-        for _ in 0..n_bbs { in_work.push(false); has_phi.push(false) }
-
-        for ri in 0..dom.rpo_order.len {
-            bb := dom.rpo_order[ri]
-            is0 := f.blocks[bb].inst_start
-            in0 := f.blocks[bb].inst_len
-            for i in 0..in0 {
-                ins := f.insts[f.block_insts[is0 + i]]
-                if ins.kind == .Store && ins.op_a >= 0 && val_addr_slot[ins.op_a] == s {
-                    if !in_work[bb] {
-                        in_work[bb] = true
-                        worklist.push(bb)
-                    }
+        dlen := slot_def_len[s]
+        ulen := slot_use_len[s]
+        // If never loaded across any block boundary, zero block params are needed!
+        if dlen == 0 || ulen == 0 { continue }
+        stamp := s + 1
+        worklist.clear()
+        live_q.clear()
+        phi_bbs.clear()
+        dstart := slot_def_start[s]
+        for di in 0..dlen {
+            bb := slot_def_bbs[dstart + di]
+            def_bb_stamp[bb] = stamp
+            in_work_stamp[bb] = stamp
+            worklist.push(bb)
+        }
+        // Backward BFS from use-before-def blocks to compute exact live_in[bb] for slot `s`
+        ustart := slot_use_start[s]
+        for ui in 0..ulen {
+            bb := slot_use_bbs[ustart + ui]
+            live_in_stamp[bb] = stamp
+            live_q.push(bb)
+        }
+        mut lhead := 0
+        while lhead < live_q.len {
+            cur := live_q[lhead]; lhead += 1
+            ps := f.blocks[cur].pred_start
+            pl := f.blocks[cur].pred_len
+            for k in 0..pl {
+                p := f.preds[ps + k]
+                if p >= 0 && dom.idom[p] >= 0 && def_bb_stamp[p] != stamp && live_in_stamp[p] != stamp {
+                    live_in_stamp[p] = stamp
+                    live_q.push(p)
                 }
             }
         }
 
-        // Check that every IDF block can receive block params; if not, skip promoting this slot!
-        mut phi_bbs: []i32 = []
+        // Pruned IDF: ONLY insert block param at `y` if slot `s` is live-in at `y`!
         mut head := 0
         mut ok_slot := true
         while head < worklist.len {
@@ -464,12 +564,13 @@ pub fn pass_mem2reg(types: &ht.TypeTable, f: &mut ssa.SsaFunc) -> bool {
             dl := df.df_len[x]
             for di in 0..dl {
                 y := df.df_nodes[ds + di]
-                if !has_phi[y] {
+                if live_in_stamp[y] != stamp { continue }
+                if has_phi_stamp[y] != stamp {
                     if !can_phi_bb[y] { ok_slot = false; break }
-                    has_phi[y] = true
+                    has_phi_stamp[y] = stamp
                     phi_bbs.push(y)
-                    if !in_work[y] {
-                        in_work[y] = true
+                    if in_work_stamp[y] != stamp {
+                        in_work_stamp[y] = stamp
                         worklist.push(y)
                     }
                 }
@@ -507,6 +608,7 @@ pub fn pass_mem2reg(types: &ht.TypeTable, f: &mut ssa.SsaFunc) -> bool {
         slot_stacks: [],
         slot_stack_prev: [],
         slot_top: move slot_top,
+        pushed_slots: [],
         val_to_slot: move val_to_slot,
         val_addr_slot: move val_addr_slot,
         rep: move rep,
@@ -755,9 +857,11 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
     true
 }
 
-pub fn pass_inline(types: &ht.TypeTable, prog: &mut ssa.SsaProgram) -> bool {
+fn pass_inline_tracked(types: &ht.TypeTable, prog: &mut ssa.SsaProgram, fn_inlined: &mut []bool) -> bool {
     _ := types.sealed
     nf := prog.funcs.len
+    fn_inlined.clear()
+    for _ in 0..nf { fn_inlined.push(false) }
     if nf == 0 { return false }
 
     mut metrics: []FnMetrics = []
@@ -785,6 +889,7 @@ pub fn pass_inline(types: &ht.TypeTable, prog: &mut ssa.SsaProgram) -> bool {
     for i in 0..nf {
         mut inlines_here := 0
         mut scan_bb := 0
+        // Keep inliner tight to avoid code-size blowup on large multi-module programs
         while scan_bb < prog.funcs[i].blocks.len && inlines_here < 8 && prog.funcs[i].insts.len < 400 && prog.funcs[i].blocks.len < 64 {
             tid := prog.funcs[i].blocks[scan_bb].term_id
             if tid >= 0 && prog.funcs[i].terms[tid].kind == .Call {
@@ -796,16 +901,16 @@ pub fn pass_inline(types: &ht.TypeTable, prog: &mut ssa.SsaProgram) -> bool {
                         live_ic := prog.funcs[cidx].insts.len
                         live_bc := prog.funcs[cidx].blocks.len
                         eligible := !prog.funcs[cidx].is_extern && !prog.funcs[cidx].is_closure_body &&
-                            live_bc > 0 && live_ic <= 80 && live_bc <= 16 &&
-                            !m.self_recursive && !m.has_scope &&
-                            ((m.inst_count <= 48 && m.block_count <= 12) ||
-                             (m.call_count == 0 && m.inst_count <= 80 && m.block_count <= 16) ||
-                             (m.caller_count == 1 && m.inst_count <= 80 && m.block_count <= 16))
+                            live_bc > 0 && !m.self_recursive && !m.has_scope &&
+                            ((m.inst_count <= 24 && m.block_count <= 6 && live_ic <= 28 && live_bc <= 7) ||
+                             (m.call_count == 0 && m.inst_count <= 64 && m.block_count <= 14 && live_ic <= 72 && live_bc <= 16) ||
+                             (m.caller_count == 1 && m.inst_count <= 64 && m.block_count <= 14 && live_ic <= 72 && live_bc <= 16))
                         if eligible {
                             // Clone callee snapshot by value (safe borrow separation)
                             callee_copy := clone_func(&prog.funcs[cidx])
                             if inline_call_site(&mut prog.funcs[i], &callee_copy, scan_bb) {
                                 changed = true
+                                fn_inlined[i] = true
                                 inlines_here += 1
                                 continue
                             }
@@ -830,6 +935,11 @@ pub fn pass_inline(types: &ht.TypeTable, prog: &mut ssa.SsaProgram) -> bool {
         }
     }
     changed
+}
+
+pub fn pass_inline(types: &ht.TypeTable, prog: &mut ssa.SsaProgram) -> bool {
+    mut fn_inlined: []bool = []
+    pass_inline_tracked(&types, &mut prog, &mut fn_inlined)
 }
 
 fn clone_func(src: &ssa.SsaFunc) -> ssa.SsaFunc {
@@ -879,6 +989,8 @@ struct GvnEntry {
     val_id: i32,
 }
 
+const GVN_BUCKETS: i32 = 512
+
 struct GvnCtx {
     rep: []i32,
     has_const: []bool,
@@ -886,8 +998,26 @@ struct GvnCtx {
     fat_ptr_of: []i32,
     fat_len_of: []i32,
     entries: []GvnEntry,
+    entry_prev: []i32,
+    entry_bucket: []i32,
+    buckets: []i32,
     mem_epoch: i32,
     changed: bool,
+}
+
+fn gvn_hash(k: ssa.SsaInstKind, ty: i32, aux: i32, aux_ty: i32,
+    imm_i64: i64, op_a: i32, op_b: i32, op_c: i32, epoch: i32) -> i32 {
+    mut h: i64 = i64(i32(k)).wrapping_mul(2654435761)
+    h = h.bit_xor(i64(ty).wrapping_mul(40503))
+    h = h.bit_xor(i64(aux).wrapping_mul(1315423911))
+    h = h.bit_xor(i64(aux_ty).wrapping_mul(2246822519))
+    h = h.bit_xor(imm_i64.wrapping_mul(3266489917))
+    h = h.bit_xor(i64(op_a).wrapping_mul(668265263))
+    h = h.bit_xor(i64(op_b).wrapping_mul(374761393))
+    h = h.bit_xor(i64(op_c).wrapping_mul(1640531527))
+    h = h.bit_xor(i64(epoch).wrapping_mul(2654435769))
+    h = h.bit_xor(h.shr(24))
+    i32(h.bit_and(i64(GVN_BUCKETS - 1)))
 }
 
 fn is_gvn_eligible(k: ssa.SsaInstKind) -> bool {
@@ -896,9 +1026,9 @@ fn is_gvn_eligible(k: ssa.SsaInstKind) -> bool {
     k == .FatMake || k == .FatPtr || k == .FatLen || k == .Len || k == .Select
 }
 
-fn find_gvn(ctx: &GvnCtx, k: ssa.SsaInstKind, ty: i32, aux: i32, aux_ty: i32,
+fn find_gvn(ctx: &GvnCtx, bucket: i32, k: ssa.SsaInstKind, ty: i32, aux: i32, aux_ty: i32,
     imm_i64: i64, op_a: i32, op_b: i32, op_c: i32, epoch: i32) -> i32 {
-    mut i := ctx.entries.len - 1
+    mut i := ctx.buckets[bucket]
     while i >= 0 {
         e := ctx.entries[i]
         if e.kind == k && e.ty == ty && e.aux == aux && e.aux_ty == aux_ty &&
@@ -906,7 +1036,7 @@ fn find_gvn(ctx: &GvnCtx, k: ssa.SsaInstKind, ty: i32, aux: i32, aux_ty: i32,
             e.epoch == epoch {
             return e.val_id
         }
-        i -= 1
+        i = ctx.entry_prev[i]
     }
     -1
 }
@@ -1121,18 +1251,23 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree, ctx: &
                 cur.aux == hb.BINOP_EQ || cur.aux == hb.BINOP_NE) && ka > kb {
                 tmp := ka; ka = kb; kb = tmp
             }
-            existing := find_gvn(&ctx, cur.kind, cur.ty, cur.aux, cur.aux_ty, cur.imm_i64, ka, kb, cur.op_c, epoch)
+            bucket := gvn_hash(cur.kind, cur.ty, cur.aux, cur.aux_ty, cur.imm_i64, ka, kb, cur.op_c, epoch)
+            existing := find_gvn(&ctx, bucket, cur.kind, cur.ty, cur.aux, cur.aux_ty, cur.imm_i64, ka, kb, cur.op_c, epoch)
             if existing >= 0 {
                 ctx.rep[cur.res] = existing
                 f.insts[iid].kind = .Nop
                 f.insts[iid].res = -1
                 ctx.changed = true
             } else {
+                eidx := ctx.entries.len
                 ctx.entries.push(GvnEntry {
                     kind: cur.kind, ty: cur.ty, aux: cur.aux, aux_ty: cur.aux_ty,
                     imm_i64: cur.imm_i64, op_a: ka, op_b: kb, op_c: cur.op_c,
                     epoch: epoch, val_id: cur.res,
                 })
+                ctx.entry_prev.push(ctx.buckets[bucket])
+                ctx.entry_bucket.push(bucket)
+                ctx.buckets[bucket] = eidx
             }
         }
     }
@@ -1154,7 +1289,12 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree, ctx: &
         gvn_walk(&mut f, &types, &dom, &mut ctx, dom.dom_children[cs + ci])
     }
 
-    while ctx.entries.len > saved_entries { _ := ctx.entries.pop() }
+    while ctx.entries.len > saved_entries {
+        _ := ctx.entries.pop()
+        prev := ctx.entry_prev.pop()
+        bkt := ctx.entry_bucket.pop()
+        ctx.buckets[bkt] = prev
+    }
     ctx.mem_epoch = saved_epoch
 }
 
@@ -1170,6 +1310,8 @@ pub fn pass_gvn_const_fold(types: &ht.TypeTable, f: &mut ssa.SsaFunc) -> bool {
     for _ in 0..nv {
         rep.push(-1); has_c.push(false); c_val.push(0); fp.push(-1); fl.push(-1)
     }
+    mut buckets: []i32 = []
+    for _ in 0..GVN_BUCKETS { buckets.push(-1) }
     mut ctx := GvnCtx {
         rep: move rep,
         has_const: move has_c,
@@ -1177,6 +1319,9 @@ pub fn pass_gvn_const_fold(types: &ht.TypeTable, f: &mut ssa.SsaFunc) -> bool {
         fat_ptr_of: move fp,
         fat_len_of: move fl,
         entries: [],
+        entry_prev: [],
+        entry_bucket: [],
+        buckets: move buckets,
         mem_epoch: 0,
         changed: false,
     }
@@ -1627,57 +1772,86 @@ fn fold_const_terminators(f: &mut ssa.SsaFunc) -> bool {
 }
 
 fn merge_single_pred_blocks(f: &mut ssa.SsaFunc) -> bool {
+    n := f.blocks.len
+    if n <= 1 { return false }
+    mut dead_bb: []bool = []
+    for _ in 0..n { dead_bb.push(false) }
+    mut rep: []i32 = []
+    mut need_rewrite := false
     mut changed := false
-    mut merged_any := true
-    while merged_any {
-        merged_any = false
-        for a in 0..f.blocks.len {
-            tid_a := f.blocks[a].term_id
-            if tid_a < 0 { continue }
-            tma := f.terms[tid_a]
-            if tma.kind != .Goto { continue }
-            b := tma.target_a
-            if b <= 0 || b == a || b >= f.blocks.len { continue }
-            if f.blocks[b].pred_len != 1 { continue }
+    mut chain: []i32 = []
 
-            // Bind B's block params to A's Goto args
+    for a in 0..n {
+        if dead_bb[a] { continue }
+        chain.clear()
+        mut tail := a
+        while true {
+            tid_t := f.blocks[tail].term_id
+            if tid_t < 0 { break }
+            tmt := f.terms[tid_t]
+            if tmt.kind != .Goto { break }
+            b := tmt.target_a
+            if b <= 0 || b == a || b == tail || b >= n || dead_bb[b] { break }
+            if f.blocks[b].pred_len != 1 { break }
+            // Bind B's block params to tail's Goto args
             if f.blocks[b].params_len > 0 {
-                mut rep: []i32 = []
-                for _ in 0..f.vals.len { rep.push(-1) }
+                if !need_rewrite {
+                    for _ in 0..f.vals.len { rep.push(-1) }
+                    need_rewrite = true
+                }
                 for pi in 0..f.blocks[b].params_len {
                     pv := f.block_params[f.blocks[b].params_start + pi]
-                    av := f.val_args[tma.arg_start + pi]
+                    av := resolve_rep(&rep, f.val_args[tmt.arg_start + pi])
                     rep[pv] = av
                 }
-                rewrite_all_uses(&mut f, &rep)
                 f.blocks[b].params_len = 0
             }
-
-            // Move B's instructions to end of A (updating def_bb to A!)
-            bs := f.blocks[b].inst_start
-            bn := f.blocks[b].inst_len
-            for i in 0..bn {
-                iid := f.block_insts[bs + i]
-                ssa.append_block_inst_id(&mut f, a, iid)
-                if f.insts[iid].res >= 0 {
-                    f.vals[f.insts[iid].res].def_bb = a
-                }
-            }
-            // Move B's terminator to A (updating dest_val.def_bb if Call!)
-            tid_b := f.blocks[b].term_id
-            f.blocks[a].term_id = tid_b
-            if tid_b >= 0 && f.terms[tid_b].dest_val >= 0 {
-                f.vals[f.terms[tid_b].dest_val].def_bb = a
-            }
-            // Disconnect B so remove_unreachable_blocks reclaims it
-            f.blocks[b].inst_len = 0
-            f.blocks[b].term_id = -1
-            ssa.compute_preds(&mut f)
-            _ := remove_unreachable_blocks(&mut f)
-            changed = true
-            merged_any = true
-            break
+            dead_bb[b] = true
+            chain.push(b)
+            tail = b
         }
+        if chain.len > 0 {
+            changed = true
+            // Copy A + all chained blocks' instructions into one contiguous slice in O(len)
+            new_s := f.block_insts.len
+            as0 := f.blocks[a].inst_start
+            an0 := f.blocks[a].inst_len
+            for i in 0..an0 {
+                f.block_insts.push(f.block_insts[as0 + i])
+            }
+            mut total_n := an0
+            for ci in 0..chain.len {
+                cb := chain[ci]
+                bs := f.blocks[cb].inst_start
+                bn := f.blocks[cb].inst_len
+                for i in 0..bn {
+                    iid := f.block_insts[bs + i]
+                    f.block_insts.push(iid)
+                    if f.insts[iid].res >= 0 {
+                        f.vals[f.insts[iid].res].def_bb = a
+                    }
+                }
+                total_n += bn
+                f.blocks[cb].inst_len = 0
+            }
+            f.blocks[a].inst_start = new_s
+            f.blocks[a].inst_len = total_n
+            tid_last := f.blocks[tail].term_id
+            f.blocks[a].term_id = tid_last
+            if tid_last >= 0 && f.terms[tid_last].dest_val >= 0 {
+                f.vals[f.terms[tid_last].dest_val].def_bb = a
+            }
+            for ci in 0..chain.len {
+                f.blocks[chain[ci]].term_id = -1
+            }
+        }
+    }
+
+    if need_rewrite {
+        rewrite_all_uses(&mut f, &rep)
+    }
+    if changed {
+        _ := remove_unreachable_blocks(&mut f)
     }
     changed
 }
@@ -1828,12 +2002,13 @@ pub fn optimize_program(types: &ht.TypeTable, prog: &mut ssa.SsaProgram, verify_
     }
 
     // Stage B: Pass 2 — Unified SSA MIR Inliner
-    inlined := pass_inline(&types, &mut prog)
+    mut fn_inlined: []bool = []
+    _ := pass_inline_tracked(&types, &mut prog, &mut fn_inlined)
     if verify_each && !ssa_verify.verify_program(&types, &prog, &mut diags) { ok = false }
 
-    // Stage C: Per-function full SSA optimization pipeline (re-run Mem2Reg if inlining introduced new slots!)
+    // Stage C: Per-function full SSA optimization pipeline (re-run Mem2Reg ONLY on functions that inlined!)
     for i in 0..prog.funcs.len {
-        if inlined {
+        if i < fn_inlined.len && fn_inlined[i] {
             _ := pass_mem2reg(&types, &mut prog.funcs[i])
             if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
         }

@@ -179,8 +179,12 @@ fn lower_place_load(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
     p := body.places[place_id]
     if p.proj_len == 0 {
         // Direct whole-slot load (eligible for Mem2Reg promotion!)
+        mut lty := p.ty
+        if (lty == ht.TY_UNIT || lty == ht.TY_ERROR) && p.local >= 0 && p.local < ctx.f.slots.len {
+            lty = ctx.f.slots[p.local].ty
+        }
         addr := ssa.emit_slot_addr(&mut ctx.f, bb, ht.TY_PTR, p.local, 0, span_s, span_e)
-        return ssa.emit_load(&mut ctx.f, bb, p.ty, addr, 0, p.local, span_s, span_e)
+        return ssa.emit_load(&mut ctx.f, bb, lty, addr, 0, p.local, span_s, span_e)
     }
     addr := lower_place_addr(&mut ctx, &types, &body, bb, place_id, false, span_s, span_e)
     ssa.emit_load(&mut ctx.f, bb, p.ty, addr, 0, -1, span_s, span_e)
@@ -191,12 +195,27 @@ fn lower_place_store(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody
     bb: i32, place_id: i32, val: i32, span_s: i32, span_e: i32) {
     p := body.places[place_id]
     if p.proj_len == 0 {
+        mut sty := p.ty
+        if (sty == ht.TY_UNIT || sty == ht.TY_ERROR) && p.local >= 0 && p.local < ctx.f.slots.len {
+            sty = ctx.f.slots[p.local].ty
+        }
+        if sty == ht.TY_UNIT { return }
+        mut sval := val
+        if ctx.f.vals[sval].ty != sty {
+            sval = ssa.emit_cast(&mut ctx.f, bb, sty, sval, span_s, span_e)
+        }
         addr := ssa.emit_slot_addr(&mut ctx.f, bb, ht.TY_PTR, p.local, 0, span_s, span_e)
-        ssa.emit_store(&mut ctx.f, bb, p.ty, addr, val, 0, p.local, span_s, span_e)
+        ssa.emit_store(&mut ctx.f, bb, sty, addr, sval, 0, p.local, span_s, span_e)
         return
     }
+    mut sty := p.ty
+    if sty == ht.TY_UNIT { return }
+    mut sval := val
+    if ctx.f.vals[sval].ty != sty {
+        sval = ssa.emit_cast(&mut ctx.f, bb, sty, sval, span_s, span_e)
+    }
     addr := lower_place_addr(&mut ctx, &types, &body, bb, place_id, false, span_s, span_e)
-    ssa.emit_store(&mut ctx.f, bb, p.ty, addr, val, 0, -1, span_s, span_e)
+    ssa.emit_store(&mut ctx.f, bb, sty, addr, sval, 0, -1, span_s, span_e)
 }
 
 fn lower_const(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
@@ -405,9 +424,18 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
     }
 
     if rv.kind == .Binary {
-        lhs := lower_operand(&mut ctx, &types, &body, bb, rv.a, s, e)
-        rhs := lower_operand(&mut ctx, &types, &body, bb, rv.b, s, e)
-        lty := ctx.f.vals[lhs].ty
+        mut lhs := lower_operand(&mut ctx, &types, &body, bb, rv.a, s, e)
+        mut rhs := lower_operand(&mut ctx, &types, &body, bb, rv.b, s, e)
+        mut lty := ctx.f.vals[lhs].ty
+        rty := ctx.f.vals[rhs].ty
+        if lty != rty {
+            if (lty == ht.TY_UNIT || lty == ht.TY_ERROR) && rty != ht.TY_UNIT && rty != ht.TY_ERROR {
+                lhs = ssa.emit_cast(&mut ctx.f, bb, rty, lhs, s, e)
+                lty = rty
+            } else {
+                rhs = ssa.emit_cast(&mut ctx.f, bb, lty, rhs, s, e)
+            }
+        }
         // Emit explicit OverflowCheck for checked integer arithmetic (+, -, *, /, %)
         if ssa.is_int_ty(&types, lty) &&
             (st.aux == hb.BINOP_ADD || st.aux == hb.BINOP_SUB || st.aux == hb.BINOP_MUL ||
@@ -516,8 +544,10 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
 
 pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Diagnostic) -> ssa.SsaFunc {
     types := &prog.types
+    mut eff_ret_ty := body.ret_ty
+    if eff_ret_ty == ht.TY_ERROR { eff_ret_ty = ht.TY_I32 }
     mut f := ssa.new_func(body.fn_id, body.owner_mod, body.fn_name, body.path,
-        body.sig_ty, body.ret_ty, body.param_count, body.is_unsafe)
+        body.sig_ty, eff_ret_ty, body.param_count, body.is_unsafe)
     if body.fn_id >= 0 && body.fn_id < prog.fns.len {
         f.is_extern = prog.fns[body.fn_id].is_extern
         f.is_closure_body = prog.fns[body.fn_id].is_closure_body
@@ -530,12 +560,57 @@ pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Di
     }
 
     // 1. Translate every MirLocal into an explicit StackSlot (exact size, align!)
+    // Upgrade TY_UNIT/TY_ERROR destination slots of deferred trait Ord::cmp (`INTRINSIC_UNKNOWN`, argc=2)
+    // or indirect Ordering comparator calls to TY_I32 so their 0/1/2 Ordering tag is preserved!
+    mut upgraded_i32: []bool = []
+    for l in 0..body.locals.len { upgraded_i32.push(body.locals[l].ty == ht.TY_ERROR) }
+    for ti in 0..body.terms.len {
+        tm := body.terms[ti]
+        if tm.kind == .Call && tm.place_or_op >= 0 && tm.place_or_op < body.places.len {
+            pl := body.places[tm.place_or_op]
+            if pl.proj_len == 0 && pl.local >= 0 && pl.local < body.locals.len {
+                lty := body.locals[pl.local].ty
+                if tm.call_kind == .Intrinsic && tm.callee == hb.INTRINSIC_UNKNOWN && tm.arg_len == 2 &&
+                    (lty == ht.TY_UNIT || lty == ht.TY_ERROR) {
+                    upgraded_i32[pl.local] = true
+                }
+            }
+        }
+    }
+    // Propagate upgraded_i32 through Rvalue::Use copy chains (e.g. tmp := a.cmp(b))
+    mut prop_changed := true
+    while prop_changed {
+        prop_changed = false
+        for si in 0..body.stmts.len {
+            st := body.stmts[si]
+            if st.kind == .Assign && st.place >= 0 && st.place < body.places.len && st.rvalue >= 0 && st.rvalue < body.rvalues.len {
+                dpl := body.places[st.place]
+                rv := body.rvalues[st.rvalue]
+                if dpl.proj_len == 0 && dpl.local >= 0 && dpl.local < upgraded_i32.len && !upgraded_i32[dpl.local] &&
+                    (body.locals[dpl.local].ty == ht.TY_UNIT || body.locals[dpl.local].ty == ht.TY_ERROR) &&
+                    rv.kind == .Use && rv.a >= 0 && rv.a < body.ops.len {
+                    op := body.ops[rv.a]
+                    if op.kind != .Const && op.id >= 0 && op.id < body.places.len {
+                        spl := body.places[op.id]
+                        if spl.proj_len == 0 && spl.local >= 0 && spl.local < upgraded_i32.len && upgraded_i32[spl.local] {
+                            upgraded_i32[dpl.local] = true
+                            prop_changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
     for l in 0..body.locals.len {
         loc := &body.locals[l]
         at := loc.flags.bit_and(mb.LF_ADDR_TAKEN) != 0
         is_p := l >= 1 && l <= body.param_count
         is_sr := l == 0 && is_sret_ty(&types, loc.ty)
-        _ := ssa.add_slot(&mut f, loc.ty, loc.size, loc.align, at, is_p, is_sr, loc.name)
+        if upgraded_i32[l] {
+            _ := ssa.add_slot(&mut f, ht.TY_I32, 4, 4, at, is_p, false, loc.name)
+        } else {
+            _ := ssa.add_slot(&mut f, loc.ty, loc.size, loc.align, at, is_p, is_sr, loc.name)
+        }
     }
 
     // 2. Pre-create SSA blocks 0..body.blocks.len-1 and record MIR pred counts
@@ -661,7 +736,11 @@ pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Di
             }
             a_start := ssa.push_val_args(&mut ctx.f, &arg_vals)
 
-            dest_ty := body.places[tm.place_or_op].ty
+            mut dest_ty := body.places[tm.place_or_op].ty
+            if (dest_ty == ht.TY_UNIT || dest_ty == ht.TY_ERROR) && body.places[tm.place_or_op].proj_len == 0 {
+                dl := body.places[tm.place_or_op].local
+                if dl >= 0 && dl < ctx.f.slots.len { dest_ty = ctx.f.slots[dl].ty }
+            }
             dest_val := ssa.add_val(&mut ctx.f, dest_ty, bb, ssa.DEF_TERM_RESULT)
 
             // If target_bb has > 1 predecessor, split a dedicated continuation block to store dest_val cleanly!
@@ -766,11 +845,11 @@ pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Di
             stm.span_end = e
             _ := ssa.set_term(&mut ctx.f, bb, stm)
         } else if tm.kind == .Return {
-            if body.ret_ty == ht.TY_UNIT {
+            if ctx.f.ret_ty == ht.TY_UNIT {
                 _ := ssa.set_return(&mut ctx.f, bb, -1, s, e)
             } else {
                 raddr := ssa.emit_slot_addr(&mut ctx.f, bb, ht.TY_PTR, 0, 0, s, e)
-                rval := ssa.emit_load(&mut ctx.f, bb, body.ret_ty, raddr, 0, 0, s, e)
+                rval := ssa.emit_load(&mut ctx.f, bb, ctx.f.ret_ty, raddr, 0, 0, s, e)
                 _ := ssa.set_return(&mut ctx.f, bb, rval, s, e)
             }
         } else if tm.kind == .Trap {
@@ -793,7 +872,8 @@ pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Di
         if p.proj_len == 0 {
             // Prepend Store first, then prepend SlotAddr before it so order is [SlotAddr, Store, ...]!
             addr_v := ssa.add_val(&mut ctx.f, ht.TY_PTR, cbb, -1)
-            mut st_ins := ssa.make_inst(.Store, p.ty, addr_v, cval, -1, p.local, -1, 0, -1, 0, 0, cs, ce)
+            sty := ctx.f.vals[cval].ty
+            mut st_ins := ssa.make_inst(.Store, sty, addr_v, cval, -1, p.local, -1, 0, -1, 0, 0, cs, ce)
             _ := ssa.prepend_inst(&mut ctx.f, cbb, st_ins)
             mut sa_ins := ssa.make_inst(.SlotAddr, ht.TY_PTR, -1, -1, -1, p.local, -1, 0, -1, 0, 0, cs, ce)
             sa_ins.res = addr_v
