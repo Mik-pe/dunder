@@ -157,6 +157,15 @@ när `<cmd>` inte är ett inbyggt underkommando. Det gör att maskinvaruverktyg 
 `dunder-flash` kan köras sömlöst med `dunder flash`, `dunder help flash` och listas
 i `dunder --help`.
 
+Kör heaptestet på ett anslutet ESP32-testkort med `dunder-flash` installerat.
+Provet kontrollerar att heapen återgår till sitt utgångsläge och skriver
+`ESP32_HEAP_OK` på UART när alla kontroller passerat.
+
+```sh
+dunder build tests/fixtures/esp32_heap.ddr --target esp32 -o build/esp32/esp32_heap.bin
+dunder flash build/esp32/esp32_heap.bin --monitor --timeout 15000
+```
+
 Callback-bryggan sparar, nollar och återställer trådens arenaregister i
 `extern`-funktioners prolog och epilog (`X19`–`X21` på ARM64, `R15` på SysV
 x86-64), vilket isolerar allokeringar över nästlade anrop och främmande OS-trådar.
