@@ -44,14 +44,35 @@ fn find_or_add_field_drop_flag(types: &ht.TypeTable, body: &mut mb.MirBody,
 
 pub fn elaborate_drops(types: &ht.TypeTable, body: &mut mb.MirBody, init: &mi.InitState) {
     n_orig_bbs := body.blocks.len
+    // Fast exit: if the body has zero Drop terminators, nothing to elaborate and preds are unchanged!
+    mut has_any_drop := false
+    for bb in 0..n_orig_bbs {
+        tid := body.blocks[bb].term_id
+        if tid >= 0 && body.terms[tid].kind == .Drop {
+            has_any_drop = true
+            break
+        }
+    }
+    if !has_any_drop {
+        body.post_drop = true
+        return
+    }
+
     words := init.words
+    full_words := init.full_words
     mut cur_init: []u64 = []
     mut cur_uninit: []u64 = []
-    for _ in 0..words { cur_init.push(u64(0)); cur_uninit.push(u64(0)) }
+    cur_init.reserve(full_words)
+    cur_uninit.reserve(full_words)
+    for w in 0..full_words {
+        cur_init.push(u64(0))
+        cur_uninit.push(if w < words { u64(0) } else { u64(0).bit_not() })
+    }
 
     // Pre-scan for any field-level moves (`proj_len > 0`) on locals, so plain structs with
     // partial/self-assigned field moves always elaborate to per-field INTRINSIC_DROP.
     mut local_has_field_move: []bool = []
+    local_has_field_move.reserve(body.locals.len)
     for _ in 0..body.locals.len { local_has_field_move.push(false) }
     for oi in 0..body.ops.len {
         op := body.ops[oi]
@@ -65,234 +86,259 @@ pub fn elaborate_drops(types: &ht.TypeTable, body: &mut mb.MirBody, init: &mi.In
 
     // Map local -> drop flag local (-1 if none needed)
     mut local_drop_flag: []i32 = []
+    local_drop_flag.reserve(body.locals.len)
     for _ in 0..body.locals.len { local_drop_flag.push(-1) }
     mut field_drop_flags: []FieldDropFlag = []
+    mut has_any_local_flag := false
 
     mut dummy_diags: []diag.Diagnostic = []
     mut unit_tmp := -1
 
+    // 1. Delete Drop terminators in unreachable blocks first.
     for bb in 0..n_orig_bbs {
+        if init.reachable[bb] { continue }
         tid := body.blocks[bb].term_id
-        if tid < 0 || body.terms[tid].kind != .Drop { continue }
-        tm := body.terms[tid]
-        if !init.reachable[bb] {
+        if tid >= 0 && body.terms[tid].kind == .Drop {
             body.terms[tid].kind = .Goto
             body.terms[tid].place_or_op = -1
-            continue
         }
+    }
 
-        // Stream init state from BB entry to terminator.
-        base := bb * words
+    // 2. Stream each super-block chain that contains at least one Drop terminator.
+    for cid in 0..init.chain_heads.len {
+        mut chain_has_drop := false
+        mut chk_bb := init.chain_heads[cid]
+        while chk_bb >= 0 {
+            tid := body.blocks[chk_bb].term_id
+            if tid >= 0 && body.terms[tid].kind == .Drop {
+                chain_has_drop = true
+                break
+            }
+            chk_bb = init.chain_next[chk_bb]
+        }
+        if !chain_has_drop { continue }
+
+        base := cid * words
         for w in 0..words {
             cur_init[w] = init.bb_in_init[base + w]
             cur_uninit[w] = init.bb_in_uninit[base + w]
         }
-        blk := body.blocks[bb]
-        for si in blk.stmt_start..blk.stmt_end {
-            _ := mi.step_stmt(&types, &body, &init.trie, &mut cur_init, &mut cur_uninit, body.stmts[si], false, &mut dummy_diags)
-        }
-
-        pl_id := tm.place_or_op
-        node := init.trie.place_to_node[pl_id]
-        mut maybe_init := true
-        mut maybe_uninit := false
-        if node >= 0 {
-            maybe_init = mi.bs_get(&cur_init, 0, node)
-            maybe_uninit = mi.bs_get(&cur_uninit, 0, node)
-        }
-
-        if !maybe_init {
-            // Definitely uninitialized / already moved -> delete Drop!
-            body.terms[tid].kind = .Goto
-            body.terms[tid].place_or_op = -1
-            continue
-        }
-
-        // Check for plain struct (no custom dispose_fn) with partial/conditional/self-assigned field moves:
-        // elaborate into per-field drops (unconditional for definitely-init fields, per-field drop flag for
-        // conditionally-init fields, skipped for definitely-moved fields)!
-        pl_ty := body.places[pl_id].ty
-        loc := body.places[pl_id].local
-        is_plain_struct := pl_ty >= 0 && pl_ty < types.entries.len &&
-            types.entries[pl_ty].kind == .Struct &&
-            !ht.has_flag(&types, pl_ty, ht.TF_SELF_DISPOSE) &&
-            types.entries[pl_ty].dispose_fn < 0 &&
-            body.places[pl_id].proj_len == 0
-        mut has_field_partial := false
-        if is_plain_struct {
-            if loc >= 0 && loc < local_has_field_move.len && local_has_field_move[loc] {
-                has_field_partial = true
-            } else if maybe_uninit && node >= 0 && init.trie.nodes[node].first_child >= 0 {
-                mut ch := init.trie.nodes[node].first_child
-                while ch >= 0 {
-                    if !mi.bs_get(&cur_init, 0, ch) || mi.bs_get(&cur_uninit, 0, ch) {
-                        has_field_partial = true
-                        break
-                    }
-                    ch = init.trie.nodes[ch].next_sibling
-                }
+        mut bb := init.chain_heads[cid]
+        while bb >= 0 {
+            blk := body.blocks[bb]
+            for si in blk.stmt_start..blk.stmt_end {
+                _ := mi.step_stmt(&types, &body, &init.trie, &mut cur_init, &mut cur_uninit, body.stmts[si], false, &mut dummy_diags)
             }
-        }
-        if has_field_partial {
-            f_start := types.entries[pl_ty].inner_a
-            f_len := types.entries[pl_ty].count
-            mut drop_fi: []i32 = []
-            mut drop_cond: []bool = []
-            for fi in 0..f_len {
-                fty := types.fields[f_start + fi].ty
-                if ht.is_copy(&types, fty) && !ht.has_dispose(&types, fty) { continue }
-                mut f_init := maybe_init
-                mut f_uninit := maybe_uninit
+            tid := blk.term_id
+            orig_tm := body.terms[tid]
+            if tid >= 0 && orig_tm.kind == .Drop {
+                tm := orig_tm
+                pl_id := tm.place_or_op
+                node := init.trie.place_to_node[pl_id]
+                mut maybe_init := true
+                mut maybe_uninit := false
                 if node >= 0 {
-                    mut c2 := init.trie.nodes[node].first_child
-                    while c2 >= 0 {
-                        if init.trie.nodes[c2].proj_kind == .Field && init.trie.nodes[c2].proj_index == fi {
-                            f_init = mi.bs_get(&cur_init, 0, c2)
-                            f_uninit = mi.bs_get(&cur_uninit, 0, c2)
-                            break
+                    maybe_init = mi.bs_get(&cur_init, 0, node)
+                    maybe_uninit = mi.bs_get(&cur_uninit, 0, node)
+                }
+
+                if !maybe_init {
+                    // Definitely uninitialized / already moved -> delete Drop!
+                    body.terms[tid].kind = .Goto
+                    body.terms[tid].place_or_op = -1
+                } else {
+                    // Check for plain struct (no custom dispose_fn) with partial/conditional/self-assigned field moves:
+                    // elaborate into per-field drops (unconditional for definitely-init fields, per-field drop flag for
+                    // conditionally-init fields, skipped for definitely-moved fields)!
+                    pl_ty := body.places[pl_id].ty
+                    loc := body.places[pl_id].local
+                    is_plain_struct := pl_ty >= 0 && pl_ty < types.entries.len &&
+                        types.entries[pl_ty].kind == .Struct &&
+                        !ht.has_flag(&types, pl_ty, ht.TF_SELF_DISPOSE) &&
+                        types.entries[pl_ty].dispose_fn < 0 &&
+                        body.places[pl_id].proj_len == 0
+                    mut has_field_partial := false
+                    if is_plain_struct {
+                        if loc >= 0 && loc < local_has_field_move.len && local_has_field_move[loc] {
+                            has_field_partial = true
+                        } else if maybe_uninit && node >= 0 && init.trie.nodes[node].first_child >= 0 {
+                            mut ch := init.trie.nodes[node].first_child
+                            while ch >= 0 {
+                                if !mi.bs_get(&cur_init, 0, ch) || mi.bs_get(&cur_uninit, 0, ch) {
+                                    has_field_partial = true
+                                    break
+                                }
+                                ch = init.trie.nodes[ch].next_sibling
+                            }
                         }
-                        c2 = init.trie.nodes[c2].next_sibling
                     }
-                }
-                if !f_init { continue }
-                drop_fi.push(fi)
-                drop_cond.push(f_uninit)
-            }
-            if drop_fi.len == 0 {
-                body.terms[tid].kind = .Goto
-                body.terms[tid].place_or_op = -1
-            } else {
-                if unit_tmp < 0 {
-                    unit_tmp = mb.add_local(&mut body, &types, "_drop_unit", ht.TY_UNIT, 0, mb.LF_TEMP, 0, 0)
-                }
-                dest_pl := mb.add_local_place(&mut body, unit_tmp)
-                mut next_bb := tm.target_bb
-                mut di := drop_fi.len - 1
-                while di >= 0 {
-                    fi := drop_fi[di]
-                    cond := drop_cond[di]
-                    fty := types.fields[f_start + fi].ty
-                    fpl := mb.add_projected_place(&mut body, pl_id, .Field, fi, fty)
-                    f_op := mb.add_op(&mut body, .Move, fpl)
-                    f_args: []i32 = [f_op]
-                    f_as := mb.push_call_args(&mut body, &f_args)
-                    if di == 0 {
-                        if !cond {
-                            body.terms[tid] = mb.MirTerm {
-                                kind: .Call, call_kind: .Intrinsic, target_bb: next_bb,
-                                place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
-                                arg_start: f_as, arg_len: 1, in_unsafe: tm.in_unsafe,
-                                span_start: tm.span_start, span_end: tm.span_end,
+                    if has_field_partial {
+                        f_start := types.entries[pl_ty].inner_a
+                        f_len := types.entries[pl_ty].count
+                        mut drop_fi: []i32 = []
+                        mut drop_cond: []bool = []
+                        for fi in 0..f_len {
+                            fty := types.fields[f_start + fi].ty
+                            if ht.is_copy(&types, fty) && !ht.has_dispose(&types, fty) { continue }
+                            mut f_init := maybe_init
+                            mut f_uninit := maybe_uninit
+                            if node >= 0 {
+                                mut c2 := init.trie.nodes[node].first_child
+                                while c2 >= 0 {
+                                    if init.trie.nodes[c2].proj_kind == .Field && init.trie.nodes[c2].proj_index == fi {
+                                        f_init = mi.bs_get(&cur_init, 0, c2)
+                                        f_uninit = mi.bs_get(&cur_uninit, 0, c2)
+                                        break
+                                    }
+                                    c2 = init.trie.nodes[c2].next_sibling
+                                }
                             }
+                            if !f_init { continue }
+                            drop_fi.push(fi)
+                            drop_cond.push(f_uninit)
+                        }
+                        if drop_fi.len == 0 {
+                            body.terms[tid].kind = .Goto
+                            body.terms[tid].place_or_op = -1
                         } else {
-                            floc := find_or_add_field_drop_flag(&types, &mut body, &mut field_drop_flags, loc, fi, tm.span_start, tm.span_end)
-                            drop_bb := mb.add_block(&mut body, body.blocks[bb].scope)
-                            _ := mb.set_term(&mut body, drop_bb, mb.MirTerm {
-                                kind: .Call, call_kind: .Intrinsic, target_bb: next_bb,
-                                place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
-                                arg_start: f_as, arg_len: 1, in_unsafe: tm.in_unsafe,
-                                span_start: tm.span_start, span_end: tm.span_end,
-                            })
-                            flag_pl := mb.add_local_place(&mut body, floc)
-                            flag_op := mb.add_op(&mut body, .Copy, flag_pl)
-                            vals: []i64 = [1]
-                            bbs: []i32 = [drop_bb]
-                            sw_start := mb.push_switch_targets(&mut body, &vals, &bbs)
-                            body.terms[tid] = mb.MirTerm {
-                                kind: .SwitchInt, call_kind: .Direct, target_bb: next_bb,
-                                place_or_op: flag_op, callee: -1, sig_ty: -1,
-                                arg_start: sw_start, arg_len: 1, in_unsafe: tm.in_unsafe,
-                                span_start: tm.span_start, span_end: tm.span_end,
+                            if unit_tmp < 0 {
+                                unit_tmp = mb.add_local(&mut body, &types, "_drop_unit", ht.TY_UNIT, 0, mb.LF_TEMP, 0, 0)
                             }
+                            dest_pl := mb.add_local_place(&mut body, unit_tmp)
+                            mut next_bb := tm.target_bb
+                            mut di := drop_fi.len - 1
+                            while di >= 0 {
+                                fi := drop_fi[di]
+                                cond := drop_cond[di]
+                                fty := types.fields[f_start + fi].ty
+                                fpl := mb.add_projected_place(&mut body, pl_id, .Field, fi, fty)
+                                f_op := mb.add_op(&mut body, .Move, fpl)
+                                f_args: []i32 = [f_op]
+                                f_as := mb.push_call_args(&mut body, &f_args)
+                                if di == 0 {
+                                    if !cond {
+                                        body.terms[tid] = mb.MirTerm {
+                                            kind: .Call, call_kind: .Intrinsic, target_bb: next_bb,
+                                            place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
+                                            arg_start: f_as, arg_len: 1, in_unsafe: tm.in_unsafe,
+                                            span_start: tm.span_start, span_end: tm.span_end,
+                                        }
+                                    } else {
+                                        floc := find_or_add_field_drop_flag(&types, &mut body, &mut field_drop_flags, loc, fi, tm.span_start, tm.span_end)
+                                        drop_bb := mb.add_block(&mut body, body.blocks[bb].scope)
+                                        _ := mb.set_term(&mut body, drop_bb, mb.MirTerm {
+                                            kind: .Call, call_kind: .Intrinsic, target_bb: next_bb,
+                                            place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
+                                            arg_start: f_as, arg_len: 1, in_unsafe: tm.in_unsafe,
+                                            span_start: tm.span_start, span_end: tm.span_end,
+                                        })
+                                        flag_pl := mb.add_local_place(&mut body, floc)
+                                        flag_op := mb.add_op(&mut body, .Copy, flag_pl)
+                                        vals: []i64 = [1]
+                                        bbs: []i32 = [drop_bb]
+                                        sw_start := mb.push_switch_targets(&mut body, &vals, &bbs)
+                                        body.terms[tid] = mb.MirTerm {
+                                            kind: .SwitchInt, call_kind: .Direct, target_bb: next_bb,
+                                            place_or_op: flag_op, callee: -1, sig_ty: -1,
+                                            arg_start: sw_start, arg_len: 1, in_unsafe: tm.in_unsafe,
+                                            span_start: tm.span_start, span_end: tm.span_end,
+                                        }
+                                    }
+                                } else {
+                                    drop_bb := mb.add_block(&mut body, body.blocks[bb].scope)
+                                    _ := mb.set_term(&mut body, drop_bb, mb.MirTerm {
+                                        kind: .Call, call_kind: .Intrinsic, target_bb: next_bb,
+                                        place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
+                                        arg_start: f_as, arg_len: 1, in_unsafe: tm.in_unsafe,
+                                        span_start: tm.span_start, span_end: tm.span_end,
+                                    })
+                                    if !cond {
+                                        next_bb = drop_bb
+                                    } else {
+                                        floc := find_or_add_field_drop_flag(&types, &mut body, &mut field_drop_flags, loc, fi, tm.span_start, tm.span_end)
+                                        sw_bb := mb.add_block(&mut body, body.blocks[bb].scope)
+                                        flag_pl := mb.add_local_place(&mut body, floc)
+                                        flag_op := mb.add_op(&mut body, .Copy, flag_pl)
+                                        vals: []i64 = [1]
+                                        bbs: []i32 = [drop_bb]
+                                        sw_start := mb.push_switch_targets(&mut body, &vals, &bbs)
+                                        _ := mb.set_term(&mut body, sw_bb, mb.MirTerm {
+                                            kind: .SwitchInt, call_kind: .Direct, target_bb: next_bb,
+                                            place_or_op: flag_op, callee: -1, sig_ty: -1,
+                                            arg_start: sw_start, arg_len: 1, in_unsafe: tm.in_unsafe,
+                                            span_start: tm.span_start, span_end: tm.span_end,
+                                        })
+                                        next_bb = sw_bb
+                                    }
+                                }
+                                di -= 1
+                            }
+                        }
+                    } else if !maybe_uninit {
+                        // Definitely initialized -> unconditional direct drop call (zero flag!).
+                        if unit_tmp < 0 {
+                            unit_tmp = mb.add_local(&mut body, &types, "_drop_unit", ht.TY_UNIT, 0, mb.LF_TEMP, 0, 0)
+                        }
+                        dest_pl := mb.add_local_place(&mut body, unit_tmp)
+                        arg_op := mb.add_op(&mut body, .Move, pl_id)
+                        args: []i32 = [arg_op]
+                        a_start := mb.push_call_args(&mut body, &args)
+                        body.terms[tid] = mb.MirTerm {
+                            kind: .Call, call_kind: .Intrinsic, target_bb: tm.target_bb,
+                            place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
+                            arg_start: a_start, arg_len: 1, in_unsafe: tm.in_unsafe,
+                            span_start: tm.span_start, span_end: tm.span_end,
                         }
                     } else {
+                        // Conditionally initialized -> allocate 1-byte LF_DROP_FLAG bool local + SwitchInt guard!
+                        mut flag_loc := local_drop_flag[loc]
+                        if flag_loc < 0 {
+                            flag_loc = mb.add_local(&mut body, &types, "_drop_flag_" + loc.str(), ht.TY_BOOL,
+                                0, mb.LF_DROP_FLAG.bit_or(mb.LF_MUT), tm.span_start, tm.span_end)
+                            local_drop_flag[loc] = flag_loc
+                            has_any_local_flag = true
+                            // Seed flag at BB 0 entry (true if param, false otherwise).
+                            init_val: i64 = if loc >= 1 && loc <= body.param_count { 1 } else { 0 }
+                            emit_flag_assign(&mut body, 0, flag_loc, init_val, tm.span_start, tm.span_end)
+                        }
+                        if unit_tmp < 0 {
+                            unit_tmp = mb.add_local(&mut body, &types, "_drop_unit", ht.TY_UNIT, 0, mb.LF_TEMP, 0, 0)
+                        }
+                        dest_pl := mb.add_local_place(&mut body, unit_tmp)
                         drop_bb := mb.add_block(&mut body, body.blocks[bb].scope)
+                        arg_op := mb.add_op(&mut body, .Move, pl_id)
+                        args: []i32 = [arg_op]
+                        a_start := mb.push_call_args(&mut body, &args)
                         _ := mb.set_term(&mut body, drop_bb, mb.MirTerm {
-                            kind: .Call, call_kind: .Intrinsic, target_bb: next_bb,
+                            kind: .Call, call_kind: .Intrinsic, target_bb: tm.target_bb,
                             place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
-                            arg_start: f_as, arg_len: 1, in_unsafe: tm.in_unsafe,
+                            arg_start: a_start, arg_len: 1, in_unsafe: tm.in_unsafe,
                             span_start: tm.span_start, span_end: tm.span_end,
                         })
-                        if !cond {
-                            next_bb = drop_bb
-                        } else {
-                            floc := find_or_add_field_drop_flag(&types, &mut body, &mut field_drop_flags, loc, fi, tm.span_start, tm.span_end)
-                            sw_bb := mb.add_block(&mut body, body.blocks[bb].scope)
-                            flag_pl := mb.add_local_place(&mut body, floc)
-                            flag_op := mb.add_op(&mut body, .Copy, flag_pl)
-                            vals: []i64 = [1]
-                            bbs: []i32 = [drop_bb]
-                            sw_start := mb.push_switch_targets(&mut body, &vals, &bbs)
-                            _ := mb.set_term(&mut body, sw_bb, mb.MirTerm {
-                                kind: .SwitchInt, call_kind: .Direct, target_bb: next_bb,
-                                place_or_op: flag_op, callee: -1, sig_ty: -1,
-                                arg_start: sw_start, arg_len: 1, in_unsafe: tm.in_unsafe,
-                                span_start: tm.span_start, span_end: tm.span_end,
-                            })
-                            next_bb = sw_bb
+                        flag_pl := mb.add_local_place(&mut body, flag_loc)
+                        flag_op := mb.add_op(&mut body, .Copy, flag_pl)
+                        vals: []i64 = [1]
+                        bbs: []i32 = [drop_bb]
+                        sw_start := mb.push_switch_targets(&mut body, &vals, &bbs)
+                        body.terms[tid] = mb.MirTerm {
+                            kind: .SwitchInt, call_kind: .Direct, target_bb: tm.target_bb,
+                            place_or_op: flag_op, callee: -1, sig_ty: -1,
+                            arg_start: sw_start, arg_len: 1, in_unsafe: tm.in_unsafe,
+                            span_start: tm.span_start, span_end: tm.span_end,
                         }
                     }
-                    di -= 1
                 }
             }
-            continue
-        }
-
-        if !maybe_uninit {
-            // Definitely initialized -> unconditional direct drop call (zero flag!).
-            if unit_tmp < 0 {
-                unit_tmp = mb.add_local(&mut body, &types, "_drop_unit", ht.TY_UNIT, 0, mb.LF_TEMP, 0, 0)
+            next_bb := init.chain_next[bb]
+            if next_bb >= 0 {
+                _ := mi.step_term(&types, &body, &init.trie, &mut cur_init, &mut cur_uninit, orig_tm, false, &mut dummy_diags)
             }
-            dest_pl := mb.add_local_place(&mut body, unit_tmp)
-            arg_op := mb.add_op(&mut body, .Move, pl_id)
-            args: []i32 = [arg_op]
-            a_start := mb.push_call_args(&mut body, &args)
-            body.terms[tid] = mb.MirTerm {
-                kind: .Call, call_kind: .Intrinsic, target_bb: tm.target_bb,
-                place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
-                arg_start: a_start, arg_len: 1, in_unsafe: tm.in_unsafe,
-                span_start: tm.span_start, span_end: tm.span_end,
-            }
-        } else {
-            // Conditionally initialized -> allocate 1-byte LF_DROP_FLAG bool local + SwitchInt guard!
-            mut flag_loc := local_drop_flag[loc]
-            if flag_loc < 0 {
-                flag_loc = mb.add_local(&mut body, &types, "_drop_flag_" + loc.str(), ht.TY_BOOL,
-                    0, mb.LF_DROP_FLAG.bit_or(mb.LF_MUT), tm.span_start, tm.span_end)
-                local_drop_flag[loc] = flag_loc
-                // Seed flag at BB 0 entry (true if param, false otherwise).
-                init_val: i64 = if loc >= 1 && loc <= body.param_count { 1 } else { 0 }
-                emit_flag_assign(&mut body, 0, flag_loc, init_val, tm.span_start, tm.span_end)
-            }
-            if unit_tmp < 0 {
-                unit_tmp = mb.add_local(&mut body, &types, "_drop_unit", ht.TY_UNIT, 0, mb.LF_TEMP, 0, 0)
-            }
-            dest_pl := mb.add_local_place(&mut body, unit_tmp)
-            drop_bb := mb.add_block(&mut body, body.blocks[bb].scope)
-            arg_op := mb.add_op(&mut body, .Move, pl_id)
-            args: []i32 = [arg_op]
-            a_start := mb.push_call_args(&mut body, &args)
-            _ := mb.set_term(&mut body, drop_bb, mb.MirTerm {
-                kind: .Call, call_kind: .Intrinsic, target_bb: tm.target_bb,
-                place_or_op: dest_pl, callee: mb.INTRINSIC_DROP, sig_ty: -1,
-                arg_start: a_start, arg_len: 1, in_unsafe: tm.in_unsafe,
-                span_start: tm.span_start, span_end: tm.span_end,
-            })
-            flag_pl := mb.add_local_place(&mut body, flag_loc)
-            flag_op := mb.add_op(&mut body, .Copy, flag_pl)
-            vals: []i64 = [1]
-            bbs: []i32 = [drop_bb]
-            sw_start := mb.push_switch_targets(&mut body, &vals, &bbs)
-            body.terms[tid] = mb.MirTerm {
-                kind: .SwitchInt, call_kind: .Direct, target_bb: tm.target_bb,
-                place_or_op: flag_op, callee: -1, sig_ty: -1,
-                arg_start: sw_start, arg_len: 1, in_unsafe: tm.in_unsafe,
-                span_start: tm.span_start, span_end: tm.span_end,
-            }
+            bb = next_bb
         }
     }
 
-    // Instrument Assign/Move sites for any local or field that needed a conditional drop flag.
+    // Instrument Assign/Move sites ONLY if at least one local or field needed a conditional drop flag!
+    if has_any_local_flag || field_drop_flags.len > 0 {
     for bb in 0..n_orig_bbs {
         if !init.reachable[bb] { continue }
         s_start := body.blocks[bb].stmt_start
@@ -400,7 +446,10 @@ pub fn elaborate_drops(types: &ht.TypeTable, body: &mut mb.MirBody, init: &mi.In
             emit_flag_assign(&mut body, bb, toggles_flag[ti], toggles_val[ti], 0, 0)
         }
     }
+    }
 
-    mb.compute_preds(&mut body)
+    if body.blocks.len != n_orig_bbs {
+        mb.compute_preds(&mut body)
+    }
     body.post_drop = true
 }

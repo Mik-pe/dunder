@@ -76,24 +76,23 @@ fn pop_scope(b: &mut Builder) {
 }
 
 fn new_temp(b: &mut Builder, types: &ht.TypeTable, ty: i32, start: i32, end: i32) -> i32 {
-    loc := mb.add_local(&mut b.body, &types, "_t" + b.body.locals.len.str(), ty, cur_scope(&b), mb.LF_TEMP, start, end)
-    _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-        kind: .StorageLive, place: loc, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe, span_start: start, span_end: end,
-    })
-    loc
+    mb.add_temp_local(&mut b.body, &types, ty, cur_scope(&b), start, end)
+}
+
+fn local_needs_drop(types: &ht.TypeTable, ty: i32) -> bool {
+    !(ty >= 0 && ty < types.entries.len && types.entries[ty].kind == .MutRef) &&
+        (!ht.is_copy(&types, ty) || ht.has_dispose(&types, ty))
 }
 
 fn register_owned_local(b: &mut Builder, types: &ht.TypeTable, loc: i32) {
-    ty := b.body.locals[loc].ty
-    if ty >= 0 && ty < types.entries.len && types.entries[ty].kind == .MutRef { return }
-    if !ht.is_copy(&types, ty) || ht.has_dispose(&types, ty) {
+    if local_needs_drop(&types, b.body.locals[loc].ty) {
         b.scope_owned_locals.push(loc)
     }
 }
 
 fn register_scope_local(b: &mut Builder, types: &ht.TypeTable, loc: i32) {
-    b.scope_all_locals.push(loc)
-    register_owned_local(&mut b, &types, loc)
+    owned := if local_needs_drop(&types, b.body.locals[loc].ty) { 1 } else { 0 }
+    b.scope_all_locals.push(loc.shl(1).bit_or(owned))
 }
 
 fn emit_goto(b: &mut Builder, target: i32, start: i32, end: i32) {
@@ -118,7 +117,6 @@ fn emit_unwind_to(b: &mut Builder, types: &ht.TypeTable, stop_depth: i32, final_
     if b.terminated { return }
     // Keep any active match-guard borrow locks live along diverging unwind edges (return/break/continue/?).
     if b.guard_lock_locals.len > 0 {
-        empty_ops: []i32 = []
         mut gi := b.guard_lock_locals.len - 1
         while gi >= 0 {
             if b.guard_lock_depths[gi] >= stop_depth {
@@ -128,7 +126,7 @@ fn emit_unwind_to(b: &mut Builder, types: &ht.TypeTable, stop_depth: i32, final_
                 sink_pl := mb.add_local_place(&mut b.body, sink_tmp)
                 lk_pl := mb.add_local_place(&mut b.body, lk)
                 lk_op := mb.add_op(&mut b.body, .Copy, lk_pl)
-                lk_rv := mb.add_rvalue(&mut b.body, .Use, lk_ty, lk_op, -1, &empty_ops)
+                lk_rv := mb.add_rvalue0(&mut b.body, .Use, lk_ty, lk_op, -1)
                 _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                     kind: .Assign, place: sink_pl, rvalue: lk_rv, aux: 0, in_unsafe: b.in_unsafe,
                     span_start: start, span_end: end,
@@ -149,59 +147,40 @@ fn emit_unwind_to(b: &mut Builder, types: &ht.TypeTable, stop_depth: i32, final_
     while depth >= stop_depth {
         sid := b.scope_stack[depth]
         sc := b.body.scopes[sid]
-        // Drop owned locals and end storage of all scope locals in strict reverse declaration order (LIFO).
+        // Drop owned locals and end storage of all scope locals in strict reverse declaration order (LIFO, O(N)!).
         own_start := b.scope_owned_starts[depth]
         own_end := if depth + 1 < b.scope_owned_starts.len { b.scope_owned_starts[depth + 1] } else { b.scope_owned_locals.len }
         all_start := b.scope_all_starts[depth]
         all_end := if depth + 1 < b.scope_all_starts.len { b.scope_all_starts[depth + 1] } else { b.scope_all_locals.len }
         mut ai := all_end - 1
         while ai >= all_start {
-            loc := b.scope_all_locals[ai]
-            mut is_owned := false
-            for ci in own_start..own_end {
-                if b.scope_owned_locals[ci] == loc { is_owned = true; break }
-            }
-            if is_owned {
-                ty := b.body.locals[loc].ty
-                needs_drop := !(ty >= 0 && ty < types.entries.len && types.entries[ty].kind == .MutRef) &&
-                    (!ht.is_copy(&types, ty) || ht.has_dispose(&types, ty))
-                if needs_drop {
-                    pl := mb.add_local_place(&mut b.body, loc)
-                    next_bb := mb.add_block(&mut b.body, sid)
-                    _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
-                        kind: .Drop, call_kind: .Direct, target_bb: next_bb, place_or_op: pl, callee: -1, sig_ty: -1,
-                        arg_start: 0, arg_len: 0, in_unsafe: b.in_unsafe, span_start: start, span_end: end,
-                    })
-                    b.cur_bb = next_bb
-                }
+            enc := b.scope_all_locals[ai]
+            loc := enc.shr(1)
+            if enc.bit_and(1) != 0 {
+                pl := mb.add_local_place(&mut b.body, loc)
+                next_bb := mb.add_block(&mut b.body, sid)
+                _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
+                    kind: .Drop, call_kind: .Direct, target_bb: next_bb, place_or_op: pl, callee: -1, sig_ty: -1,
+                    arg_start: 0, arg_len: 0, in_unsafe: b.in_unsafe, span_start: start, span_end: end,
+                })
+                b.cur_bb = next_bb
             }
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .StorageDead, place: loc, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe, span_start: start, span_end: end,
             })
             ai -= 1
         }
-        // Also drop any owned temps registered directly via register_owned_local (not in scope_all_locals).
+        // Drop standalone owned temps registered directly via register_owned_local (disjoint from scope_all_locals).
         mut oi := own_end - 1
         while oi >= own_start {
             loc := b.scope_owned_locals[oi]
-            mut already := false
-            for ci in all_start..all_end {
-                if b.scope_all_locals[ci] == loc { already = true; break }
-            }
-            if !already {
-                ty := b.body.locals[loc].ty
-                needs_drop := !(ty >= 0 && ty < types.entries.len && types.entries[ty].kind == .MutRef) &&
-                    (!ht.is_copy(&types, ty) || ht.has_dispose(&types, ty))
-                if needs_drop {
-                    pl := mb.add_local_place(&mut b.body, loc)
-                    next_bb := mb.add_block(&mut b.body, sid)
-                    _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
-                        kind: .Drop, call_kind: .Direct, target_bb: next_bb, place_or_op: pl, callee: -1, sig_ty: -1,
-                        arg_start: 0, arg_len: 0, in_unsafe: b.in_unsafe, span_start: start, span_end: end,
-                    })
-                    b.cur_bb = next_bb
-                }
-            }
+            pl := mb.add_local_place(&mut b.body, loc)
+            next_bb := mb.add_block(&mut b.body, sid)
+            _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
+                kind: .Drop, call_kind: .Direct, target_bb: next_bb, place_or_op: pl, callee: -1, sig_ty: -1,
+                arg_start: 0, arg_len: 0, in_unsafe: b.in_unsafe, span_start: start, span_end: end,
+            })
+            b.cur_bb = next_bb
             oi -= 1
         }
         if sc.kind == .TaskScope {
@@ -229,9 +208,7 @@ fn emit_unwind_to(b: &mut Builder, types: &ht.TypeTable, stop_depth: i32, final_
                 b.defers[di].route_run_bbs.push(run_bb)
                 flag_pl := mb.add_local_place(&mut b.body, b.defers[di].flag_local)
                 flag_op := mb.add_op(&mut b.body, .Copy, flag_pl)
-                vals: []i64 = [1]
-                bbs: []i32 = [run_bb]
-                sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+                sw_start := mb.push_switch_target1(&mut b.body, 1, run_bb)
                 _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                     kind: .SwitchInt, call_kind: .Direct, target_bb: resume_bb, place_or_op: flag_op,
                     callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -256,23 +233,36 @@ fn emit_unwind_to(b: &mut Builder, types: &ht.TypeTable, stop_depth: i32, final_
     }
 }
 
-fn snapshot_copy_op(b: &mut Builder, types: &ht.TypeTable, op_id: i32, start: i32, end: i32) -> i32 {
-    op := b.body.ops[op_id]
-    if op.kind == .Const { return op_id }
-    pl := b.body.places[op.id]
-    if !ht.is_copy(&types, pl.ty) { return op_id }
-    if pl.ty >= 0 && pl.ty < types.entries.len && types.entries[pl.ty].size <= 0 { return op_id }
+fn needs_copy_snapshot(body: &mb.MirBody, types: &ht.TypeTable, op_id: i32) -> bool {
+    op := body.ops[op_id]
+    if op.kind == .Const { return false }
+    pl := body.places[op.id]
+    if !ht.is_copy(&types, pl.ty) { return false }
+    if pl.ty >= 0 && pl.ty < types.entries.len && types.entries[pl.ty].size <= 0 { return false }
     if pl.proj_len == 0 {
-        lfl := b.body.locals[pl.local].flags
-        if lfl.bit_and(mb.LF_TEMP) != 0 { return op_id }
+        lfl := body.locals[pl.local].flags
+        if lfl.bit_and(mb.LF_TEMP) != 0 { return false }
         if lfl.bit_and(mb.LF_MUT.bit_or(mb.LF_ADDR_TAKEN)) == 0 && ht.origin_count(&types, pl.ty) == 0 {
-            return op_id
+            return false
         }
     }
+    true
+}
+
+fn needs_string_snapshot(body: &mb.MirBody, op_id: i32) -> bool {
+    op := body.ops[op_id]
+    if op.kind == .Const { return false }
+    pl := body.places[op.id]
+    if pl.ty != ht.TY_STRING { return false }
+    !(pl.proj_len == 0 && body.locals[pl.local].flags.bit_and(mb.LF_TEMP) != 0)
+}
+
+fn snapshot_copy_op(b: &mut Builder, types: &ht.TypeTable, op_id: i32, start: i32, end: i32) -> i32 {
+    if !needs_copy_snapshot(&b.body, &types, op_id) { return op_id }
+    pl := b.body.places[b.body.ops[op_id].id]
     tmp := new_temp(&mut b, &types, pl.ty, start, end)
     tmp_pl := mb.add_local_place(&mut b.body, tmp)
-    empty_ops: []i32 = []
-    rv := mb.add_rvalue(&mut b.body, .Use, pl.ty, op_id, -1, &empty_ops)
+    rv := mb.add_rvalue0(&mut b.body, .Use, pl.ty, op_id, -1)
     _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
         kind: .Assign, place: tmp_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
         span_start: start, span_end: end,
@@ -364,8 +354,7 @@ fn snapshot_string_op(b: &mut Builder, types: &ht.TypeTable, op_id: i32, start: 
     tmp := new_temp(&mut b, &types, pl.ty, start, end)
     register_scope_local(&mut b, &types, tmp)
     tmp_pl := mb.add_local_place(&mut b.body, tmp)
-    empty_ops: []i32 = []
-    rv := mb.add_rvalue(&mut b.body, .Use, pl.ty, op_id, -1, &empty_ops)
+    rv := mb.add_rvalue0(&mut b.body, .Use, pl.ty, op_id, -1)
     _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
         kind: .Assign, place: tmp_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
         span_start: start, span_end: end,
@@ -446,8 +435,7 @@ fn lower_place(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id: i32
             register_scope_local(&mut b, &prog.types, s_tmp)
             s_pl := mb.add_local_place(&mut b.body, s_tmp)
             s_op := mb.add_op(&mut b.body, .Copy, base)
-            empty_ops: []i32 = []
-            s_rv := mb.add_rvalue(&mut b.body, .Use, ht.TY_STRING, s_op, -1, &empty_ops)
+            s_rv := mb.add_rvalue0(&mut b.body, .Use, ht.TY_STRING, s_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: s_pl, rvalue: s_rv, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -463,8 +451,7 @@ fn lower_place(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id: i32
             idx_ty := if b.body.ops[idx_op].kind == .Const { b.body.consts[b.body.ops[idx_op].id].ty } else { b.body.places[b.body.ops[idx_op].id].ty }
             idx_loc = new_temp(&mut b, &prog.types, idx_ty, e.span_start, e.span_end)
             idx_pl := mb.add_local_place(&mut b.body, idx_loc)
-            empty_ops: []i32 = []
-            rv := mb.add_rvalue(&mut b.body, .Use, idx_ty, idx_op, -1, &empty_ops)
+            rv := mb.add_rvalue0(&mut b.body, .Use, idx_ty, idx_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: idx_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -582,14 +569,13 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
     e := &f.exprs[expr_id]
     prev_unsafe := b.in_unsafe
     if e.in_unsafe { b.in_unsafe = true }
-    empty_ops: []i32 = []
 
     if e.kind == .LitInt || e.kind == .LitBool || e.kind == .LitStr || e.kind == .LitCStr ||
         e.kind == .LitWStr || e.kind == .LitRune || e.kind == .LitByte || e.kind == .LitFloat ||
         e.kind == .FnRef || e.kind == .ConstRef || e.kind == .Error ||
         e.kind == .LocalRef || (e.kind == .Field && e.b >= 0) || e.kind == .Deref || e.kind == .Index || e.kind == .Move {
         op := lower_expr_to_op(&mut b, &prog, &f, expr_id)
-        rv := mb.add_rvalue(&mut b.body, .Use, e.ty, op, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .Use, e.ty, op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -598,7 +584,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         // Builtin `.len` on array/slice/string/str -> non-moving RvalueKind.Len read!
         pl := lower_place(&mut b, &prog, &f, e.a)
         op := mb.add_op(&mut b.body, .Copy, pl)
-        rv := mb.add_rvalue(&mut b.body, .Len, e.ty, op, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .Len, e.ty, op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -608,7 +594,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         bk: mb.BorrowKind = if e.kind == .MutRef { .Mut } else { .Shared }
         rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
         ln := mb.add_loan(&mut b.body, target_pl, bk, b.cur_bb, rel, b.cur_region_scope, -1, e.span_start, e.span_end)
-        rv := mb.add_rvalue(&mut b.body, .Ref, e.ty, ln, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .Ref, e.ty, ln, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -622,7 +608,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
             guard_pl := mb.add_local_place(&mut b.body, guard_tmp)
             g_rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
             g_ln := mb.add_loan(&mut b.body, target_pl, .Shared, b.cur_bb, g_rel, b.cur_region_scope, -1, e.span_start, e.span_end)
-            g_rv := mb.add_rvalue(&mut b.body, .Slice, e.ty, g_ln, -1, &empty_ops)
+            g_rv := mb.add_rvalue0(&mut b.body, .Slice, e.ty, g_ln, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: guard_pl, rvalue: g_rv, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -644,7 +630,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         target_pl := lower_place(&mut b, &prog, &f, e.a)
         loc_id := b.body.places[target_pl].local
         b.body.locals[loc_id].flags = b.body.locals[loc_id].flags.bit_or(mb.LF_ADDR_TAKEN)
-        rv := mb.add_rvalue(&mut b.body, .AddrOf, e.ty, target_pl, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .AddrOf, e.ty, target_pl, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -656,9 +642,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
             rhs_bb := mb.add_block(&mut b.body, cur_scope(&b))
             short_bb := mb.add_block(&mut b.body, cur_scope(&b))
             join_bb := mb.add_block(&mut b.body, cur_scope(&b))
-            vals: []i64 = [if e.c == 14 { 1 } else { 0 }]
-            bbs: []i32 = [rhs_bb]
-            sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+            sw_start := mb.push_switch_target1(&mut b.body, if e.c == 14 { 1 } else { 0 }, rhs_bb)
             _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                 kind: .SwitchInt, call_kind: .Direct, target_bb: short_bb, place_or_op: lhs_op,
                 callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -667,7 +651,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
             b.cur_bb = short_bb; b.terminated = false
             short_val := mb.add_const(&mut b.body, ht.TY_BOOL, if e.c == 14 { 0 } else { 1 }, "")
             short_op := mb.add_op(&mut b.body, .Const, short_val)
-            rv_s := mb.add_rvalue(&mut b.body, .Use, ht.TY_BOOL, short_op, -1, &empty_ops)
+            rv_s := mb.add_rvalue0(&mut b.body, .Use, ht.TY_BOOL, short_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: dest_place, rvalue: rv_s, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -693,7 +677,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                     lhs_tmp := new_temp(&mut b, &prog.types, lhs_pl.ty, e.span_start, e.span_end)
                     register_scope_local(&mut b, &prog.types, lhs_tmp)
                     lhs_tmp_pl := mb.add_local_place(&mut b.body, lhs_tmp)
-                    rv_snap := mb.add_rvalue(&mut b.body, .Use, lhs_pl.ty, lhs_op, -1, &empty_ops)
+                    rv_snap := mb.add_rvalue0(&mut b.body, .Use, lhs_pl.ty, lhs_op, -1)
                     _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                         kind: .Assign, place: lhs_tmp_pl, rvalue: rv_snap, aux: 0, in_unsafe: b.in_unsafe,
                         span_start: e.span_start, span_end: e.span_end,
@@ -702,7 +686,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                 }
             }
             rhs_op := lower_expr_to_borrowed_op(&mut b, &prog, &f, e.b)
-            rv := mb.add_rvalue(&mut b.body, .Binary, e.ty, lhs_op, rhs_op, &empty_ops)
+            rv := mb.add_rvalue0(&mut b.body, .Binary, e.ty, lhs_op, rhs_op)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: dest_place, rvalue: rv, aux: e.c, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -711,17 +695,19 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
     } else if e.kind == .Unary || e.kind == .Cast {
         op := lower_expr_to_op(&mut b, &prog, &f, e.a)
         rk: mb.RvalueKind = if e.kind == .Unary { .Unary } else { .Cast }
-        rv := mb.add_rvalue(&mut b.body, rk, e.ty, op, e.b, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, rk, e.ty, op, e.b)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
         })
     } else if e.kind == .StructLit || e.kind == .EnumLit || e.kind == .TupleLit || e.kind == .ArrayLit {
         mut ops: []i32 = []
+        ops.reserve(e.arg_len)
         for i in 0..e.arg_len {
             ae := f.expr_list[e.arg_start + i]
             mut op := lower_expr_to_op(&mut b, &prog, &f, ae)
-            if i + 1 < e.arg_len && any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+            if i + 1 < e.arg_len && needs_copy_snapshot(&b.body, &prog.types, op) &&
+                any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                 op = snapshot_copy_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
             }
             ops.push(op)
@@ -769,7 +755,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                         arel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
                         al := mb.add_loan(&mut b.body, apl, .TwoPhaseMut, b.cur_bb, arel, b.cur_region_scope, -1, f.exprs[ae].span_start, f.exprs[ae].span_end)
                         two_phase_loans.push(al)
-                        arv := mb.add_rvalue(&mut b.body, .Ref, f.exprs[ae].ty, al, -1, &empty_ops)
+                        arv := mb.add_rvalue0(&mut b.body, .Ref, f.exprs[ae].ty, al, -1)
                         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                             kind: .Assign, place: atmp_pl, rvalue: arv, aux: 0, in_unsafe: b.in_unsafe,
                             span_start: f.exprs[ae].span_start, span_end: f.exprs[ae].span_end,
@@ -795,7 +781,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                 recv_tmp_pl := mb.add_local_place(&mut b.body, recv_tmp)
                 rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
                 m_loan := mb.add_loan(&mut b.body, recv_pl, .Mut, b.cur_bb, rel, b.cur_region_scope, -1, e.span_start, e.span_end)
-                rv := mb.add_rvalue(&mut b.body, .Ref, mut_ty, m_loan, -1, &empty_ops)
+                rv := mb.add_rvalue0(&mut b.body, .Ref, mut_ty, m_loan, -1)
                 _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                     kind: .Assign, place: recv_tmp_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
                     span_start: e.span_start, span_end: e.span_end,
@@ -812,7 +798,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                 rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
                 tp_loan := mb.add_loan(&mut b.body, recv_pl, .TwoPhaseMut, b.cur_bb, rel, b.cur_region_scope, -1, e.span_start, e.span_end)
                 two_phase_loans.push(tp_loan)
-                rv := mb.add_rvalue(&mut b.body, .Ref, mut_ty, tp_loan, -1, &empty_ops)
+                rv := mb.add_rvalue0(&mut b.body, .Ref, mut_ty, tp_loan, -1)
                 _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                     kind: .Assign, place: recv_tmp_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
                     span_start: e.span_start, span_end: e.span_end,
@@ -827,7 +813,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                         arel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
                         al := mb.add_loan(&mut b.body, apl, .TwoPhaseMut, b.cur_bb, arel, b.cur_region_scope, -1, f.exprs[ae].span_start, f.exprs[ae].span_end)
                         two_phase_loans.push(al)
-                        arv := mb.add_rvalue(&mut b.body, .Ref, f.exprs[ae].ty, al, -1, &empty_ops)
+                        arv := mb.add_rvalue0(&mut b.body, .Ref, f.exprs[ae].ty, al, -1)
                         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                             kind: .Assign, place: atmp_pl, rvalue: arv, aux: 0, in_unsafe: b.in_unsafe,
                             span_start: f.exprs[ae].span_start, span_end: f.exprs[ae].span_end,
@@ -836,17 +822,20 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                     } else if param_is_shared_read(&prog.types, sig_ty, i) {
                         mut op := lower_expr_to_read_op(&mut b, &prog, &f, ae)
                         if i + 1 < e.arg_len {
-                            if any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+                            if needs_copy_snapshot(&b.body, &prog.types, op) &&
+                                any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                                 op = snapshot_copy_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
                             }
-                            if any_later_arg_mutates(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+                            if needs_string_snapshot(&b.body, op) &&
+                                any_later_arg_mutates(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                                 op = snapshot_string_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
                             }
                         }
                         arg_ops.push(op)
                     } else {
                         mut op := lower_expr_to_op(&mut b, &prog, &f, ae)
-                        if i + 1 < e.arg_len && any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+                        if i + 1 < e.arg_len && needs_copy_snapshot(&b.body, &prog.types, op) &&
+                            any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                             op = snapshot_copy_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
                         }
                         arg_ops.push(op)
@@ -886,7 +875,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                     arel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
                     al := mb.add_loan(&mut b.body, apl, .TwoPhaseMut, b.cur_bb, arel, b.cur_region_scope, -1, f.exprs[ae].span_start, f.exprs[ae].span_end)
                     two_phase_loans.push(al)
-                    arv := mb.add_rvalue(&mut b.body, .Ref, f.exprs[ae].ty, al, -1, &empty_ops)
+                    arv := mb.add_rvalue0(&mut b.body, .Ref, f.exprs[ae].ty, al, -1)
                     _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                         kind: .Assign, place: atmp_pl, rvalue: arv, aux: 0, in_unsafe: b.in_unsafe,
                         span_start: f.exprs[ae].span_start, span_end: f.exprs[ae].span_end,
@@ -895,17 +884,20 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                 } else if call_kind == .Intrinsic || param_is_shared_read(&prog.types, sig_ty, i) {
                     mut op := lower_expr_to_read_op(&mut b, &prog, &f, ae)
                     if i + 1 < e.arg_len {
-                        if any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+                        if needs_copy_snapshot(&b.body, &prog.types, op) &&
+                            any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                             op = snapshot_copy_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
                         }
-                        if any_later_arg_mutates(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+                        if needs_string_snapshot(&b.body, op) &&
+                            any_later_arg_mutates(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                             op = snapshot_string_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
                         }
                     }
                     arg_ops.push(op)
                 } else {
                     mut op := lower_expr_to_op(&mut b, &prog, &f, ae)
-                    if i + 1 < e.arg_len && any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
+                    if i + 1 < e.arg_len && needs_copy_snapshot(&b.body, &prog.types, op) &&
+                        any_later_arg_mutates_or_moves(&prog.types, &f, e.arg_start, i + 1, e.arg_len) {
                         op = snapshot_copy_op(&mut b, &prog.types, op, f.exprs[ae].span_start, f.exprs[ae].span_end)
                     }
                     arg_ops.push(op)
@@ -958,9 +950,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         cond_op := mb.add_op(&mut b.body, .Copy, cond_pl)
         then_bb := mb.add_block(&mut b.body, cur_scope(&b))
         else_bb := mb.add_block(&mut b.body, cur_scope(&b))
-        vals: []i64 = [1]
-        bbs: []i32 = [then_bb]
-        sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+        sw_start := mb.push_switch_target1(&mut b.body, 1, then_bb)
         _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
             kind: .SwitchInt, call_kind: .Direct, target_bb: else_bb, place_or_op: cond_op,
             callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -1012,7 +1002,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
             discr_loc := new_temp(&mut b, &prog.types, ht.TY_I32, e.span_start, e.span_end)
             discr_pl := mb.add_local_place(&mut b.body, discr_loc)
             s_op := mb.add_op(&mut b.body, .Copy, subj_pl)
-            rv_d := mb.add_rvalue(&mut b.body, .Discriminant, ht.TY_I32, s_op, -1, &empty_ops)
+            rv_d := mb.add_rvalue0(&mut b.body, .Discriminant, ht.TY_I32, s_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: discr_pl, rvalue: rv_d, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -1050,9 +1040,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                     release_match_guard_locks(&mut b, &prog.types, lock_start, pat.span_start, pat.span_end)
                     body_bb := mb.add_block(&mut b.body, sid)
                     g_fail_bb := mb.add_block(&mut b.body, sid)
-                    g_vals: []i64 = [1]
-                    g_bbs: []i32 = [body_bb]
-                    g_sw := mb.push_switch_targets(&mut b.body, &g_vals, &g_bbs)
+                    g_sw := mb.push_switch_target1(&mut b.body, 1, body_bb)
                     _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                         kind: .SwitchInt, call_kind: .Direct, target_bb: g_fail_bb, place_or_op: g_op,
                         callee: -1, sig_ty: -1, arg_start: g_sw, arg_len: 1,
@@ -1088,9 +1076,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                 release_match_guard_locks(&mut b, &prog.types, lock_start, pat.span_start, pat.span_end)
                 body_bb := mb.add_block(&mut b.body, sid)
                 g_fail_bb := mb.add_block(&mut b.body, sid)
-                g_vals: []i64 = [1]
-                g_bbs: []i32 = [body_bb]
-                g_sw := mb.push_switch_targets(&mut b.body, &g_vals, &g_bbs)
+                g_sw := mb.push_switch_target1(&mut b.body, 1, body_bb)
                 _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                     kind: .SwitchInt, call_kind: .Direct, target_bb: g_fail_bb, place_or_op: g_op,
                     callee: -1, sig_ty: -1, arg_start: g_sw, arg_len: 1,
@@ -1108,9 +1094,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
                     release_match_guard_locks(&mut b, &prog.types, lock_start, pat.span_start, pat.span_end)
                     body_bb := mb.add_block(&mut b.body, sid)
                     g_fail_bb := mb.add_block(&mut b.body, sid)
-                    g_vals: []i64 = [1]
-                    g_bbs: []i32 = [body_bb]
-                    g_sw := mb.push_switch_targets(&mut b.body, &g_vals, &g_bbs)
+                    g_sw := mb.push_switch_target1(&mut b.body, 1, body_bb)
                     _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                         kind: .SwitchInt, call_kind: .Direct, target_bb: g_fail_bb, place_or_op: g_op,
                         callee: -1, sig_ty: -1, arg_start: g_sw, arg_len: 1,
@@ -1143,13 +1127,13 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         lower_expr_into(&mut b, &prog, &f, e.b, new_tmp_pl)
         op_k: mb.OpKind = if ht.is_copy(&prog.types, e.ty) { .Copy } else { .Move }
         old_op := mb.add_op(&mut b.body, op_k, target_pl)
-        rv_old := mb.add_rvalue(&mut b.body, .Use, e.ty, old_op, -1, &empty_ops)
+        rv_old := mb.add_rvalue0(&mut b.body, .Use, e.ty, old_op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv_old, aux: 1, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
         })
         new_op := mb.add_op(&mut b.body, op_k, new_tmp_pl)
-        rv_new := mb.add_rvalue(&mut b.body, .Use, e.ty, new_op, -1, &empty_ops)
+        rv_new := mb.add_rvalue0(&mut b.body, .Use, e.ty, new_op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: target_pl, rvalue: rv_new, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -1162,13 +1146,13 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         tmp_pl := mb.add_local_place(&mut b.body, tmp)
         op_k: mb.OpKind = if ht.is_copy(&prog.types, aty) { .Copy } else { .Move }
         op_a := mb.add_op(&mut b.body, op_k, pl_a)
-        rv_t := mb.add_rvalue(&mut b.body, .Use, aty, op_a, -1, &empty_ops)
+        rv_t := mb.add_rvalue0(&mut b.body, .Use, aty, op_a, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt { kind: .Assign, place: tmp_pl, rvalue: rv_t, aux: 1, in_unsafe: b.in_unsafe, span_start: e.span_start, span_end: e.span_end })
         op_b := mb.add_op(&mut b.body, op_k, pl_b)
-        rv_a := mb.add_rvalue(&mut b.body, .Use, aty, op_b, -1, &empty_ops)
+        rv_a := mb.add_rvalue0(&mut b.body, .Use, aty, op_b, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt { kind: .Assign, place: pl_a, rvalue: rv_a, aux: 1, in_unsafe: b.in_unsafe, span_start: e.span_start, span_end: e.span_end })
         op_t := mb.add_op(&mut b.body, op_k, tmp_pl)
-        rv_b := mb.add_rvalue(&mut b.body, .Use, aty, op_t, -1, &empty_ops)
+        rv_b := mb.add_rvalue0(&mut b.body, .Use, aty, op_t, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt { kind: .Assign, place: pl_b, rvalue: rv_b, aux: 0, in_unsafe: b.in_unsafe, span_start: e.span_start, span_end: e.span_end })
     } else if e.kind == .Try {
         // Early-return `?` on Result/Option: unwinds all scopes LIFO on Err/None branch!
@@ -1180,7 +1164,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         discr_loc := new_temp(&mut b, &prog.types, ht.TY_I32, e.span_start, e.span_end)
         discr_pl := mb.add_local_place(&mut b.body, discr_loc)
         sub_copy_op := mb.add_op(&mut b.body, .Copy, sub_pl)
-        rv := mb.add_rvalue(&mut b.body, .Discriminant, ht.TY_I32, sub_copy_op, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .Discriminant, ht.TY_I32, sub_copy_op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: discr_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -1188,9 +1172,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         ok_bb := mb.add_block(&mut b.body, cur_scope(&b))
         err_bb := mb.add_block(&mut b.body, cur_scope(&b))
         d_op := mb.add_op(&mut b.body, .Copy, discr_pl)
-        vals: []i64 = [0]
-        bbs: []i32 = [ok_bb]
-        sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+        sw_start := mb.push_switch_target1(&mut b.body, 0, ok_bb)
         _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
             kind: .SwitchInt, call_kind: .Direct, target_bb: err_bb, place_or_op: d_op,
             callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -1201,7 +1183,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         ret_pl := mb.add_local_place(&mut b.body, 0)
         if b.body.ret_ty == sub_ty {
             sub_mv_op := mb.add_op(&mut b.body, if ht.is_copy(&prog.types, sub_ty) { .Copy } else { .Move }, sub_pl)
-            rv_err := mb.add_rvalue(&mut b.body, .Use, b.body.ret_ty, sub_mv_op, -1, &empty_ops)
+            rv_err := mb.add_rvalue0(&mut b.body, .Use, b.body.ret_ty, sub_mv_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: ret_pl, rvalue: rv_err, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: e.span_start, span_end: e.span_end,
@@ -1241,7 +1223,7 @@ fn lower_expr_into(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, expr_id:
         dc := mb.add_projected_place(&mut b.body, sub_pl, .Downcast, 0, sub_ty)
         pay := mb.add_projected_place(&mut b.body, dc, .Field, 0, e.ty)
         p_op := mb.add_op(&mut b.body, if ht.is_copy(&prog.types, e.ty) { .Copy } else { .Move }, pay)
-        rv_ok := mb.add_rvalue(&mut b.body, .Use, e.ty, p_op, -1, &empty_ops)
+        rv_ok := mb.add_rvalue0(&mut b.body, .Use, e.ty, p_op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dest_place, rvalue: rv_ok, aux: 0, in_unsafe: b.in_unsafe,
             span_start: e.span_start, span_end: e.span_end,
@@ -1278,7 +1260,6 @@ fn push_match_guard_locks(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn,
     start := b.guard_lock_locals.len
     mut bound: []i32 = []
     collect_pat_bind_hir_locals(&f, pat_id, &mut bound)
-    empty_ops: []i32 = []
     for i in 0..bound.len {
         hl := bound[i]
         if hl < 0 || hl >= b.hir_to_mir.len { continue }
@@ -1300,7 +1281,7 @@ fn push_match_guard_locks(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn,
         lock_pl := mb.add_local_place(&mut b.body, lock_tmp)
         rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
         ln := mb.add_loan(&mut b.body, lock_target_pl, .Shared, b.cur_bb, rel, b.cur_region_scope, -1, span_s, span_e)
-        rv := mb.add_rvalue(&mut b.body, .Ref, ref_ty, ln, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .Ref, ref_ty, ln, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: lock_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: span_s, span_end: span_e,
@@ -1312,7 +1293,6 @@ fn push_match_guard_locks(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn,
 }
 
 fn release_match_guard_locks(b: &mut Builder, types: &ht.TypeTable, lock_start: i32, span_s: i32, span_e: i32) {
-    empty_ops: []i32 = []
     if !b.terminated {
         mut i := b.guard_lock_locals.len - 1
         while i >= lock_start {
@@ -1322,7 +1302,7 @@ fn release_match_guard_locks(b: &mut Builder, types: &ht.TypeTable, lock_start: 
             sink_pl := mb.add_local_place(&mut b.body, sink_tmp)
             lk_pl := mb.add_local_place(&mut b.body, lk)
             lk_op := mb.add_op(&mut b.body, .Copy, lk_pl)
-            lk_rv := mb.add_rvalue(&mut b.body, .Use, lk_ty, lk_op, -1, &empty_ops)
+            lk_rv := mb.add_rvalue0(&mut b.body, .Use, lk_ty, lk_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: sink_pl, rvalue: lk_rv, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: span_s, span_end: span_e,
@@ -1352,14 +1332,13 @@ fn emit_pat_check(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
     }
     pat := &f.pats[pat_id]
     subj_ty := b.body.places[subj_pl].ty
-    empty_ops: []i32 = []
     if pat.kind == .Variant && subj_ty >= 0 && subj_ty < prog.types.entries.len && prog.types.entries[subj_ty].kind == .Enum {
         mut d_op := pre_discr_op
         if d_op < 0 {
             d_loc := new_temp(&mut b, &prog.types, ht.TY_I32, pat.span_start, pat.span_end)
             d_pl := mb.add_local_place(&mut b.body, d_loc)
             s_op := mb.add_op(&mut b.body, .Copy, subj_pl)
-            rv_d := mb.add_rvalue(&mut b.body, .Discriminant, ht.TY_I32, s_op, -1, &empty_ops)
+            rv_d := mb.add_rvalue0(&mut b.body, .Discriminant, ht.TY_I32, s_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: d_pl, rvalue: rv_d, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: pat.span_start, span_end: pat.span_end,
@@ -1374,9 +1353,7 @@ fn emit_pat_check(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
         next_bb := if has_sub_check { mb.add_block(&mut b.body, cur_scope(&b)) } else { ok_bb }
         te := &prog.types.entries[subj_ty]
         tag_v := if pat.tag >= 0 && pat.tag < te.count { prog.types.variants[te.inner_a + pat.tag].tag_value } else { i64(pat.tag) }
-        vals: []i64 = [tag_v]
-        bbs: []i32 = [next_bb]
-        sw := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+        sw := mb.push_switch_target1(&mut b.body, tag_v, next_bb)
         _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
             kind: .SwitchInt, call_kind: .Direct, target_bb: fail_bb, place_or_op: d_op,
             callee: -1, sig_ty: -1, arg_start: sw, arg_len: 1,
@@ -1408,15 +1385,13 @@ fn emit_pat_check(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
             lit_op := mb.add_op(&mut b.body, .Const, cid)
             eq_loc := new_temp(&mut b, &prog.types, ht.TY_BOOL, pat.span_start, pat.span_end)
             eq_pl := mb.add_local_place(&mut b.body, eq_loc)
-            rv_eq := mb.add_rvalue(&mut b.body, .Binary, ht.TY_BOOL, s_op, lit_op, &empty_ops)
+            rv_eq := mb.add_rvalue0(&mut b.body, .Binary, ht.TY_BOOL, s_op, lit_op)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: eq_pl, rvalue: rv_eq, aux: 6, in_unsafe: b.in_unsafe,
                 span_start: pat.span_start, span_end: pat.span_end,
             })
             eq_op := mb.add_op(&mut b.body, .Copy, eq_pl)
-            vals: []i64 = [1]
-            bbs: []i32 = [ok_bb]
-            sw := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+            sw := mb.push_switch_target1(&mut b.body, 1, ok_bb)
             _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                 kind: .SwitchInt, call_kind: .Direct, target_bb: fail_bb, place_or_op: eq_op,
                 callee: -1, sig_ty: -1, arg_start: sw, arg_len: 1,
@@ -1424,9 +1399,7 @@ fn emit_pat_check(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
             })
             return
         }
-        vals: []i64 = [i64(pat.tag)]
-        bbs: []i32 = [ok_bb]
-        sw := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+        sw := mb.push_switch_target1(&mut b.body, i64(pat.tag), ok_bb)
         _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
             kind: .SwitchInt, call_kind: .Direct, target_bb: fail_bb, place_or_op: s_op,
             callee: -1, sig_ty: -1, arg_start: sw, arg_len: 1,
@@ -1457,7 +1430,6 @@ fn emit_pat_check(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
 fn lower_pat_bind(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i32, subj_pl: i32, is_move: bool, for_guard: bool, commit_only: bool, allow_alias: bool) {
     if pat_id < 0 || pat_id >= f.pats.len { return }
     pat := &f.pats[pat_id]
-    empty_ops: []i32 = []
     if pat.kind == .Bind && pat.local_id >= 0 && pat.local_id < b.hir_to_mir.len {
         ml := b.hir_to_mir[pat.local_id]
         dst_pl := mb.add_local_place(&mut b.body, ml)
@@ -1467,22 +1439,26 @@ fn lower_pat_bind(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
             was_aliased := pat.local_id < b.hir_place_alias.len && b.hir_place_alias[pat.local_id] >= 0
             if was_aliased { b.hir_place_alias[pat.local_id] = -1 }
             if !do_move { return }
-            if was_aliased {
-                _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-                    kind: .StorageLive, place: ml, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-                    span_start: pat.span_start, span_end: pat.span_end,
-                })
-            }
             op := mb.add_op(&mut b.body, .Move, subj_pl)
-            rv := mb.add_rvalue(&mut b.body, .Use, pty, op, -1, &empty_ops)
+            rv := mb.add_rvalue0(&mut b.body, .Use, pty, op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: dst_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: pat.span_start, span_end: pat.span_end,
             })
             if was_aliased {
                 register_scope_local(&mut b, &prog.types, ml)
-            } else {
-                register_owned_local(&mut b, &prog.types, ml)
+            } else if local_needs_drop(&prog.types, b.body.locals[ml].ty) {
+                mut found_all := false
+                mut ai := b.scope_all_locals.len - 1
+                while ai >= 0 {
+                    if b.scope_all_locals[ai].shr(1) == ml {
+                        b.scope_all_locals[ai] = ml.shl(1).bit_or(1)
+                        found_all = true
+                        break
+                    }
+                    ai -= 1
+                }
+                if !found_all { b.scope_owned_locals.push(ml) }
             }
             return
         }
@@ -1490,19 +1466,15 @@ fn lower_pat_bind(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
         if dst_ty >= 0 && dst_ty < prog.types.entries.len &&
             (prog.types.entries[dst_ty].kind == .MutRef || prog.types.entries[dst_ty].kind == .Ref) &&
             prog.types.entries[dst_ty].inner_a == pty {
-            _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-                kind: .StorageLive, place: ml, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-                span_start: pat.span_start, span_end: pat.span_end,
-            })
             rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
             bk: mb.BorrowKind = if prog.types.entries[dst_ty].kind == .MutRef { .Mut } else { .Shared }
             ln := mb.add_loan(&mut b.body, subj_pl, bk, b.cur_bb, rel, b.cur_region_scope, -1, pat.span_start, pat.span_end)
-            rv_ref := mb.add_rvalue(&mut b.body, .Ref, dst_ty, ln, -1, &empty_ops)
+            rv_ref := mb.add_rvalue0(&mut b.body, .Ref, dst_ty, ln, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: dst_pl, rvalue: rv_ref, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: pat.span_start, span_end: pat.span_end,
             })
-            b.scope_all_locals.push(ml)
+            b.scope_all_locals.push(ml.shl(1))
             return
         }
         // Non-move match payload binding on a non-Copy type: borrow/project in place with zero retain/copy!
@@ -1511,13 +1483,9 @@ fn lower_pat_bind(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
             b.hir_place_alias[pat.local_id] = subj_pl
             return
         }
-        _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-            kind: .StorageLive, place: ml, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-            span_start: pat.span_start, span_end: pat.span_end,
-        })
         op_k: mb.OpKind = if do_move { .Move } else { .Copy }
         op := mb.add_op(&mut b.body, op_k, subj_pl)
-        rv := mb.add_rvalue(&mut b.body, .Use, pty, op, -1, &empty_ops)
+        rv := mb.add_rvalue0(&mut b.body, .Use, pty, op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: dst_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
             span_start: pat.span_start, span_end: pat.span_end,
@@ -1525,7 +1493,7 @@ fn lower_pat_bind(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, pat_id: i
         if do_move {
             register_scope_local(&mut b, &prog.types, ml)
         } else {
-            b.scope_all_locals.push(ml)
+            b.scope_all_locals.push(ml.shl(1))
         }
     } else if pat.kind == .Variant {
         subj_ty := b.body.places[subj_pl].ty
@@ -1705,16 +1673,11 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         lower_block_stmt_with_tail(&mut b, &prog, &f, stmt_id, -1, -1)
     } else if st.kind == .Let {
         ml := b.hir_to_mir[st.local_id]
-        _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-            kind: .StorageLive, place: ml, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-            span_start: st.span_start, span_end: st.span_end,
-        })
         pl := mb.add_local_place(&mut b.body, ml)
         if st.expr_a >= 0 {
             // `x := expr.iter()` and synthetic `_for_seq`/`_for_map` extend temporary owners to enclosing lexical scope.
-            lname := f.locals[st.local_id].name.clone()
             keep_iter_temp := (f.exprs[st.expr_a].kind == .Slice && f.exprs[st.expr_a].text == "iter") ||
-                lname == "_for_seq" || lname == "_for_map"
+                f.locals[st.local_id].name == "_for_seq" || f.locals[st.local_id].name == "_for_map"
             if keep_iter_temp {
                 lower_expr_into(&mut b, &prog, &f, st.expr_a, pl)
             } else {
@@ -1747,9 +1710,8 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
                     in_unsafe: b.in_unsafe, span_start: st.span_start, span_end: st.span_end,
                 })
                 b.cur_bb = after_drop_bb
-                empty_ops: []i32 = []
                 mv_op := mb.add_op(&mut b.body, .Move, rhs_pl)
-                rv := mb.add_rvalue(&mut b.body, .Use, lhs_ty, mv_op, -1, &empty_ops)
+                rv := mb.add_rvalue0(&mut b.body, .Use, lhs_ty, mv_op, -1)
                 _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                     kind: .Assign, place: lhs_pl, rvalue: rv, aux: 0, in_unsafe: b.in_unsafe,
                     span_start: st.span_start, span_end: st.span_end,
@@ -1809,16 +1771,11 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         c_start := if clause_ops.len > 0 { mb.push_call_args(&mut b.body, &clause_ops) } else { 0 }
         sid := push_scope(&mut b, .TaskScope, -1, ts_mir_loc)
         if ts_mir_loc >= 0 {
-            _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-                kind: .StorageLive, place: ts_mir_loc, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-                span_start: st.span_start, span_end: st.span_end,
-            })
             ts_pl := mb.add_local_place(&mut b.body, ts_mir_loc)
             ts_ty := b.body.locals[ts_mir_loc].ty
             z_cid := mb.add_const(&mut b.body, ts_ty, 0, "")
             z_op := mb.add_op(&mut b.body, .Const, z_cid)
-            empty_ops: []i32 = []
-            z_rv := mb.add_rvalue(&mut b.body, .Use, ts_ty, z_op, -1, &empty_ops)
+            z_rv := mb.add_rvalue0(&mut b.body, .Use, ts_ty, z_op, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: ts_pl, rvalue: z_rv, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: st.span_start, span_end: st.span_end,
@@ -1877,9 +1834,7 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         pop_scope(&mut b)
         if !b.terminated {
             cond_op := mb.add_op(&mut b.body, .Copy, cond_pl)
-            vals: []i64 = [1]
-            bbs: []i32 = [body_bb]
-            sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+            sw_start := mb.push_switch_target1(&mut b.body, 1, body_bb)
             _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
                 kind: .SwitchInt, call_kind: .Direct, target_bb: exit_bb, place_or_op: cond_op,
                 callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -1904,10 +1859,6 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         depth := b.scope_stack.len - 1
         iter_ty := f.exprs[st.expr_a].ty
         iter_loc := mb.add_local(&mut b.body, &prog.types, "_iter", iter_ty, sid, mb.LF_MUT.bit_or(mb.LF_TEMP), st.span_start, st.span_end)
-        _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-            kind: .StorageLive, place: iter_loc, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-            span_start: st.span_start, span_end: st.span_end,
-        })
         iter_pl := mb.add_local_place(&mut b.body, iter_loc)
         lower_expr_into(&mut b, &prog, &f, st.expr_a, iter_pl)
         register_owned_local(&mut b, &prog.types, iter_loc)
@@ -1925,8 +1876,7 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
             prog.types.params[ht.callable_param_start(&prog.types, next_sig)].ty
         } else { iter_ty }
 
-        empty_ops: []i32 = []
-        mut call_args: []i32 = []
+            mut call_args: []i32 = []
         if iter_ty >= 0 && iter_ty < prog.types.entries.len && prog.types.entries[iter_ty].kind == .MutRef {
             // `for v in &mut it`: reborrow `&mut *iter_pl` each iteration!
             deref_pl := mb.add_projected_place(&mut b.body, iter_pl, .Deref, 0, prog.types.entries[iter_ty].inner_a)
@@ -1934,7 +1884,7 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
             ref_pl := mb.add_local_place(&mut b.body, ref_tmp)
             rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
             ln := mb.add_loan(&mut b.body, deref_pl, .Mut, b.cur_bb, rel, b.cur_region_scope, -1, st.span_start, st.span_end)
-            rv_ref := mb.add_rvalue(&mut b.body, .Ref, mut_iter_ty, ln, -1, &empty_ops)
+            rv_ref := mb.add_rvalue0(&mut b.body, .Ref, mut_iter_ty, ln, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: ref_pl, rvalue: rv_ref, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: st.span_start, span_end: st.span_end,
@@ -1945,7 +1895,7 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
             ref_pl := mb.add_local_place(&mut b.body, ref_tmp)
             rel := b.body.blocks[b.cur_bb].stmt_end - b.body.blocks[b.cur_bb].stmt_start
             ln := mb.add_loan(&mut b.body, iter_pl, .Mut, b.cur_bb, rel, b.cur_region_scope, -1, st.span_start, st.span_end)
-            rv_ref := mb.add_rvalue(&mut b.body, .Ref, mut_iter_ty, ln, -1, &empty_ops)
+            rv_ref := mb.add_rvalue0(&mut b.body, .Ref, mut_iter_ty, ln, -1)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: ref_pl, rvalue: rv_ref, aux: 0, in_unsafe: b.in_unsafe,
                 span_start: st.span_start, span_end: st.span_end,
@@ -1965,15 +1915,13 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         discr_loc := new_temp(&mut b, &prog.types, ht.TY_I32, st.span_start, st.span_end)
         discr_pl := mb.add_local_place(&mut b.body, discr_loc)
         opt_copy_op := mb.add_op(&mut b.body, .Copy, opt_pl)
-        rv_d := mb.add_rvalue(&mut b.body, .Discriminant, ht.TY_I32, opt_copy_op, -1, &empty_ops)
+        rv_d := mb.add_rvalue0(&mut b.body, .Discriminant, ht.TY_I32, opt_copy_op, -1)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: discr_pl, rvalue: rv_d, aux: 0, in_unsafe: b.in_unsafe,
             span_start: st.span_start, span_end: st.span_end,
         })
         d_op := mb.add_op(&mut b.body, .Copy, discr_pl)
-        vals: []i64 = [0]
-        bbs: []i32 = [body_bb]
-        sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+        sw_start := mb.push_switch_target1(&mut b.body, 0, body_bb)
         _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
             kind: .SwitchInt, call_kind: .Direct, target_bb: exit_bb, place_or_op: d_op,
             callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -1987,14 +1935,10 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         if st.local_id >= 0 {
             x_loc := b.hir_to_mir[st.local_id]
             x_ty := b.body.locals[x_loc].ty
-            _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-                kind: .StorageLive, place: x_loc, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-                span_start: st.span_start, span_end: st.span_end,
-            })
             dc := mb.add_projected_place(&mut b.body, opt_pl, .Downcast, 0, opt_ty)
             pay := mb.add_projected_place(&mut b.body, dc, .Field, 0, x_ty)
             p_op := mb.add_op(&mut b.body, if ht.is_copy(&prog.types, x_ty) { .Copy } else { .Move }, pay)
-            rv_x := mb.add_rvalue(&mut b.body, .Use, x_ty, p_op, -1, &empty_ops)
+            rv_x := mb.add_rvalue0(&mut b.body, .Use, x_ty, p_op, -1)
             x_pl := mb.add_local_place(&mut b.body, x_loc)
             _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
                 kind: .Assign, place: x_pl, rvalue: rv_x, aux: 0, in_unsafe: b.in_unsafe,
@@ -2021,10 +1965,6 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         if st.local_id >= 0 && st.local_id < b.hir_to_mir.len {
             idx_loc = b.hir_to_mir[st.local_id]
             idx_ty = b.body.locals[idx_loc].ty
-            _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
-                kind: .StorageLive, place: idx_loc, rvalue: -1, aux: 0, in_unsafe: b.in_unsafe,
-                span_start: st.span_start, span_end: st.span_end,
-            })
         } else {
             idx_loc = new_temp(&mut b, &prog.types, ht.TY_I32, st.span_start, st.span_end)
         }
@@ -2050,18 +1990,15 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         b.cur_bb = head_bb; b.terminated = false
         cond_tmp := new_temp(&mut b, &prog.types, ht.TY_BOOL, st.span_start, st.span_end)
         cond_pl := mb.add_local_place(&mut b.body, cond_tmp)
-        empty_ops: []i32 = []
-        lhs_op := mb.add_op(&mut b.body, .Copy, idx_pl)
+            lhs_op := mb.add_op(&mut b.body, .Copy, idx_pl)
         rhs_op := mb.add_op(&mut b.body, .Copy, end_pl)
-        rv_cmp := mb.add_rvalue(&mut b.body, .Binary, ht.TY_BOOL, lhs_op, rhs_op, &empty_ops)
+        rv_cmp := mb.add_rvalue0(&mut b.body, .Binary, ht.TY_BOOL, lhs_op, rhs_op)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: cond_pl, rvalue: rv_cmp, aux: 10, in_unsafe: b.in_unsafe,
             span_start: st.span_start, span_end: st.span_end,
         })
         c_op := mb.add_op(&mut b.body, .Copy, cond_pl)
-        vals: []i64 = [1]
-        bbs: []i32 = [body_bb]
-        sw_start := mb.push_switch_targets(&mut b.body, &vals, &bbs)
+        sw_start := mb.push_switch_target1(&mut b.body, 1, body_bb)
         _ := mb.set_term(&mut b.body, b.cur_bb, mb.MirTerm {
             kind: .SwitchInt, call_kind: .Direct, target_bb: exit_bb, place_or_op: c_op,
             callee: -1, sig_ty: -1, arg_start: sw_start, arg_len: 1,
@@ -2082,7 +2019,7 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
         one_c := mb.add_const(&mut b.body, idx_ty, 1, "")
         one_op := mb.add_op(&mut b.body, .Const, one_c)
         cur_op := mb.add_op(&mut b.body, .Copy, idx_pl)
-        rv_inc := mb.add_rvalue(&mut b.body, .Binary, idx_ty, cur_op, one_op, &empty_ops)
+        rv_inc := mb.add_rvalue0(&mut b.body, .Binary, idx_ty, cur_op, one_op)
         _ := mb.push_stmt(&mut b.body, b.cur_bb, mb.MirStmt {
             kind: .Assign, place: idx_pl, rvalue: rv_inc, aux: 1, in_unsafe: b.in_unsafe,
             span_start: st.span_start, span_end: st.span_end,
@@ -2110,14 +2047,32 @@ fn lower_stmt(b: &mut Builder, prog: &hb.HirProgram, f: &hb.HirFn, stmt_id: i32)
 
 pub fn build_body(prog: &hb.HirProgram, fn_id: i32, diags: &mut []diag.Diagnostic) -> mb.MirBody {
     f := &prog.fns[fn_id]
-    path := if f.owner_mod >= 0 && f.owner_mod < prog.mod_paths.len { prog.mod_paths[f.owner_mod].clone() } else { "" }
-    mut body := mb.new_body(f.id, f.owner_mod, f.name, path, f.sig_ty, f.ret_ty, f.param_count, f.is_unsafe)
+    mut body := if f.owner_mod >= 0 && f.owner_mod < prog.mod_paths.len {
+        mb.new_body(f.id, f.owner_mod, f.name, prog.mod_paths[f.owner_mod], f.sig_ty, f.ret_ty, f.param_count, f.is_unsafe)
+    } else {
+        mb.new_body(f.id, f.owner_mod, f.name, "", f.sig_ty, f.ret_ty, f.param_count, f.is_unsafe)
+    }
+
+    // Pre-size flat MirBody arenas for non-trivial functions to avoid repeated reallocs without over-allocating tiny fns.
+    est_e := f.exprs.len
+    est_s := f.stmts.len
+    if est_e >= 8 {
+        body.locals.reserve(f.locals.len + est_e / 2)
+        body.places.reserve(est_e * 2)
+        body.stmts.reserve(est_e + est_s * 2)
+        body.rvalues.reserve(est_e)
+        body.ops.reserve(est_e * 2)
+        body.blocks.reserve(est_s + est_e / 3)
+        body.terms.reserve(est_s + est_e / 3)
+    }
 
     // Local 0 is always _ret
     _ := mb.add_local(&mut body, &prog.types, "_ret", f.ret_ty, 0, mb.LF_MUT, f.span_start, f.span_end)
 
     mut hir_to_mir: []i32 = []
     mut hir_place_alias: []i32 = []
+    hir_to_mir.reserve(f.locals.len)
+    hir_place_alias.reserve(f.locals.len)
     for i in 0..f.locals.len {
         hl := &f.locals[i]
         mut fl: i64 = mb.LF_USER

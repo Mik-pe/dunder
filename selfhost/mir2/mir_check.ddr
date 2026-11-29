@@ -1,6 +1,9 @@
+capability unsafe
+
 // Facade runner for the Phase 1 MIR2 verification pipeline (`mir_check.ddr`).
 // Runs: mir_build -> mir_verify -> mir_init -> mir_borrowck -> mir_escape -> mir_drop_elab -> mir_verify.
 
+import sys
 import ..frontend.diagnostics as diag
 import ..hir.hir_body as hb
 import mir_body as mb
@@ -17,13 +20,21 @@ pub struct CheckResult {
     diagnostics: []diag.Diagnostic,
 }
 
-struct CheckChunkIn {
-    fn_ids: []i32,
+struct CheckStealIn {
+    counter_addr: i64,
+    first_batch: i32,
+    sorted_orig_idx: []i32,
+    sorted_fn_ids: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
+    check_only: bool,
 }
 
-struct CheckChunkOut {
+struct CheckStealOut {
     ok: bool,
+    orig_indices: []i32,
     bodies: []mb.MirBody,
+    diag_orig_idx: []i32,
     diagnostics: []diag.Diagnostic,
 }
 
@@ -64,33 +75,58 @@ fn is_frozen_std_fn(prog: &hb.HirProgram, fn_id: i32) -> bool {
     p == "<core_prelude>" || p == "<sys>" || (p.len >= 8 && &p[0..8] == "<stdlib/")
 }
 
-fn check_chunk_worker(move chunk: CheckChunkIn, prog: &hb.HirProgram) -> CheckChunkOut {
+@thread_safe
+fn next_batch_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
+}
+
+fn check_steal_worker(move win: CheckStealIn, prog: &hb.HirProgram) -> CheckStealOut {
+    mut orig_indices: []i32 = []
     mut bodies: []mb.MirBody = []
+    mut diag_orig_idx: []i32 = []
     mut diags: []diag.Diagnostic = []
     mut ok := true
-    bodies.reserve(chunk.fn_ids.len)
-    for idx in 0..chunk.fn_ids.len {
-        fn_id := chunk.fn_ids[idx]
-        d_start := diags.len
-        mut body := mir_build.build_body(&prog, fn_id, &mut diags)
-        frozen_std := is_frozen_std_fn(&prog, fn_id)
-        mut v1 := true
-        if !frozen_std {
-            v1 = mir_verify.verify_body(&prog.types, &body, &mut diags)
-            if !v1 { ok = false }
+    n_batches := win.batch_starts.len
+    mut next_pinned := win.first_batch
+    while true {
+        mut b := next_pinned
+        if b >= 0 { next_pinned = -1 } else { b = next_batch_idx(win.counter_addr) }
+        if b >= n_batches { break }
+        bs := win.batch_starts[b]
+        be := win.batch_ends[b]
+        for p in bs..be {
+            orig_idx := win.sorted_orig_idx[p]
+            fn_id := win.sorted_fn_ids[p]
+            d_start := diags.len
+            mut body := mir_build.build_body(&prog, fn_id, &mut diags)
+            frozen_std := is_frozen_std_fn(&prog, fn_id)
+            mut v1 := true
+            if !frozen_std {
+                v1 = mir_verify.verify_body(&prog.types, &body, &mut diags)
+                if !v1 { ok = false }
+            }
+            init := mir_init.check_init(&prog.types, &body, &mut diags)
+            if !init.ok { ok = false }
+            if !frozen_std && v1 && !mir_borrowck.check_borrows(&prog.types, &body, &init, &mut diags) {
+                ok = false
+            }
+            attach_mono_notes(&prog, fn_id, &mut diags, d_start)
+            if !win.check_only {
+                mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
+            }
+            for _ in d_start..diags.len {
+                diag_orig_idx.push(orig_idx)
+            }
+            orig_indices.push(orig_idx)
+            bodies.push(move body)
         }
-        init := mir_init.check_init(&prog.types, &body, &mut diags)
-        if !init.ok { ok = false }
-        if !frozen_std && v1 && !mir_borrowck.check_borrows(&prog.types, &body, &init, &mut diags) {
-            ok = false
-        }
-        attach_mono_notes(&prog, fn_id, &mut diags, d_start)
-        mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
-        bodies.push(move body)
     }
-    CheckChunkOut {
+    CheckStealOut {
         ok: ok,
+        orig_indices: move orig_indices,
         bodies: move bodies,
+        diag_orig_idx: move diag_orig_idx,
         diagnostics: move diags,
     }
 }
@@ -243,80 +279,140 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
             }
             bodies.push(move body)
         }
+        if !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) { ok = false }
+        return CheckResult { ok: ok, bodies: move bodies, diagnostics: move diags }
     } else {
-        mut n_chunks := jobs * 2
-        if n_chunks > concrete_ids.len { n_chunks = concrete_ids.len }
-        mut chunks: []CheckChunkIn = []
-        mut chunk_load: []i64 = []
-        for _ in 0..n_chunks {
-            chunks.push(CheckChunkIn { fn_ids: [] })
-            chunk_load.push(0)
-        }
-
-        // LPT (Longest Processing Time first) bin-packing by HIR size (stmts + exprs)
-        // so huge functions never stack onto the same worker!
+        // Dynamic guided work-stealing in descending HIR-weight order across `jobs` threads
+        // (jobs-1 workers + main thread): zero oversubscription and optimal balance on heterogeneous P+E cores!
         n_conc := concrete_ids.len
+        mut n_workers := jobs
+        if n_workers > n_conc { n_workers = n_conc }
+
         mut weights: []i32 = []
         mut order: []i32 = []
-        mut chunk_of_idx: []i32 = []
-        mut pos_in_chunk: []i32 = []
         weights.reserve(n_conc)
         order.reserve(n_conc)
-        chunk_of_idx.reserve(n_conc)
-        pos_in_chunk.reserve(n_conc)
         for idx in 0..n_conc {
             hf := &prog.fns[concrete_ids[idx]]
             weights.push(hf.stmts.len + hf.exprs.len)
             order.push(idx)
-            chunk_of_idx.push(0)
-            pos_in_chunk.push(0)
         }
         sort_indices_desc_by_weight(&mut order, &weights)
-        for oi in 0..n_conc {
-            idx := order[oi]
-            mut best_c := 0
-            mut best_load := chunk_load[0]
-            for ci in 1..n_chunks {
-                if chunk_load[ci] < best_load {
-                    best_load = chunk_load[ci]
-                    best_c = ci
-                }
-            }
-            chunk_of_idx[idx] = best_c
-            pos_in_chunk[idx] = chunks[best_c].fn_ids.len
-            chunks[best_c].fn_ids.push(concrete_ids[idx])
-            chunk_load[best_c] += i64(weights[idx]) + 1
+
+        mut sorted_fn_ids: []i32 = []
+        sorted_fn_ids.reserve(n_conc)
+        for p in 0..n_conc { sorted_fn_ids.push(concrete_ids[order[p]]) }
+
+        // Guided batch slicing: singletons for heaviest fns, then 2, 4, 16 for rapid tail drain.
+        mut batch_starts: []i32 = []
+        mut batch_ends: []i32 = []
+        mut bp := 0
+        while bp < n_conc {
+            bsz := if bp < 16 { 1 } else if bp < 48 { 2 } else if bp < 144 { 4 } else { 16 }
+            mut bend := bp + bsz
+            if bend > n_conc { bend = n_conc }
+            batch_starts.push(bp)
+            batch_ends.push(bend)
+            bp = bend
         }
 
-        mut outs: []CheckChunkOut = []
-        task scope mir_workers(jobs, shared prog) {
-            mut tasks: []Task<CheckChunkOut> = []
-            for ci in 0..n_chunks {
-                ch := replace(&mut chunks[ci], CheckChunkIn { fn_ids: [] })
-                tasks.push(mir_workers.spawn(check_chunk_worker, move ch))
+        // Pin batch 0 (heaviest function) to the main thread (guaranteed P-core on heterogeneous CPUs)
+        // while workers immediately steal batches 1..n_batches!
+        mut counter_slot: i64 = 1
+        counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
+        mut outs: []CheckStealOut = []
+        outs.reserve(n_workers)
+        task scope mir_workers(n_workers - 1, shared prog) {
+            mut tasks: []Task<CheckStealOut> = []
+            for _ in 1..n_workers {
+                win := CheckStealIn {
+                    counter_addr: counter_addr,
+                    first_batch: -1,
+                    sorted_orig_idx: order.clone(),
+                    sorted_fn_ids: sorted_fn_ids.clone(),
+                    batch_starts: batch_starts.clone(),
+                    batch_ends: batch_ends.clone(),
+                    check_only: check_only,
+                }
+                tasks.push(mir_workers.spawn(check_steal_worker, move win))
             }
-            for _ in 0..n_chunks {
+            main_in := CheckStealIn {
+                counter_addr: counter_addr,
+                first_batch: 0,
+                sorted_orig_idx: move order,
+                sorted_fn_ids: move sorted_fn_ids,
+                batch_starts: move batch_starts,
+                batch_ends: move batch_ends,
+                check_only: check_only,
+            }
+            outs.push(check_steal_worker(move main_in, &prog))
+            for _ in 1..n_workers {
                 outs.push(tasks.remove(0).join())
             }
         }
-        // Reassemble bodies in exact deterministic fn_id order!
-        for ci in 0..n_chunks {
-            if !outs[ci].ok { ok = false }
-            for di in 0..outs[ci].diagnostics.len {
-                diags.push(diag.clone_diag(&outs[ci].diagnostics[di]))
+        _ := counter_slot
+
+        // Reassemble bodies and diagnostics in EXACT deterministic 0..n_conc fn_id order!
+        mut owner_w: []i32 = []
+        mut owner_pos: []i32 = []
+        owner_w.reserve(n_conc)
+        owner_pos.reserve(n_conc)
+        for _ in 0..n_conc { owner_w.push(-1); owner_pos.push(-1) }
+        mut total_worker_diags := 0
+        for wi in 0..outs.len {
+            if !outs[wi].ok { ok = false }
+            total_worker_diags += outs[wi].diagnostics.len
+            for pos in 0..outs[wi].orig_indices.len {
+                oi := outs[wi].orig_indices[pos]
+                owner_w[oi] = wi
+                owner_pos[oi] = pos
+            }
+        }
+        if total_worker_diags > 0 {
+            mut d_cnt: []i32 = []
+            d_cnt.reserve(n_conc)
+            for _ in 0..n_conc { d_cnt.push(0) }
+            for wi in 0..outs.len {
+                for di in 0..outs[wi].diag_orig_idx.len {
+                    d_cnt[outs[wi].diag_orig_idx[di]] += 1
+                }
+            }
+            mut d_start: []i32 = []
+            mut d_cur: []i32 = []
+            d_start.reserve(n_conc)
+            d_cur.reserve(n_conc)
+            mut d_off := 0
+            for idx in 0..n_conc {
+                d_start.push(d_off); d_cur.push(d_off); d_off += d_cnt[idx]
+            }
+            mut dw: []i32 = []
+            mut dp: []i32 = []
+            dw.reserve(d_off); dp.reserve(d_off)
+            for _ in 0..d_off { dw.push(0); dp.push(0) }
+            for wi in 0..outs.len {
+                for di in 0..outs[wi].diag_orig_idx.len {
+                    oi := outs[wi].diag_orig_idx[di]
+                    slot := d_cur[oi]
+                    dw[slot] = wi
+                    dp[slot] = di
+                    d_cur[oi] = slot + 1
+                }
+            }
+            for s in 0..d_off {
+                diags.push(diag.clone_diag(&outs[dw[s]].diagnostics[dp[s]]))
             }
         }
         bodies.reserve(n_conc)
         for idx in 0..n_conc {
-            ci := chunk_of_idx[idx]
-            pos := pos_in_chunk[idx]
-            b := replace(&mut outs[ci].bodies[pos], mb.new_body(-1, -1, "", "", -1, 0, 0, false))
+            wi := owner_w[idx]
+            pos := owner_pos[idx]
+            b := replace(&mut outs[wi].bodies[pos], mb.new_body(-1, -1, "", "", -1, 0, 0, false))
             bodies.push(move b)
         }
-    }
-
-    if !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) {
-        ok = false
+        if !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) {
+            ok = false
+        }
+        return CheckResult { ok: ok, bodies: move bodies, diagnostics: move diags }
     }
 
     CheckResult {

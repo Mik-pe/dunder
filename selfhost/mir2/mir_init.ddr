@@ -19,16 +19,26 @@ pub struct PlaceNode {
 
 pub struct PlaceTrie {
     nodes: []PlaceNode,
-    place_to_node: []i32,        // -1 if place crosses Deref or Index
-    place_to_prefix_node: []i32, // deepest non-Deref/non-Index prefix node (always >= 0)
+    node_is_copy: []bool,        // cached ht.is_copy(nodes[n].ty)
+    place_to_node: []i32,        // -1 if place crosses Deref or Index or skipped local
+    place_to_prefix_node: []i32, // deepest non-Deref/non-Index prefix node (-1 if skipped local)
+    local_to_root: []i32,        // root PlaceNode index for each MirLocal (-1 if skipped local)
+    n_compact: i32,              // number of cross-BB / upward-exposed nodes [0..n_compact)
 }
 
 pub struct InitState {
     trie: PlaceTrie,
-    words: i32,
-    bb_in_init: []u64,
-    bb_in_uninit: []u64,
+    words: i32,                  // compact words per chain in bb_in_init / bb_in_uninit
+    full_words: i32,             // full words for cur_init / cur_uninit (includes chain-local nodes)
+    bb_in_init: []u64,           // indexed by chain_id * words
+    bb_in_uninit: []u64,         // indexed by chain_id * words
+    chain_heads: []i32,          // head BB of each maximal 1-to-1 super-block chain (in RPO order)
+    chain_tails: []i32,          // tail BB of each super-block chain
+    chain_id: []i32,             // BB -> chain_id (-1 if unreachable)
+    chain_next: []i32,           // next BB within the same chain (-1 at chain tail)
     reachable: []bool,
+    rpo: []i32,
+    rpo_pos: []i32,
     ok: bool,
 }
 
@@ -63,7 +73,7 @@ fn bs_or_changed(dst: &mut []u64, dst_base: i32, src: &[]u64, src_base: i32, wor
     changed
 }
 
-fn find_or_add_child(trie: &mut PlaceTrie, parent: i32, kind: mb.ProjKind, index: i32, ty: i32) -> i32 {
+fn find_or_add_child(types: &ht.TypeTable, trie: &mut PlaceTrie, parent: i32, kind: mb.ProjKind, index: i32, ty: i32) -> i32 {
     mut cur := trie.nodes[parent].first_child
     while cur >= 0 {
         if trie.nodes[cur].proj_kind == kind && trie.nodes[cur].proj_index == index {
@@ -83,69 +93,367 @@ fn find_or_add_child(trie: &mut PlaceTrie, parent: i32, kind: mb.ProjKind, index
         first_child: -1,
         next_sibling: old_first,
     })
+    trie.node_is_copy.push(ht.is_copy(&types, ty))
     trie.nodes[parent].first_child = id
     id
 }
 
-fn build_trie(types: &ht.TypeTable, body: &mb.MirBody) -> PlaceTrie {
-    mut trie := PlaceTrie { nodes: [], place_to_node: [], place_to_prefix_node: [] }
-    trie.nodes.reserve(body.locals.len + body.places.len / 4)
-    trie.place_to_node.reserve(body.places.len)
-    trie.place_to_prefix_node.reserve(body.places.len)
-    for l in 0..body.locals.len {
-        trie.nodes.push(PlaceNode {
-            local: l,
-            parent: -1,
-            proj_kind: .Field,
-            proj_index: -1,
-            ty: body.locals[l].ty,
-            first_child: -1,
-            next_sibling: -1,
-        })
+fn note_compact_read(local_state: &mut []i32, loc: i32, tag: i32, bb: i32) {
+    st := local_state[loc]
+    if tag < 0 { local_state[loc] = -2; return }
+    if st == tag || st == -3 { return }
+    if st == 0 {
+        // Written in entry chain 0 and now read in cid > 0: promote to entry-initialized (-3)!
+        local_state[loc] = -3
+        return
     }
-    for p in 0..body.places.len {
-        pl := body.places[p]
-        if pl.proj_len == 0 {
-            trie.place_to_node.push(pl.local)
-            trie.place_to_prefix_node.push(pl.local)
-            continue
-        }
-        mut node := pl.local
-        mut cur_ty := body.locals[pl.local].ty
-        mut downcast_var := -1
-        mut valid := true
-        for i in 0..pl.proj_len {
-            pr := body.projs[pl.proj_start + i]
-            if pr.kind == .Deref || pr.kind == .Index {
-                valid = false
-                break
-            } else if pr.kind == .Downcast {
-                downcast_var = pr.index
-                node = find_or_add_child(&mut trie, node, .Downcast, pr.index, cur_ty)
-            } else if pr.kind == .Field {
-                nty := if downcast_var >= 0 {
-                    ht.variant_payload_type(&types, cur_ty, downcast_var, pr.index)
-                } else {
-                    ht.field_type(&types, cur_ty, pr.index)
+    if st <= -1000000 {
+        // Dead in a 0-successor tail block (-1000000 - dead_bb): safe iff read in a DIFFERENT BB!
+        if st == -1000000 - bb { local_state[loc] = -2 }
+        else { local_state[loc] = -3 }
+        return
+    }
+    local_state[loc] = -2
+}
+
+fn note_compact_write(local_state: &mut []i32, loc: i32, tag: i32, bb: i32) {
+    st := local_state[loc]
+    if tag < 0 { local_state[loc] = -2; return }
+    if st == -1 { local_state[loc] = tag; return }
+    if st == tag || st == -3 { return }
+    if st == 0 { local_state[loc] = -3; return }
+    if st <= -1000000 {
+        if st == -1000000 - bb { local_state[loc] = -2 }
+        else { local_state[loc] = -3 }
+        return
+    }
+    local_state[loc] = -2
+}
+
+fn mark_op_read(body: &mb.MirBody, local_state: &mut []i32, op_id: i32, tag: i32, bb: i32) {
+    if op_id < 0 || op_id >= body.ops.len { return }
+    op := body.ops[op_id]
+    if op.kind == .Const { return }
+    note_compact_read(&mut local_state, body.places[op.id].local, tag, bb)
+}
+
+fn scan_bb_for_compact(body: &mb.MirBody, rsucc_cnt: &[]i32, local_state: &mut []i32, bb: i32, tag: i32) {
+    blk := body.blocks[bb]
+    for si in blk.stmt_start..blk.stmt_end {
+        st := body.stmts[si]
+        if st.kind == .Assign {
+            rv := body.rvalues[st.rvalue]
+            if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
+                if rv.a >= 0 && rv.a < body.ops.len {
+                    op := body.ops[rv.a]
+                    if op.kind != .Const {
+                        note_compact_read(&mut local_state, body.places[op.id].local, tag, bb)
+                    }
                 }
-                downcast_var = -1
-                cur_ty = nty
-                node = find_or_add_child(&mut trie, node, .Field, pr.index, cur_ty)
+            } else if rv.kind == .Binary {
+                if rv.a >= 0 && rv.a < body.ops.len {
+                    opa := body.ops[rv.a]
+                    if opa.kind != .Const {
+                        note_compact_read(&mut local_state, body.places[opa.id].local, tag, bb)
+                    }
+                }
+                if rv.b >= 0 && rv.b < body.ops.len {
+                    opb := body.ops[rv.b]
+                    if opb.kind != .Const {
+                        note_compact_read(&mut local_state, body.places[opb.id].local, tag, bb)
+                    }
+                }
+            } else if rv.kind == .Ref {
+                note_compact_read(&mut local_state, body.places[body.loans[rv.a].place].local, tag, bb)
+            } else if rv.kind == .Slice || rv.kind == .BytesView {
+                note_compact_read(&mut local_state, body.places[body.loans[rv.a].place].local, tag, bb)
+                for i in 0..rv.op_len {
+                    mark_op_read(&body, &mut local_state, body.call_args[rv.op_start + i], tag, bb)
+                }
+            } else if rv.kind == .AddrOf {
+                note_compact_read(&mut local_state, body.places[rv.a].local, tag, bb)
+            } else if rv.kind == .Aggregate || rv.kind == .Closure {
+                for i in 0..rv.op_len {
+                    mark_op_read(&body, &mut local_state, body.call_args[rv.op_start + i], tag, bb)
+                }
+            }
+            pl := body.places[st.place]
+            if pl.proj_len == 0 && tag >= 0 {
+                note_compact_write(&mut local_state, pl.local, tag, bb)
+            } else {
+                note_compact_read(&mut local_state, pl.local, tag, bb)
+            }
+        } else if st.kind == .StorageDead {
+            dloc := st.place
+            if tag < 0 {
+                local_state[dloc] = -2
+            } else {
+                cur := local_state[dloc]
+                if cur == tag && tag > 0 {
+                    local_state[dloc] = -4 - tag
+                } else if cur == 0 && tag == 0 {
+                    if rsucc_cnt[bb] == 0 { local_state[dloc] = -1000000 - bb }
+                    else { local_state[dloc] = -4 }
+                } else if cur == -3 || (cur <= -1000000 && cur != -1000000 - bb) {
+                    if rsucc_cnt[bb] == 0 { local_state[dloc] = -1000000 - bb }
+                    else { local_state[dloc] = -2 }
+                } else {
+                    local_state[dloc] = -2
+                }
+            }
+        } else if st.kind == .SetDeferActive || st.kind == .SetUnwindTarget {
+            note_compact_read(&mut local_state, st.place, tag, bb)
+        } else if st.kind == .SetDiscriminant {
+            note_compact_read(&mut local_state, body.places[st.place].local, tag, bb)
+        }
+    }
+    tm := body.terms[blk.term_id]
+    if tm.kind == .SwitchInt {
+        mark_op_read(&body, &mut local_state, tm.place_or_op, tag, bb)
+    } else if tm.kind == .Call {
+        if tm.call_kind == .Indirect {
+            mark_op_read(&body, &mut local_state, tm.callee, tag, bb)
+        }
+        for i in 0..tm.arg_len {
+            mark_op_read(&body, &mut local_state, body.call_args[tm.arg_start + i], tag, bb)
+        }
+        dpl := body.places[tm.place_or_op]
+        if dpl.proj_len == 0 && tag >= 0 {
+            note_compact_write(&mut local_state, dpl.local, tag, bb)
+        } else {
+            note_compact_read(&mut local_state, dpl.local, tag, bb)
+        }
+    } else if tm.kind == .Drop {
+        local_state[body.places[tm.place_or_op].local] = -2
+    }
+}
+
+// Returns per-local classification:
+//   0 = skip completely (always-init Copy param/entry local, single-chain write-before-read Copy local, or unused)
+//   1 = chain-local tracked (non-Copy or has_dispose single-chain write-before-read local)
+//   2 = compact cross-chain tracked (must live in per-chain bb_in_init/bb_in_uninit)
+fn compute_local_classes(types: &ht.TypeTable, body: &mb.MirBody, reachable: &[]bool,
+    rsucc_cnt: &[]i32, chain_heads: &[]i32, chain_next: &[]i32) -> []i32 {
+    n_locs := body.locals.len
+    // -1 = unseen, >=0 = live in single chain `cid` (write first), -4-cid = StorageDead in single chain `cid`,
+    // -3 = always-init cross-chain candidate (param or init in chain 0), -1000000-bb = dead in 0-succ tail bb, -2 = compact
+    mut local_state: []i32 = []
+    local_state.reserve(n_locs)
+    for l in 0..n_locs {
+        if l == 0 { local_state.push(-2) }
+        else if l <= body.param_count { local_state.push(-3) }
+        else { local_state.push(-1) }
+    }
+    // Walk each reachable super-block chain in exact sequential execution order!
+    for cid in 0..chain_heads.len {
+        mut bb := chain_heads[cid]
+        while bb >= 0 {
+            scan_bb_for_compact(&body, &rsucc_cnt, &mut local_state, bb, cid)
+            bb = chain_next[bb]
+        }
+    }
+    // Any local touched in an unreachable block must be compact so dead-block checking is untouched.
+    for bb in 0..body.blocks.len {
+        if !reachable[bb] {
+            scan_bb_for_compact(&body, &rsucc_cnt, &mut local_state, bb, -3)
+        }
+    }
+    mut cls: []i32 = []
+    cls.reserve(n_locs)
+    for l in 0..n_locs {
+        st := local_state[l]
+        if st == -2 {
+            cls.push(2)
+        } else if st == -1 {
+            cls.push(0)
+        } else if st == -3 || st <= -1000000 {
+            ty := body.locals[l].ty
+            if ht.is_copy(&types, ty) && !ht.has_dispose(&types, ty) {
+                cls.push(0)
+            } else {
+                cls.push(2)
+            }
+        } else {
+            ty := body.locals[l].ty
+            if ht.is_copy(&types, ty) && !ht.has_dispose(&types, ty) {
+                cls.push(0)
+            } else {
+                cls.push(1)
             }
         }
-        trie.place_to_node.push(if valid { node } else { -1 })
-        trie.place_to_prefix_node.push(node)
+    }
+    cls
+}
+
+fn add_place_to_trie(types: &ht.TypeTable, body: &mb.MirBody, trie: &mut PlaceTrie, p: i32) {
+    pl := body.places[p]
+    root := trie.local_to_root[pl.local]
+    if pl.proj_len == 0 {
+        trie.place_to_node[p] = root
+        trie.place_to_prefix_node[p] = root
+        return
+    }
+    mut node := root
+    mut cur_ty := body.locals[pl.local].ty
+    mut downcast_var := -1
+    mut valid := true
+    for i in 0..pl.proj_len {
+        pr := body.projs[pl.proj_start + i]
+        if pr.kind == .Deref || pr.kind == .Index {
+            valid = false
+            break
+        } else if pr.kind == .Downcast {
+            downcast_var = pr.index
+            node = find_or_add_child(&types, &mut trie, node, .Downcast, pr.index, cur_ty)
+        } else if pr.kind == .Field {
+            nty := if downcast_var >= 0 {
+                ht.variant_payload_type(&types, cur_ty, downcast_var, pr.index)
+            } else {
+                ht.field_type(&types, cur_ty, pr.index)
+            }
+            downcast_var = -1
+            cur_ty = nty
+            node = find_or_add_child(&types, &mut trie, node, .Field, pr.index, cur_ty)
+        }
+    }
+    trie.place_to_node[p] = if valid { node } else { -1 }
+    trie.place_to_prefix_node[p] = node
+}
+
+fn build_trie_all(types: &ht.TypeTable, body: &mb.MirBody) -> PlaceTrie {
+    n_locs := body.locals.len
+    n_places := body.places.len
+    mut trie := PlaceTrie { nodes: [], node_is_copy: [], place_to_node: [], place_to_prefix_node: [], local_to_root: [], n_compact: 0 }
+    trie.nodes.reserve(n_locs + n_places / 4)
+    trie.node_is_copy.reserve(n_locs + n_places / 4)
+    trie.place_to_node.reserve(n_places)
+    trie.place_to_prefix_node.reserve(n_places)
+    trie.local_to_root.reserve(n_locs)
+    for l in 0..n_locs {
+        ty := body.locals[l].ty
+        trie.local_to_root.push(l)
+        trie.nodes.push(PlaceNode {
+            local: l, parent: -1, proj_kind: .Field, proj_index: -1,
+            ty: ty, first_child: -1, next_sibling: -1,
+        })
+        trie.node_is_copy.push(ht.is_copy(&types, ty))
+    }
+    for p in 0..n_places {
+        pl := body.places[p]
+        if pl.proj_len == 0 {
+            r := pl.local
+            trie.place_to_node.push(r)
+            trie.place_to_prefix_node.push(r)
+        } else {
+            trie.place_to_node.push(-1)
+            trie.place_to_prefix_node.push(0)
+            add_place_to_trie(&types, &body, &mut trie, p)
+        }
+    }
+    trie.n_compact = trie.nodes.len
+    trie
+}
+
+fn build_trie(types: &ht.TypeTable, body: &mb.MirBody, local_cls: &[]i32) -> PlaceTrie {
+    n_locs := body.locals.len
+    n_places := body.places.len
+    mut has_chain_local := false
+    mut n_tracked_locs := 0
+    for l in 0..n_locs {
+        c := local_cls[l]
+        if c == 1 { has_chain_local = true; n_tracked_locs += 1 }
+        else if c == 2 { n_tracked_locs += 1 }
+    }
+    mut trie := PlaceTrie { nodes: [], node_is_copy: [], place_to_node: [], place_to_prefix_node: [], local_to_root: [], n_compact: 0 }
+    cap_nodes := n_tracked_locs + (if has_chain_local { 64 } else { 8 })
+    trie.nodes.reserve(cap_nodes)
+    trie.node_is_copy.reserve(cap_nodes)
+    trie.place_to_node.reserve(n_places)
+    trie.place_to_prefix_node.reserve(n_places)
+    trie.local_to_root.reserve(n_locs)
+
+    // 1. Add all compact root locals first [0..n_compact).
+    for l in 0..n_locs {
+        if local_cls[l] == 2 {
+            ty := body.locals[l].ty
+            trie.local_to_root.push(trie.nodes.len)
+            trie.nodes.push(PlaceNode {
+                local: l, parent: -1, proj_kind: .Field, proj_index: -1,
+                ty: ty, first_child: -1, next_sibling: -1,
+            })
+            trie.node_is_copy.push(ht.is_copy(&types, ty))
+        } else {
+            trie.local_to_root.push(-1)
+        }
+    }
+    mut chain_places: []i32 = []
+    for p in 0..n_places {
+        pl := body.places[p]
+        c := local_cls[pl.local]
+        if c == 2 {
+            if pl.proj_len == 0 {
+                r := trie.local_to_root[pl.local]
+                trie.place_to_node.push(r)
+                trie.place_to_prefix_node.push(r)
+            } else {
+                trie.place_to_node.push(-1)
+                trie.place_to_prefix_node.push(-1)
+                add_place_to_trie(&types, &body, &mut trie, p)
+            }
+        } else {
+            trie.place_to_node.push(-1)
+            trie.place_to_prefix_node.push(-1)
+            if c == 1 { chain_places.push(p) }
+        }
+    }
+    trie.n_compact = trie.nodes.len
+    if !has_chain_local { return trie }
+
+    // 2. Pad to a 64-bit word boundary so compact [0..words) and chain-local [words..full_words) never share a word!
+    compact_words := if trie.n_compact == 0 { 1 } else { (trie.n_compact + 63) / 64 }
+    pad_target := compact_words * 64
+    while trie.nodes.len < pad_target {
+        trie.nodes.push(PlaceNode {
+            local: -1, parent: -1, proj_kind: .Field, proj_index: -1,
+            ty: -1, first_child: -1, next_sibling: -1,
+        })
+        trie.node_is_copy.push(true)
+    }
+
+    // 3. Add all chain-local tracked (non-Copy / dispose) root locals and their projected trie nodes [pad_target..).
+    for l in 0..n_locs {
+        if local_cls[l] != 1 { continue }
+        ty := body.locals[l].ty
+        trie.local_to_root[l] = trie.nodes.len
+        trie.nodes.push(PlaceNode {
+            local: l, parent: -1, proj_kind: .Field, proj_index: -1,
+            ty: ty, first_child: -1, next_sibling: -1,
+        })
+        trie.node_is_copy.push(false)
+    }
+    for ci in 0..chain_places.len {
+        p := chain_places[ci]
+        pl := body.places[p]
+        if pl.proj_len == 0 {
+            r := trie.local_to_root[pl.local]
+            trie.place_to_node[p] = r
+            trie.place_to_prefix_node[p] = r
+        } else {
+            add_place_to_trie(&types, &body, &mut trie, p)
+        }
     }
     trie
 }
 
 fn mark_subtree(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32, is_init: bool) {
+    w := node.shr(6)
+    bit := u64(1).shl(node.bit_and(63))
     if is_init {
-        bs_set(&mut init, 0, node)
-        bs_clear(&mut uninit, 0, node)
+        init[w] = init[w].bit_or(bit)
+        uninit[w] = uninit[w].bit_and(bit.bit_not())
     } else {
-        bs_clear(&mut init, 0, node)
-        bs_set(&mut uninit, 0, node)
+        init[w] = init[w].bit_and(bit.bit_not())
+        uninit[w] = uninit[w].bit_or(bit)
     }
     mut ch := trie.nodes[node].first_child
     while ch >= 0 {
@@ -155,16 +463,19 @@ fn mark_subtree(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i3
 }
 
 fn set_initialized(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32) {
-    bs_set(&mut init, 0, node)
-    bs_clear(&mut uninit, 0, node)
+    w := node.shr(6)
+    bit := u64(1).shl(node.bit_and(63))
+    init[w] = init[w].bit_or(bit)
+    uninit[w] = uninit[w].bit_and(bit.bit_not())
     mut ch0 := trie.nodes[node].first_child
+    mut p := trie.nodes[node].parent
+    if ch0 < 0 && p < 0 { return }
     while ch0 >= 0 {
         mark_subtree(&trie, &mut init, &mut uninit, ch0, true)
         ch0 = trie.nodes[ch0].next_sibling
     }
     // Walk up ancestors: if an ancestor has maybe_init == 1 and ALL its tracked children
     // now have maybe_uninit == 0, clear ancestor's maybe_uninit (re-initialized after partial move).
-    mut p := trie.nodes[node].parent
     while p >= 0 {
         bs_set(&mut init, 0, p)
         mut all_children_init := true
@@ -179,14 +490,17 @@ fn set_initialized(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node:
 }
 
 fn set_moved(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32) {
-    bs_clear(&mut init, 0, node)
-    bs_set(&mut uninit, 0, node)
+    w := node.shr(6)
+    bit := u64(1).shl(node.bit_and(63))
+    init[w] = init[w].bit_and(bit.bit_not())
+    uninit[w] = uninit[w].bit_or(bit)
     mut ch0 := trie.nodes[node].first_child
+    mut p := trie.nodes[node].parent
+    if ch0 < 0 && p < 0 { return }
     while ch0 >= 0 {
         mark_subtree(&trie, &mut init, &mut uninit, ch0, false)
         ch0 = trie.nodes[ch0].next_sibling
     }
-    mut p := trie.nodes[node].parent
     while p >= 0 {
         bs_set(&mut uninit, 0, p)
         p = trie.nodes[p].parent
@@ -244,26 +558,51 @@ pub fn step_stmt(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
             if !check_place_readable(&body, &trie, &uninit, body.ops[rv.a].id, st.span_start, st.span_end, check, &mut diags) {
                 ok = false
             }
+        } else if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
+            if !step_operand(&types, &body, &trie, &mut init, &mut uninit, rv.a, st.in_unsafe, st.span_start, st.span_end, check, &mut diags) { ok = false }
+        } else if rv.kind == .Binary {
+            if !step_operand(&types, &body, &trie, &mut init, &mut uninit, rv.a, st.in_unsafe, st.span_start, st.span_end, check, &mut diags) { ok = false }
+            if !step_operand(&types, &body, &trie, &mut init, &mut uninit, rv.b, st.in_unsafe, st.span_start, st.span_end, check, &mut diags) { ok = false }
+        } else if rv.kind == .Ref {
+            if check && !check_place_readable(&body, &trie, &uninit, body.loans[rv.a].place, st.span_start, st.span_end, true, &mut diags) { ok = false }
         } else if !step_rvalue(&types, &body, &trie, &mut init, &mut uninit, rv, st.in_unsafe, st.span_start, st.span_end, check, &mut diags) {
             ok = false
         }
         node := trie.place_to_node[st.place]
         if node >= 0 {
-            set_initialized(&trie, &mut init, &mut uninit, node)
+            if trie.nodes[node].first_child < 0 && trie.nodes[node].parent < 0 {
+                w := node.shr(6)
+                bit := u64(1).shl(node.bit_and(63))
+                init[w] = init[w].bit_or(bit)
+                uninit[w] = uninit[w].bit_and(bit.bit_not())
+            } else {
+                set_initialized(&trie, &mut init, &mut uninit, node)
+            }
         } else {
             // Assigning through Deref/Index requires the prefix place (before Deref/Index) to be initialized.
             pnode := trie.place_to_prefix_node[st.place]
-            root := body.places[st.place].local
-            if check && subtree_may_be_uninit(&trie, &uninit, pnode) {
+            if pnode >= 0 && check && subtree_may_be_uninit(&trie, &uninit, pnode) {
+                root := body.places[st.place].local
                 hb.push_error(&mut diags, "E4001", body.path, st.span_start, st.span_end,
                     "use of moved or uninitialized value '" + body.locals[root].name + "'")
                 ok = false
             }
         }
     } else if st.kind == .SetDeferActive || st.kind == .SetUnwindTarget {
-        set_initialized(&trie, &mut init, &mut uninit, st.place)
+        rn := trie.local_to_root[st.place]
+        if rn >= 0 { set_initialized(&trie, &mut init, &mut uninit, rn) }
     } else if st.kind == .StorageDead {
-        mark_subtree(&trie, &mut init, &mut uninit, st.place, false)
+        rn := trie.local_to_root[st.place]
+        if rn >= 0 {
+            if trie.nodes[rn].first_child < 0 {
+                w := rn.shr(6)
+                bit := u64(1).shl(rn.bit_and(63))
+                init[w] = init[w].bit_and(bit.bit_not())
+                uninit[w] = uninit[w].bit_or(bit)
+            } else {
+                mark_subtree(&trie, &mut init, &mut uninit, rn, false)
+            }
+        }
     } else if st.kind == .SetDiscriminant {
         node := trie.place_to_node[st.place]
         if node >= 0 { bs_set(&mut init, 0, node) }
@@ -278,32 +617,37 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
     op := body.ops[op_id]
     if op.kind == .Const { return true }
     place_id := op.id
-    pl := body.places[place_id]
     node := trie.place_to_node[place_id]
+    pl := body.places[place_id]
+    if node < 0 && pl.proj_len == 0 { return true }
     if op.kind == .Move {
-        if has_proj_kind(&body, place_id, .Index) {
-            if check {
-                hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-                    "cannot move out of an indexed element")
-            }
-            return false
-        }
-        if has_proj_kind(&body, place_id, .Deref) {
-            if !ht.is_copy(&types, pl.ty) {
+        if pl.proj_len > 0 {
+            if has_proj_kind(&body, place_id, .Index) {
                 if check {
-                    hb.push_error(&mut diags, "E4003", body.path, span_s, span_e,
-                        "cannot move out of a borrowed value")
+                    hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
+                        "cannot move out of an indexed element")
                 }
                 return false
             }
-            if check && subtree_may_be_uninit(&trie, &uninit, trie.place_to_prefix_node[place_id]) {
-                hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-                    "use of moved value '" + body.locals[pl.local].name + "'")
-                return false
+            if has_proj_kind(&body, place_id, .Deref) {
+                if !ht.is_copy(&types, pl.ty) {
+                    if check {
+                        hb.push_error(&mut diags, "E4003", body.path, span_s, span_e,
+                            "cannot move out of a borrowed value")
+                    }
+                    return false
+                }
+                pnode_d := trie.place_to_prefix_node[place_id]
+                if pnode_d >= 0 && check && subtree_may_be_uninit(&trie, &uninit, pnode_d) {
+                    hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
+                        "use of moved value '" + body.locals[pl.local].name + "'")
+                    return false
+                }
+                return true
             }
-            return true
         }
-        if body.locals[pl.local].flags.bit_and(mb.LF_BORROW_PARAM) != 0 && !ht.is_copy(&types, pl.ty) {
+        is_cp := if node >= 0 { trie.node_is_copy[node] } else { ht.is_copy(&types, pl.ty) }
+        if !is_cp && body.locals[pl.local].flags.bit_and(mb.LF_BORROW_PARAM) != 0 {
             if check {
                 hb.push_error(&mut diags, "E4003", body.path, span_s, span_e,
                     "cannot move out of a borrowed value")
@@ -311,23 +655,31 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
             return false
         }
         if node >= 0 {
-            if check && subtree_may_be_uninit(&trie, &uninit, node) {
-                hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-                    "use of moved value '" + body.locals[pl.local].name + "'")
-                return false
+            if check {
+                un := uninit[node.shr(6)].bit_and(u64(1).shl(node.bit_and(63))) != u64(0) ||
+                    (trie.nodes[node].first_child >= 0 && subtree_may_be_uninit(&trie, &uninit, node))
+                if un {
+                    hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
+                        "use of moved value '" + body.locals[pl.local].name + "'")
+                    return false
+                }
+                if pl.proj_len > 0 && trie.nodes[node].parent >= 0 && !check_dispose_partial_move(&types, &body, &trie, node, in_unsafe, span_s, span_e, &mut diags) {
+                    return false
+                }
             }
-            if check && !check_dispose_partial_move(&types, &body, &trie, node, in_unsafe, span_s, span_e, &mut diags) {
-                return false
-            }
-            if !ht.is_copy(&types, pl.ty) {
+            if !is_cp {
                 set_moved(&trie, &mut init, &mut uninit, node)
             }
         }
         return true
     }
     // OpKind.Copy
+    if !check { return true }
     chk_node := if node >= 0 { node } else { trie.place_to_prefix_node[place_id] }
-    if check && subtree_may_be_uninit(&trie, &uninit, chk_node) {
+    if chk_node < 0 { return true }
+    un_c := uninit[chk_node.shr(6)].bit_and(u64(1).shl(chk_node.bit_and(63))) != u64(0) ||
+        (trie.nodes[chk_node].first_child >= 0 && subtree_may_be_uninit(&trie, &uninit, chk_node))
+    if un_c {
         hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
             "use of moved value '" + body.locals[pl.local].name + "'")
         return false
@@ -338,12 +690,14 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
 fn check_place_readable(body: &mb.MirBody, trie: &PlaceTrie, uninit: &[]u64, place_id: i32,
     span_s: i32, span_e: i32, check: bool, diags: &mut []diag.Diagnostic) -> bool {
     if !check { return true }
-    pl := body.places[place_id]
     node := trie.place_to_node[place_id]
     chk_node := if node >= 0 { node } else { trie.place_to_prefix_node[place_id] }
-    if subtree_may_be_uninit(&trie, &uninit, chk_node) {
+    if chk_node < 0 { return true }
+    un := uninit[chk_node.shr(6)].bit_and(u64(1).shl(chk_node.bit_and(63))) != u64(0) ||
+        (trie.nodes[chk_node].first_child >= 0 && subtree_may_be_uninit(&trie, &uninit, chk_node))
+    if un {
         hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-            "use of moved value '" + body.locals[pl.local].name + "'")
+            "use of moved value '" + body.locals[body.places[place_id].local].name + "'")
         return false
     }
     true
@@ -396,7 +750,7 @@ pub fn step_term(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
         node := trie.place_to_node[tm.place_or_op]
         if node >= 0 { mark_subtree(&trie, &mut init, &mut uninit, node, false) }
     } else if tm.kind == .Return {
-        if check && body.ret_ty != ht.TY_UNIT && subtree_may_be_uninit(&trie, &uninit, 0) {
+        if check && body.ret_ty != ht.TY_UNIT && subtree_may_be_uninit(&trie, &uninit, trie.local_to_root[0]) {
             hb.push_error(&mut diags, "E4001", body.path, tm.span_start, tm.span_end,
                 "function can finish without returning a value")
             ok = false
@@ -405,53 +759,60 @@ pub fn step_term(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
     ok
 }
 
-fn extract_op_move_act(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie, op_id: i32, acts: &mut []i32) {
+fn extract_op_move_act(body: &mb.MirBody, trie: &PlaceTrie, op_id: i32, n_compact: i32, acts: &mut []i32) {
     if op_id < 0 || op_id >= body.ops.len { return }
     op := body.ops[op_id]
     if op.kind != .Move { return }
     place_id := op.id
+    node := trie.place_to_node[place_id]
+    if node < 0 || node >= n_compact { return }
+    if trie.node_is_copy[node] { return }
     pl := body.places[place_id]
     if pl.proj_len > 0 && (has_proj_kind(&body, place_id, .Index) || has_proj_kind(&body, place_id, .Deref)) { return }
-    if body.locals[pl.local].flags.bit_and(mb.LF_BORROW_PARAM) != 0 && !ht.is_copy(&types, pl.ty) { return }
-    node := trie.place_to_node[place_id]
-    if node >= 0 && !ht.is_copy(&types, pl.ty) {
-        acts.push(node.shl(2).bit_or(1))
-    }
+    if body.locals[pl.local].flags.bit_and(mb.LF_BORROW_PARAM) != 0 { return }
+    acts.push(node.shl(2).bit_or(1))
 }
 
-fn extract_rvalue_acts(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie, rv: mb.MirRvalue, acts: &mut []i32) {
+fn extract_rvalue_acts(body: &mb.MirBody, trie: &PlaceTrie, rv: mb.MirRvalue, n_compact: i32, acts: &mut []i32) {
     if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
-        extract_op_move_act(&types, &body, &trie, rv.a, &mut acts)
+        extract_op_move_act(&body, &trie, rv.a, n_compact, &mut acts)
     } else if rv.kind == .Binary {
-        extract_op_move_act(&types, &body, &trie, rv.a, &mut acts)
-        extract_op_move_act(&types, &body, &trie, rv.b, &mut acts)
+        extract_op_move_act(&body, &trie, rv.a, n_compact, &mut acts)
+        extract_op_move_act(&body, &trie, rv.b, n_compact, &mut acts)
     } else if rv.kind == .Slice || rv.kind == .BytesView || rv.kind == .Aggregate || rv.kind == .Closure {
         for i in 0..rv.op_len {
-            extract_op_move_act(&types, &body, &trie, body.call_args[rv.op_start + i], &mut acts)
+            extract_op_move_act(&body, &trie, body.call_args[rv.op_start + i], n_compact, &mut acts)
         }
     }
 }
 
 pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Diagnostic) -> InitState {
-    trie := build_trie(&types, &body)
-    n_nodes := trie.nodes.len
-    words := (n_nodes + 63) / 64
     n_bbs := body.blocks.len
-
-    mut bb_in_init: []u64 = []
-    mut bb_in_uninit: []u64 = []
     mut reachable: []bool = []
-    total_w := n_bbs * words
-    bb_in_init.reserve(total_w)
-    bb_in_uninit.reserve(total_w)
-    reachable.reserve(n_bbs)
-    for _ in 0..total_w { bb_in_init.push(u64(0)); bb_in_uninit.push(u64(0)) }
-    for _ in 0..n_bbs { reachable.push(false) }
-
-    // Iterative DFS to compute Reverse Postorder (RPO) and reachability from BB 0.
     mut rpo_pos: []i32 = []
+    mut rpred_cnt: []i32 = []
+    mut single_pred: []i32 = []
+    mut rsucc_cnt: []i32 = []
+    mut chain_id: []i32 = []
+    mut chain_next: []i32 = []
+    reachable.reserve(n_bbs)
     rpo_pos.reserve(n_bbs)
-    for _ in 0..n_bbs { rpo_pos.push(-1) }
+    rpred_cnt.reserve(n_bbs)
+    single_pred.reserve(n_bbs)
+    rsucc_cnt.reserve(n_bbs)
+    chain_id.reserve(n_bbs)
+    chain_next.reserve(n_bbs)
+    for _ in 0..n_bbs {
+        reachable.push(false)
+        rpo_pos.push(-1)
+        rpred_cnt.push(0)
+        single_pred.push(-1)
+        rsucc_cnt.push(0)
+        chain_id.push(-1)
+        chain_next.push(-1)
+    }
+
+    // Iterative DFS computing Reverse Postorder (RPO), reachability, and pred/succ counts in ONE pass!
     mut dfs_bb: []i32 = []
     mut dfs_done: []bool = []
     dfs_bb.reserve(n_bbs)
@@ -472,16 +833,50 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
         }
         dfs_bb.push(b)
         dfs_done.push(true)
-        mb.term_succs(&body, b, &mut succs)
-        mut si := succs.len - 1
-        while si >= 0 {
-            s := succs[si]
-            if !reachable[s] {
-                reachable[s] = true
-                dfs_bb.push(s)
-                dfs_done.push(false)
+        tid := body.blocks[b].term_id
+        if tid >= 0 && tid < body.terms.len {
+            t := body.terms[tid]
+            if t.kind == .Goto || t.kind == .Call || t.kind == .Drop ||
+                t.kind == .TaskScopeEnter || t.kind == .TaskScopeJoin ||
+                t.kind == .RegionEnter || t.kind == .RegionExit {
+                s := t.target_bb
+                if s >= 0 {
+                    rsucc_cnt[b] = 1
+                    rpred_cnt[s] += 1
+                    single_pred[s] = b
+                    if !reachable[s] {
+                        reachable[s] = true
+                        dfs_bb.push(s)
+                        dfs_done.push(false)
+                    }
+                }
+            } else if t.kind == .SwitchInt {
+                mut scnt := t.arg_len
+                if t.target_bb >= 0 {
+                    scnt += 1
+                    s := t.target_bb
+                    rpred_cnt[s] += 1
+                    single_pred[s] = b
+                    if !reachable[s] {
+                        reachable[s] = true
+                        dfs_bb.push(s)
+                        dfs_done.push(false)
+                    }
+                }
+                rsucc_cnt[b] = scnt
+                mut si := t.arg_len - 1
+                while si >= 0 {
+                    s := body.switch_bbs[t.arg_start + si]
+                    rpred_cnt[s] += 1
+                    single_pred[s] = b
+                    if !reachable[s] {
+                        reachable[s] = true
+                        dfs_bb.push(s)
+                        dfs_done.push(false)
+                    }
+                    si -= 1
+                }
             }
-            si -= 1
         }
     }
     mut rpo: []i32 = []
@@ -494,57 +889,105 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
         pi -= 1
     }
 
-    // Pre-extract compact per-block transfer actions for all reachable blocks (once!).
-    mut acts: []i32 = []
-    acts.reserve(body.stmts.len + n_bbs)
-    mut bb_act_start: []i32 = []
-    mut bb_act_end: []i32 = []
-    bb_act_start.reserve(n_bbs)
-    bb_act_end.reserve(n_bbs)
-    for _ in 0..n_bbs { bb_act_start.push(0); bb_act_end.push(0) }
+    // Collapse maximal 1-to-1 straight-line CFG chains into Super-Blocks!
+    mut chain_heads: []i32 = []
+    mut chain_tails: []i32 = []
+    chain_heads.reserve(rpo.len / 2 + 1)
+    chain_tails.reserve(rpo.len / 2 + 1)
     for ri in 0..rpo.len {
         bb := rpo[ri]
-        bb_act_start[bb] = acts.len
-        blk := body.blocks[bb]
-        for si in blk.stmt_start..blk.stmt_end {
-            st := body.stmts[si]
-            if st.kind == .Assign {
-                rv := body.rvalues[st.rvalue]
-                if !(st.aux == 1 && rv.kind == .Use && rv.a >= 0 && rv.a < body.ops.len && body.ops[rv.a].kind != .Const) {
-                    extract_rvalue_acts(&types, &body, &trie, rv, &mut acts)
+        p := single_pred[bb]
+        if bb != 0 && rpred_cnt[bb] == 1 && p >= 0 && rsucc_cnt[p] == 1 && rpo_pos[p] < ri {
+            cid := chain_id[p]
+            chain_id[bb] = cid
+            chain_next[p] = bb
+            chain_tails[cid] = bb
+        } else {
+            cid := chain_heads.len
+            chain_id[bb] = cid
+            chain_heads.push(bb)
+            chain_tails.push(bb)
+        }
+    }
+    n_chains := chain_heads.len
+
+    // Fast path for straight-line acyclic functions (single super-block, no backedge, no dead blocks):
+    // skip compact scan, action extraction, and fixpoint loop completely!
+    if n_chains == 1 && rpo.len == n_bbs && rsucc_cnt[chain_tails[0]] == 0 {
+        trie := build_trie_all(&types, &body)
+        n_nodes := trie.nodes.len
+        words := if n_nodes == 0 { 1 } else { (n_nodes + 63) / 64 }
+        mut bb_in_init: []u64 = []
+        mut bb_in_uninit: []u64 = []
+        mut cur_init: []u64 = []
+        mut cur_uninit: []u64 = []
+        bb_in_init.reserve(words)
+        bb_in_uninit.reserve(words)
+        cur_init.reserve(words)
+        cur_uninit.reserve(words)
+        for _ in 0..words {
+            bb_in_init.push(u64(0)); bb_in_uninit.push(u64(0))
+            cur_init.push(u64(0)); cur_uninit.push(u64(0))
+        }
+        for n in 0..n_nodes {
+            loc := trie.nodes[n].local
+            if loc >= 1 && loc <= body.param_count {
+                bs_set(&mut bb_in_init, 0, n)
+                bs_set(&mut cur_init, 0, n)
+            } else {
+                bs_set(&mut bb_in_uninit, 0, n)
+                bs_set(&mut cur_uninit, 0, n)
+            }
+        }
+        mut ok1 := true
+        mut bb := chain_heads[0]
+        while bb >= 0 {
+            blk := body.blocks[bb]
+            for si in blk.stmt_start..blk.stmt_end {
+                if !step_stmt(&types, &body, &trie, &mut cur_init, &mut cur_uninit, body.stmts[si], true, &mut diags) {
+                    ok1 = false
                 }
-                node := trie.place_to_node[st.place]
-                if node >= 0 { acts.push(node.shl(2)) }
-            } else if st.kind == .SetDeferActive || st.kind == .SetUnwindTarget {
-                acts.push(st.place.shl(2))
-            } else if st.kind == .StorageDead {
-                acts.push(st.place.shl(2).bit_or(2))
-            } else if st.kind == .SetDiscriminant {
-                node := trie.place_to_node[st.place]
-                if node >= 0 { acts.push(node.shl(2).bit_or(3)) }
             }
+            tm := body.terms[blk.term_id]
+            if !step_term(&types, &body, &trie, &mut cur_init, &mut cur_uninit, tm, true, &mut diags) {
+                ok1 = false
+            }
+            bb = chain_next[bb]
         }
-        tm := body.terms[blk.term_id]
-        if tm.kind == .SwitchInt {
-            extract_op_move_act(&types, &body, &trie, tm.place_or_op, &mut acts)
-        } else if tm.kind == .Call {
-            if tm.call_kind == .Indirect {
-                extract_op_move_act(&types, &body, &trie, tm.callee, &mut acts)
-            }
-            for i in 0..tm.arg_len {
-                extract_op_move_act(&types, &body, &trie, body.call_args[tm.arg_start + i], &mut acts)
-            }
-            dest_node := trie.place_to_node[tm.place_or_op]
-            if dest_node >= 0 { acts.push(dest_node.shl(2)) }
-        } else if tm.kind == .Drop {
-            node := trie.place_to_node[tm.place_or_op]
-            if node >= 0 { acts.push(node.shl(2).bit_or(2)) }
+        return InitState {
+            trie: move trie,
+            words: words,
+            full_words: words,
+            bb_in_init: move bb_in_init,
+            bb_in_uninit: move bb_in_uninit,
+            chain_heads: move chain_heads,
+            chain_tails: move chain_tails,
+            chain_id: move chain_id,
+            chain_next: move chain_next,
+            reachable: move reachable,
+            rpo: move rpo,
+            rpo_pos: move rpo_pos,
+            ok: ok1,
         }
-        bb_act_end[bb] = acts.len
     }
 
-    // Seed entry block 0: params 1..=param_count initialized; rest uninitialized.
-    for n in 0..n_nodes {
+    // Build compact PlaceTrie: skip always-init & single-chain Copy locals completely!
+    local_cls := compute_local_classes(&types, &body, &reachable, &rsucc_cnt, &chain_heads, &chain_next)
+    trie := build_trie(&types, &body, &local_cls)
+    n_compact := trie.n_compact
+    n_nodes := trie.nodes.len
+    words := if n_compact == 0 { 1 } else { (n_compact + 63) / 64 }
+    full_words := if n_nodes == 0 { 1 } else { (n_nodes + 63) / 64 }
+
+    mut bb_in_init: []u64 = []
+    mut bb_in_uninit: []u64 = []
+    total_w := n_chains * words
+    bb_in_init.reserve(total_w)
+    bb_in_uninit.reserve(total_w)
+    for _ in 0..total_w { bb_in_init.push(u64(0)); bb_in_uninit.push(u64(0)) }
+
+    // Seed entry chain 0 (BB 0): params 1..=param_count initialized; rest of compact nodes uninitialized.
+    for n in 0..n_compact {
         loc := trie.nodes[n].local
         if loc >= 1 && loc <= body.param_count {
             bs_set(&mut bb_in_init, 0, n)
@@ -555,88 +998,323 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
 
     mut cur_init: []u64 = []
     mut cur_uninit: []u64 = []
-    cur_init.reserve(words)
-    cur_uninit.reserve(words)
-    for _ in 0..words { cur_init.push(u64(0)); cur_uninit.push(u64(0)) }
+    cur_init.reserve(full_words)
+    cur_uninit.reserve(full_words)
+    for w in 0..full_words {
+        cur_init.push(u64(0))
+        cur_uninit.push(if w < words { u64(0) } else { u64(0).bit_not() })
+    }
 
-    mut seen: []bool = []
-    mut dirty: []bool = []
-    seen.reserve(n_bbs)
-    dirty.reserve(n_bbs)
-    for _ in 0..n_bbs { seen.push(false); dirty.push(false) }
-    seen[0] = true
-    dirty[0] = true
-
-    mut any_dirty := true
-    while any_dirty {
-        any_dirty = false
-        for ri in 0..rpo.len {
-            bb := rpo[ri]
-            if !dirty[bb] { continue }
-            dirty[bb] = false
-            base := bb * words
-            for w in 0..words {
-                cur_init[w] = bb_in_init[base + w]
-                cur_uninit[w] = bb_in_uninit[base + w]
-            }
-            a_s := bb_act_start[bb]
-            a_e := bb_act_end[bb]
-            for ai in a_s..a_e {
-                a := acts[ai]
-                kind := a.bit_and(3)
-                node := a.shr(2)
-                if kind == 0 {
-                    set_initialized(&trie, &mut cur_init, &mut cur_uninit, node)
-                } else if kind == 1 {
-                    set_moved(&trie, &mut cur_init, &mut cur_uninit, node)
-                } else if kind == 2 {
-                    mark_subtree(&trie, &mut cur_init, &mut cur_uninit, node, false)
-                } else {
-                    bs_set(&mut cur_init, 0, node)
+    // Detect whether any chain has a backedge (sc <= cid).
+    // For acyclic DAG CFGs (~85% of functions!), every chain's input is ALREADY at exact fixpoint
+    // when visited in topological order 0..n_chains — so we fuse fixpoint + diagnostics into ONE pass
+    // with ZERO action extraction and ZERO second scan!
+    mut has_backedge := false
+    for cid in 0..n_chains {
+        tid := body.blocks[chain_tails[cid]].term_id
+        if tid >= 0 && tid < body.terms.len {
+            t := body.terms[tid]
+            if t.kind == .Goto || t.kind == .Call || t.kind == .Drop ||
+                t.kind == .TaskScopeEnter || t.kind == .TaskScopeJoin ||
+                t.kind == .RegionEnter || t.kind == .RegionExit {
+                if t.target_bb >= 0 && chain_id[t.target_bb] <= cid { has_backedge = true; break }
+            } else if t.kind == .SwitchInt {
+                for si in 0..t.arg_len {
+                    if chain_id[body.switch_bbs[t.arg_start + si]] <= cid { has_backedge = true; break }
                 }
-            }
-            mb.term_succs(&body, bb, &mut succs)
-            for si in 0..succs.len {
-                s := succs[si]
-                s_base := s * words
-                mut changed := false
-                if !seen[s] {
-                    seen[s] = true
-                    for w in 0..words {
-                        bb_in_init[s_base + w] = cur_init[w]
-                        bb_in_uninit[s_base + w] = cur_uninit[w]
-                    }
-                    changed = true
-                } else {
-                    if bs_or_changed(&mut bb_in_init, s_base, &cur_init, 0, words) { changed = true }
-                    if bs_or_changed(&mut bb_in_uninit, s_base, &cur_uninit, 0, words) { changed = true }
-                }
-                if changed {
-                    dirty[s] = true
-                    if rpo_pos[s] <= ri { any_dirty = true }
-                }
+                if !has_backedge && t.target_bb >= 0 && chain_id[t.target_bb] <= cid { has_backedge = true }
+                if has_backedge { break }
             }
         }
     }
 
-    // Final diagnostic pass over all reachable blocks at fixpoint.
     mut ok := true
-    for ri in 0..rpo.len {
-        bb := rpo[ri]
-        base := bb * words
-        for w in 0..words {
-            cur_init[w] = bb_in_init[base + w]
-            cur_uninit[w] = bb_in_uninit[base + w]
-        }
-        blk := body.blocks[bb]
-        for si in blk.stmt_start..blk.stmt_end {
-            if !step_stmt(&types, &body, &trie, &mut cur_init, &mut cur_uninit, body.stmts[si], true, &mut diags) {
-                ok = false
+    if !has_backedge {
+        mut seen: []bool = []
+        seen.reserve(n_chains)
+        for _ in 0..n_chains { seen.push(false) }
+        seen[0] = true
+        for cid in 0..n_chains {
+            base := cid * words
+            for w in 0..words {
+                cur_init[w] = bb_in_init[base + w]
+                cur_uninit[w] = bb_in_uninit[base + w]
+            }
+            mut bb := chain_heads[cid]
+            while bb >= 0 {
+                blk := body.blocks[bb]
+                for si in blk.stmt_start..blk.stmt_end {
+                    st := body.stmts[si]
+                    if st.kind == .Assign {
+                        rv := body.rvalues[st.rvalue]
+                        if st.aux == 0 && trie.place_to_node[st.place] < 0 && trie.place_to_prefix_node[st.place] < 0 {
+                            if rv.kind == .Use {
+                                if rv.a < 0 || rv.a >= body.ops.len { continue }
+                                op := body.ops[rv.a]
+                                if op.kind == .Const || (trie.place_to_node[op.id] < 0 && body.places[op.id].proj_len == 0) { continue }
+                            } else if rv.kind == .Binary {
+                                a_skip := rv.a < 0 || rv.a >= body.ops.len || body.ops[rv.a].kind == .Const ||
+                                    (trie.place_to_node[body.ops[rv.a].id] < 0 && body.places[body.ops[rv.a].id].proj_len == 0)
+                                b_skip := rv.b < 0 || rv.b >= body.ops.len || body.ops[rv.b].kind == .Const ||
+                                    (trie.place_to_node[body.ops[rv.b].id] < 0 && body.places[body.ops[rv.b].id].proj_len == 0)
+                                if a_skip && b_skip { continue }
+                            } else if rv.kind == .Ref {
+                                lp := body.loans[rv.a].place
+                                if trie.place_to_node[lp] < 0 && trie.place_to_prefix_node[lp] < 0 { continue }
+                            }
+                        }
+                    } else if st.kind == .StorageDead {
+                        if trie.local_to_root[st.place] < 0 { continue }
+                    } else if st.kind == .Nop || st.kind == .StorageLive {
+                        continue
+                    }
+                    if !step_stmt(&types, &body, &trie, &mut cur_init, &mut cur_uninit, st, true, &mut diags) {
+                        ok = false
+                    }
+                }
+                tm := body.terms[blk.term_id]
+                if tm.kind == .Call || tm.kind == .SwitchInt || tm.kind == .Drop || tm.kind == .Return {
+                    if !step_term(&types, &body, &trie, &mut cur_init, &mut cur_uninit, tm, true, &mut diags) {
+                        ok = false
+                    }
+                }
+                bb = chain_next[bb]
+            }
+            mb.term_succs(&body, chain_tails[cid], &mut succs)
+            for si in 0..succs.len {
+                sc := chain_id[succs[si]]
+                s_base := sc * words
+                if !seen[sc] {
+                    seen[sc] = true
+                    for w in 0..words {
+                        bb_in_init[s_base + w] = cur_init[w]
+                        bb_in_uninit[s_base + w] = cur_uninit[w]
+                    }
+                } else {
+                    for w in 0..words {
+                        bb_in_init[s_base + w] = bb_in_init[s_base + w].bit_or(cur_init[w])
+                        bb_in_uninit[s_base + w] = bb_in_uninit[s_base + w].bit_or(cur_uninit[w])
+                    }
+                }
             }
         }
-        tm := body.terms[blk.term_id]
-        if !step_term(&types, &body, &trie, &mut cur_init, &mut cur_uninit, tm, true, &mut diags) {
-            ok = false
+    } else {
+        // Cyclic CFG: pre-extract compact per-chain transfer actions for compact nodes ONLY (once!).
+        mut acts: []i32 = []
+        acts.reserve(body.stmts.len / 6 + n_chains)
+        mut ch_act_start: []i32 = []
+        mut ch_act_end: []i32 = []
+        ch_act_start.reserve(n_chains)
+        ch_act_end.reserve(n_chains)
+
+        for cid in 0..n_chains {
+            ch_act_start.push(acts.len)
+            mut bb := chain_heads[cid]
+            while bb >= 0 {
+                blk := body.blocks[bb]
+                for si in blk.stmt_start..blk.stmt_end {
+                    st := body.stmts[si]
+                    if st.kind == .Assign {
+                        rv := body.rvalues[st.rvalue]
+                        if !(st.aux == 1 && rv.kind == .Use && rv.a >= 0 && rv.a < body.ops.len && body.ops[rv.a].kind != .Const) {
+                            extract_rvalue_acts(&body, &trie, rv, n_compact, &mut acts)
+                        }
+                        node := trie.place_to_node[st.place]
+                        if node >= 0 && node < n_compact { acts.push(node.shl(2)) }
+                    } else if st.kind == .SetDeferActive || st.kind == .SetUnwindTarget {
+                        rn := trie.local_to_root[st.place]
+                        if rn >= 0 && rn < n_compact { acts.push(rn.shl(2)) }
+                    } else if st.kind == .StorageDead {
+                        rn := trie.local_to_root[st.place]
+                        if rn >= 0 && rn < n_compact { acts.push(rn.shl(2).bit_or(2)) }
+                    } else if st.kind == .SetDiscriminant {
+                        node := trie.place_to_node[st.place]
+                        if node >= 0 && node < n_compact { acts.push(node.shl(2).bit_or(3)) }
+                    }
+                }
+                tm := body.terms[blk.term_id]
+                if tm.kind == .SwitchInt {
+                    extract_op_move_act(&body, &trie, tm.place_or_op, n_compact, &mut acts)
+                } else if tm.kind == .Call {
+                    if tm.call_kind == .Indirect {
+                        extract_op_move_act(&body, &trie, tm.callee, n_compact, &mut acts)
+                    }
+                    for i in 0..tm.arg_len {
+                        extract_op_move_act(&body, &trie, body.call_args[tm.arg_start + i], n_compact, &mut acts)
+                    }
+                    dest_node := trie.place_to_node[tm.place_or_op]
+                    if dest_node >= 0 && dest_node < n_compact { acts.push(dest_node.shl(2)) }
+                } else if tm.kind == .Drop {
+                    node := trie.place_to_node[tm.place_or_op]
+                    if node >= 0 && node < n_compact { acts.push(node.shl(2).bit_or(2)) }
+                }
+                bb = chain_next[bb]
+            }
+            ch_act_end.push(acts.len)
+        }
+
+        mut seen: []bool = []
+        mut dirty: []bool = []
+        seen.reserve(n_chains)
+        dirty.reserve(n_chains)
+        for _ in 0..n_chains { seen.push(false); dirty.push(false) }
+        seen[0] = true
+        dirty[0] = true
+
+        mut any_dirty := true
+        while any_dirty {
+            any_dirty = false
+            for cid in 0..n_chains {
+                if !dirty[cid] { continue }
+                dirty[cid] = false
+                base := cid * words
+                for w in 0..words {
+                    cur_init[w] = bb_in_init[base + w]
+                    cur_uninit[w] = bb_in_uninit[base + w]
+                }
+                a_s := ch_act_start[cid]
+                a_e := ch_act_end[cid]
+                for ai in a_s..a_e {
+                    a := acts[ai]
+                    kind := a.bit_and(3)
+                    node := a.shr(2)
+                    if trie.nodes[node].first_child < 0 && trie.nodes[node].parent < 0 {
+                        w := node.shr(6)
+                        bit := u64(1).shl(node.bit_and(63))
+                        if kind == 0 {
+                            cur_init[w] = cur_init[w].bit_or(bit)
+                            cur_uninit[w] = cur_uninit[w].bit_and(bit.bit_not())
+                        } else if kind == 1 || kind == 2 {
+                            cur_init[w] = cur_init[w].bit_and(bit.bit_not())
+                            cur_uninit[w] = cur_uninit[w].bit_or(bit)
+                        } else {
+                            cur_init[w] = cur_init[w].bit_or(bit)
+                        }
+                    } else if kind == 0 {
+                        set_initialized(&trie, &mut cur_init, &mut cur_uninit, node)
+                    } else if kind == 1 {
+                        set_moved(&trie, &mut cur_init, &mut cur_uninit, node)
+                    } else if kind == 2 {
+                        mark_subtree(&trie, &mut cur_init, &mut cur_uninit, node, false)
+                    } else {
+                        bs_set(&mut cur_init, 0, node)
+                    }
+                }
+                tid := body.blocks[chain_tails[cid]].term_id
+                if tid >= 0 && tid < body.terms.len {
+                    t := body.terms[tid]
+                    if t.kind == .Goto || t.kind == .Call || t.kind == .Drop ||
+                        t.kind == .TaskScopeEnter || t.kind == .TaskScopeJoin ||
+                        t.kind == .RegionEnter || t.kind == .RegionExit {
+                        if t.target_bb >= 0 {
+                            sc := chain_id[t.target_bb]
+                            s_base := sc * words
+                            mut changed := false
+                            if !seen[sc] {
+                                seen[sc] = true
+                                for w in 0..words {
+                                    bb_in_init[s_base + w] = cur_init[w]
+                                    bb_in_uninit[s_base + w] = cur_uninit[w]
+                                }
+                                changed = true
+                            } else if words == 1 {
+                                oi := bb_in_init[s_base]
+                                ni := oi.bit_or(cur_init[0])
+                                if ni != oi { bb_in_init[s_base] = ni; changed = true }
+                                ou := bb_in_uninit[s_base]
+                                nu := ou.bit_or(cur_uninit[0])
+                                if nu != ou { bb_in_uninit[s_base] = nu; changed = true }
+                            } else {
+                                if bs_or_changed(&mut bb_in_init, s_base, &cur_init, 0, words) { changed = true }
+                                if bs_or_changed(&mut bb_in_uninit, s_base, &cur_uninit, 0, words) { changed = true }
+                            }
+                            if changed {
+                                dirty[sc] = true
+                                if sc <= cid { any_dirty = true }
+                            }
+                        }
+                    } else if t.kind == .SwitchInt {
+                        for si in 0..(t.arg_len + 1) {
+                            sbb := if si < t.arg_len { body.switch_bbs[t.arg_start + si] } else { t.target_bb }
+                            if sbb < 0 { continue }
+                            sc := chain_id[sbb]
+                            s_base := sc * words
+                            mut changed := false
+                            if !seen[sc] {
+                                seen[sc] = true
+                                for w in 0..words {
+                                    bb_in_init[s_base + w] = cur_init[w]
+                                    bb_in_uninit[s_base + w] = cur_uninit[w]
+                                }
+                                changed = true
+                            } else if words == 1 {
+                                oi := bb_in_init[s_base]
+                                ni := oi.bit_or(cur_init[0])
+                                if ni != oi { bb_in_init[s_base] = ni; changed = true }
+                                ou := bb_in_uninit[s_base]
+                                nu := ou.bit_or(cur_uninit[0])
+                                if nu != ou { bb_in_uninit[s_base] = nu; changed = true }
+                            } else {
+                                if bs_or_changed(&mut bb_in_init, s_base, &cur_init, 0, words) { changed = true }
+                                if bs_or_changed(&mut bb_in_uninit, s_base, &cur_uninit, 0, words) { changed = true }
+                            }
+                            if changed {
+                                dirty[sc] = true
+                                if sc <= cid { any_dirty = true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Final diagnostic pass over all reachable chains at fixpoint (exact RPO order!).
+        for cid in 0..n_chains {
+            base := cid * words
+            for w in 0..words {
+                cur_init[w] = bb_in_init[base + w]
+                cur_uninit[w] = bb_in_uninit[base + w]
+            }
+            mut bb := chain_heads[cid]
+            while bb >= 0 {
+                blk := body.blocks[bb]
+                for si in blk.stmt_start..blk.stmt_end {
+                    st := body.stmts[si]
+                    if st.kind == .Assign {
+                        rv := body.rvalues[st.rvalue]
+                        if st.aux == 0 && trie.place_to_node[st.place] < 0 && trie.place_to_prefix_node[st.place] < 0 {
+                            if rv.kind == .Use {
+                                if rv.a < 0 || rv.a >= body.ops.len { continue }
+                                op := body.ops[rv.a]
+                                if op.kind == .Const || (trie.place_to_node[op.id] < 0 && body.places[op.id].proj_len == 0) { continue }
+                            } else if rv.kind == .Binary {
+                                a_skip := rv.a < 0 || rv.a >= body.ops.len || body.ops[rv.a].kind == .Const ||
+                                    (trie.place_to_node[body.ops[rv.a].id] < 0 && body.places[body.ops[rv.a].id].proj_len == 0)
+                                b_skip := rv.b < 0 || rv.b >= body.ops.len || body.ops[rv.b].kind == .Const ||
+                                    (trie.place_to_node[body.ops[rv.b].id] < 0 && body.places[body.ops[rv.b].id].proj_len == 0)
+                                if a_skip && b_skip { continue }
+                            } else if rv.kind == .Ref {
+                                lp := body.loans[rv.a].place
+                                if trie.place_to_node[lp] < 0 && trie.place_to_prefix_node[lp] < 0 { continue }
+                            }
+                        }
+                    } else if st.kind == .StorageDead {
+                        if trie.local_to_root[st.place] < 0 { continue }
+                    } else if st.kind == .Nop || st.kind == .StorageLive {
+                        continue
+                    }
+                    if !step_stmt(&types, &body, &trie, &mut cur_init, &mut cur_uninit, st, true, &mut diags) {
+                        ok = false
+                    }
+                }
+                tm := body.terms[blk.term_id]
+                if tm.kind == .Call || tm.kind == .SwitchInt || tm.kind == .Drop || tm.kind == .Return {
+                    if !step_term(&types, &body, &trie, &mut cur_init, &mut cur_uninit, tm, true, &mut diags) {
+                        ok = false
+                    }
+                }
+                bb = chain_next[bb]
+            }
         }
     }
 
@@ -644,20 +1322,34 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
     if rpo.len < n_bbs {
     mut dummy_diags: []diag.Diagnostic = []
     mut has_pred: []bool = []
-    for _ in 0..n_bbs { has_pred.push(false) }
+    mut dead_idx: []i32 = []
+    has_pred.reserve(n_bbs)
+    dead_idx.reserve(n_bbs)
+    mut n_dead := 0
+    for bb in 0..n_bbs {
+        has_pred.push(false)
+        if !reachable[bb] { dead_idx.push(n_dead); n_dead += 1 }
+        else { dead_idx.push(-1) }
+    }
     for bb in 0..n_bbs {
         mb.term_succs(&body, bb, &mut succs)
         for si in 0..succs.len { has_pred[succs[si]] = true }
     }
+    mut dead_init: []u64 = []
+    mut dead_uninit: []u64 = []
+    dead_init.reserve(n_dead * words)
+    dead_uninit.reserve(n_dead * words)
+    for _ in 0..(n_dead * words) { dead_init.push(u64(0)); dead_uninit.push(u64(0)) }
     mut dead_work: []i32 = []
     mut dead_visited: []bool = []
+    dead_visited.reserve(n_bbs)
     for _ in 0..n_bbs { dead_visited.push(false) }
     for bb in 0..n_bbs {
         if reachable[bb] || has_pred[bb] { continue }
         blk := body.blocks[bb]
         if blk.stmt_start == blk.stmt_end && body.terms[blk.term_id].kind == .Trap { continue }
-        base := bb * words
-        for n in 0..n_nodes { bs_set(&mut bb_in_init, base, n); bs_clear(&mut bb_in_uninit, base, n) }
+        base := dead_idx[bb] * words
+        for n in 0..n_compact { bs_set(&mut dead_init, base, n); bs_clear(&mut dead_uninit, base, n) }
         dead_visited[bb] = true
         dead_work.push(bb)
     }
@@ -665,10 +1357,10 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
     while dw_head < dead_work.len {
         bb := dead_work[dw_head]
         dw_head += 1
-        base := bb * words
+        base := dead_idx[bb] * words
         for w in 0..words {
-            cur_init[w] = bb_in_init[base + w]
-            cur_uninit[w] = bb_in_uninit[base + w]
+            cur_init[w] = dead_init[base + w]
+            cur_uninit[w] = dead_uninit[base + w]
         }
         blk := body.blocks[bb]
         for si in blk.stmt_start..blk.stmt_end {
@@ -680,20 +1372,20 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
         for si in 0..succs.len {
             s := succs[si]
             if reachable[s] { continue }
-            s_base := s * words
+            s_base := dead_idx[s] * words
             mut changed := !dead_visited[s]
             dead_visited[s] = true
-            if bs_or_changed(&mut bb_in_init, s_base, &cur_init, 0, words) { changed = true }
-            if bs_or_changed(&mut bb_in_uninit, s_base, &cur_uninit, 0, words) { changed = true }
+            if bs_or_changed(&mut dead_init, s_base, &cur_init, 0, words) { changed = true }
+            if bs_or_changed(&mut dead_uninit, s_base, &cur_uninit, 0, words) { changed = true }
             if changed { dead_work.push(s) }
         }
     }
     for bb in 0..n_bbs {
         if reachable[bb] || !dead_visited[bb] { continue }
-        base := bb * words
+        base := dead_idx[bb] * words
         for w in 0..words {
-            cur_init[w] = bb_in_init[base + w]
-            cur_uninit[w] = bb_in_uninit[base + w]
+            cur_init[w] = dead_init[base + w]
+            cur_uninit[w] = dead_uninit[base + w]
         }
         blk := body.blocks[bb]
         for si in blk.stmt_start..blk.stmt_end {
@@ -713,9 +1405,16 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
     InitState {
         trie: move trie,
         words: words,
+        full_words: full_words,
         bb_in_init: move bb_in_init,
         bb_in_uninit: move bb_in_uninit,
+        chain_heads: move chain_heads,
+        chain_tails: move chain_tails,
+        chain_id: move chain_id,
+        chain_next: move chain_next,
         reachable: move reachable,
+        rpo: move rpo,
+        rpo_pos: move rpo_pos,
         ok: ok,
     }
 }
