@@ -83,7 +83,7 @@ pub fn classify_type(types: &ht.TypeTable, ty: i32) -> ValClass {
         k == .FnPtr || k == .ExternFn || k == .ClosureEnv || k == .Task {
         return .Gp
     }
-    if k == .Enum && te.size <= 4 { return .Gp }
+    if k == .Enum && (te.size <= 4 || ht.is_opt_extern_fn(&types, ty) || (te.repr_ty >= 0 && te.size <= 8)) { return .Gp }
     if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return .Gp }
     .Agg
 }
@@ -117,6 +117,7 @@ fn is_f64_ty(types: &ht.TypeTable, ty: i32) -> bool {
 
 fn enum_payload_offset(types: &ht.TypeTable, enum_ty: i32, var_idx: i32, field_idx: i32) -> i32 {
     if enum_ty < 0 || enum_ty >= types.entries.len { return 0 }
+    if ht.is_opt_extern_fn(&types, enum_ty) { return 0 }
     te := &types.entries[enum_ty]
     al := if te.align > 0 { te.align } else { 4 }
     tag_aligned := align_up_i32(4, al)
@@ -4892,11 +4893,16 @@ fn emit_inst(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         if ins.res < 0 { return }
         sl := fc.plan.locs[ins.op_a]
         dst := dst_gp_reg(&fc, ins.res, a64.X0)
-        if sl.cls == .Agg {
+        aty := f.vals[ins.op_a].ty
+        if ht.is_opt_extern_fn(&types, aty) {
+            ra := load_gp_val(&mut fc, ins.op_a, a64.X1)
+            a64.cmp_imm(&mut fc.buf, true, ra, 0)
+            a64.cset(&mut fc.buf, dst, a64.CC_EQ) // 0 (NULL) -> 1 (None), non-null -> 0 (Some)
+        } else if sl.cls == .Agg {
             emit_ldr_off(&mut fc.buf, dst, a64.FP, -i64(sl.spill_off), 4, true)
         } else {
             ra := load_gp_val(&mut fc, ins.op_a, a64.X1)
-            a64.sxtw(&mut fc.buf, dst, ra)
+            emit_normalize_int(&mut fc.buf, &types, aty, dst, ra)
         }
         commit_gp_dst(&mut fc, ins.res, dst)
         return
@@ -4904,13 +4910,19 @@ fn emit_inst(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
 
     if k == .SetDiscriminant {
         addr := load_gp_val(&mut fc, ins.op_a, a64.X0)
+        if ht.is_opt_extern_fn(&types, ins.aux_ty) {
+            if ins.aux == 1 { a64.str(&mut fc.buf, a64.XZR, addr, 0, 8) }
+            return
+        }
         mut tag_v := i64(ins.aux)
+        mut tag_w := 4
         if ins.aux_ty >= 0 && ins.aux_ty < types.entries.len && types.entries[ins.aux_ty].kind == .Enum {
             ete := &types.entries[ins.aux_ty]
             if ins.aux >= 0 && ins.aux < ete.count { tag_v = types.variants[ete.inner_a + ins.aux].tag_value }
+            if ete.repr_ty >= 0 && ete.size > 0 && ete.size <= 8 { tag_w = ete.size }
         }
         a64.imm(&mut fc.buf, a64.X16, tag_v)
-        a64.str(&mut fc.buf, a64.X16, addr, 0, 4)
+        a64.str(&mut fc.buf, a64.X16, addr, 0, tag_w)
         return
     }
 
@@ -5031,7 +5043,7 @@ fn emit_inst(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
     if k == .ClosureMake {
         if ins.res < 0 { return }
         te := &types.entries[ins.ty]
-        cl_fn_id := if te.closure_fn_id >= 0 { te.closure_fn_id } else { ins.aux }
+        cl_fn_id := if ins.aux >= 0 { ins.aux } else { te.closure_fn_id }
         // Layout: [entry_fn (8B), drop_fn (8B), cap_0 (aligned 8B), ...]
         mut total_bytes := 16
         for ci in 0..ins.arg_len {
@@ -5366,15 +5378,24 @@ fn emit_map_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &s
     // .hash() intrinsic
     if id == hb.INTRINSIC_HASH && a_len >= 1 && tm.dest_val >= 0 {
         av := f.val_args[a_start]
-        mut aty := f.vals[av].ty
+        aty := f.vals[av].ty
         is_ref := types.entries[aty].kind == .Ref || types.entries[aty].kind == .MutRef
         inner := if is_ref { types.entries[aty].inner_a } else { aty }
-        kk := map_key_kind_arm64(&types, inner)
-        ksz := if type_size(&types, inner) > 0 { type_size(&types, inner) } else { 8 }
-        pushed := emit_materialize_val_ptr(&mut fc, &types, &rt, &f, av, inner, a64.X0)
-        a64.imm(&mut fc.buf, a64.X1, kk)
-        a64.imm(&mut fc.buf, a64.X2, i64(ksz))
-        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.hash_key)
+        mut pushed := 0
+        if is_ref {
+            load_gp_into(&mut fc, av, a64.X0)
+        } else {
+            pushed = emit_materialize_val_ptr(&mut fc, &types, &rt, &f, av, inner, a64.X0)
+        }
+        if inner >= 0 && inner < rt.hash_syms.len && rt.hash_syms[inner] >= 0 {
+            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.hash_syms[inner])
+        } else {
+            kk := map_key_kind_arm64(&types, inner)
+            ksz := if type_size(&types, inner) > 0 { type_size(&types, inner) } else { 8 }
+            a64.imm(&mut fc.buf, a64.X1, kk)
+            a64.imm(&mut fc.buf, a64.X2, i64(ksz))
+            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.hash_key)
+        }
         if pushed > 0 { a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, i64(pushed)) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
@@ -5638,7 +5659,7 @@ fn emit_map_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &s
                 a64.cmp_imm(&mut fc.buf, true, a64.X0, 0)
                 a64.cset(&mut fc.buf, a64.X0, a64.CC_GE)
                 store_gp_val(&mut fc, tm.dest_val, a64.X0)
-            } else if id == hb.INTRINSIC_MAP_FIND_INDEX || types.entries[f.vals[tm.dest_val].ty].kind != .Enum {
+            } else if types.entries[f.vals[tm.dest_val].ty].kind != .Enum {
                 store_gp_val(&mut fc, tm.dest_val, a64.X0)
             } else {
                 // Option<i32>
@@ -5799,11 +5820,18 @@ fn emit_map_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &s
         id == hb.INTRINSIC_MAP_TAKE_AT) && a_len >= 2 {
         arr_off := if id == hb.INTRINSIC_MAP_KEY_AT || (id == hb.INTRINSIC_MAP_TAKE_AT && is_set) { 0 } else { 8 }
         e_stride := if id == hb.INTRINSIC_MAP_KEY_AT || (id == hb.INTRINSIC_MAP_TAKE_AT && is_set) { k_stride } else { v_stride }
+        take_at_opt := id == hb.INTRINSIC_MAP_TAKE_AT && tm.dest_val >= 0 && types.entries[f.vals[tm.dest_val].ty].kind == .Enum
         load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X5) // idx
         a64.ldr(&mut fc.buf, a64.X6, a64.X4, arr_off, 8, false) // arr_hdr
         a64.ldr(&mut fc.buf, a64.X7, a64.X6, 8, 8, false) // len
         a64.cmp_reg(&mut fc.buf, true, a64.X5, a64.X7)
-        a64.b_cond(&mut fc.buf, a64.CC_HS, fc.trap_103)
+        lbl_ta_none := a64.label(&mut fc.buf)
+        lbl_ta_done := a64.label(&mut fc.buf)
+        if take_at_opt {
+            a64.b_cond(&mut fc.buf, a64.CC_HS, lbl_ta_none)
+        } else {
+            a64.b_cond(&mut fc.buf, a64.CC_HS, fc.trap_103)
+        }
         a64.ldr(&mut fc.buf, a64.X6, a64.X6, 0, 8, false) // data
         a64.imm(&mut fc.buf, a64.X16, i64(e_stride))
         a64.madd(&mut fc.buf, true, a64.X7, a64.X5, a64.X16, a64.X6)
@@ -5828,6 +5856,17 @@ fn emit_map_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &s
             }
             a64.ldp_post(&mut fc.buf, a64.X0, a64.X1, a64.SP, 16)
             emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.map_remove_idx)
+            if take_at_opt {
+                a64.b(&mut fc.buf, lbl_ta_done)
+                a64.mark(&mut fc.buf, lbl_ta_none)
+                dty := f.vals[tm.dest_val].ty
+                emit_sub_imm_any(&mut fc.buf, a64.X6, a64.FP, i64(fc.plan.locs[tm.dest_val].spill_off))
+                emit_memzero_size(&mut fc, &rt, a64.X6, type_size(&types, dty))
+                emit_sub_imm_any(&mut fc.buf, a64.X6, a64.FP, i64(fc.plan.locs[tm.dest_val].spill_off))
+                a64.imm(&mut fc.buf, a64.X1, 1)
+                emit_str_off(&mut fc.buf, a64.X1, a64.X6, 0, 4)
+                a64.mark(&mut fc.buf, lbl_ta_done)
+            }
         } else {
             emit_load_typed_to_dest(&mut fc, &types, &rt, &f, a64.X7, tm.dest_val)
             if tm.dest_val >= 0 && f.vals[tm.dest_val].ty == ht.TY_STRING {
@@ -7232,6 +7271,21 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
         return
     }
     if id == hb.INTRINSIC_PANIC {
+        if a_len > 0 {
+            av := f.val_args[a_start]
+            ak := types.entries[f.vals[av].ty].kind
+            if ak == .String {
+                load_gp_into(&mut fc, av, a64.X3)
+                a64.imm(&mut fc.buf, a64.X0, 2)
+                a64.add_imm(&mut fc.buf, true, false, a64.X1, a64.X3, 8)
+                a64.ldr(&mut fc.buf, a64.X2, a64.X3, 0, 8, false)
+                emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.print_str)
+            } else if ak == .FatStr {
+                load_fat_into(&mut fc, av, a64.X1, a64.X2)
+                a64.imm(&mut fc.buf, a64.X0, 2)
+                emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.print_str)
+            }
+        }
         a64.b(&mut fc.buf, fc.trap_105)
         return
     }
@@ -7635,8 +7689,20 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
             load_gp_into(&mut fc, av, a64.X5)
             tag_in_reg = true
         }
+        is_npo_opt := ht.is_opt_extern_fn(&types, ety)
         if !tag_in_reg {
-            a64.ldr(&mut fc.buf, a64.X5, a64.X4, 0, 4, true)
+            if is_npo_opt {
+                a64.ldr(&mut fc.buf, a64.X5, a64.X4, 0, 8, false)
+                a64.mov(&mut fc.buf, a64.X6, a64.X5)
+                a64.cmp_imm(&mut fc.buf, true, a64.X5, 0)
+                a64.cset(&mut fc.buf, a64.X5, a64.CC_EQ)
+            } else {
+                a64.ldr(&mut fc.buf, a64.X5, a64.X4, 0, 4, true)
+            }
+        } else if is_npo_opt {
+            a64.mov(&mut fc.buf, a64.X6, a64.X5)
+            a64.cmp_imm(&mut fc.buf, true, a64.X5, 0)
+            a64.cset(&mut fc.buf, a64.X5, a64.CC_EQ)
         }
         if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_RES_IS_OK {
             a64.cmp_imm(&mut fc.buf, true, a64.X5, 0)
@@ -7653,19 +7719,39 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
         ak := types.entries[f.vals[av].ty].kind
         if id == hb.INTRINSIC_UNWRAP || id == hb.INTRINSIC_UNWRAP_ERR {
             want: i64 = if id == hb.INTRINSIC_UNWRAP { 0 } else { 1 }
+            lbl_unw_ok := a64.label(&mut fc.buf)
             a64.cmp_imm(&mut fc.buf, true, a64.X5, want)
-            a64.b_cond(&mut fc.buf, a64.CC_NE, fc.trap_105)
+            a64.b_cond(&mut fc.buf, a64.CC_EQ, lbl_unw_ok)
+            msg := if id == hb.INTRINSIC_UNWRAP_ERR {
+                "called Result::unwrap_err() on Ok"
+            } else if types.entries[ety].name.len >= 7 && types.entries[ety].name[0..7] == "Result<" {
+                "called Result::unwrap() on Err"
+            } else {
+                "called Option::unwrap() on None"
+            }
+            fc.ro_counter += 1
+            msym := append_rodata_cstr(&mut m, "__unw_" + f.fn_id.str() + "_" + fc.ro_counter.str(), msg)
+            a64.imm(&mut fc.buf, a64.X0, 2)
+            emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X1, msym, 0)
+            a64.imm(&mut fc.buf, a64.X2, i64(msg.len))
+            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.print_str)
+            a64.b(&mut fc.buf, fc.trap_105)
+            a64.mark(&mut fc.buf, lbl_unw_ok)
             if tm.dest_val >= 0 {
                 d_ty := f.vals[tm.dest_val].ty
                 d_cls := fc.plan.locs[tm.dest_val].cls
                 poff := enum_payload_offset(&types, ety, i32(want), 0)
                 if d_cls == .Gp {
-                    sz := type_size(&types, d_ty)
-                    w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
-                    emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), w, is_signed_int_ty(&types, d_ty))
+                    if is_npo_opt {
+                        a64.mov(&mut fc.buf, a64.X0, a64.X6)
+                    } else {
+                        sz := type_size(&types, d_ty)
+                        w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+                        emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), w, is_signed_int_ty(&types, d_ty))
+                    }
                     if types.entries[d_ty].kind == .String {
                         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.str_retain)
-                    } else if !tag_in_reg && ak != .Ref && ak != .MutRef {
+                    } else if !tag_in_reg && ak != .Ref && ak != .MutRef && types.entries[ety].flags.bit_and(ht.TF_COPY) == 0 {
                         a64.imm(&mut fc.buf, a64.X10, 2)
                         a64.str(&mut fc.buf, a64.X10, a64.X4, 0, 4)
                     }
@@ -7681,7 +7767,7 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
                     emit_add_imm_any(&mut fc.buf, a64.X7, a64.X4, i64(poff))
                     emit_sub_imm_any(&mut fc.buf, a64.X6, a64.FP, i64(fc.plan.locs[tm.dest_val].spill_off))
                     emit_memcpy_size(&mut fc, &rt, a64.X6, a64.X7, type_size(&types, d_ty))
-                    if !tag_in_reg && ak != .Ref && ak != .MutRef {
+                    if !tag_in_reg && ak != .Ref && ak != .MutRef && types.entries[ety].flags.bit_and(ht.TF_COPY) == 0 {
                         emit_sub_imm_any(&mut fc.buf, a64.X4, a64.FP, i64(fc.plan.locs[av].spill_off))
                         a64.imm(&mut fc.buf, a64.X10, 2)
                         a64.str(&mut fc.buf, a64.X10, a64.X4, 0, 4)
@@ -7704,7 +7790,7 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
                 emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), w, is_signed_int_ty(&types, d_ty))
                 if types.entries[d_ty].kind == .String {
                     emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.str_retain)
-                } else if !tag_in_reg && ak != .Ref && ak != .MutRef {
+                } else if !tag_in_reg && ak != .Ref && ak != .MutRef && types.entries[ety].flags.bit_and(ht.TF_COPY) == 0 {
                     a64.imm(&mut fc.buf, a64.X10, 2)
                     a64.str(&mut fc.buf, a64.X10, a64.X4, 0, 4)
                 }
@@ -7755,7 +7841,7 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
                 emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), w, is_signed_int_ty(&types, d_ty))
                 if dk == .String {
                     emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.str_retain)
-                } else if !tag_in_reg && ak != .Ref && ak != .MutRef {
+                } else if !tag_in_reg && ak != .Ref && ak != .MutRef && types.entries[ety].flags.bit_and(ht.TF_COPY) == 0 {
                     a64.imm(&mut fc.buf, a64.X10, 2)
                     a64.str(&mut fc.buf, a64.X10, a64.X4, 0, 4)
                 }
@@ -10555,7 +10641,7 @@ fn emit_call_ty_eq_a64(b: &mut a64.ArmBuf, relocs: &mut []PendingReloc, types: &
     }
 }
 
-fn emit_key_hash_eq_helpers(m: &mut obj.ObjectModule, hir: &hb.HirProgram, fn_syms: &[]i32, rt: &mut RuntimeSyms) {
+fn emit_key_hash_eq_helpers(m: &mut obj.ObjectModule, hir: &hb.HirProgram, prog: &ssa.SsaProgram, fn_syms: &[]i32, rt: &mut RuntimeSyms) {
     types := &hir.types
     nt := types.entries.len
     mut needed: []bool = []
@@ -10606,6 +10692,19 @@ fn emit_key_hash_eq_helpers(m: &mut obj.ObjectModule, hir: &hb.HirProgram, fn_sy
         }
         if m_ty >= 0 && m_ty < nt && rt.eq_syms[m_ty] < 0 {
             rt.eq_syms[m_ty] = obj.add_symbol(&mut m, "__dunder_rt_map_eq_" + m_ty.str(), .Function, .Text, 0, 0, false)
+        }
+    }
+    for fi in 0..prog.funcs.len {
+        sf := &prog.funcs[fi]
+        for ti in 0..sf.terms.len {
+            tm := sf.terms[ti]
+            if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
+                av := sf.val_args[tm.arg_start]
+                if av >= 0 && av < sf.vals.len {
+                    aty := strip_ref_ty_a64(&types, sf.vals[av].ty)
+                    mark_key_hash_eq_ty(&types, aty, &mut needed)
+                }
+            }
         }
     }
     for ty in 0..nt {
@@ -11770,7 +11869,7 @@ pub fn emit_program_with_sources_opts(prog: &ssa.SsaProgram, hir: &hb.HirProgram
     mut rt := emit_runtime_stubs(&mut m, target, bss_args_off, bss_alloc_off, bss_prof_off, sym_prof_report)
     emit_deep_clone_helpers(&mut m, &hir.types, &prog, &mut rt)
     emit_drop_helpers(&mut m, &hir.types, &prog, &fn_syms, &mut rt)
-    emit_key_hash_eq_helpers(&mut m, &hir, &fn_syms, &mut rt)
+    emit_key_hash_eq_helpers(&mut m, &hir, &prog, &fn_syms, &mut rt)
 
     // 3. Emit every SSA function into ObjectModule
     for i in 0..prog.funcs.len {
