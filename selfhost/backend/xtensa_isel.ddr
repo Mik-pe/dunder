@@ -1,0 +1,3295 @@
+// Native Xtensa LX6 (ESP32) SSA Instruction Selector & Bare-Metal Runtime (`selfhost/backend/xtensa_isel.ddr`).
+// Compiles target-independent Typed SSA MIR (`selfhost/ssa/ssa_ir.ddr`) directly to a
+// bootable ESP32 ROM image (`0xE9` header + IRAM @ 0x40080000 + DRAM @ 0x3FFB0000)
+// using the Xtensa call0 ABI and `xtensa_enc.ddr`.
+
+import std.bytes as bytes
+import ..frontend.lexer as lexer
+import ..hir.hir_types as ht
+import ..hir.hir_body as hb
+import ..ssa.ssa_ir as ssa
+import xtensa_enc as xe
+import esp_image as ei
+
+// =========================================================================
+// Memory Map Constants (ESP32-D0WD)
+// =========================================================================
+
+// DRAM globals live at DRAM_BASE (0x3FFB0000):
+//   +0x00: __dunder_hp        (current bump pointer)
+//   +0x04: __dunder_heap_end  (0x3FFD8000)
+//   +0x08: __dunder_free_head (free-list head, unused/0 initially)
+//   +0x0C: __dunder_heap_base (start of dynamic heap; ptr < base is static rodata)
+//   +0x10: empty string/array header [len=0, cap=0]
+//   +0x18: empty string/array data pointer (0x3FFB0018) -> NUL-terminated 0
+const DRAM_GLOB_HP: u32        = 0x3FFB0000
+const DRAM_GLOB_HEAP_END: u32  = 0x3FFB0004
+const DRAM_GLOB_FREE_HEAD: u32 = 0x3FFB0008
+const DRAM_GLOB_HEAP_BASE: u32 = 0x3FFB000C
+const DRAM_EMPTY_PTR: u32      = 0x3FFB0018
+const DRAM_RODATA_START_OFF: i32 = 32
+
+// ESP32 Hardware MMIO Registers
+const UART0_FIFO_REG: u32   = 0x3FF40000
+const UART0_STATUS_REG: u32 = 0x3FF4001C
+const TIMG0_WDTCONFIG0: u32 = 0x3FF5F048
+const TIMG0_WDTWPROTECT: u32 = 0x3FF5F064
+const TIMG1_WDTCONFIG0: u32 = 0x3FF60048
+const TIMG1_WDTWPROTECT: u32 = 0x3FF60064
+const RTC_CNTL_WDTCONFIG0: u32 = 0x3FF4808C
+const RTC_CNTL_WDTWPROTECT: u32 = 0x3FF480A4
+const WDT_WKEY: u32 = 0x50D83AA1
+
+// =========================================================================
+// Value Representations & Context Structures
+// =========================================================================
+
+enum ValRep {
+    RepVoid,
+    RepI32,
+    RepI64,
+    RepFat,
+    RepAgg,
+}
+
+struct StrCacheEntry {
+    kind: i32, // 0=ConstStr, 1=ConstCStr, 2=ConstBlob
+    text: string,
+    blob_id: i32,
+    addr: u32,
+}
+
+struct LitFixup {
+    code_off: i32,
+    reg: i32,
+    lit_idx: i32,
+}
+
+struct CallFixup {
+    code_off: i32,
+    target_id: i32, // >= 0: user fn_id; < 0: runtime helper id
+    is_lit: bool,   // false: call0 at code_off; true: store target addr into literal[reg]
+    lit_idx: i32,
+}
+
+struct BranchFixup {
+    code_off: i32,
+    target_bb: i32,
+}
+
+// Runtime helper IDs (negative, passed to CallFixup.target_id)
+const RT_UART_PUTC: i32      = -1
+const RT_UART_WRITE: i32     = -2
+const RT_UART_PRINTLN: i32   = -3
+const RT_PRINT_BOOL: i32     = -4
+const RT_PRINT_I64: i32      = -5
+const RT_TRAP: i32           = -6
+const RT_ALLOC: i32          = -7
+const RT_ALLOC_TRY: i32      = -8
+const RT_FREE: i32           = -9
+const RT_MEMCPY: i32         = -10
+const RT_MEMZERO: i32        = -11
+const RT_MEMEQ: i32          = -12
+const RT_STR_CONCAT: i32     = -13
+const RT_FMT_INT: i32        = -14
+const RT_FMT_STR: i32        = -15
+const RT_MUL_U64: i32        = -16
+const RT_DIVMOD_U64: i32     = -17
+const RT_SHL64: i32          = -18
+const RT_SHR64: i32          = -19
+const RT_STR_SLICE: i32      = -20
+const RT_UTF8_VALID: i32     = -21
+const RT_COUNT: i32          = 22
+
+struct EspCtx {
+    code: []u8,
+    dram: []u8,
+    literals: []u32,
+    lit_fixups: []LitFixup,
+    call_fixups: []CallFixup,
+    str_cache: []StrCacheEntry,
+    fn_offsets: []i32,     // indexed by fn_id
+    rt_offsets: []i32,     // indexed by -target_id
+    start_off: i32,
+    heap_base_lit_idx: i32,
+}
+
+struct FnFrame {
+    frame_size: i32,
+    out_args_bytes: i32,
+    edge_tmp_off: i32,
+    sret_off: i32,
+    env_off: i32,
+    val_off: []i32,        // fp-relative offset for each SsaVal
+    slot_off: []i32,       // fp-relative offset for each StackSlot
+    inst_agg_off: []i32,   // fp-relative agg temp buffer for instructions returning RepAgg
+    term_agg_off: []i32,   // fp-relative agg temp buffer for terminators returning RepAgg
+    cap_count: i32,
+    cap_init_skipped: i32,
+}
+
+fn new_ctx() -> EspCtx {
+    mut dram: []u8 = []
+    for _ in 0..DRAM_RODATA_START_OFF { dram.push(0) }
+    mut rt_offs: []i32 = []
+    for _ in 0..RT_COUNT { rt_offs.push(-1) }
+    EspCtx {
+        code: [],
+        dram: move dram,
+        literals: [],
+        lit_fixups: [],
+        call_fixups: [],
+        str_cache: [],
+        fn_offsets: [],
+        rt_offsets: move rt_offs,
+        start_off: 0,
+        heap_base_lit_idx: -1,
+    }
+}
+
+fn align_up_i32(v: i32, al: i32) -> i32 {
+    if al <= 1 { return v }
+    rem := v % al
+    if rem == 0 { v } else { v + (al - rem) }
+}
+
+fn align_code4(ctx: &mut EspCtx) {
+    while ctx.code.len % 4 != 0 {
+        ctx.code.push(0)
+    }
+}
+
+fn align_dram(ctx: &mut EspCtx, al: i32) {
+    if al <= 1 { return }
+    rem := ctx.dram.len % al
+    if rem != 0 {
+        for _ in 0..(al - rem) { ctx.dram.push(0) }
+    }
+}
+
+fn push_dram_le32(ctx: &mut EspCtx, val: i32) {
+    bytes.append_le(&mut ctx.dram, i64(val), 4)
+}
+
+fn intern_lit(ctx: &mut EspCtx, val: u32) -> i32 {
+    for i in 0..ctx.literals.len {
+        if ctx.literals[i] == val { return i }
+    }
+    idx := ctx.literals.len
+    ctx.literals.push(val)
+    idx
+}
+
+fn emit_load_u32(ctx: &mut EspCtx, reg: i32, val: u32) {
+    if val <= 2047 {
+        xe.movi(&mut ctx.code, reg, i32(val))
+        return
+    }
+    if val >= 0xFFFFF800 {
+        xe.movi(&mut ctx.code, reg, i32(i64(val) - 4294967296))
+        return
+    }
+    lit_idx := intern_lit(&mut ctx, val)
+    off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    ctx.lit_fixups.push(LitFixup { code_off: off, reg: reg, lit_idx: lit_idx })
+}
+
+fn emit_load_i32(ctx: &mut EspCtx, reg: i32, val: i32) {
+    emit_load_u32(&mut ctx, reg, u32(i64(val).bit_and(4294967295)))
+}
+
+fn emit_call_rt(ctx: &mut EspCtx, rt_id: i32) {
+    off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    ctx.call_fixups.push(CallFixup { code_off: off, target_id: rt_id, is_lit: false, lit_idx: -1 })
+}
+
+fn emit_call_fn(ctx: &mut EspCtx, fn_id: i32) {
+    off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    ctx.call_fixups.push(CallFixup { code_off: off, target_id: fn_id, is_lit: false, lit_idx: -1 })
+}
+
+fn emit_load_fn_addr(ctx: &mut EspCtx, reg: i32, fn_id: i32) {
+    lit_idx := ctx.literals.len
+    ctx.literals.push(0)
+    off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    ctx.lit_fixups.push(LitFixup { code_off: off, reg: reg, lit_idx: lit_idx })
+    ctx.call_fixups.push(CallFixup { code_off: off, target_id: fn_id, is_lit: true, lit_idx: lit_idx })
+}
+
+// =========================================================================
+// Static RODATA Interning (DRAM @ 0x3FFB0000+)
+// =========================================================================
+
+fn intern_const_str(ctx: &mut EspCtx, text: string) -> u32 {
+    if text.len == 0 { return DRAM_EMPTY_PTR }
+    for i in 0..ctx.str_cache.len {
+        if ctx.str_cache[i].kind == 0 && ctx.str_cache[i].text == text {
+            return ctx.str_cache[i].addr
+        }
+    }
+    align_dram(&mut ctx, 8)
+    push_dram_le32(&mut ctx, text.len) // [ptr - 8] = len
+    push_dram_le32(&mut ctx, text.len) // [ptr - 4] = cap
+    addr_v := ei.DRAM_BASE + u32(ctx.dram.len)
+    bytes.append_utf8(&mut ctx.dram, text)
+    ctx.dram.push(0)
+    ctx.str_cache.push(StrCacheEntry { kind: 0, text: text.clone(), blob_id: -1, addr: addr_v })
+    addr_v
+}
+
+fn intern_const_cstr(ctx: &mut EspCtx, text: string) -> u32 {
+    for i in 0..ctx.str_cache.len {
+        if ctx.str_cache[i].kind == 1 && ctx.str_cache[i].text == text {
+            return ctx.str_cache[i].addr
+        }
+    }
+    align_dram(&mut ctx, 4)
+    addr_v := ei.DRAM_BASE + u32(ctx.dram.len)
+    bytes.append_utf8(&mut ctx.dram, text)
+    ctx.dram.push(0)
+    ctx.str_cache.push(StrCacheEntry { kind: 1, text: text.clone(), blob_id: -1, addr: addr_v })
+    addr_v
+}
+
+fn intern_embed_blob(ctx: &mut EspCtx, hir: &hb.HirProgram, blob_id: i32) -> u32 {
+    for i in 0..ctx.str_cache.len {
+        if ctx.str_cache[i].kind == 2 && ctx.str_cache[i].blob_id == blob_id {
+            return ctx.str_cache[i].addr
+        }
+    }
+    mut blen := 0
+    mut bstart := 0
+    if blob_id >= 0 && blob_id < hir.embed_starts.len {
+        bstart = hir.embed_starts[blob_id]
+        blen = hir.embed_counts[blob_id]
+    }
+    align_dram(&mut ctx, 8)
+    push_dram_le32(&mut ctx, blen)
+    push_dram_le32(&mut ctx, blen)
+    addr_v := ei.DRAM_BASE + u32(ctx.dram.len)
+    for k in 0..blen {
+        ctx.dram.push(hir.embed_blobs[bstart + k])
+    }
+    ctx.dram.push(0)
+    ctx.str_cache.push(StrCacheEntry { kind: 2, text: "", blob_id: blob_id, addr: addr_v })
+    addr_v
+}
+
+// =========================================================================
+// Type Layout & Representation Helpers (32-bit ESP32)
+// =========================================================================
+
+fn val_rep(types: &ht.TypeTable, ty: i32) -> ValRep {
+    if ty < 0 || ty >= types.entries.len { return .RepVoid }
+    te := &types.entries[ty]
+    k := te.kind
+    if k == .Unit || k == .Error || k == .Never { return .RepVoid }
+    if k == .I64 || k == .U64 || k == .F64 { return .RepI64 }
+    if k == .F32 { return .RepI32 }
+    if k == .FatStr || k == .FatSlice || k == .RegionSlice { return .RepFat }
+    if k == .Struct || k == .Tuple || k == .Union || k == .FixedArr {
+        if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return .RepI32 }
+        if te.size == 0 { return .RepVoid }
+        return .RepAgg
+    }
+    if k == .Enum {
+        if te.size <= 4 { return .RepI32 }
+        return .RepAgg
+    }
+    .RepI32
+}
+
+fn type_size(types: &ht.TypeTable, ty: i32) -> i32 {
+    if ty < 0 || ty >= types.entries.len { return 0 }
+    te := &types.entries[ty]
+    if te.kind == .Enum && te.size <= 4 { return 4 }
+    if te.size > 0 { return te.size }
+    k := te.kind
+    if k == .Unit || k == .Never || k == .Struct || k == .Tuple || k == .FixedArr { return 0 }
+    4
+}
+
+fn type_align(types: &ht.TypeTable, ty: i32) -> i32 {
+    if ty < 0 || ty >= types.entries.len { return 4 }
+    al := types.entries[ty].align
+    if al > 0 { al } else { 4 }
+}
+
+fn is_unsigned_kind(k: ht.TypeKind) -> bool {
+    k == .Bool || k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize ||
+    k == .Rune || k == .Ptr || k == .RawConst || k == .RawMut || k == .Ref || k == .MutRef
+}
+
+fn rep_words(rep: ValRep) -> i32 {
+    if rep == .RepVoid { return 0 }
+    if rep == .RepI64 || rep == .RepFat { return 2 }
+    1
+}
+
+// =========================================================================
+// Stack Frame Addressing Helpers (clobbers A11 if offset > 1020)
+// =========================================================================
+
+fn emit_add_imm(ctx: &mut EspCtx, dst: i32, src: i32, imm: i32) {
+    if imm == 0 {
+        if dst != src { xe.mov(&mut ctx.code, dst, src) }
+        return
+    }
+    if imm >= -128 && imm <= 127 {
+        xe.addi(&mut ctx.code, dst, src, imm)
+        return
+    }
+    if imm >= -32768 && imm <= 32512 && (imm % 256) == 0 {
+        xe.addmi(&mut ctx.code, dst, src, imm)
+        return
+    }
+    tmp := if dst == src { xe.A11 } else { dst }
+    emit_load_i32(&mut ctx, tmp, imm)
+    xe.add(&mut ctx.code, dst, src, tmp)
+}
+
+fn emit_load_fp32(ctx: &mut EspCtx, reg: i32, off: i32) {
+    if off >= 0 && off <= 1020 && (off % 4) == 0 {
+        xe.l32i(&mut ctx.code, reg, xe.FP, off)
+        return
+    }
+    emit_add_imm(&mut ctx, xe.A11, xe.FP, off)
+    xe.l32i(&mut ctx.code, reg, xe.A11, 0)
+}
+
+fn emit_store_fp32(ctx: &mut EspCtx, reg: i32, off: i32) {
+    if off >= 0 && off <= 1020 && (off % 4) == 0 {
+        xe.s32i(&mut ctx.code, reg, xe.FP, off)
+        return
+    }
+    emit_add_imm(&mut ctx, xe.A11, xe.FP, off)
+    xe.s32i(&mut ctx.code, reg, xe.A11, 0)
+}
+
+fn emit_load_base_32(ctx: &mut EspCtx, dst: i32, base: i32, off: i32) {
+    if off >= 0 && off <= 1020 && (off % 4) == 0 {
+        xe.l32i(&mut ctx.code, dst, base, off)
+        return
+    }
+    emit_add_imm(&mut ctx, xe.A11, base, off)
+    xe.l32i(&mut ctx.code, dst, xe.A11, 0)
+}
+
+fn emit_store_base_32(ctx: &mut EspCtx, src: i32, base: i32, off: i32) {
+    if off >= 0 && off <= 1020 && (off % 4) == 0 {
+        xe.s32i(&mut ctx.code, src, base, off)
+        return
+    }
+    emit_add_imm(&mut ctx, xe.A11, base, off)
+    xe.s32i(&mut ctx.code, src, xe.A11, 0)
+}
+
+// =========================================================================
+// Built-in Bare-Metal Runtime Helpers (Xtensa LX6 machine code)
+// =========================================================================
+
+fn emit_branch_back(ctx: &mut EspCtx, target_off: i32, kind: i32, r1: i32, r2: i32) {
+    delta := target_off - ctx.code.len
+    if kind == 0 { xe.bge(&mut ctx.code, r1, r2, delta) }
+    else if kind == 1 { xe.blt(&mut ctx.code, r1, r2, delta) }
+    else if kind == 2 { xe.bne(&mut ctx.code, r1, r2, delta) }
+    else if kind == 3 { xe.beq(&mut ctx.code, r1, r2, delta) }
+    else if kind == 4 { xe.bgeu(&mut ctx.code, r1, r2, delta) }
+    else if kind == 5 { xe.bltu(&mut ctx.code, r1, r2, delta) }
+}
+
+fn emit_rt_uart_putc(ctx: &mut EspCtx) {
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_UART_PUTC] = ctx.code.len
+    // a2 = byte (low 8 bits)
+    emit_load_u32(&mut ctx, xe.A8, UART0_STATUS_REG)
+    emit_load_u32(&mut ctx, xe.A9, UART0_FIFO_REG)
+    xe.movi(&mut ctx.code, xe.A10, 120)
+    wait_loop := ctx.code.len
+    xe.memw(&mut ctx.code)
+    xe.l32i(&mut ctx.code, xe.A11, xe.A8, 0)
+    xe.extui(&mut ctx.code, xe.A11, xe.A11, 16, 8)
+    emit_branch_back(&mut ctx, wait_loop, 0, xe.A11, xe.A10) // bge a11, 120, wait_loop
+    xe.extui(&mut ctx.code, xe.A2, xe.A2, 0, 8)
+    xe.s32i(&mut ctx.code, xe.A2, xe.A9, 0)
+    xe.memw(&mut ctx.code)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_uart_write(ctx: &mut EspCtx, append_crlf: bool) {
+    align_code4(&mut ctx)
+    id := if append_crlf { RT_UART_PRINTLN } else { RT_UART_WRITE }
+    ctx.rt_offsets[-id] = ctx.code.len
+    // a2 = ptr, a3 = len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 8)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 4)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+    xe.mov(&mut ctx.code, xe.A13, xe.A3)
+    loop_top := ctx.code.len
+    br_done := ctx.code.len
+    xe.nop(&mut ctx.code) // beqz a13, done
+    xe.l8ui(&mut ctx.code, xe.A2, xe.A12, 0)
+    if append_crlf {
+        // If byte == '\n' (10), send '\r' first
+        xe.movi(&mut ctx.code, xe.A8, 10)
+        br_not_nl := ctx.code.len
+        xe.nop(&mut ctx.code) // bne a2, a8, not_nl
+        xe.movi(&mut ctx.code, xe.A2, 13)
+        emit_call_rt(&mut ctx, RT_UART_PUTC)
+        xe.movi(&mut ctx.code, xe.A2, 10)
+        xe.patch24(&mut ctx.code, br_not_nl, xe.encode_br(9, xe.A2, xe.A8, ctx.code.len - br_not_nl))
+    }
+    emit_call_rt(&mut ctx, RT_UART_PUTC)
+    xe.addi(&mut ctx.code, xe.A12, xe.A12, 1)
+    xe.addi(&mut ctx.code, xe.A13, xe.A13, -1)
+    xe.j_rel(&mut ctx.code, loop_top - ctx.code.len)
+    done_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_done, xe.encode_bz(0, xe.A13, done_off - br_done))
+    if append_crlf {
+        xe.movi(&mut ctx.code, xe.A2, 13)
+        emit_call_rt(&mut ctx, RT_UART_PUTC)
+        xe.movi(&mut ctx.code, xe.A2, 10)
+        emit_call_rt(&mut ctx, RT_UART_PUTC)
+    }
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 4)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 8)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_print_bool(ctx: &mut EspCtx) {
+    t_addr := intern_const_str(&mut ctx, "true")
+    f_addr := intern_const_str(&mut ctx, "false")
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_PRINT_BOOL] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    br_false := ctx.code.len
+    xe.nop(&mut ctx.code)
+    emit_load_u32(&mut ctx, xe.A2, t_addr)
+    xe.movi(&mut ctx.code, xe.A3, 4)
+    br_end := ctx.code.len
+    xe.nop(&mut ctx.code)
+    f_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_false, xe.encode_bz(0, xe.A2, f_off - br_false))
+    emit_load_u32(&mut ctx, xe.A2, f_addr)
+    xe.movi(&mut ctx.code, xe.A3, 5)
+    end_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_end, xe.encode_j(end_off - br_end))
+    emit_call_rt(&mut ctx, RT_UART_PRINTLN)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_memcpy_memzero_memeq(ctx: &mut EspCtx) {
+    // __rt_memcpy(a2=dst, a3=src, a4=len) -> a2=dst
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_MEMCPY] = ctx.code.len
+    xe.mov(&mut ctx.code, xe.A8, xe.A2)
+    cp_loop := ctx.code.len
+    br_cp_done := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.l8ui(&mut ctx.code, xe.A9, xe.A3, 0)
+    xe.s8i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.addi(&mut ctx.code, xe.A8, xe.A8, 1)
+    xe.addi(&mut ctx.code, xe.A3, xe.A3, 1)
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, -1)
+    xe.j_rel(&mut ctx.code, cp_loop - ctx.code.len)
+    xe.patch24(&mut ctx.code, br_cp_done, xe.encode_bz(0, xe.A4, ctx.code.len - br_cp_done))
+    xe.ret(&mut ctx.code)
+
+    // __rt_memzero(a2=dst, a3=len)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_MEMZERO] = ctx.code.len
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    mz_loop := ctx.code.len
+    br_mz_done := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.s8i(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.addi(&mut ctx.code, xe.A2, xe.A2, 1)
+    xe.addi(&mut ctx.code, xe.A3, xe.A3, -1)
+    xe.j_rel(&mut ctx.code, mz_loop - ctx.code.len)
+    xe.patch24(&mut ctx.code, br_mz_done, xe.encode_bz(0, xe.A3, ctx.code.len - br_mz_done))
+    xe.ret(&mut ctx.code)
+
+    // __rt_memeq(a2=p1, a3=p2, a4=len) -> a2=1|0
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_MEMEQ] = ctx.code.len
+    eq_loop := ctx.code.len
+    br_eq_ok := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.l8ui(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.l8ui(&mut ctx.code, xe.A9, xe.A3, 0)
+    br_eq_ne := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A2, xe.A2, 1)
+    xe.addi(&mut ctx.code, xe.A3, xe.A3, 1)
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, -1)
+    xe.j_rel(&mut ctx.code, eq_loop - ctx.code.len)
+    ok_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_eq_ok, xe.encode_bz(0, xe.A4, ok_off - br_eq_ok))
+    xe.movi(&mut ctx.code, xe.A2, 1)
+    xe.ret(&mut ctx.code)
+    ne_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_eq_ne, xe.encode_br(9, xe.A8, xe.A9, ne_off - br_eq_ne))
+    xe.movi(&mut ctx.code, xe.A2, 0)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_alloc_and_free(ctx: &mut EspCtx) {
+    // __rt_alloc_try(a2 = bytes) -> a2 = ptr or 0
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_ALLOC_TRY] = ctx.code.len
+    // Align size up to 8 bytes (min 8)
+    xe.movi(&mut ctx.code, xe.A8, 8)
+    xe.bge(&mut ctx.code, xe.A2, xe.A8, 6)
+    xe.mov(&mut ctx.code, xe.A2, xe.A8)
+    xe.addi(&mut ctx.code, xe.A2, xe.A2, 7)
+    xe.movi(&mut ctx.code, xe.A8, -8)
+    xe.and_(&mut ctx.code, xe.A2, xe.A2, xe.A8)
+    emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HP)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)   // cur_hp
+    xe.add(&mut ctx.code, xe.A10, xe.A9, xe.A2) // next_hp
+    emit_load_u32(&mut ctx, xe.A11, DRAM_GLOB_HEAP_END)
+    xe.l32i(&mut ctx.code, xe.A11, xe.A11, 0)
+    br_oom := ctx.code.len
+    xe.nop(&mut ctx.code) // bltu a11, a10, oom (if heap_end < next_hp)
+    xe.s32i(&mut ctx.code, xe.A10, xe.A8, 0)
+    xe.mov(&mut ctx.code, xe.A2, xe.A9)
+    xe.ret(&mut ctx.code)
+    oom_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_oom, xe.encode_br(3, xe.A11, xe.A10, oom_off - br_oom))
+    xe.movi(&mut ctx.code, xe.A2, 0)
+    xe.ret(&mut ctx.code)
+
+    // __rt_alloc(a2 = bytes) -> a2 = ptr (traps if OOM)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_ALLOC] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    emit_call_rt(&mut ctx, RT_ALLOC_TRY)
+    br_ok := ctx.code.len
+    xe.nop(&mut ctx.code) // bnez a2, ok
+    xe.movi(&mut ctx.code, xe.A2, hb.TRAP_PANIC)
+    emit_call_rt(&mut ctx, RT_TRAP)
+    ok_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_ok, xe.encode_bz(1, xe.A2, ok_off - br_ok))
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.ret(&mut ctx.code)
+
+    // __rt_free(a2 = ptr) -> no-op bump heap free (safe for static rodata & null)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_FREE] = ctx.code.len
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_mul_div_shift_64(ctx: &mut EspCtx) {
+    // __rt_mul_u64(a2=alo, a3=ahi, a4=blo, a5=bhi) -> a2=lo, a3=hi
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_MUL_U64] = ctx.code.len
+    xe.mull(&mut ctx.code, xe.A8, xe.A2, xe.A4)   // lo = alo * blo
+    xe.muluh(&mut ctx.code, xe.A9, xe.A2, xe.A4)  // hi0 = muluh(alo, blo)
+    xe.mull(&mut ctx.code, xe.A10, xe.A2, xe.A5)  // alo * bhi
+    xe.mull(&mut ctx.code, xe.A11, xe.A3, xe.A4)  // ahi * blo
+    xe.add(&mut ctx.code, xe.A9, xe.A9, xe.A10)
+    xe.add(&mut ctx.code, xe.A3, xe.A9, xe.A11)
+    xe.mov(&mut ctx.code, xe.A2, xe.A8)
+    xe.ret(&mut ctx.code)
+
+    // __rt_shl64(a2=lo, a3=hi, a4=shift) -> a2=lo, a3=hi
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_SHL64] = ctx.code.len
+    xe.extui(&mut ctx.code, xe.A4, xe.A4, 0, 6) // sh &= 63
+    br_shl_zero := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.movi(&mut ctx.code, xe.A8, 32)
+    br_shl_lt32 := ctx.code.len
+    xe.nop(&mut ctx.code) // bltu a4, 32, lt32
+    // shift >= 32
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, -32)
+    xe.ssl(&mut ctx.code, xe.A4)
+    xe.sll(&mut ctx.code, xe.A3, xe.A2)
+    xe.movi(&mut ctx.code, xe.A2, 0)
+    xe.ret(&mut ctx.code)
+    lt32_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_shl_lt32, xe.encode_br(3, xe.A4, xe.A8, lt32_off - br_shl_lt32))
+    // 1 <= shift < 32
+    xe.ssl(&mut ctx.code, xe.A4)
+    xe.sll(&mut ctx.code, xe.A9, xe.A3) // hi << sh
+    xe.sll(&mut ctx.code, xe.A10, xe.A2) // lo << sh
+    xe.sub(&mut ctx.code, xe.A8, xe.A8, xe.A4) // 32 - sh
+    xe.ssr(&mut ctx.code, xe.A8)
+    xe.srl(&mut ctx.code, xe.A11, xe.A2) // lo >> (32 - sh)
+    xe.or_(&mut ctx.code, xe.A3, xe.A9, xe.A11)
+    xe.mov(&mut ctx.code, xe.A2, xe.A10)
+    shl_done := ctx.code.len
+    xe.patch24(&mut ctx.code, br_shl_zero, xe.encode_bz(0, xe.A4, shl_done - br_shl_zero))
+    xe.ret(&mut ctx.code)
+
+    // __rt_shr64(a2=lo, a3=hi, a4=shift, a5=is_signed) -> a2=lo, a3=hi
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_SHR64] = ctx.code.len
+    xe.extui(&mut ctx.code, xe.A4, xe.A4, 0, 6)
+    br_shr_zero := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.movi(&mut ctx.code, xe.A8, 32)
+    br_shr_lt32 := ctx.code.len
+    xe.nop(&mut ctx.code) // bltu a4, 32, lt32
+    // shift >= 32
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, -32)
+    xe.ssr(&mut ctx.code, xe.A4)
+    br_shr_uns1 := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.sra(&mut ctx.code, xe.A2, xe.A3)
+    xe.srai(&mut ctx.code, xe.A3, xe.A3, 31)
+    xe.ret(&mut ctx.code)
+    uns1_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_shr_uns1, xe.encode_bz(0, xe.A5, uns1_off - br_shr_uns1))
+    xe.srl(&mut ctx.code, xe.A2, xe.A3)
+    xe.movi(&mut ctx.code, xe.A3, 0)
+    xe.ret(&mut ctx.code)
+    shr_lt32_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_shr_lt32, xe.encode_br(3, xe.A4, xe.A8, shr_lt32_off - br_shr_lt32))
+    // 1 <= shift < 32
+    xe.ssr(&mut ctx.code, xe.A4)
+    xe.srl(&mut ctx.code, xe.A9, xe.A2) // lo >> sh
+    xe.sub(&mut ctx.code, xe.A8, xe.A8, xe.A4) // 32 - sh
+    xe.ssl(&mut ctx.code, xe.A8)
+    xe.sll(&mut ctx.code, xe.A10, xe.A3) // hi << (32 - sh)
+    xe.or_(&mut ctx.code, xe.A2, xe.A9, xe.A10)
+    xe.ssr(&mut ctx.code, xe.A4)
+    br_shr_uns2 := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.sra(&mut ctx.code, xe.A3, xe.A3)
+    xe.ret(&mut ctx.code)
+    uns2_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_shr_uns2, xe.encode_bz(0, xe.A5, uns2_off - br_shr_uns2))
+    xe.srl(&mut ctx.code, xe.A3, xe.A3)
+    shr_done := ctx.code.len
+    xe.patch24(&mut ctx.code, br_shr_zero, xe.encode_bz(0, xe.A4, shr_done - br_shr_zero))
+    xe.ret(&mut ctx.code)
+
+    // __rt_divmod_u64(a2=nlo, a3=nhi, a4=dlo, a5=dhi) -> (qlo,qhi)=(a2,a3), (rlo,rhi)=(a4,a5)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_DIVMOD_U64] = ctx.code.len
+    // Frame: sp+0..3: nlo, sp+4..7: nhi, sp+8..11: dlo, sp+12..15: dhi,
+    // sp+16..19: qlo, sp+20..23: qhi, sp+24..27: rlo, sp+28..31: rhi, sp+32..35: cnt
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -48)
+    xe.s32i(&mut ctx.code, xe.A2, xe.SP, 0)
+    xe.s32i(&mut ctx.code, xe.A3, xe.SP, 4)
+    xe.s32i(&mut ctx.code, xe.A4, xe.SP, 8)
+    xe.s32i(&mut ctx.code, xe.A5, xe.SP, 12)
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 16)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 20)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 24)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 28)
+    xe.movi(&mut ctx.code, xe.A8, 64)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 32)
+    div_loop := ctx.code.len
+    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 32)
+    br_div_done := ctx.code.len
+    xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A8, xe.A8, -1)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 32)
+    // Shift q = (q << 1), r = (r << 1) | msb(n), n = (n << 1)
+    xe.l32i(&mut ctx.code, xe.A2, xe.SP, 16)
+    xe.l32i(&mut ctx.code, xe.A3, xe.SP, 20)
+    xe.slli(&mut ctx.code, xe.A3, xe.A3, 1)
+    xe.extui(&mut ctx.code, xe.A9, xe.A2, 31, 1)
+    xe.or_(&mut ctx.code, xe.A3, xe.A3, xe.A9)
+    xe.slli(&mut ctx.code, xe.A2, xe.A2, 1)
+    xe.s32i(&mut ctx.code, xe.A2, xe.SP, 16)
+    xe.s32i(&mut ctx.code, xe.A3, xe.SP, 20)
+
+    xe.l32i(&mut ctx.code, xe.A2, xe.SP, 0)
+    xe.l32i(&mut ctx.code, xe.A3, xe.SP, 4)
+    xe.extui(&mut ctx.code, xe.A10, xe.A3, 31, 1) // msb(n)
+    xe.slli(&mut ctx.code, xe.A3, xe.A3, 1)
+    xe.extui(&mut ctx.code, xe.A9, xe.A2, 31, 1)
+    xe.or_(&mut ctx.code, xe.A3, xe.A3, xe.A9)
+    xe.slli(&mut ctx.code, xe.A2, xe.A2, 1)
+    xe.s32i(&mut ctx.code, xe.A2, xe.SP, 0)
+    xe.s32i(&mut ctx.code, xe.A3, xe.SP, 4)
+
+    xe.l32i(&mut ctx.code, xe.A4, xe.SP, 24)
+    xe.l32i(&mut ctx.code, xe.A5, xe.SP, 28)
+    xe.slli(&mut ctx.code, xe.A5, xe.A5, 1)
+    xe.extui(&mut ctx.code, xe.A9, xe.A4, 31, 1)
+    xe.or_(&mut ctx.code, xe.A5, xe.A5, xe.A9)
+    xe.slli(&mut ctx.code, xe.A4, xe.A4, 1)
+    xe.or_(&mut ctx.code, xe.A4, xe.A4, xe.A10) // r |= msb(n)
+    // Compare r >= d: if rhi > dhi || (rhi == dhi && rlo >= dlo)
+    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 8)
+    xe.l32i(&mut ctx.code, xe.A9, xe.SP, 12)
+    br_rhi_lt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a5, a9, no_sub
+    br_rhi_gt := ctx.code.len; xe.nop(&mut ctx.code) // bne a5, a9, do_sub
+    br_rlo_lt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a4, a8, no_sub
+    do_sub_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_rhi_gt, xe.encode_br(9, xe.A5, xe.A9, do_sub_off - br_rhi_gt))
+    // r -= d; q |= 1
+    xe.sub(&mut ctx.code, xe.A5, xe.A5, xe.A9)
+    xe.bgeu(&mut ctx.code, xe.A4, xe.A8, 6)
+    xe.addi(&mut ctx.code, xe.A5, xe.A5, -1)
+    xe.sub(&mut ctx.code, xe.A4, xe.A4, xe.A8)
+    xe.l32i(&mut ctx.code, xe.A10, xe.SP, 16)
+    xe.movi(&mut ctx.code, xe.A11, 1)
+    xe.or_(&mut ctx.code, xe.A10, xe.A10, xe.A11)
+    xe.s32i(&mut ctx.code, xe.A10, xe.SP, 16)
+    no_sub_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_rhi_lt, xe.encode_br(3, xe.A5, xe.A9, no_sub_off - br_rhi_lt))
+    xe.patch24(&mut ctx.code, br_rlo_lt, xe.encode_br(3, xe.A4, xe.A8, no_sub_off - br_rlo_lt))
+    xe.s32i(&mut ctx.code, xe.A4, xe.SP, 24)
+    xe.s32i(&mut ctx.code, xe.A5, xe.SP, 28)
+    xe.j_rel(&mut ctx.code, div_loop - ctx.code.len)
+    div_done := ctx.code.len
+    xe.patch24(&mut ctx.code, br_div_done, xe.encode_bz(0, xe.A8, div_done - br_div_done))
+    xe.l32i(&mut ctx.code, xe.A2, xe.SP, 16)
+    xe.l32i(&mut ctx.code, xe.A3, xe.SP, 20)
+    xe.l32i(&mut ctx.code, xe.A4, xe.SP, 24)
+    xe.l32i(&mut ctx.code, xe.A5, xe.SP, 28)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 48)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_fmt_str_clean(ctx: &mut EspCtx) {
+    // Clean version of __rt_fmt_str without invalid negative s32i
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_FMT_STR] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -32)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 28)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 24)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 20)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 16)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2) // src ptr
+    xe.mov(&mut ctx.code, xe.A13, xe.A3) // len
+    xe.addi(&mut ctx.code, xe.A2, xe.A13, 17)
+    emit_call_rt(&mut ctx, RT_ALLOC)
+    xe.s32i(&mut ctx.code, xe.A13, xe.A2, 8)
+    xe.s32i(&mut ctx.code, xe.A13, xe.A2, 12)
+    xe.addi(&mut ctx.code, xe.A14, xe.A2, 16) // dst ptr
+    xe.mov(&mut ctx.code, xe.A2, xe.A14)
+    xe.mov(&mut ctx.code, xe.A3, xe.A12)
+    xe.mov(&mut ctx.code, xe.A4, xe.A13)
+    emit_call_rt(&mut ctx, RT_MEMCPY)
+    xe.add(&mut ctx.code, xe.A8, xe.A14, xe.A13)
+    xe.movi(&mut ctx.code, xe.A9, 0)
+    xe.s8i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.mov(&mut ctx.code, xe.A2, xe.A14)
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 16)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 20)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 24)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 28)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 32)
+    xe.ret(&mut ctx.code)
+
+    // __rt_str_concat(a2=p1, a3=l1, a4=p2, a5=l2) -> a2=new_str_ptr
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_STR_CONCAT] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -48)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 44)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 40)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 36)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 32)
+    xe.s32i(&mut ctx.code, xe.A2, xe.SP, 0)  // p1
+    xe.s32i(&mut ctx.code, xe.A3, xe.SP, 4)  // l1
+    xe.s32i(&mut ctx.code, xe.A4, xe.SP, 8)  // p2
+    xe.s32i(&mut ctx.code, xe.A5, xe.SP, 12) // l2
+    xe.add(&mut ctx.code, xe.A12, xe.A3, xe.A5) // total = l1 + l2
+    xe.addi(&mut ctx.code, xe.A2, xe.A12, 17)
+    emit_call_rt(&mut ctx, RT_ALLOC)
+    xe.s32i(&mut ctx.code, xe.A12, xe.A2, 8)
+    xe.s32i(&mut ctx.code, xe.A12, xe.A2, 12)
+    xe.addi(&mut ctx.code, xe.A13, xe.A2, 16) // dst
+    xe.mov(&mut ctx.code, xe.A2, xe.A13)
+    xe.l32i(&mut ctx.code, xe.A3, xe.SP, 0)
+    xe.l32i(&mut ctx.code, xe.A4, xe.SP, 4)
+    emit_call_rt(&mut ctx, RT_MEMCPY)
+    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 4)
+    xe.add(&mut ctx.code, xe.A2, xe.A13, xe.A8)
+    xe.l32i(&mut ctx.code, xe.A3, xe.SP, 8)
+    xe.l32i(&mut ctx.code, xe.A4, xe.SP, 12)
+    emit_call_rt(&mut ctx, RT_MEMCPY)
+    xe.add(&mut ctx.code, xe.A8, xe.A13, xe.A12)
+    xe.movi(&mut ctx.code, xe.A9, 0)
+    xe.s8i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.mov(&mut ctx.code, xe.A2, xe.A13)
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 32)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 36)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 40)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 44)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 48)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_fmt_int_and_print(ctx: &mut EspCtx) {
+    // __rt_fmt_int(a2=lo, a3=hi, a4=radix, a5=width, a6=pad, a7=flags(bit0=upper,bit1=uns)) -> a2=string
+    // Local stack (96 bytes): sp+0..63 = digit buf (64B), sp+64=neg, sp+68=radix, sp+72=width, sp+76=pad, sp+80=upper
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_FMT_INT] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -112)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 108)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 104)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 100)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 96)
+    xe.s32i(&mut ctx.code, xe.A4, xe.SP, 68) // radix
+    xe.s32i(&mut ctx.code, xe.A5, xe.SP, 72) // width
+    xe.s32i(&mut ctx.code, xe.A6, xe.SP, 76) // pad
+    xe.extui(&mut ctx.code, xe.A8, xe.A7, 0, 1)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 80) // upper
+    xe.extui(&mut ctx.code, xe.A9, xe.A7, 1, 1) // uns
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 64) // neg = 0
+    // If !uns && hi < 0: neg = 1, val = -val
+    br_no_neg1 := ctx.code.len; xe.nop(&mut ctx.code) // bnez a9, no_neg
+    br_no_neg2 := ctx.code.len; xe.nop(&mut ctx.code) // bgez a3, no_neg
+    xe.movi(&mut ctx.code, xe.A8, 1)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 64)
+    // 64-bit negate (a2, a3) = (0, 0) - (a2, a3)
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A2)
+    xe.sub(&mut ctx.code, xe.A11, xe.A8, xe.A3)
+    xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6)
+    xe.addi(&mut ctx.code, xe.A11, xe.A11, -1)
+    xe.mov(&mut ctx.code, xe.A2, xe.A10)
+    xe.mov(&mut ctx.code, xe.A3, xe.A11)
+    no_neg_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_no_neg1, xe.encode_bz(1, xe.A9, no_neg_off - br_no_neg1))
+    xe.patch24(&mut ctx.code, br_no_neg2, xe.encode_bz(3, xe.A3, no_neg_off - br_no_neg2))
+
+    // a12 = val_lo, a13 = val_hi, a14 = write_cursor (starts at 64, grows down)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+    xe.mov(&mut ctx.code, xe.A13, xe.A3)
+    xe.movi(&mut ctx.code, xe.A14, 64)
+    // do-while loop
+    dig_loop := ctx.code.len
+    xe.mov(&mut ctx.code, xe.A2, xe.A12)
+    xe.mov(&mut ctx.code, xe.A3, xe.A13)
+    xe.l32i(&mut ctx.code, xe.A4, xe.SP, 68) // radix
+    xe.movi(&mut ctx.code, xe.A5, 0)
+    emit_call_rt(&mut ctx, RT_DIVMOD_U64)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+    xe.mov(&mut ctx.code, xe.A13, xe.A3)
+    // rem in a4 -> ASCII
+    xe.movi(&mut ctx.code, xe.A8, 10)
+    br_lt10 := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.l32i(&mut ctx.code, xe.A9, xe.SP, 80)
+    br_upper := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, 87) // 'a' - 10
+    br_dig_char := ctx.code.len; xe.nop(&mut ctx.code)
+    upper_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_upper, xe.encode_bz(1, xe.A9, upper_off - br_upper))
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, 55) // 'A' - 10
+    br_dig_char2 := ctx.code.len; xe.nop(&mut ctx.code)
+    lt10_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_lt10, xe.encode_br(2, xe.A4, xe.A8, lt10_off - br_lt10))
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, 48) // '0'
+    dig_char_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_dig_char, xe.encode_j(dig_char_off - br_dig_char))
+    xe.patch24(&mut ctx.code, br_dig_char2, xe.encode_j(dig_char_off - br_dig_char2))
+    xe.addi(&mut ctx.code, xe.A14, xe.A14, -1)
+    xe.add(&mut ctx.code, xe.A8, xe.SP, xe.A14)
+    xe.s8i(&mut ctx.code, xe.A4, xe.A8, 0)
+    xe.or_(&mut ctx.code, xe.A8, xe.A12, xe.A13)
+    xe.bnez(&mut ctx.code, xe.A8, dig_loop - ctx.code.len)
+
+    // Prepend '-' if neg != 0
+    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 64)
+    br_not_minus := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A14, xe.A14, -1)
+    xe.add(&mut ctx.code, xe.A8, xe.SP, xe.A14)
+    xe.movi(&mut ctx.code, xe.A9, 45)
+    xe.s8i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.patch24(&mut ctx.code, br_not_minus, xe.encode_bz(0, xe.A8, ctx.code.len - br_not_minus))
+
+    // Left-pad up to width if needed (while 64 - a14 < width && a14 > 0)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 72) // width
+    pad_loop := ctx.code.len
+    xe.movi(&mut ctx.code, xe.A8, 64)
+    xe.sub(&mut ctx.code, xe.A8, xe.A8, xe.A14) // cur_len
+    br_pad_done1 := ctx.code.len; xe.nop(&mut ctx.code) // bge a8, a12, pad_done
+    br_pad_done2 := ctx.code.len; xe.nop(&mut ctx.code) // beqz a14, pad_done
+    xe.addi(&mut ctx.code, xe.A14, xe.A14, -1)
+    xe.add(&mut ctx.code, xe.A8, xe.SP, xe.A14)
+    xe.l32i(&mut ctx.code, xe.A9, xe.SP, 76) // pad char
+    xe.s8i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.j_rel(&mut ctx.code, pad_loop - ctx.code.len)
+    pad_done := ctx.code.len
+    xe.patch24(&mut ctx.code, br_pad_done1, xe.encode_br(10, xe.A8, xe.A12, pad_done - br_pad_done1))
+    xe.patch24(&mut ctx.code, br_pad_done2, xe.encode_bz(0, xe.A14, pad_done - br_pad_done2))
+
+    // Create heap string via __rt_fmt_str(sp + a14, 64 - a14, 0, 0)
+    xe.add(&mut ctx.code, xe.A2, xe.SP, xe.A14)
+    xe.movi(&mut ctx.code, xe.A3, 64)
+    xe.sub(&mut ctx.code, xe.A3, xe.A3, xe.A14)
+    xe.movi(&mut ctx.code, xe.A4, 0)
+    xe.movi(&mut ctx.code, xe.A5, 0)
+    emit_call_rt(&mut ctx, RT_FMT_STR)
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 96)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 100)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 104)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 108)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 112)
+    xe.ret(&mut ctx.code)
+
+    // __rt_print_i64(a2=lo, a3=hi, a4=is_unsigned)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_PRINT_I64] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 8)
+    // call __rt_fmt_int(lo, hi, 10, 0, 32, uns << 1)
+    xe.mov(&mut ctx.code, xe.A7, xe.A4)
+    xe.slli(&mut ctx.code, xe.A7, xe.A7, 1)
+    xe.movi(&mut ctx.code, xe.A4, 10)
+    xe.movi(&mut ctx.code, xe.A5, 0)
+    xe.movi(&mut ctx.code, xe.A6, 32)
+    emit_call_rt(&mut ctx, RT_FMT_INT)
+    // Print returned string (ptr=a2, len=[a2-8])
+    xe.addi(&mut ctx.code, xe.A8, xe.A2, -8)
+    xe.l32i(&mut ctx.code, xe.A3, xe.A8, 0)
+    emit_call_rt(&mut ctx, RT_UART_PRINTLN)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 8)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_str_slice_and_utf8(ctx: &mut EspCtx) {
+    // __rt_str_slice(a2=ptr, a3=len, a4=start, a5=end) -> a2=new_str
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_STR_SLICE] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    // Bounds check: start < 0 || end < start || end > len
+    br_bad1 := ctx.code.len; xe.nop(&mut ctx.code) // bltz a4, trap
+    br_bad2 := ctx.code.len; xe.nop(&mut ctx.code) // blt a5, a4, trap
+    br_bad3 := ctx.code.len; xe.nop(&mut ctx.code) // blt a3, a5, trap
+    xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A4)
+    xe.sub(&mut ctx.code, xe.A3, xe.A5, xe.A4)
+    xe.movi(&mut ctx.code, xe.A4, 0)
+    xe.movi(&mut ctx.code, xe.A5, 0)
+    emit_call_rt(&mut ctx, RT_FMT_STR)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.ret(&mut ctx.code)
+    trap_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_bad1, xe.encode_bz(2, xe.A4, trap_off - br_bad1))
+    xe.patch24(&mut ctx.code, br_bad2, xe.encode_br(2, xe.A5, xe.A4, trap_off - br_bad2))
+    xe.patch24(&mut ctx.code, br_bad3, xe.encode_br(2, xe.A3, xe.A5, trap_off - br_bad3))
+    xe.movi(&mut ctx.code, xe.A2, hb.TRAP_BOUNDS)
+    emit_call_rt(&mut ctx, RT_TRAP)
+
+    // __rt_utf8_valid(a2=ptr, a3=len) -> a2=1|0 (checks ASCII / valid UTF-8 sequences)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_UTF8_VALID] = ctx.code.len
+    // Simple byte scan validating UTF-8 leading/continuation bytes
+    utf_loop := ctx.code.len
+    br_u_done := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.l8ui(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.movi(&mut ctx.code, xe.A9, 128)
+    br_ascii := ctx.code.len; xe.nop(&mut ctx.code) // bltu a8, 128, step1
+    // Multi-byte: check 2/3/4 byte prefix
+    xe.movi(&mut ctx.code, xe.A9, 0xC2)
+    br_bad_u1 := ctx.code.len; xe.nop(&mut ctx.code) // bltu a8, 0xC2, bad
+    xe.movi(&mut ctx.code, xe.A9, 0xE0)
+    br_u2 := ctx.code.len; xe.nop(&mut ctx.code) // bltu a8, 0xE0, len2
+    xe.movi(&mut ctx.code, xe.A9, 0xF0)
+    br_u3 := ctx.code.len; xe.nop(&mut ctx.code) // bltu a8, 0xF0, len3
+    xe.movi(&mut ctx.code, xe.A9, 0xF5)
+    br_bad_u2 := ctx.code.len; xe.nop(&mut ctx.code) // bgeu a8, 0xF5, bad
+    xe.movi(&mut ctx.code, xe.A10, 4); br_chk := ctx.code.len; xe.nop(&mut ctx.code)
+    u2_off := ctx.code.len; xe.patch24(&mut ctx.code, br_u2, xe.encode_br(3, xe.A8, xe.A9, u2_off - br_u2))
+    xe.movi(&mut ctx.code, xe.A10, 2); br_chk2 := ctx.code.len; xe.nop(&mut ctx.code)
+    u3_off := ctx.code.len; xe.patch24(&mut ctx.code, br_u3, xe.encode_br(3, xe.A8, xe.A9, u3_off - br_u3))
+    xe.movi(&mut ctx.code, xe.A10, 3)
+    chk_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_chk, xe.encode_j(chk_off - br_chk))
+    xe.patch24(&mut ctx.code, br_chk2, xe.encode_j(chk_off - br_chk2))
+    br_bad_u3 := ctx.code.len; xe.nop(&mut ctx.code) // bltu a3, a10, bad
+    xe.sub(&mut ctx.code, xe.A3, xe.A3, xe.A10)
+    xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A10)
+    xe.j_rel(&mut ctx.code, utf_loop - ctx.code.len)
+    ascii_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_ascii, xe.encode_br(3, xe.A8, xe.A9, ascii_off - br_ascii))
+    xe.addi(&mut ctx.code, xe.A2, xe.A2, 1)
+    xe.addi(&mut ctx.code, xe.A3, xe.A3, -1)
+    xe.j_rel(&mut ctx.code, utf_loop - ctx.code.len)
+    u_done := ctx.code.len
+    xe.patch24(&mut ctx.code, br_u_done, xe.encode_bz(0, xe.A3, u_done - br_u_done))
+    xe.movi(&mut ctx.code, xe.A2, 1)
+    xe.ret(&mut ctx.code)
+    bad_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_bad_u1, xe.encode_br(3, xe.A8, xe.A9, bad_off - br_bad_u1))
+    xe.patch24(&mut ctx.code, br_bad_u2, xe.encode_br(11, xe.A8, xe.A9, bad_off - br_bad_u2))
+    xe.patch24(&mut ctx.code, br_bad_u3, xe.encode_br(3, xe.A3, xe.A10, bad_off - br_bad_u3))
+    xe.movi(&mut ctx.code, xe.A2, 0)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_rt_trap(ctx: &mut EspCtx) {
+    panic_hdr := intern_const_str(&mut ctx, "\nPANIC trap ")
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_TRAP] = ctx.code.len
+    // a2 = trap code
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+    emit_load_u32(&mut ctx, xe.A2, panic_hdr)
+    xe.movi(&mut ctx.code, xe.A3, 12)
+    emit_call_rt(&mut ctx, RT_UART_WRITE)
+    xe.mov(&mut ctx.code, xe.A2, xe.A12)
+    xe.movi(&mut ctx.code, xe.A3, 0)
+    xe.movi(&mut ctx.code, xe.A4, 0)
+    emit_call_rt(&mut ctx, RT_PRINT_I64)
+    halt_loop := ctx.code.len
+    xe.j_rel(&mut ctx.code, halt_loop - ctx.code.len)
+}
+
+fn emit_wdt_disable(ctx: &mut EspCtx, protect_reg: u32, cfg_reg: u32) {
+    emit_load_u32(&mut ctx, xe.A8, WDT_WKEY)
+    emit_load_u32(&mut ctx, xe.A9, protect_reg)
+    emit_load_u32(&mut ctx, xe.A10, cfg_reg)
+    xe.movi(&mut ctx.code, xe.A11, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A9, 0)
+    xe.memw(&mut ctx.code)
+    xe.s32i(&mut ctx.code, xe.A11, xe.A10, 0)
+    xe.memw(&mut ctx.code)
+    xe.s32i(&mut ctx.code, xe.A11, xe.A9, 0)
+    xe.memw(&mut ctx.code)
+}
+
+fn emit_start_entry(ctx: &mut EspCtx, entry_fn_id: i32) {
+    align_code4(&mut ctx)
+    ctx.start_off = ctx.code.len
+
+    // 1. Set PS = 0x20 (UM=1, WOE=0, EXCM=0, INTLEVEL=0) & disable interrupts
+    xe.movi(&mut ctx.code, xe.A2, 0x20)
+    xe.wsr(&mut ctx.code, xe.A2, xe.SR_PS)
+    xe.rsync(&mut ctx.code)
+    xe.movi(&mut ctx.code, xe.A2, 0)
+    xe.wsr(&mut ctx.code, xe.A2, xe.SR_INTENABLE)
+    xe.rsync(&mut ctx.code)
+
+    // 2. Initialize stack pointer SP = 0x3FFE0000
+    emit_load_u32(&mut ctx, xe.SP, ei.DRAM_STACK_TOP)
+
+    // 3. Disable TIMG0, TIMG1, and RTC watchdogs
+    emit_wdt_disable(&mut ctx, TIMG0_WDTWPROTECT, TIMG0_WDTCONFIG0)
+    emit_wdt_disable(&mut ctx, TIMG1_WDTWPROTECT, TIMG1_WDTCONFIG0)
+    emit_wdt_disable(&mut ctx, RTC_CNTL_WDTWPROTECT, RTC_CNTL_WDTCONFIG0)
+
+    // 4. Initialize DRAM heap globals (heap_base patched after all rodata is interned)
+    ctx.heap_base_lit_idx = ctx.literals.len
+    ctx.literals.push(0)
+    emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HP)
+    hb_fix_off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    ctx.lit_fixups.push(LitFixup { code_off: hb_fix_off, reg: xe.A9, lit_idx: ctx.heap_base_lit_idx })
+    emit_load_u32(&mut ctx, xe.A10, ei.DRAM_HEAP_END)
+    xe.movi(&mut ctx.code, xe.A11, 0)
+    xe.s32i(&mut ctx.code, xe.A9, xe.A8, 0)    // hp = heap_base
+    xe.s32i(&mut ctx.code, xe.A10, xe.A8, 4)   // heap_end = 0x3FFD8000
+    xe.s32i(&mut ctx.code, xe.A11, xe.A8, 8)   // free_head = 0
+    xe.s32i(&mut ctx.code, xe.A9, xe.A8, 12)   // heap_base
+    xe.s32i(&mut ctx.code, xe.A11, xe.A8, 16)  // empty_len = 0
+    xe.s32i(&mut ctx.code, xe.A11, xe.A8, 20)  // empty_cap = 0
+    xe.s32i(&mut ctx.code, xe.A11, xe.A8, 24)  // empty_data = 0
+    xe.memw(&mut ctx.code)
+
+    // 5. Call user entry function (main)
+    if entry_fn_id >= 0 {
+        emit_call_fn(&mut ctx, entry_fn_id)
+    }
+
+    // 6. Drain UART0 TX FIFO before halting
+    emit_load_u32(&mut ctx, xe.A8, UART0_STATUS_REG)
+    drain_loop := ctx.code.len
+    xe.memw(&mut ctx.code)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.extui(&mut ctx.code, xe.A9, xe.A9, 16, 8)
+    xe.bnez(&mut ctx.code, xe.A9, drain_loop - ctx.code.len)
+
+    halt := ctx.code.len
+    xe.j_rel(&mut ctx.code, halt - ctx.code.len)
+}
+
+fn emit_runtime_helpers(ctx: &mut EspCtx) {
+    emit_rt_uart_putc(&mut ctx)
+    emit_rt_uart_write(&mut ctx, false)
+    emit_rt_uart_write(&mut ctx, true)
+    emit_rt_print_bool(&mut ctx)
+    emit_rt_memcpy_memzero_memeq(&mut ctx)
+    emit_rt_alloc_and_free(&mut ctx)
+    emit_rt_mul_div_shift_64(&mut ctx)
+    emit_rt_fmt_str_clean(&mut ctx)
+    emit_rt_fmt_int_and_print(&mut ctx)
+    emit_rt_str_slice_and_utf8(&mut ctx)
+    emit_rt_trap(&mut ctx)
+}
+
+// =========================================================================
+// Function Frame Layout Planner
+// =========================================================================
+
+fn call_out_words(types: &ht.TypeTable, f: &ssa.SsaFunc, tm: &ssa.SsaTerm) -> i32 {
+    mut w := 0
+    if tm.kind == .IndirectCall { w += 1 } // env_ptr
+    if tm.dest_val >= 0 && val_rep(&types, f.vals[tm.dest_val].ty) == .RepAgg { w += 1 }
+    for i in 0..tm.arg_len {
+        av := f.val_args[tm.arg_start + i]
+        w += rep_words(val_rep(&types, f.vals[av].ty))
+    }
+    if w > 6 { w - 6 } else { 0 }
+}
+
+fn plan_func_frame(types: &ht.TypeTable, f: &ssa.SsaFunc) -> FnFrame {
+    mut max_stack_args := 0
+    mut max_edge_words := 0
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 { continue }
+        tm := &f.terms[tid]
+        if tm.kind == .Call || tm.kind == .IndirectCall || tm.kind == .ExternCall {
+            sw := call_out_words(&types, &f, &tm)
+            if sw > max_stack_args { max_stack_args = sw }
+        }
+        if tm.arg_len > 0 && (tm.kind == .Goto || tm.kind == .Branch || tm.kind == .Switch) {
+            mut ew := 0
+            for k in 0..tm.arg_len { ew += rep_words(val_rep(&types, f.vals[f.val_args[tm.arg_start + k]].ty)) }
+            if ew > max_edge_words { max_edge_words = ew }
+        }
+        if tm.arg2_len > 0 && tm.kind == .Branch {
+            mut ew2 := 0
+            for k in 0..tm.arg2_len { ew2 += rep_words(val_rep(&types, f.vals[f.val_args[tm.arg2_start + k]].ty)) }
+            if ew2 > max_edge_words { max_edge_words = ew2 }
+        }
+    }
+
+    mut cursor := max_stack_args * 4
+    edge_tmp_off := cursor
+    cursor += max_edge_words * 4
+
+    sret_off := if val_rep(&types, f.ret_ty) == .RepAgg { cursor } else { -1 }
+    if sret_off >= 0 { cursor += 4 }
+
+    env_off := if f.is_closure_body { cursor } else { -1 }
+    if env_off >= 0 { cursor += 4 }
+
+    mut slot_off: []i32 = []
+    for si in 0..f.slots.len {
+        sl := &f.slots[si]
+        if sl.dead {
+            slot_off.push(-1)
+            continue
+        }
+        al := if sl.align > 4 { sl.align } else { 4 }
+        cursor = align_up_i32(cursor, al)
+        slot_off.push(cursor)
+        sz := if sl.size > 0 { sl.size } else { 4 }
+        cursor += align_up_i32(sz, 4)
+    }
+
+    mut val_off: []i32 = []
+    for vi in 0..f.vals.len {
+        rep := val_rep(&types, f.vals[vi].ty)
+        if rep == .RepVoid {
+            val_off.push(-1)
+        } else if rep == .RepI64 || rep == .RepFat {
+            cursor = align_up_i32(cursor, 4)
+            val_off.push(cursor)
+            cursor += 8
+        } else {
+            cursor = align_up_i32(cursor, 4)
+            val_off.push(cursor)
+            cursor += 4
+        }
+    }
+
+    mut inst_agg_off: []i32 = []
+    for ii in 0..f.insts.len {
+        ins := &f.insts[ii]
+        if (ins.kind == .Load && val_rep(&types, ins.ty) == .RepAgg) {
+            al := type_align(&types, ins.ty)
+            cursor = align_up_i32(cursor, if al > 4 { al } else { 4 })
+            inst_agg_off.push(cursor)
+            sz := type_size(&types, ins.ty)
+            cursor += align_up_i32(if sz > 0 { sz } else { 4 }, 4)
+        } else {
+            inst_agg_off.push(-1)
+        }
+    }
+
+    mut term_agg_off: []i32 = []
+    for ti in 0..f.terms.len {
+        tm := &f.terms[ti]
+        if tm.dest_val >= 0 && val_rep(&types, f.vals[tm.dest_val].ty) == .RepAgg {
+            dty := f.vals[tm.dest_val].ty
+            al := type_align(&types, dty)
+            cursor = align_up_i32(cursor, if al > 4 { al } else { 4 })
+            term_agg_off.push(cursor)
+            sz := type_size(&types, dty)
+            cursor += align_up_i32(if sz > 0 { sz } else { 4 }, 4)
+        } else {
+            term_agg_off.push(-1)
+        }
+    }
+
+    // Reserve 20 bytes at top of frame for saved a12, a13, a14, a15 (fp), a0 (ra)
+    cursor = align_up_i32(cursor + 20, 16)
+    mut cap_count := 0
+    if f.is_closure_body {
+        for si in 0..f.slots.len {
+            if f.slots[si].is_param && si >= 1 + f.param_count { cap_count += 1 }
+        }
+    }
+
+    FnFrame {
+        frame_size: cursor,
+        out_args_bytes: max_stack_args * 4,
+        edge_tmp_off: edge_tmp_off,
+        sret_off: sret_off,
+        env_off: env_off,
+        val_off: move val_off,
+        slot_off: move slot_off,
+        inst_agg_off: move inst_agg_off,
+        term_agg_off: move term_agg_off,
+        cap_count: cap_count,
+        cap_init_skipped: 0,
+    }
+}
+
+// =========================================================================
+// Value Load / Store / Normalization Helpers
+// =========================================================================
+
+fn emit_load_val32(ctx: &mut EspCtx, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, reg: i32) {
+    if v < 0 || v >= fr.val_off.len || fr.val_off[v] < 0 {
+        xe.movi(&mut ctx.code, reg, 0)
+        return
+    }
+    emit_load_fp32(&mut ctx, reg, fr.val_off[v])
+}
+
+fn emit_load_val64(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, lo_reg: i32, hi_reg: i32) {
+    rep := val_rep(&types, f.vals[v].ty)
+    if rep == .RepI64 || rep == .RepFat {
+        off := fr.val_off[v]
+        emit_load_fp32(&mut ctx, lo_reg, off)
+        emit_load_fp32(&mut ctx, hi_reg, off + 4)
+        return
+    }
+    emit_load_val32(&mut ctx, &f, &fr, v, lo_reg)
+    k := types.entries[f.vals[v].ty].kind
+    if is_unsigned_kind(k) {
+        xe.movi(&mut ctx.code, hi_reg, 0)
+    } else {
+        xe.srai(&mut ctx.code, hi_reg, lo_reg, 31)
+    }
+}
+
+fn emit_store_val32(ctx: &mut EspCtx, fr: &FnFrame, v: i32, reg: i32) {
+    if v < 0 || v >= fr.val_off.len || fr.val_off[v] < 0 { return }
+    emit_store_fp32(&mut ctx, reg, fr.val_off[v])
+}
+
+fn emit_store_val64(ctx: &mut EspCtx, fr: &FnFrame, v: i32, lo_reg: i32, hi_reg: i32) {
+    if v < 0 || v >= fr.val_off.len || fr.val_off[v] < 0 { return }
+    off := fr.val_off[v]
+    emit_store_fp32(&mut ctx, lo_reg, off)
+    emit_store_fp32(&mut ctx, hi_reg, off + 4)
+}
+
+fn emit_narrow_norm_clean(ctx: &mut EspCtx, reg: i32, k: ht.TypeKind) {
+    if k == .Bool {
+        br_nz := ctx.code.len; xe.nop(&mut ctx.code)
+        xe.movi(&mut ctx.code, reg, 0)
+        br_end := ctx.code.len; xe.nop(&mut ctx.code)
+        nz_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_nz, xe.encode_bz(1, reg, nz_off - br_nz))
+        xe.movi(&mut ctx.code, reg, 1)
+        xe.patch24(&mut ctx.code, br_end, xe.encode_j(ctx.code.len - br_end))
+        return
+    }
+    if k == .U8 { xe.extui(&mut ctx.code, reg, reg, 0, 8) }
+    else if k == .U16 { xe.extui(&mut ctx.code, reg, reg, 0, 16) }
+    else if k == .I8 { xe.sext(&mut ctx.code, reg, reg, 7) }
+    else if k == .I16 { xe.sext(&mut ctx.code, reg, reg, 15) }
+}
+
+fn emit_mem_load_scalar(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32, dst: i32, base: i32, off: i32) {
+    k := types.entries[ty].kind
+    if off < 0 || off > 255 || (k != .I8 && k != .U8 && k != .Bool && (off > 510 || (off % 2) != 0)) {
+        emit_add_imm(&mut ctx, xe.A11, base, off)
+        emit_mem_load_scalar(&mut ctx, &types, ty, dst, xe.A11, 0)
+        return
+    }
+    if k == .I8 {
+        xe.l8ui(&mut ctx.code, dst, base, off)
+        xe.sext(&mut ctx.code, dst, dst, 7)
+    } else if k == .U8 || k == .Bool {
+        xe.l8ui(&mut ctx.code, dst, base, off)
+    } else if k == .I16 {
+        xe.l16si(&mut ctx.code, dst, base, off)
+    } else if k == .U16 {
+        xe.l16ui(&mut ctx.code, dst, base, off)
+    } else {
+        emit_load_base_32(&mut ctx, dst, base, off)
+    }
+}
+
+fn emit_mem_store_scalar(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32, src: i32, base: i32, off: i32) {
+    k := types.entries[ty].kind
+    if off < 0 || off > 255 || (k != .I8 && k != .U8 && k != .Bool && (off > 510 || (off % 2) != 0)) {
+        emit_add_imm(&mut ctx, xe.A11, base, off)
+        emit_mem_store_scalar(&mut ctx, &types, ty, src, xe.A11, 0)
+        return
+    }
+    if k == .I8 || k == .U8 || k == .Bool {
+        xe.s8i(&mut ctx.code, src, base, off)
+    } else if k == .I16 || k == .U16 {
+        xe.s16i(&mut ctx.code, src, base, off)
+    } else {
+        emit_store_base_32(&mut ctx, src, base, off)
+    }
+}
+
+fn emit_memcpy_call(ctx: &mut EspCtx, dst_reg: i32, src_reg: i32, sz: i32) {
+    if sz <= 0 { return }
+    if dst_reg != xe.A2 { xe.mov(&mut ctx.code, xe.A2, dst_reg) }
+    if src_reg != xe.A3 { xe.mov(&mut ctx.code, xe.A3, src_reg) }
+    emit_load_i32(&mut ctx, xe.A4, sz)
+    emit_call_rt(&mut ctx, RT_MEMCPY)
+}
+
+fn emit_memzero_call(ctx: &mut EspCtx, dst_reg: i32, sz: i32) {
+    if sz <= 0 { return }
+    if dst_reg != xe.A2 { xe.mov(&mut ctx.code, xe.A2, dst_reg) }
+    emit_load_i32(&mut ctx, xe.A3, sz)
+    emit_call_rt(&mut ctx, RT_MEMZERO)
+}
+
+fn emit_trap_if_nz(ctx: &mut EspCtx, cond_reg: i32, trap_code: i32) {
+    br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+    emit_load_i32(&mut ctx, xe.A2, trap_code)
+    emit_call_rt(&mut ctx, RT_TRAP)
+    xe.patch24(&mut ctx.code, br_ok, xe.encode_bz(0, cond_reg, ctx.code.len - br_ok))
+}
+
+fn emit_trap_if_zero(ctx: &mut EspCtx, cond_reg: i32, trap_code: i32) {
+    br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+    emit_load_i32(&mut ctx, xe.A2, trap_code)
+    emit_call_rt(&mut ctx, RT_TRAP)
+    xe.patch24(&mut ctx.code, br_ok, xe.encode_bz(1, cond_reg, ctx.code.len - br_ok))
+}
+
+// =========================================================================
+// SSA Instruction Lowering
+// =========================================================================
+
+fn emit_cmp_to_bool(ctx: &mut EspCtx, br_kind: i32, r_lhs: i32, r_rhs: i32, dst: i32) {
+    // Sets dst = 1 if comparison holds, else 0. br_kind: 1=beq, 9=bne, 2=blt, 10=bge, 3=bltu, 11=bgeu
+    br_t := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.movi(&mut ctx.code, dst, 0)
+    br_end := ctx.code.len; xe.nop(&mut ctx.code)
+    t_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_t, xe.encode_br(br_kind, r_lhs, r_rhs, t_off - br_t))
+    xe.movi(&mut ctx.code, dst, 1)
+    xe.patch24(&mut ctx.code, br_end, xe.encode_j(ctx.code.len - br_end))
+}
+
+fn emit_binary_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+    opty := f.vals[ins.op_a].ty
+    ok := types.entries[opty].kind
+    rep := val_rep(&types, opty)
+    op := ins.aux
+
+    // String concatenation & equality
+    if ok == .String || ok == .FatStr {
+        if op == hb.BINOP_ADD && ok == .String {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+            emit_load_base_32(&mut ctx, xe.A3, xe.A2, -8) // wait: negative offset uses A11!
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A4)
+            emit_load_base_32(&mut ctx, xe.A5, xe.A4, -8)
+            emit_call_rt(&mut ctx, RT_STR_CONCAT)
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+            return
+        }
+        if op == hb.BINOP_EQ || op == hb.BINOP_NE {
+            if ok == .FatStr {
+                emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A4)
+                emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A3, xe.A5)
+            } else {
+                emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+                emit_load_base_32(&mut ctx, xe.A4, xe.A2, -8)
+                emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+                emit_load_base_32(&mut ctx, xe.A5, xe.A3, -8)
+            }
+            br_eq_len := ctx.code.len; xe.nop(&mut ctx.code)
+            xe.movi(&mut ctx.code, xe.A2, 0)
+            br_done := ctx.code.len; xe.nop(&mut ctx.code)
+            eq_len_off := ctx.code.len
+            xe.patch24(&mut ctx.code, br_eq_len, xe.encode_br(1, xe.A4, xe.A5, eq_len_off - br_eq_len))
+            emit_call_rt(&mut ctx, RT_MEMEQ)
+            xe.patch24(&mut ctx.code, br_done, xe.encode_j(ctx.code.len - br_done))
+            if op == hb.BINOP_NE {
+                xe.movi(&mut ctx.code, xe.A8, 1)
+                xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A8)
+            }
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+            return
+        }
+    }
+
+    uns := is_unsigned_kind(ok)
+    if rep == .RepI32 || rep == .RepAgg {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+        if op == hb.BINOP_ADD { xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A3); emit_narrow_norm_clean(&mut ctx, xe.A2, ok) }
+        else if op == hb.BINOP_SUB { xe.sub(&mut ctx.code, xe.A2, xe.A2, xe.A3); emit_narrow_norm_clean(&mut ctx, xe.A2, ok) }
+        else if op == hb.BINOP_MUL { xe.mull(&mut ctx.code, xe.A2, xe.A2, xe.A3); emit_narrow_norm_clean(&mut ctx, xe.A2, ok) }
+        else if op == hb.BINOP_DIV {
+            if uns { xe.quou(&mut ctx.code, xe.A2, xe.A2, xe.A3) } else { xe.quos(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            emit_narrow_norm_clean(&mut ctx, xe.A2, ok)
+        } else if op == hb.BINOP_MOD {
+            if uns { xe.remu(&mut ctx.code, xe.A2, xe.A2, xe.A3) } else { xe.rems(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            emit_narrow_norm_clean(&mut ctx, xe.A2, ok)
+        } else if op == hb.BINOP_AND { xe.and_(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+        else if op == hb.BINOP_OR { xe.or_(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+        else if op == hb.BINOP_EQ { emit_cmp_to_bool(&mut ctx, 1, xe.A2, xe.A3, xe.A2) }
+        else if op == hb.BINOP_NE { emit_cmp_to_bool(&mut ctx, 9, xe.A2, xe.A3, xe.A2) }
+        else if op == hb.BINOP_LT { emit_cmp_to_bool(&mut ctx, if uns { 3 } else { 2 }, xe.A2, xe.A3, xe.A2) }
+        else if op == hb.BINOP_GE { emit_cmp_to_bool(&mut ctx, if uns { 11 } else { 10 }, xe.A2, xe.A3, xe.A2) }
+        else if op == hb.BINOP_GT { emit_cmp_to_bool(&mut ctx, if uns { 3 } else { 2 }, xe.A3, xe.A2, xe.A2) }
+        else if op == hb.BINOP_LE { emit_cmp_to_bool(&mut ctx, if uns { 11 } else { 10 }, xe.A3, xe.A2, xe.A2) }
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if rep == .RepI64 {
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A4, xe.A5)
+        if op == hb.BINOP_ADD {
+            xe.add(&mut ctx.code, xe.A8, xe.A2, xe.A4)
+            xe.add(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6)
+            xe.addi(&mut ctx.code, xe.A3, xe.A3, 1)
+            xe.mov(&mut ctx.code, xe.A2, xe.A8)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else if op == hb.BINOP_SUB {
+            xe.sub(&mut ctx.code, xe.A8, xe.A2, xe.A4)
+            xe.sub(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            xe.bgeu(&mut ctx.code, xe.A2, xe.A4, 6)
+            xe.addi(&mut ctx.code, xe.A3, xe.A3, -1)
+            xe.mov(&mut ctx.code, xe.A2, xe.A8)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else if op == hb.BINOP_MUL {
+            emit_call_rt(&mut ctx, RT_MUL_U64)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else if op == hb.BINOP_DIV || op == hb.BINOP_MOD {
+            if uns {
+                emit_call_rt(&mut ctx, RT_DIVMOD_U64)
+                if op == hb.BINOP_DIV { emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3) }
+                else { emit_store_val64(&mut ctx, &fr, ins.res, xe.A4, xe.A5) }
+            } else {
+                // Signed 64-bit div/mod: track signs on stack, divide magnitudes, restore sign
+                xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+                xe.xor_(&mut ctx.code, xe.A8, xe.A3, xe.A5) // q_neg = ahi ^ bhi < 0
+                xe.s32i(&mut ctx.code, xe.A8, xe.SP, 0)
+                xe.s32i(&mut ctx.code, xe.A3, xe.SP, 4) // r_neg = ahi < 0
+                // abs(a)
+                br_apos := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.movi(&mut ctx.code, xe.A8, 0)
+                xe.sub(&mut ctx.code, xe.A9, xe.A8, xe.A2); xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A3)
+                xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6); xe.addi(&mut ctx.code, xe.A10, xe.A10, -1)
+                xe.mov(&mut ctx.code, xe.A2, xe.A9); xe.mov(&mut ctx.code, xe.A3, xe.A10)
+                xe.patch24(&mut ctx.code, br_apos, xe.encode_bz(3, xe.A3, ctx.code.len - br_apos))
+                // abs(b)
+                br_bpos := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.movi(&mut ctx.code, xe.A8, 0)
+                xe.sub(&mut ctx.code, xe.A9, xe.A8, xe.A4); xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A5)
+                xe.bgeu(&mut ctx.code, xe.A8, xe.A4, 6); xe.addi(&mut ctx.code, xe.A10, xe.A10, -1)
+                xe.mov(&mut ctx.code, xe.A4, xe.A9); xe.mov(&mut ctx.code, xe.A5, xe.A10)
+                xe.patch24(&mut ctx.code, br_bpos, xe.encode_bz(3, xe.A5, ctx.code.len - br_bpos))
+                emit_call_rt(&mut ctx, RT_DIVMOD_U64)
+                if op == hb.BINOP_DIV {
+                    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 0)
+                    br_qpos := ctx.code.len; xe.nop(&mut ctx.code)
+                    xe.movi(&mut ctx.code, xe.A8, 0)
+                    xe.sub(&mut ctx.code, xe.A9, xe.A8, xe.A2); xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A3)
+                    xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6); xe.addi(&mut ctx.code, xe.A10, xe.A10, -1)
+                    xe.mov(&mut ctx.code, xe.A2, xe.A9); xe.mov(&mut ctx.code, xe.A3, xe.A10)
+                    xe.patch24(&mut ctx.code, br_qpos, xe.encode_bz(3, xe.A8, ctx.code.len - br_qpos))
+                    emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+                } else {
+                    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 4)
+                    br_rpos := ctx.code.len; xe.nop(&mut ctx.code)
+                    xe.movi(&mut ctx.code, xe.A8, 0)
+                    xe.sub(&mut ctx.code, xe.A9, xe.A8, xe.A4); xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A5)
+                    xe.bgeu(&mut ctx.code, xe.A8, xe.A4, 6); xe.addi(&mut ctx.code, xe.A10, xe.A10, -1)
+                    xe.mov(&mut ctx.code, xe.A4, xe.A9); xe.mov(&mut ctx.code, xe.A5, xe.A10)
+                    xe.patch24(&mut ctx.code, br_rpos, xe.encode_bz(3, xe.A8, ctx.code.len - br_rpos))
+                    emit_store_val64(&mut ctx, &fr, ins.res, xe.A4, xe.A5)
+                }
+                xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+            }
+        } else if op == hb.BINOP_AND {
+            xe.and_(&mut ctx.code, xe.A2, xe.A2, xe.A4)
+            xe.and_(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else if op == hb.BINOP_OR {
+            xe.or_(&mut ctx.code, xe.A2, xe.A2, xe.A4)
+            xe.or_(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else if op == hb.BINOP_EQ || op == hb.BINOP_NE {
+            xe.xor_(&mut ctx.code, xe.A8, xe.A2, xe.A4)
+            xe.xor_(&mut ctx.code, xe.A9, xe.A3, xe.A5)
+            xe.or_(&mut ctx.code, xe.A8, xe.A8, xe.A9)
+            xe.movi(&mut ctx.code, xe.A9, 0)
+            emit_cmp_to_bool(&mut ctx, if op == hb.BINOP_EQ { 1 } else { 9 }, xe.A8, xe.A9, xe.A2)
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        } else if op == hb.BINOP_LT || op == hb.BINOP_GE || op == hb.BINOP_GT || op == hb.BINOP_LE {
+            // Normalize GT -> swap and LT, LE -> swap and GE
+            l_lo := if op == hb.BINOP_GT || op == hb.BINOP_LE { xe.A4 } else { xe.A2 }
+            l_hi := if op == hb.BINOP_GT || op == hb.BINOP_LE { xe.A5 } else { xe.A3 }
+            r_lo := if op == hb.BINOP_GT || op == hb.BINOP_LE { xe.A2 } else { xe.A4 }
+            r_hi := if op == hb.BINOP_GT || op == hb.BINOP_LE { xe.A3 } else { xe.A5 }
+            want_lt := op == hb.BINOP_LT || op == hb.BINOP_GT
+            br_hi_lt := ctx.code.len; xe.nop(&mut ctx.code) // blt(u) l_hi, r_hi
+            br_hi_gt := ctx.code.len; xe.nop(&mut ctx.code) // bne l_hi, r_hi
+            // hi equal -> unsigned lo comparison!
+            emit_cmp_to_bool(&mut ctx, if want_lt { 3 } else { 11 }, l_lo, r_lo, xe.A8)
+            br_end := ctx.code.len; xe.nop(&mut ctx.code)
+            hi_lt_off := ctx.code.len
+            xe.patch24(&mut ctx.code, br_hi_lt, xe.encode_br(if uns { 3 } else { 2 }, l_hi, r_hi, hi_lt_off - br_hi_lt))
+            xe.movi(&mut ctx.code, xe.A8, if want_lt { 1 } else { 0 })
+            br_end2 := ctx.code.len; xe.nop(&mut ctx.code)
+            hi_gt_off := ctx.code.len
+            xe.patch24(&mut ctx.code, br_hi_gt, xe.encode_br(9, l_hi, r_hi, hi_gt_off - br_hi_gt))
+            xe.movi(&mut ctx.code, xe.A8, if want_lt { 0 } else { 1 })
+            done_off := ctx.code.len
+            xe.patch24(&mut ctx.code, br_end, xe.encode_j(done_off - br_end))
+            xe.patch24(&mut ctx.code, br_end2, xe.encode_j(done_off - br_end2))
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A8)
+        }
+    }
+}
+
+fn emit_unary_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+    opty := f.vals[ins.op_a].ty
+    ok := types.entries[opty].kind
+    rep := val_rep(&types, opty)
+    if ins.aux == hb.UNOP_NOT {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        xe.movi(&mut ctx.code, xe.A8, 0)
+        emit_cmp_to_bool(&mut ctx, 1, xe.A2, xe.A8, xe.A2)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+    if ins.aux == hb.UNOP_NEG {
+        if rep == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+            xe.movi(&mut ctx.code, xe.A8, 0)
+            xe.sub(&mut ctx.code, xe.A9, xe.A8, xe.A2)
+            xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A3)
+            xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6)
+            xe.addi(&mut ctx.code, xe.A10, xe.A10, -1)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A9, xe.A10)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+            xe.neg(&mut ctx.code, xe.A2, xe.A2)
+            emit_narrow_norm_clean(&mut ctx, xe.A2, ok)
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        }
+        return
+    }
+    // UNOP_BIT_NOT
+    if rep == .RepI64 {
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+        xe.movi(&mut ctx.code, xe.A8, -1)
+        xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A8)
+        xe.xor_(&mut ctx.code, xe.A3, xe.A3, xe.A8)
+        emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+    } else {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        xe.movi(&mut ctx.code, xe.A8, -1)
+        xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A8)
+        emit_narrow_norm_clean(&mut ctx, xe.A2, ok)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+    }
+}
+
+fn emit_cast_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+    src_ty := f.vals[ins.op_a].ty
+    dst_ty := ins.ty
+    srep := val_rep(&types, src_ty)
+    drep := val_rep(&types, dst_ty)
+    if drep == .RepVoid { return }
+    sk := types.entries[src_ty].kind
+    dk := types.entries[dst_ty].kind
+
+    if srep == .RepFat && drep == .RepFat {
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+        emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        return
+    }
+    if srep == .RepFat && drep == .RepI32 {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+    if dk == .ClosureEnv && (sk == .Ref || sk == .MutRef) {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+    if srep == .RepI64 && drep == .RepI64 {
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+        emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        return
+    }
+    if srep == .RepI64 && (drep == .RepI32 || drep == .RepAgg) {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_narrow_norm_clean(&mut ctx, xe.A2, dk)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+    if (srep == .RepI32 || srep == .RepAgg) && drep == .RepI64 {
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+        emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        return
+    }
+    emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+    emit_narrow_norm_clean(&mut ctx, xe.A2, dk)
+    emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+}
+
+fn emit_bounds_check(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+    emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3) // idx
+    emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A4, xe.A5) // len
+    // Trap if len < 0 (or len <= 0 for BOUNDS_LT)
+    br_len_neg := ctx.code.len; xe.nop(&mut ctx.code) // bltz a5, trap
+    if ins.aux == ssa.BOUNDS_LT {
+        xe.or_(&mut ctx.code, xe.A8, xe.A4, xe.A5)
+        br_len_zero := ctx.code.len; xe.nop(&mut ctx.code) // beqz a8, trap
+        // Trap if idx >=u len
+        br_hi_gt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a5, a3, trap
+        br_hi_lt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a3, a5, ok
+        br_lo_ge := ctx.code.len; xe.nop(&mut ctx.code) // bgeu a2, a4, trap
+        br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+        trap_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_len_neg, xe.encode_bz(2, xe.A5, trap_off - br_len_neg))
+        xe.patch24(&mut ctx.code, br_len_zero, xe.encode_bz(0, xe.A8, trap_off - br_len_zero))
+        xe.patch24(&mut ctx.code, br_hi_gt, xe.encode_br(3, xe.A5, xe.A3, trap_off - br_hi_gt))
+        xe.patch24(&mut ctx.code, br_lo_ge, xe.encode_br(11, xe.A2, xe.A4, trap_off - br_lo_ge))
+        xe.movi(&mut ctx.code, xe.A2, hb.TRAP_BOUNDS)
+        emit_call_rt(&mut ctx, RT_TRAP)
+        ok_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_hi_lt, xe.encode_br(3, xe.A3, xe.A5, ok_off - br_hi_lt))
+        xe.patch24(&mut ctx.code, br_ok, xe.encode_j(ok_off - br_ok))
+    } else {
+        // BOUNDS_LE: trap if idx >u len
+        br_hi_gt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a5, a3, trap
+        br_hi_lt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a3, a5, ok
+        br_lo_gt := ctx.code.len; xe.nop(&mut ctx.code) // bltu a4, a2, trap
+        br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+        trap_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_len_neg, xe.encode_bz(2, xe.A5, trap_off - br_len_neg))
+        xe.patch24(&mut ctx.code, br_hi_gt, xe.encode_br(3, xe.A5, xe.A3, trap_off - br_hi_gt))
+        xe.patch24(&mut ctx.code, br_lo_gt, xe.encode_br(3, xe.A4, xe.A2, trap_off - br_lo_gt))
+        xe.movi(&mut ctx.code, xe.A2, hb.TRAP_BOUNDS)
+        emit_call_rt(&mut ctx, RT_TRAP)
+        ok_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_hi_lt, xe.encode_br(3, xe.A3, xe.A5, ok_off - br_hi_lt))
+        xe.patch24(&mut ctx.code, br_ok, xe.encode_j(ok_off - br_ok))
+    }
+}
+
+fn emit_overflow_check(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+    ty := if ins.aux_ty >= 0 && ins.aux_ty < types.entries.len { ins.aux_ty } else { f.vals[ins.op_a].ty }
+    k := types.entries[ty].kind
+    op := ins.aux
+    uns := is_unsigned_kind(k)
+
+    if op == hb.BINOP_DIV || op == hb.BINOP_MOD {
+        if k == .I64 || k == .U64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A4, xe.A5)
+            xe.or_(&mut ctx.code, xe.A8, xe.A4, xe.A5)
+            emit_trap_if_zero(&mut ctx, xe.A8, hb.TRAP_DIV_ZERO)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+            emit_trap_if_zero(&mut ctx, xe.A3, hb.TRAP_DIV_ZERO)
+            if !uns && k == .I32 {
+                emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+                emit_load_i32(&mut ctx, xe.A8, -2147483647 - 1)
+                xe.movi(&mut ctx.code, xe.A9, -1)
+                br_ok1 := ctx.code.len; xe.nop(&mut ctx.code)
+                br_ok2 := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW)
+                emit_call_rt(&mut ctx, RT_TRAP)
+                ok_off := ctx.code.len
+                xe.patch24(&mut ctx.code, br_ok1, xe.encode_br(9, xe.A2, xe.A8, ok_off - br_ok1))
+                xe.patch24(&mut ctx.code, br_ok2, xe.encode_br(9, xe.A3, xe.A9, ok_off - br_ok2))
+            }
+        }
+        return
+    }
+
+    if k != .I64 && k != .U64 {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+        if op == hb.BINOP_ADD {
+            if uns {
+                xe.add(&mut ctx.code, xe.A8, xe.A2, xe.A3)
+                if k == .U32 || k == .Usize {
+                    br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                    xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                    xe.patch24(&mut ctx.code, br_ok, xe.encode_br(11, xe.A8, xe.A2, ctx.code.len - br_ok))
+                } else {
+                    max_v := if k == .U8 { 255 } else { 65535 }
+                    emit_load_i32(&mut ctx, xe.A9, max_v)
+                    br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                    xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                    xe.patch24(&mut ctx.code, br_ok, xe.encode_br(11, xe.A9, xe.A8, ctx.code.len - br_ok))
+                }
+            } else {
+                xe.add(&mut ctx.code, xe.A8, xe.A2, xe.A3)
+                if k == .I32 || k == .Isize {
+                    xe.xor_(&mut ctx.code, xe.A9, xe.A2, xe.A8)
+                    xe.xor_(&mut ctx.code, xe.A10, xe.A3, xe.A8)
+                    xe.and_(&mut ctx.code, xe.A9, xe.A9, xe.A10)
+                    br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                    xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                    xe.patch24(&mut ctx.code, br_ok, xe.encode_bz(3, xe.A9, ctx.code.len - br_ok))
+                } else {
+                    min_v := if k == .I8 { -128 } else { -32768 }
+                    max_v := if k == .I8 { 127 } else { 32767 }
+                    emit_load_i32(&mut ctx, xe.A9, min_v)
+                    emit_load_i32(&mut ctx, xe.A10, max_v)
+                    br_bad1 := ctx.code.len; xe.nop(&mut ctx.code)
+                    br_bad2 := ctx.code.len; xe.nop(&mut ctx.code)
+                    br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                    trap_off := ctx.code.len
+                    xe.patch24(&mut ctx.code, br_bad1, xe.encode_br(2, xe.A8, xe.A9, trap_off - br_bad1))
+                    xe.patch24(&mut ctx.code, br_bad2, xe.encode_br(2, xe.A10, xe.A8, trap_off - br_bad2))
+                    xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                    xe.patch24(&mut ctx.code, br_ok, xe.encode_j(ctx.code.len - br_ok))
+                }
+            }
+        } else if op == hb.BINOP_SUB {
+            if uns {
+                br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                xe.patch24(&mut ctx.code, br_ok, xe.encode_br(11, xe.A2, xe.A3, ctx.code.len - br_ok))
+            } else if k == .I32 || k == .Isize {
+                xe.sub(&mut ctx.code, xe.A8, xe.A2, xe.A3)
+                xe.xor_(&mut ctx.code, xe.A9, xe.A2, xe.A3)
+                xe.xor_(&mut ctx.code, xe.A10, xe.A2, xe.A8)
+                xe.and_(&mut ctx.code, xe.A9, xe.A9, xe.A10)
+                br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                xe.patch24(&mut ctx.code, br_ok, xe.encode_bz(3, xe.A9, ctx.code.len - br_ok))
+            }
+        } else if op == hb.BINOP_MUL {
+            if uns {
+                xe.muluh(&mut ctx.code, xe.A8, xe.A2, xe.A3)
+                emit_trap_if_nz(&mut ctx, xe.A8, hb.TRAP_OVERFLOW)
+            } else {
+                xe.mull(&mut ctx.code, xe.A8, xe.A2, xe.A3)
+                xe.mulsh(&mut ctx.code, xe.A9, xe.A2, xe.A3)
+                xe.srai(&mut ctx.code, xe.A10, xe.A8, 31)
+                br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.movi(&mut ctx.code, xe.A2, hb.TRAP_OVERFLOW); emit_call_rt(&mut ctx, RT_TRAP)
+                xe.patch24(&mut ctx.code, br_ok, xe.encode_br(1, xe.A9, xe.A10, ctx.code.len - br_ok))
+            }
+        }
+    }
+}
+
+fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mut FnFrame, iid: i32, bb: i32) {
+    types := &hir.types
+    ins := f.insts[iid]
+    k := ins.kind
+    if k == .Nop { return }
+
+    if k == .ConstInt {
+        rep := val_rep(&types, ins.ty)
+        if rep == .RepVoid { return }
+        if rep == .RepI64 {
+            lo := u32(ins.imm_i64.bit_and(4294967295))
+            hi := u32(ins.imm_i64.shr(32).bit_and(4294967295))
+            emit_load_u32(&mut ctx, xe.A2, lo)
+            emit_load_u32(&mut ctx, xe.A3, hi)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else {
+            emit_load_u32(&mut ctx, xe.A2, u32(ins.imm_i64.bit_and(4294967295)))
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        }
+        return
+    }
+
+    if k == .ConstFloat {
+        if val_rep(&types, ins.ty) == .RepI64 {
+            lo := u32(ins.imm_i64.bit_and(4294967295))
+            hi := u32(ins.imm_i64.shr(32).bit_and(4294967295))
+            emit_load_u32(&mut ctx, xe.A2, lo)
+            emit_load_u32(&mut ctx, xe.A3, hi)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else {
+            emit_load_u32(&mut ctx, xe.A2, u32(ins.imm_i64.bit_and(4294967295)))
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        }
+        return
+    }
+
+    if k == .ConstStr {
+        txt := if ins.str_idx >= 0 && ins.str_idx < f.const_strs.len { f.const_strs[ins.str_idx].clone() } else { "" }
+        addr_v := intern_const_str(&mut ctx, txt)
+        emit_load_u32(&mut ctx, xe.A2, addr_v)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .ConstCStr || k == .ConstWStr {
+        txt := if ins.str_idx >= 0 && ins.str_idx < f.const_strs.len { f.const_strs[ins.str_idx].clone() } else { "" }
+        addr_v := intern_const_cstr(&mut ctx, txt)
+        emit_load_u32(&mut ctx, xe.A2, addr_v)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .ConstBlob {
+        addr_v := intern_embed_blob(&mut ctx, &hir, i32(ins.imm_i64))
+        emit_load_u32(&mut ctx, xe.A2, addr_v)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .ConstFn {
+        fid := ins.aux
+        if fid >= 0 && fid < ctx.fn_offsets.len {
+            emit_load_fn_addr(&mut ctx, xe.A2, fid)
+        } else {
+            xe.movi(&mut ctx.code, xe.A2, 0)
+        }
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .Copy {
+        rep := val_rep(&types, ins.ty)
+        if rep == .RepVoid { return }
+        if rep == .RepI64 || rep == .RepFat {
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        }
+        return
+    }
+
+    if k == .Binary { emit_binary_inst(&mut ctx, &types, &f, &fr, ins); return }
+    if k == .Unary { emit_unary_inst(&mut ctx, &types, &f, &fr, ins); return }
+    if k == .Cast { emit_cast_inst(&mut ctx, &types, &f, &fr, ins); return }
+
+    if k == .SlotAddr {
+        slot_id := ins.aux
+        off := if slot_id >= 0 && slot_id < fr.slot_off.len && fr.slot_off[slot_id] >= 0 {
+            fr.slot_off[slot_id] + i32(ins.imm_i64)
+        } else { 0 }
+        emit_add_imm(&mut ctx, xe.A2, xe.FP, off)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .Load {
+        rep := val_rep(&types, ins.ty)
+        if rep == .RepVoid { return }
+        off := i32(ins.imm_i64)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A3)
+        if rep == .RepFat {
+            emit_load_base_32(&mut ctx, xe.A4, xe.A3, off)
+            emit_load_base_32(&mut ctx, xe.A5, xe.A3, off + 4)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A4, xe.A5)
+            return
+        }
+        if rep == .RepI64 {
+            emit_load_base_32(&mut ctx, xe.A4, xe.A3, off)
+            emit_load_base_32(&mut ctx, xe.A5, xe.A3, off + 4)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A4, xe.A5)
+            return
+        }
+        if rep == .RepAgg {
+            sz := type_size(&types, ins.ty)
+            buf_off := fr.inst_agg_off[iid]
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, buf_off)
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+            emit_add_imm(&mut ctx, xe.A3, xe.A3, off)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, sz)
+            return
+        }
+        emit_mem_load_scalar(&mut ctx, &types, ins.ty, xe.A2, xe.A3, off)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .Store {
+        if bb == 0 && f.is_closure_body && fr.cap_init_skipped < fr.cap_count {
+            ci := ins.aux - (1 + f.param_count)
+            if ins.aux >= 0 && ci >= 0 && ci < fr.cap_count && ins.imm_i64 == 0 {
+                fr.cap_init_skipped += 1
+                return
+            }
+        }
+        rep := val_rep(&types, ins.ty)
+        if rep == .RepVoid { return }
+        off := i32(ins.imm_i64)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        if rep == .RepFat || rep == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A4, xe.A5)
+            emit_store_base_32(&mut ctx, xe.A4, xe.A2, off)
+            emit_store_base_32(&mut ctx, xe.A5, xe.A2, off + 4)
+            return
+        }
+        if rep == .RepAgg {
+            sz := type_size(&types, ins.ty)
+            emit_add_imm(&mut ctx, xe.A2, xe.A2, off)
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, sz)
+            return
+        }
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+        emit_mem_store_scalar(&mut ctx, &types, ins.ty, xe.A3, xe.A2, off)
+        return
+    }
+
+    if k == .FieldAddr {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_add_imm(&mut ctx, xe.A2, xe.A2, i32(ins.imm_i64))
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .IndexAddr {
+        stride := i32(ins.imm_i64)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        if stride > 0 {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+            if stride != 1 {
+                emit_load_i32(&mut ctx, xe.A4, stride)
+                xe.mull(&mut ctx.code, xe.A3, xe.A3, xe.A4)
+            }
+            xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A3)
+        }
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .FatMake {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+        emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        return
+    }
+
+    if k == .FatPtr {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .FatLen {
+        emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A2, xe.A3)
+        if val_rep(&types, ins.ty) == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A4, 0)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A3, xe.A4)
+        } else {
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A3)
+        }
+        return
+    }
+
+    if k == .AllocHeap {
+        stride := if ins.imm_i64 > 0 { i32(ins.imm_i64) } else { 1 }
+        res_k := types.entries[ins.ty].kind
+        if ins.op_a >= 0 {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A12) // cnt
+        } else {
+            xe.movi(&mut ctx.code, xe.A12, if res_k == .Array { 0 } else { 1 })
+        }
+        if res_k == .Array {
+            xe.movi(&mut ctx.code, xe.A13, 4)
+            br_le4 := ctx.code.len; xe.nop(&mut ctx.code)
+            xe.mov(&mut ctx.code, xe.A13, xe.A12)
+            xe.patch24(&mut ctx.code, br_le4, xe.encode_br(10, xe.A13, xe.A12, ctx.code.len - br_le4))
+        } else {
+            xe.mov(&mut ctx.code, xe.A13, xe.A12)
+        }
+        emit_load_i32(&mut ctx, xe.A2, stride)
+        xe.mull(&mut ctx.code, xe.A14, xe.A13, xe.A2) // data_bytes
+        xe.addi(&mut ctx.code, xe.A2, xe.A14, 16)
+        emit_call_rt(&mut ctx, RT_ALLOC)
+        xe.s32i(&mut ctx.code, xe.A12, xe.A2, 8)  // [raw+8] = len
+        xe.s32i(&mut ctx.code, xe.A13, xe.A2, 12) // [raw+12] = cap
+        xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        if res_k != .Array {
+            if val_rep(&types, ins.ty) == .RepFat {
+                emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A12)
+            }
+            xe.mov(&mut ctx.code, xe.A3, xe.A14)
+            emit_call_rt(&mut ctx, RT_MEMZERO)
+        }
+        return
+    }
+
+    if k == .MemCopy {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
+        emit_memcpy_call(&mut ctx, xe.A2, xe.A3, i32(ins.imm_i64))
+        return
+    }
+
+    if k == .MemZero {
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_memzero_call(&mut ctx, xe.A2, i32(ins.imm_i64))
+        return
+    }
+
+    if k == .Discriminant {
+        opty := f.vals[ins.op_a].ty
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        if val_rep(&types, opty) != .RepI32 {
+            xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+        }
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        return
+    }
+
+    if k == .SetDiscriminant {
+        mut tag_v := ins.aux
+        if ins.aux_ty >= 0 && ins.aux_ty < types.entries.len && types.entries[ins.aux_ty].kind == .Enum {
+            ete := &types.entries[ins.aux_ty]
+            if ins.aux >= 0 && ins.aux < ete.count { tag_v = i32(types.variants[ete.inner_a + ins.aux].tag_value) }
+        }
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
+        emit_load_i32(&mut ctx, xe.A3, tag_v)
+        xe.s32i(&mut ctx.code, xe.A3, xe.A2, 0)
+        return
+    }
+
+    if k == .Len {
+        opty := f.vals[ins.op_a].ty
+        ok := types.entries[opty].kind
+        if ok == .FatStr || ok == .FatSlice || ok == .RegionSlice {
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_a, xe.A3, xe.A2)
+        } else if ok == .FixedArr {
+            emit_load_i32(&mut ctx, xe.A2, types.entries[opty].count)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A3)
+            emit_load_base_32(&mut ctx, xe.A2, xe.A3, -8)
+        }
+        if val_rep(&types, ins.ty) == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A3, 0)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else {
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        }
+        return
+    }
+
+    if k == .ClosureMake {
+        te := &types.entries[ins.ty]
+        cl_fid := if ins.aux >= 0 { ins.aux } else { te.closure_fn_id }
+        mut env_bytes := 8
+        for ci in 0..ins.arg_len {
+            cty := ht.field_type(&types, ins.ty, ci)
+            al := type_align(&types, cty)
+            env_bytes = align_up_i32(env_bytes, al)
+            sz := type_size(&types, cty)
+            env_bytes += if sz > 0 { sz } else { 4 }
+        }
+        emit_load_i32(&mut ctx, xe.A2, env_bytes)
+        emit_call_rt(&mut ctx, RT_ALLOC)
+        xe.mov(&mut ctx.code, xe.A12, xe.A2) // env_ptr
+        if cl_fid >= 0 && cl_fid < ctx.fn_offsets.len {
+            emit_load_fn_addr(&mut ctx, xe.A3, cl_fid)
+        } else {
+            xe.movi(&mut ctx.code, xe.A3, 0)
+        }
+        xe.s32i(&mut ctx.code, xe.A3, xe.A12, 0)
+        xe.movi(&mut ctx.code, xe.A3, 0)
+        xe.s32i(&mut ctx.code, xe.A3, xe.A12, 4)
+        mut cap_off := 8
+        for ci in 0..ins.arg_len {
+            cv := f.val_args[ins.arg_start + ci]
+            cty := ht.field_type(&types, ins.ty, ci)
+            al := type_align(&types, cty)
+            cap_off = align_up_i32(cap_off, al)
+            crep := val_rep(&types, cty)
+            if crep == .RepFat || crep == .RepI64 {
+                emit_load_val64(&mut ctx, &types, &f, &fr, cv, xe.A4, xe.A5)
+                emit_store_base_32(&mut ctx, xe.A4, xe.A12, cap_off)
+                emit_store_base_32(&mut ctx, xe.A5, xe.A12, cap_off + 4)
+            } else if crep == .RepAgg {
+                sz := type_size(&types, cty)
+                emit_add_imm(&mut ctx, xe.A2, xe.A12, cap_off)
+                emit_load_val32(&mut ctx, &f, &fr, cv, xe.A3)
+                emit_memcpy_call(&mut ctx, xe.A2, xe.A3, sz)
+            } else if crep != .RepVoid {
+                emit_load_val32(&mut ctx, &f, &fr, cv, xe.A3)
+                emit_mem_store_scalar(&mut ctx, &types, cty, xe.A3, xe.A12, cap_off)
+            }
+            sz := type_size(&types, cty)
+            cap_off += if sz > 0 { sz } else { 4 }
+        }
+        emit_store_val32(&mut ctx, &fr, ins.res, xe.A12)
+        return
+    }
+
+    if k == .Select {
+        rep := val_rep(&types, ins.ty)
+        if rep == .RepVoid { return }
+        emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A8) // cond
+        if rep == .RepI64 || rep == .RepFat {
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A2, xe.A3)
+            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_c, xe.A4, xe.A5)
+            xe.moveqz(&mut ctx.code, xe.A2, xe.A4, xe.A8)
+            xe.moveqz(&mut ctx.code, xe.A3, xe.A5, xe.A8)
+            emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A2)
+            emit_load_val32(&mut ctx, &f, &fr, ins.op_c, xe.A3)
+            xe.moveqz(&mut ctx.code, xe.A2, xe.A3, xe.A8)
+            emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+        }
+        return
+    }
+
+    if k == .BoundsCheck {
+        emit_bounds_check(&mut ctx, &types, &f, &fr, ins)
+        return
+    }
+
+    if k == .OverflowCheck {
+        emit_overflow_check(&mut ctx, &types, &f, &fr, ins)
+        return
+    }
+}
+
+// =========================================================================
+// Intrinsic Call Lowering
+// =========================================================================
+
+fn enum_payload_offset(types: &ht.TypeTable, ety: i32, variant_idx: i32, field_idx: i32) -> i32 {
+    te := &types.entries[ety]
+    al := if te.align > 0 { te.align } else { 4 }
+    tag_al := align_up_i32(4, al)
+    v := &types.variants[te.inner_a + variant_idx]
+    if field_idx < v.payload_count {
+        return tag_al + types.fields[v.payload_start + field_idx].offset
+    }
+    tag_al
+}
+
+fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &FnFrame, tid: i32) {
+    types := &hir.types
+    tm := f.terms[tid]
+    id := tm.callee
+
+    if id == hb.INTRINSIC_PRINT || id == hb.INTRINSIC_EPRINT {
+        if tm.arg_len == 0 { return }
+        av := f.val_args[tm.arg_start]
+        aty := f.vals[av].ty
+        ak := types.entries[aty].kind
+        if ak == .String {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_load_base_32(&mut ctx, xe.A3, xe.A2, -8)
+            emit_call_rt(&mut ctx, RT_UART_PRINTLN)
+        } else if ak == .FatStr {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+            emit_call_rt(&mut ctx, RT_UART_PRINTLN)
+        } else if ak == .Bool {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_call_rt(&mut ctx, RT_PRINT_BOOL)
+        } else {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+            xe.movi(&mut ctx.code, xe.A4, if is_unsigned_kind(ak) { 1 } else { 0 })
+            emit_call_rt(&mut ctx, RT_PRINT_I64)
+        }
+        return
+    }
+
+    if id == hb.INTRINSIC_ASSERT && tm.arg_len > 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_trap_if_zero(&mut ctx, xe.A2, hb.TRAP_ASSERT)
+        return
+    }
+    if id == hb.INTRINSIC_PANIC {
+        emit_load_i32(&mut ctx, xe.A2, hb.TRAP_PANIC)
+        emit_call_rt(&mut ctx, RT_TRAP)
+        return
+    }
+    if id == hb.INTRINSIC_UNREACHABLE {
+        emit_load_i32(&mut ctx, xe.A2, hb.TRAP_UNREACHABLE)
+        emit_call_rt(&mut ctx, RT_TRAP)
+        return
+    }
+    if id == hb.INTRINSIC_SYS_EXIT {
+        if tm.arg_len > 0 { emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2) }
+        else { xe.movi(&mut ctx.code, xe.A2, 0) }
+        emit_call_rt(&mut ctx, RT_TRAP)
+        return
+    }
+
+    if (id == hb.INTRINSIC_LOAD_PTR || id == hb.INTRINSIC_LOAD_I8 || id == hb.INTRINSIC_LOAD_I16 ||
+        id == hb.INTRINSIC_LOAD_I32 || id == hb.INTRINSIC_LOAD_I64 || id == hb.INTRINSIC_LOAD_U8 ||
+        id == hb.INTRINSIC_LOAD_U16 || id == hb.INTRINSIC_LOAD_U32 || id == hb.INTRINSIC_LOAD_U64) &&
+        tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A3)
+        xe.memw(&mut ctx.code)
+        if id == hb.INTRINSIC_LOAD_I8 {
+            xe.l8ui(&mut ctx.code, xe.A2, xe.A3, 0); xe.sext(&mut ctx.code, xe.A2, xe.A2, 7)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        } else if id == hb.INTRINSIC_LOAD_U8 {
+            xe.l8ui(&mut ctx.code, xe.A2, xe.A3, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        } else if id == hb.INTRINSIC_LOAD_I16 {
+            xe.l16si(&mut ctx.code, xe.A2, xe.A3, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        } else if id == hb.INTRINSIC_LOAD_U16 {
+            xe.l16ui(&mut ctx.code, xe.A2, xe.A3, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        } else if id == hb.INTRINSIC_LOAD_I64 || id == hb.INTRINSIC_LOAD_U64 {
+            xe.l32i(&mut ctx.code, xe.A4, xe.A3, 0)
+            xe.l32i(&mut ctx.code, xe.A5, xe.A3, 4)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+        } else {
+            xe.l32i(&mut ctx.code, xe.A2, xe.A3, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+
+    if (id == hb.INTRINSIC_STORE_PTR || id == hb.INTRINSIC_STORE_I8 || id == hb.INTRINSIC_STORE_I16 ||
+        id == hb.INTRINSIC_STORE_I32 || id == hb.INTRINSIC_STORE_I64 || id == hb.INTRINSIC_STORE_U8 ||
+        id == hb.INTRINSIC_STORE_U16 || id == hb.INTRINSIC_STORE_U32 || id == hb.INTRINSIC_STORE_U64) &&
+        tm.arg_len >= 2 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        vv := f.val_args[tm.arg_start + 1]
+        if id == hb.INTRINSIC_STORE_I64 || id == hb.INTRINSIC_STORE_U64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, vv, xe.A4, xe.A5)
+            xe.s32i(&mut ctx.code, xe.A4, xe.A2, 0)
+            xe.s32i(&mut ctx.code, xe.A5, xe.A2, 4)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, vv, xe.A3)
+            if id == hb.INTRINSIC_STORE_I8 || id == hb.INTRINSIC_STORE_U8 { xe.s8i(&mut ctx.code, xe.A3, xe.A2, 0) }
+            else if id == hb.INTRINSIC_STORE_I16 || id == hb.INTRINSIC_STORE_U16 { xe.s16i(&mut ctx.code, xe.A3, xe.A2, 0) }
+            else { xe.s32i(&mut ctx.code, xe.A3, xe.A2, 0) }
+        }
+        xe.memw(&mut ctx.code)
+        return
+    }
+
+    if (id == hb.INTRINSIC_PTR_ADDR || id == hb.INTRINSIC_AS_PTR || id == hb.INTRINSIC_AS_MUT_PTR || id == hb.INTRINSIC_PTR_AS_REF) &&
+        tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        if val_rep(&types, f.vals[tm.dest_val].ty) == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A3, 0)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else {
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+    if id == hb.INTRINSIC_PTR_IS_NULL && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        xe.movi(&mut ctx.code, xe.A3, 0)
+        emit_cmp_to_bool(&mut ctx, 1, xe.A2, xe.A3, xe.A2)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+    if (id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_OFFSET || id == hb.INTRINSIC_PTR_BYTE_SUB) &&
+        tm.arg_len >= 2 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
+        if id == hb.INTRINSIC_PTR_BYTE_SUB { xe.sub(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+        else { xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+    if (id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_OFFSET || id == hb.INTRINSIC_PTR_SUB) &&
+        tm.arg_len >= 2 && tm.dest_val >= 0 {
+        pv := f.val_args[tm.arg_start]
+        elem_ty := types.entries[f.vals[pv].ty].inner_a
+        elem_sz := if elem_ty >= 0 && elem_ty < types.entries.len { type_size(&types, elem_ty) } else { 1 }
+        stride := if elem_sz > 0 { elem_sz } else { 1 }
+        emit_load_val32(&mut ctx, &f, &fr, pv, xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
+        if stride != 1 { emit_load_i32(&mut ctx, xe.A4, stride); xe.mull(&mut ctx.code, xe.A3, xe.A3, xe.A4) }
+        if id == hb.INTRINSIC_PTR_SUB { xe.sub(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+        else { xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+    if (id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        pv := f.val_args[tm.arg_start]
+        dty := f.vals[tm.dest_val].ty
+        drep := val_rep(&types, dty)
+        emit_load_val32(&mut ctx, &f, &fr, pv, xe.A3)
+        if drep == .RepAgg {
+            sz := type_size(&types, dty)
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, sz)
+        } else if drep == .RepFat || drep == .RepI64 {
+            xe.l32i(&mut ctx.code, xe.A4, xe.A3, 0)
+            xe.l32i(&mut ctx.code, xe.A5, xe.A3, 4)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+        } else if drep != .RepVoid {
+            emit_mem_load_scalar(&mut ctx, &types, dty, xe.A2, xe.A3, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+    if (id == hb.INTRINSIC_PTR_WRITE || id == hb.INTRINSIC_PTR_WRITE_UNALIGNED) && tm.arg_len >= 2 {
+        pv := f.val_args[tm.arg_start]
+        vv := f.val_args[tm.arg_start + 1]
+        vty := f.vals[vv].ty
+        vrep := val_rep(&types, vty)
+        emit_load_val32(&mut ctx, &f, &fr, pv, xe.A2)
+        if vrep == .RepAgg {
+            emit_load_val32(&mut ctx, &f, &fr, vv, xe.A3)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, type_size(&types, vty))
+        } else if vrep == .RepFat || vrep == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, vv, xe.A4, xe.A5)
+            xe.s32i(&mut ctx.code, xe.A4, xe.A2, 0)
+            xe.s32i(&mut ctx.code, xe.A5, xe.A2, 4)
+        } else if vrep != .RepVoid {
+            emit_load_val32(&mut ctx, &f, &fr, vv, xe.A3)
+            emit_mem_store_scalar(&mut ctx, &types, vty, xe.A3, xe.A2, 0)
+        }
+        return
+    }
+
+    if (id == hb.INTRINSIC_INT_BIT_OR || id == hb.INTRINSIC_INT_BIT_AND ||
+        id == hb.INTRINSIC_INT_BIT_XOR || id == hb.INTRINSIC_INT_SHL ||
+        id == hb.INTRINSIC_INT_SHR || id == hb.INTRINSIC_INT_WRAPPING_ADD ||
+        id == hb.INTRINSIC_INT_WRAPPING_SUB || id == hb.INTRINSIC_INT_WRAPPING_MUL) &&
+        tm.arg_len >= 2 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        bv := f.val_args[tm.arg_start + 1]
+        aty := f.vals[av].ty
+        ak := types.entries[aty].kind
+        uns := is_unsigned_kind(ak)
+        if val_rep(&types, aty) == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+            emit_load_val64(&mut ctx, &types, &f, &fr, bv, xe.A4, xe.A5)
+            if id == hb.INTRINSIC_INT_BIT_OR {
+                xe.or_(&mut ctx.code, xe.A2, xe.A2, xe.A4); xe.or_(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            } else if id == hb.INTRINSIC_INT_BIT_AND {
+                xe.and_(&mut ctx.code, xe.A2, xe.A2, xe.A4); xe.and_(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            } else if id == hb.INTRINSIC_INT_BIT_XOR {
+                xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A4); xe.xor_(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+            } else if id == hb.INTRINSIC_INT_WRAPPING_ADD {
+                xe.add(&mut ctx.code, xe.A8, xe.A2, xe.A4); xe.add(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+                xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6); xe.addi(&mut ctx.code, xe.A3, xe.A3, 1); xe.mov(&mut ctx.code, xe.A2, xe.A8)
+            } else if id == hb.INTRINSIC_INT_WRAPPING_SUB {
+                xe.sub(&mut ctx.code, xe.A8, xe.A2, xe.A4); xe.sub(&mut ctx.code, xe.A3, xe.A3, xe.A5)
+                xe.bgeu(&mut ctx.code, xe.A2, xe.A4, 6); xe.addi(&mut ctx.code, xe.A3, xe.A3, -1); xe.mov(&mut ctx.code, xe.A2, xe.A8)
+            } else if id == hb.INTRINSIC_INT_WRAPPING_MUL {
+                emit_call_rt(&mut ctx, RT_MUL_U64)
+            } else if id == hb.INTRINSIC_INT_SHL {
+                emit_call_rt(&mut ctx, RT_SHL64)
+            } else if id == hb.INTRINSIC_INT_SHR {
+                xe.movi(&mut ctx.code, xe.A5, if uns { 0 } else { 1 })
+                emit_call_rt(&mut ctx, RT_SHR64)
+            }
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_load_val32(&mut ctx, &f, &fr, bv, xe.A3)
+            if id == hb.INTRINSIC_INT_BIT_OR { xe.or_(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            else if id == hb.INTRINSIC_INT_BIT_AND { xe.and_(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            else if id == hb.INTRINSIC_INT_BIT_XOR { xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_ADD { xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_SUB { xe.sub(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_MUL { xe.mull(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
+            else if id == hb.INTRINSIC_INT_SHL {
+                xe.ssl(&mut ctx.code, xe.A3); xe.sll(&mut ctx.code, xe.A2, xe.A2)
+            } else if id == hb.INTRINSIC_INT_SHR {
+                xe.ssr(&mut ctx.code, xe.A3)
+                if uns { xe.srl(&mut ctx.code, xe.A2, xe.A2) } else { xe.sra(&mut ctx.code, xe.A2, xe.A2) }
+            }
+            emit_narrow_norm_clean(&mut ctx, xe.A2, ak)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+    if id == hb.INTRINSIC_INT_BIT_NOT && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        aty := f.vals[av].ty
+        ak := types.entries[aty].kind
+        if val_rep(&types, aty) == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+            xe.movi(&mut ctx.code, xe.A8, -1)
+            xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A8); xe.xor_(&mut ctx.code, xe.A3, xe.A3, xe.A8)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            xe.movi(&mut ctx.code, xe.A8, -1)
+            xe.xor_(&mut ctx.code, xe.A2, xe.A2, xe.A8)
+            emit_narrow_norm_clean(&mut ctx, xe.A2, ak)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+
+    if id == hb.INTRINSIC_FORMAT_INT && tm.arg_len >= 2 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        aty := f.vals[av].ty
+        mut spec_txt := ""
+        sv := f.val_args[tm.arg_start + 1]
+        if sv >= 0 && sv < f.vals.len && f.vals[sv].def_inst >= 0 {
+            di := f.insts[f.vals[sv].def_inst]
+            if (di.kind == .ConstStr || di.kind == .ConstCStr) && di.str_idx >= 0 && di.str_idx < f.const_strs.len {
+                spec_txt = f.const_strs[di.str_idx].clone()
+            }
+        }
+        spec := lexer.integer_format(spec_txt)
+        emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+        emit_load_i32(&mut ctx, xe.A4, spec.radix)
+        emit_load_i32(&mut ctx, xe.A5, spec.width)
+        emit_load_i32(&mut ctx, xe.A6, spec.padding)
+        flags := (if spec.letter_offset < 80 { 1 } else { 0 }) + (if is_unsigned_kind(types.entries[aty].kind) { 2 } else { 0 })
+        xe.movi(&mut ctx.code, xe.A7, flags)
+        emit_call_rt(&mut ctx, RT_FMT_INT)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+
+    if id == hb.INTRINSIC_TO_STR && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        aty := f.vals[av].ty
+        ak := types.entries[aty].kind
+        if ak == .String {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            return
+        }
+        if ak == .FatStr {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+            xe.movi(&mut ctx.code, xe.A4, 0); xe.movi(&mut ctx.code, xe.A5, 0)
+            emit_call_rt(&mut ctx, RT_FMT_STR)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            return
+        }
+        if ak == .Bool {
+            t_addr := intern_const_str(&mut ctx, "true")
+            f_addr := intern_const_str(&mut ctx, "false")
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A8)
+            emit_load_u32(&mut ctx, xe.A2, t_addr)
+            emit_load_u32(&mut ctx, xe.A3, f_addr)
+            xe.moveqz(&mut ctx.code, xe.A2, xe.A3, xe.A8)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            return
+        }
+        emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+        xe.movi(&mut ctx.code, xe.A4, 10)
+        xe.movi(&mut ctx.code, xe.A5, 0)
+        xe.movi(&mut ctx.code, xe.A6, 32)
+        xe.movi(&mut ctx.code, xe.A7, if is_unsigned_kind(ak) { 2 } else { 0 })
+        emit_call_rt(&mut ctx, RT_FMT_INT)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+
+    if id == hb.INTRINSIC_FORMAT_STR && tm.arg_len >= 2 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        ak := types.entries[f.vals[av].ty].kind
+        if ak == .FatStr {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_load_base_32(&mut ctx, xe.A3, xe.A2, -8)
+        }
+        xe.movi(&mut ctx.code, xe.A4, 0); xe.movi(&mut ctx.code, xe.A5, 0)
+        emit_call_rt(&mut ctx, RT_FMT_STR)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+
+    if id == hb.INTRINSIC_STR_SLICE && tm.arg_len >= 3 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        ak := types.entries[f.vals[av].ty].kind
+        if ak == .FatStr {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_load_base_32(&mut ctx, xe.A3, xe.A2, -8)
+        }
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A4)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 2], xe.A5)
+        emit_call_rt(&mut ctx, RT_STR_SLICE)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+
+    if (id == hb.INTRINSIC_STR_BYTES || id == hb.INTRINSIC_BYTES_VIEW) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        if id == hb.INTRINSIC_BYTES_VIEW && tm.arg_len >= 3 {
+            emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A2)
+            emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 2], xe.A3)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+            return
+        }
+        av := f.val_args[tm.arg_start]
+        ak := types.entries[f.vals[av].ty].kind
+        if ak == .FatStr || ak == .FatSlice || ak == .RegionSlice {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            if ak == .Ref || ak == .MutRef { xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0) }
+            emit_load_base_32(&mut ctx, xe.A3, xe.A2, -8)
+        }
+        emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        return
+    }
+
+    if id == hb.INTRINSIC_CAP && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_load_base_32(&mut ctx, xe.A2, xe.A2, -4)
+        if val_rep(&types, f.vals[tm.dest_val].ty) == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A3, 0); emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else {
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+
+    if id == hb.INTRINSIC_ARR_CLEAR && tm.arg_len >= 1 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+        xe.movi(&mut ctx.code, xe.A3, 0)
+        emit_store_base_32(&mut ctx, xe.A3, xe.A2, -8)
+        return
+    }
+
+    if id == hb.INTRINSIC_ARR_PUSH && tm.arg_len >= 2 {
+        arr_ref := f.val_args[tm.arg_start]
+        elem_v := f.val_args[tm.arg_start + 1]
+        elem_ty := f.vals[elem_v].ty
+        elem_al := type_align(&types, elem_ty)
+        elem_sz := type_size(&types, elem_ty)
+        stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.l32i(&mut ctx.code, xe.A12, xe.A2, 0)      // arr_ptr
+        emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8) // len
+        emit_load_base_32(&mut ctx, xe.A14, xe.A12, -4) // cap
+        xe.bge(&mut ctx.code, xe.A13, xe.A14, 6)
+        j_has_room := ctx.code.len; xe.nop(&mut ctx.code)
+        xe.slli(&mut ctx.code, xe.A14, xe.A14, 1)
+        xe.movi(&mut ctx.code, xe.A8, 4)
+        br_cap_ge4 := ctx.code.len; xe.nop(&mut ctx.code)
+        xe.mov(&mut ctx.code, xe.A14, xe.A8)
+        xe.patch24(&mut ctx.code, br_cap_ge4, xe.encode_br(10, xe.A14, xe.A8, ctx.code.len - br_cap_ge4))
+        emit_load_i32(&mut ctx, xe.A2, stride)
+        xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
+        xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
+        emit_call_rt(&mut ctx, RT_ALLOC)
+        xe.s32i(&mut ctx.code, xe.A13, xe.A2, 8)
+        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 12)
+        xe.addi(&mut ctx.code, xe.A14, xe.A2, 16) // new_ptr
+        emit_load_i32(&mut ctx, xe.A4, stride)
+        xe.mull(&mut ctx.code, xe.A4, xe.A13, xe.A4)
+        xe.mov(&mut ctx.code, xe.A2, xe.A14)
+        xe.mov(&mut ctx.code, xe.A3, xe.A12)
+        emit_call_rt(&mut ctx, RT_MEMCPY)
+        xe.mov(&mut ctx.code, xe.A12, xe.A14)
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.s32i(&mut ctx.code, xe.A12, xe.A2, 0)
+        xe.patch24(&mut ctx.code, j_has_room, xe.encode_j(ctx.code.len - j_has_room))
+        emit_load_i32(&mut ctx, xe.A2, stride)
+        xe.mull(&mut ctx.code, xe.A2, xe.A13, xe.A2)
+        xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+        erep := val_rep(&types, elem_ty)
+        if erep == .RepFat || erep == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, elem_v, xe.A4, xe.A5)
+            xe.s32i(&mut ctx.code, xe.A4, xe.A2, 0)
+            xe.s32i(&mut ctx.code, xe.A5, xe.A2, 4)
+        } else if erep == .RepAgg {
+            emit_load_val32(&mut ctx, &f, &fr, elem_v, xe.A3)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, elem_sz)
+        } else if erep != .RepVoid {
+            emit_load_val32(&mut ctx, &f, &fr, elem_v, xe.A3)
+            emit_mem_store_scalar(&mut ctx, &types, elem_ty, xe.A3, xe.A2, 0)
+        }
+        xe.addi(&mut ctx.code, xe.A13, xe.A13, 1)
+        emit_store_base_32(&mut ctx, xe.A13, xe.A12, -8)
+        return
+    }
+
+    if id == hb.INTRINSIC_ARR_POP && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        arr_ref := f.val_args[tm.arg_start]
+        dty := f.vals[tm.dest_val].ty
+        elem_al := type_align(&types, dty)
+        elem_sz := type_size(&types, dty)
+        stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.l32i(&mut ctx.code, xe.A12, xe.A2, 0)
+        emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8)
+        xe.addi(&mut ctx.code, xe.A13, xe.A13, -1)
+        br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+        emit_load_i32(&mut ctx, xe.A2, hb.TRAP_BOUNDS); emit_call_rt(&mut ctx, RT_TRAP)
+        xe.patch24(&mut ctx.code, br_ok, xe.encode_bz(3, xe.A13, ctx.code.len - br_ok))
+        emit_store_base_32(&mut ctx, xe.A13, xe.A12, -8)
+        emit_load_i32(&mut ctx, xe.A3, stride)
+        xe.mull(&mut ctx.code, xe.A3, xe.A13, xe.A3)
+        xe.add(&mut ctx.code, xe.A3, xe.A12, xe.A3)
+        drep := val_rep(&types, dty)
+        if drep == .RepAgg {
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, elem_sz)
+        } else if drep == .RepFat || drep == .RepI64 {
+            xe.l32i(&mut ctx.code, xe.A4, xe.A3, 0); xe.l32i(&mut ctx.code, xe.A5, xe.A3, 4)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+        } else if drep != .RepVoid {
+            emit_mem_load_scalar(&mut ctx, &types, dty, xe.A2, xe.A3, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+
+    if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_OPT_IS_NONE ||
+        id == hb.INTRINSIC_RES_IS_OK || id == hb.INTRINSIC_RES_IS_ERR {
+        if tm.arg_len >= 1 && tm.dest_val >= 0 {
+            av := f.val_args[tm.arg_start]
+            aty := f.vals[av].ty
+            ak := types.entries[aty].kind
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            if ak == .Ref || ak == .MutRef || val_rep(&types, aty) != .RepI32 {
+                xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+            }
+            want := if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_RES_IS_OK { 0 } else { 1 }
+            xe.movi(&mut ctx.code, xe.A3, want)
+            emit_cmp_to_bool(&mut ctx, 1, xe.A2, xe.A3, xe.A2)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        return
+    }
+
+    if (id == hb.INTRINSIC_UNWRAP || id == hb.INTRINSIC_UNWRAP_ERR) && tm.arg_len >= 1 {
+        av := f.val_args[tm.arg_start]
+        mut ety := f.vals[av].ty
+        is_ref := types.entries[ety].kind == .Ref || types.entries[ety].kind == .MutRef
+        if is_ref { ety = types.entries[ety].inner_a }
+        want := if id == hb.INTRINSIC_UNWRAP { 0 } else { 1 }
+        emit_load_val32(&mut ctx, &f, &fr, av, xe.A12)
+        if !is_ref && val_rep(&types, ety) == .RepI32 {
+            xe.mov(&mut ctx.code, xe.A2, xe.A12)
+        } else {
+            xe.l32i(&mut ctx.code, xe.A2, xe.A12, 0)
+        }
+        xe.movi(&mut ctx.code, xe.A3, want)
+        br_ok := ctx.code.len; xe.nop(&mut ctx.code)
+        emit_load_i32(&mut ctx, xe.A2, hb.TRAP_PANIC); emit_call_rt(&mut ctx, RT_TRAP)
+        xe.patch24(&mut ctx.code, br_ok, xe.encode_br(1, xe.A2, xe.A3, ctx.code.len - br_ok))
+        if tm.dest_val >= 0 {
+            dty := f.vals[tm.dest_val].ty
+            drep := val_rep(&types, dty)
+            poff := enum_payload_offset(&types, ety, want, 0)
+            if drep == .RepAgg {
+                emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                emit_add_imm(&mut ctx, xe.A3, xe.A12, poff)
+                emit_memcpy_call(&mut ctx, xe.A2, xe.A3, type_size(&types, dty))
+            } else if drep == .RepFat || drep == .RepI64 {
+                emit_load_base_32(&mut ctx, xe.A4, xe.A12, poff)
+                emit_load_base_32(&mut ctx, xe.A5, xe.A12, poff + 4)
+                emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+            } else if drep != .RepVoid {
+                emit_mem_load_scalar(&mut ctx, &types, dty, xe.A2, xe.A12, poff)
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            }
+        }
+        return
+    }
+
+    if (id == hb.INTRINSIC_UNWRAP_OR || id == hb.INTRINSIC_UNWRAP_OR_DEFAULT) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        mut ety := f.vals[av].ty
+        is_ref := types.entries[ety].kind == .Ref || types.entries[ety].kind == .MutRef
+        if is_ref { ety = types.entries[ety].inner_a }
+        dty := f.vals[tm.dest_val].ty
+        drep := val_rep(&types, dty)
+        poff := enum_payload_offset(&types, ety, 0, 0)
+        emit_load_val32(&mut ctx, &f, &fr, av, xe.A12)
+        if !is_ref && val_rep(&types, ety) == .RepI32 { xe.mov(&mut ctx.code, xe.A2, xe.A12) }
+        else { xe.l32i(&mut ctx.code, xe.A2, xe.A12, 0) }
+        br_none := ctx.code.len; xe.nop(&mut ctx.code)
+        if drep == .RepAgg {
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            emit_add_imm(&mut ctx, xe.A3, xe.A12, poff)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, type_size(&types, dty))
+        } else if drep == .RepFat || drep == .RepI64 {
+            emit_load_base_32(&mut ctx, xe.A4, xe.A12, poff)
+            emit_load_base_32(&mut ctx, xe.A5, xe.A12, poff + 4)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+        } else if drep != .RepVoid {
+            emit_mem_load_scalar(&mut ctx, &types, dty, xe.A2, xe.A12, poff)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        br_end := ctx.code.len; xe.nop(&mut ctx.code)
+        none_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_none, xe.encode_bz(1, xe.A2, none_off - br_none))
+        if id == hb.INTRINSIC_UNWRAP_OR && tm.arg_len >= 2 {
+            def_v := f.val_args[tm.arg_start + 1]
+            if drep == .RepAgg {
+                emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                emit_load_val32(&mut ctx, &f, &fr, def_v, xe.A3)
+                emit_memcpy_call(&mut ctx, xe.A2, xe.A3, type_size(&types, dty))
+            } else if drep == .RepFat || drep == .RepI64 {
+                emit_load_val64(&mut ctx, &types, &f, &fr, def_v, xe.A4, xe.A5)
+                emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+            } else if drep != .RepVoid {
+                emit_load_val32(&mut ctx, &f, &fr, def_v, xe.A2)
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            }
+        } else {
+            if drep == .RepAgg {
+                emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                emit_memzero_call(&mut ctx, xe.A2, type_size(&types, dty))
+            } else if drep == .RepFat || drep == .RepI64 {
+                xe.movi(&mut ctx.code, xe.A4, 0); xe.movi(&mut ctx.code, xe.A5, 0)
+                emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+            } else if types.entries[dty].kind == .String {
+                emit_load_u32(&mut ctx, xe.A2, DRAM_EMPTY_PTR)
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            } else if drep != .RepVoid {
+                xe.movi(&mut ctx.code, xe.A2, 0)
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            }
+        }
+        xe.patch24(&mut ctx.code, br_end, xe.encode_j(ctx.code.len - br_end))
+        return
+    }
+
+    if (id == hb.INTRINSIC_CLONE || id == hb.INTRINSIC_REPLACE) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        dty := f.vals[tm.dest_val].ty
+        drep := val_rep(&types, dty)
+        ak := types.entries[f.vals[av].ty].kind
+        emit_load_val32(&mut ctx, &f, &fr, av, xe.A12)
+        if ak == .Ref || ak == .MutRef {
+            if drep == .RepAgg {
+                emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                emit_memcpy_call(&mut ctx, xe.A2, xe.A12, type_size(&types, dty))
+            } else if drep == .RepFat || drep == .RepI64 {
+                xe.l32i(&mut ctx.code, xe.A4, xe.A12, 0); xe.l32i(&mut ctx.code, xe.A5, xe.A12, 4)
+                emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+            } else if drep != .RepVoid {
+                emit_mem_load_scalar(&mut ctx, &types, dty, xe.A2, xe.A12, 0)
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            }
+            if id == hb.INTRINSIC_REPLACE && tm.arg_len >= 2 {
+                nv := f.val_args[tm.arg_start + 1]
+                if drep == .RepAgg {
+                    emit_load_val32(&mut ctx, &f, &fr, nv, xe.A3)
+                    emit_memcpy_call(&mut ctx, xe.A12, xe.A3, type_size(&types, dty))
+                } else if drep == .RepFat || drep == .RepI64 {
+                    emit_load_val64(&mut ctx, &types, &f, &fr, nv, xe.A4, xe.A5)
+                    xe.s32i(&mut ctx.code, xe.A4, xe.A12, 0); xe.s32i(&mut ctx.code, xe.A5, xe.A12, 4)
+                } else if drep != .RepVoid {
+                    emit_load_val32(&mut ctx, &f, &fr, nv, xe.A3)
+                    emit_mem_store_scalar(&mut ctx, &types, dty, xe.A3, xe.A12, 0)
+                }
+            }
+        } else {
+            if drep == .RepAgg {
+                emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                emit_memcpy_call(&mut ctx, xe.A2, xe.A12, type_size(&types, dty))
+            } else if drep == .RepFat || drep == .RepI64 {
+                emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A4, xe.A5)
+                emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A4, xe.A5)
+            } else if drep != .RepVoid {
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A12)
+            }
+        }
+        return
+    }
+
+    if id == hb.INTRINSIC_SIZE_OF && tm.dest_val >= 0 {
+        sty := if tm.sig_ty >= 0 { tm.sig_ty } else { tm.aux_ty }
+        emit_load_i32(&mut ctx, xe.A2, type_size(&types, sty))
+        if val_rep(&types, f.vals[tm.dest_val].ty) == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A3, 0); emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else { emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2) }
+        return
+    }
+    if id == hb.INTRINSIC_ALIGN_OF && tm.dest_val >= 0 {
+        aty := if tm.sig_ty >= 0 { tm.sig_ty } else { tm.aux_ty }
+        emit_load_i32(&mut ctx, xe.A2, type_align(&types, aty))
+        if val_rep(&types, f.vals[tm.dest_val].ty) == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A3, 0); emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else { emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2) }
+        return
+    }
+
+    if id == hb.INTRINSIC_SYS_ALLOC && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_call_rt(&mut ctx, RT_ALLOC)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+    if id == hb.INTRINSIC_SYS_POOL_ALLOC_TRY && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_call_rt(&mut ctx, RT_ALLOC_TRY)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+    if (id == hb.INTRINSIC_SYS_FREE || id == hb.INTRINSIC_SYS_POOL_FREE) { return }
+    if id == hb.INTRINSIC_SYS_MEM_COPY && tm.arg_len >= 3 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 2], xe.A4)
+        emit_call_rt(&mut ctx, RT_MEMCPY)
+        return
+    }
+    if id == hb.INTRINSIC_SYS_MEM_ZERO && tm.arg_len >= 2 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
+        emit_call_rt(&mut ctx, RT_MEMZERO)
+        return
+    }
+    if id == hb.INTRINSIC_SYS_MEM_EQUAL && tm.arg_len >= 3 && tm.dest_val >= 0 {
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
+        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 2], xe.A4)
+        emit_call_rt(&mut ctx, RT_MEMEQ)
+        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        return
+    }
+
+    if tm.dest_val >= 0 {
+        dty := f.vals[tm.dest_val].ty
+        drep := val_rep(&types, dty)
+        if drep == .RepAgg {
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            emit_memzero_call(&mut ctx, xe.A2, type_size(&types, dty))
+        } else if drep == .RepFat || drep == .RepI64 {
+            xe.movi(&mut ctx.code, xe.A2, 0); xe.movi(&mut ctx.code, xe.A3, 0)
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else if drep != .RepVoid {
+            xe.movi(&mut ctx.code, xe.A2, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+    }
+}
+
+// =========================================================================
+// Terminator & Call Lowering
+// =========================================================================
+
+fn emit_edge_copies(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame,
+    target_bb: i32, arg_start: i32, arg_len: i32) {
+    if arg_len <= 0 || target_bb < 0 || target_bb >= f.blocks.len { return }
+    ps := f.blocks[target_bb].params_start
+    mut tmp_off := fr.edge_tmp_off
+    for i in 0..arg_len {
+        av := f.val_args[arg_start + i]
+        rep := val_rep(&types, f.vals[av].ty)
+        if rep == .RepVoid { continue }
+        if rep == .RepI64 || rep == .RepFat {
+            emit_load_val64(&mut ctx, &types, &f, &fr, av, xe.A2, xe.A3)
+            emit_store_fp32(&mut ctx, xe.A2, tmp_off)
+            emit_store_fp32(&mut ctx, xe.A3, tmp_off + 4)
+            tmp_off += 8
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+            emit_store_fp32(&mut ctx, xe.A2, tmp_off)
+            tmp_off += 4
+        }
+    }
+    tmp_off = fr.edge_tmp_off
+    for i in 0..arg_len {
+        pv := f.block_params[ps + i]
+        rep := val_rep(&types, f.vals[pv].ty)
+        if rep == .RepVoid { continue }
+        if rep == .RepI64 || rep == .RepFat {
+            emit_load_fp32(&mut ctx, xe.A2, tmp_off)
+            emit_load_fp32(&mut ctx, xe.A3, tmp_off + 4)
+            emit_store_val64(&mut ctx, &fr, pv, xe.A2, xe.A3)
+            tmp_off += 8
+        } else {
+            emit_load_fp32(&mut ctx, xe.A2, tmp_off)
+            emit_store_val32(&mut ctx, &fr, pv, xe.A2)
+            tmp_off += 4
+        }
+    }
+}
+
+fn emit_jump_to_bb(ctx: &mut EspCtx, fixups: &mut []BranchFixup, target_bb: i32) {
+    off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    fixups.push(BranchFixup { code_off: off, target_bb: target_bb })
+}
+
+fn emit_call_term(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, tid: i32) {
+    tm := f.terms[tid]
+    mut words_reg: []i32 = []
+    mut words_is_hi: []bool = []
+    mut word_val: []i32 = []
+
+    has_env := tm.kind == .IndirectCall && tm.env_val >= 0
+    has_sret := tm.dest_val >= 0 && val_rep(&types, f.vals[tm.dest_val].ty) == .RepAgg
+    if has_env {
+        words_reg.push(1)
+        words_is_hi.push(false)
+        word_val.push(tm.env_val)
+    }
+    if has_sret {
+        words_reg.push(2)
+        words_is_hi.push(false)
+        word_val.push(tid)
+    }
+    for i in 0..tm.arg_len {
+        av := f.val_args[tm.arg_start + i]
+        rep := val_rep(&types, f.vals[av].ty)
+        if rep == .RepVoid { continue }
+        words_reg.push(0)
+        words_is_hi.push(false)
+        word_val.push(av)
+        if rep == .RepI64 || rep == .RepFat {
+            words_reg.push(0)
+            words_is_hi.push(true)
+            word_val.push(av)
+        }
+    }
+
+    mut w := 6
+    while w < word_val.len {
+        kind := words_reg[w]
+        if kind == 2 {
+            emit_add_imm(&mut ctx, xe.A8, xe.FP, fr.term_agg_off[tid])
+        } else if words_is_hi[w] {
+            emit_load_val64(&mut ctx, &types, &f, &fr, word_val[w], xe.A9, xe.A8)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, word_val[w], xe.A8)
+        }
+        emit_store_fp32(&mut ctx, xe.A8, (w - 6) * 4)
+        w += 1
+    }
+
+    if tm.kind == .IndirectCall {
+        emit_load_val32(&mut ctx, &f, &fr, tm.cond_val, xe.A10)
+    }
+
+    n_reg := if word_val.len < 6 { word_val.len } else { 6 }
+    for rw in 0..n_reg {
+        reg := xe.A2 + rw
+        kind := words_reg[rw]
+        if kind == 2 {
+            emit_add_imm(&mut ctx, reg, xe.FP, fr.term_agg_off[tid])
+        } else if words_is_hi[rw] {
+            emit_load_val64(&mut ctx, &types, &f, &fr, word_val[rw], xe.A8, reg)
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, word_val[rw], reg)
+        }
+    }
+
+    if tm.kind == .IndirectCall {
+        xe.callx0(&mut ctx.code, xe.A10)
+    } else if tm.callee >= 0 && tm.callee < ctx.fn_offsets.len {
+        emit_call_fn(&mut ctx, tm.callee)
+    }
+
+    if tm.dest_val >= 0 {
+        drep := val_rep(&types, f.vals[tm.dest_val].ty)
+        if drep == .RepAgg {
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        } else if drep == .RepI64 || drep == .RepFat {
+            emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
+        } else if drep != .RepVoid {
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+    }
+}
+
+fn emit_epilogue_and_ret(ctx: &mut EspCtx, fr: &FnFrame) {
+    xe.mov(&mut ctx.code, xe.SP, xe.FP)
+    emit_load_fp32(&mut ctx, xe.A12, fr.frame_size - 20)
+    emit_load_fp32(&mut ctx, xe.A13, fr.frame_size - 16)
+    emit_load_fp32(&mut ctx, xe.A14, fr.frame_size - 12)
+    emit_load_fp32(&mut ctx, xe.A0, fr.frame_size - 4)
+    emit_load_fp32(&mut ctx, xe.FP, fr.frame_size - 8)
+    emit_add_imm(&mut ctx, xe.SP, xe.SP, fr.frame_size)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_term(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &FnFrame,
+    fixups: &mut []BranchFixup, bb: i32, tid: i32) {
+    types := &hir.types
+    tm := f.terms[tid]
+    k := tm.kind
+
+    if k == .Goto {
+        emit_edge_copies(&mut ctx, &types, &f, &fr, tm.target_a, tm.arg_start, tm.arg_len)
+        if tm.target_a != bb + 1 {
+            emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_a)
+        }
+        return
+    }
+
+    if k == .Branch {
+        emit_load_val32(&mut ctx, &f, &fr, tm.cond_val, xe.A2)
+        xe.bnez(&mut ctx.code, xe.A2, 6)
+        j_else := ctx.code.len; xe.nop(&mut ctx.code)
+        emit_edge_copies(&mut ctx, &types, &f, &fr, tm.target_a, tm.arg_start, tm.arg_len)
+        emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_a)
+        else_off := ctx.code.len
+        xe.patch24(&mut ctx.code, j_else, xe.encode_j(else_off - j_else))
+        emit_edge_copies(&mut ctx, &types, &f, &fr, tm.target_b, tm.arg2_start, tm.arg2_len)
+        if tm.target_b != bb + 1 {
+            emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_b)
+        }
+        return
+    }
+
+    if k == .Switch {
+        emit_load_val32(&mut ctx, &f, &fr, tm.cond_val, xe.A12)
+        for ci in 0..tm.case_len {
+            cval := u32(f.switch_vals[tm.case_start + ci].bit_and(4294967295))
+            cbb := f.switch_bbs[tm.case_start + ci]
+            cas := f.switch_arg_starts[tm.case_start + ci]
+            cal := f.switch_arg_lens[tm.case_start + ci]
+            emit_load_u32(&mut ctx, xe.A8, cval)
+            xe.beq(&mut ctx.code, xe.A12, xe.A8, 6)
+            j_next := ctx.code.len; xe.nop(&mut ctx.code)
+            emit_edge_copies(&mut ctx, &types, &f, &fr, cbb, cas, cal)
+            emit_jump_to_bb(&mut ctx, &mut fixups, cbb)
+            xe.patch24(&mut ctx.code, j_next, xe.encode_j(ctx.code.len - j_next))
+        }
+        emit_edge_copies(&mut ctx, &types, &f, &fr, tm.target_a, tm.arg_start, tm.arg_len)
+        if tm.target_a != bb + 1 {
+            emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_a)
+        }
+        return
+    }
+
+    if k == .Call || k == .IndirectCall || k == .ExternCall {
+        emit_call_term(&mut ctx, &types, &f, &fr, tid)
+        if tm.target_a >= 0 && tm.target_a != bb + 1 {
+            emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_a)
+        }
+        return
+    }
+
+    if k == .IntrinsicCall {
+        emit_intrinsic_call(&mut ctx, &hir, &f, &fr, tid)
+        if tm.target_a >= 0 && tm.target_a != bb + 1 {
+            emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_a)
+        }
+        return
+    }
+
+    if k == .RegionEnter || k == .RegionExit {
+        if tm.target_a >= 0 && tm.target_a != bb + 1 {
+            emit_jump_to_bb(&mut ctx, &mut fixups, tm.target_a)
+        }
+        return
+    }
+
+    if k == .Return {
+        ret_rep := val_rep(&types, f.ret_ty)
+        if ret_rep == .RepAgg && tm.cond_val >= 0 && fr.sret_off >= 0 {
+            emit_load_fp32(&mut ctx, xe.A2, fr.sret_off)
+            emit_load_val32(&mut ctx, &f, &fr, tm.cond_val, xe.A3)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, type_size(&types, f.ret_ty))
+        } else if (ret_rep == .RepI64 || ret_rep == .RepFat) && tm.cond_val >= 0 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, tm.cond_val, xe.A2, xe.A3)
+        } else if ret_rep != .RepVoid && tm.cond_val >= 0 {
+            emit_load_val32(&mut ctx, &f, &fr, tm.cond_val, xe.A2)
+        }
+        emit_epilogue_and_ret(&mut ctx, &fr)
+        return
+    }
+
+    if k == .Trap {
+        emit_load_i32(&mut ctx, xe.A2, tm.callee)
+        emit_call_rt(&mut ctx, RT_TRAP)
+    }
+}
+
+// =========================================================================
+// Function & Program Emission
+// =========================================================================
+
+fn emit_func(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc) {
+    types := &hir.types
+    align_code4(&mut ctx)
+    if f.fn_id >= 0 && f.fn_id < ctx.fn_offsets.len {
+        ctx.fn_offsets[f.fn_id] = ctx.code.len
+    }
+
+    mut fr := plan_func_frame(&types, &f)
+
+    emit_add_imm(&mut ctx, xe.SP, xe.SP, -fr.frame_size)
+    emit_store_base_32(&mut ctx, xe.A0, xe.SP, fr.frame_size - 4)
+    emit_store_base_32(&mut ctx, xe.FP, xe.SP, fr.frame_size - 8)
+    emit_store_base_32(&mut ctx, xe.A14, xe.SP, fr.frame_size - 12)
+    emit_store_base_32(&mut ctx, xe.A13, xe.SP, fr.frame_size - 16)
+    emit_store_base_32(&mut ctx, xe.A12, xe.SP, fr.frame_size - 20)
+    xe.mov(&mut ctx.code, xe.FP, xe.SP)
+
+    mut reg_w := 0
+    if f.is_closure_body && fr.env_off >= 0 {
+        emit_store_fp32(&mut ctx, xe.A2 + reg_w, fr.env_off)
+        reg_w += 1
+    }
+    if fr.sret_off >= 0 {
+        if reg_w < 6 { emit_store_fp32(&mut ctx, xe.A2 + reg_w, fr.sret_off) }
+        else {
+            emit_load_fp32(&mut ctx, xe.A8, fr.frame_size + (reg_w - 6) * 4)
+            emit_store_fp32(&mut ctx, xe.A8, fr.sret_off)
+        }
+        reg_w += 1
+    }
+    for pi in 0..f.param_vals.len {
+        pv := f.param_vals[pi]
+        rep := val_rep(&types, f.vals[pv].ty)
+        if rep == .RepVoid { continue }
+        nw := rep_words(rep)
+        for wi in 0..nw {
+            if reg_w < 6 {
+                emit_store_fp32(&mut ctx, xe.A2 + reg_w, fr.val_off[pv] + wi * 4)
+            } else {
+                emit_load_fp32(&mut ctx, xe.A8, fr.frame_size + (reg_w - 6) * 4)
+                emit_store_fp32(&mut ctx, xe.A8, fr.val_off[pv] + wi * 4)
+            }
+            reg_w += 1
+        }
+    }
+
+    if f.is_closure_body && fr.env_off >= 0 {
+        mut cap_off := 8
+        for si in (1 + f.param_count)..f.slots.len {
+            sl := &f.slots[si]
+            if !sl.is_param || sl.dead || fr.slot_off[si] < 0 { continue }
+            al := type_align(&types, sl.ty)
+            cap_off = align_up_i32(cap_off, al)
+            emit_load_fp32(&mut ctx, xe.A3, fr.env_off)
+            emit_add_imm(&mut ctx, xe.A3, xe.A3, cap_off)
+            emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.slot_off[si])
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, sl.size)
+            sz := type_size(&types, sl.ty)
+            cap_off += if sz > 0 { sz } else { 4 }
+        }
+    }
+
+    mut bb_off: []i32 = []
+    for _ in 0..f.blocks.len { bb_off.push(0) }
+    mut fixups: []BranchFixup = []
+
+    for bb in 0..f.blocks.len {
+        bb_off[bb] = ctx.code.len
+        s0 := f.blocks[bb].inst_start
+        n0 := f.blocks[bb].inst_len
+        for k in 0..n0 {
+            emit_ssa_inst(&mut ctx, &hir, &f, &mut fr, f.block_insts[s0 + k], bb)
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 {
+            emit_term(&mut ctx, &hir, &f, &fr, &mut fixups, bb, tid)
+        }
+    }
+
+    for fi in 0..fixups.len {
+        fx := fixups[fi]
+        target_off := bb_off[fx.target_bb]
+        xe.patch24(&mut ctx.code, fx.code_off, xe.encode_j(target_off - fx.code_off))
+    }
+}
+
+pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
+    mut ctx := new_ctx()
+    mut max_fid := hir.fns.len
+    for i in 0..prog.funcs.len {
+        if prog.funcs[i].fn_id + 1 > max_fid { max_fid = prog.funcs[i].fn_id + 1 }
+    }
+    for _ in 0..max_fid { ctx.fn_offsets.push(-1) }
+
+    emit_start_entry(&mut ctx, prog.entry_fn)
+    emit_runtime_helpers(&mut ctx)
+    for i in 0..prog.funcs.len {
+        sf := &prog.funcs[i]
+        if sf.is_extern { continue }
+        emit_func(&mut ctx, &hir, &sf)
+    }
+
+    // Now that all static rodata is interned, finalize heap_base in literal pool
+    align_dram(&mut ctx, 16)
+    heap_base := ei.DRAM_BASE + u32(ctx.dram.len)
+    if ctx.heap_base_lit_idx >= 0 {
+        ctx.literals[ctx.heap_base_lit_idx] = heap_base
+    }
+
+    code_base := 4 + ctx.literals.len * 4
+
+    for ci in 0..ctx.call_fixups.len {
+        cf := ctx.call_fixups[ci]
+        target_off := if cf.target_id < 0 {
+            ctx.rt_offsets[-cf.target_id]
+        } else if cf.target_id < ctx.fn_offsets.len {
+            ctx.fn_offsets[cf.target_id]
+        } else {
+            -1
+        }
+        assert(target_off >= 0)
+        target_va := ei.IRAM_BASE + u32(code_base + target_off)
+        if cf.is_lit {
+            ctx.literals[cf.lit_idx] = target_va
+        } else {
+            pc_va := ei.IRAM_BASE + u32(code_base + cf.code_off)
+            xe.patch24(&mut ctx.code, cf.code_off, xe.encode_call0(pc_va, target_va))
+        }
+    }
+
+    for li in 0..ctx.lit_fixups.len {
+        lf := ctx.lit_fixups[li]
+        pc_va := ei.IRAM_BASE + u32(code_base + lf.code_off)
+        lit_va := ei.IRAM_BASE + u32(4 + lf.lit_idx * 4)
+        xe.patch24(&mut ctx.code, lf.code_off, xe.encode_l32r(lf.reg, pc_va, lit_va))
+    }
+
+    mut iram: []u8 = []
+    iram.reserve(code_base + ctx.code.len + 4)
+    xe.j_rel(&mut iram, code_base + ctx.start_off)
+    iram.push(0)
+    for i in 0..ctx.literals.len {
+        bytes.append_le(&mut iram, i64(ctx.literals[i]), 4)
+    }
+    bytes.extend(&mut iram, &ctx.code)
+
+    segments: []ei.EspSegment = [
+        ei.EspSegment { load_addr: ei.IRAM_BASE, data: move iram },
+        ei.EspSegment { load_addr: ei.DRAM_BASE, data: move ctx.dram },
+    ]
+    ei.emit_image(ei.IRAM_BASE, &segments)
+}

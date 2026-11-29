@@ -11,6 +11,7 @@ vilken körbar fil som ska skrivas, oberoende av värddatorns OS och processor.
 | `wasm32` | WebAssembly-modul | Webbläsare eller fristående Wasm-värd med bulkminnesoperationer |
 | `wasm32-wasi` | WebAssembly-modul (WASIp1) | WASI-värd (`wasi_snapshot_preview1`: `fd_write`, `proc_exit`) |
 | `x86_64-windows` | PE32+ | Windows på x86-64 med Win64-anropskonvention, Unicode-sökvägar och systemtrådar. Kompilatorn distribueras som en korsbyggd `.exe`. |
+| `esp32` | ESP32 ROM-bild (`0xE9`, `.bin`) | Bare-metal Xtensa LX6 (`call0`-ABI) på ESP32 med egen DRAM-heap och UART0-utskrift |
 
 ```sh
 dunder_bin="$(./tools/bootstrap.sh)"
@@ -21,12 +22,13 @@ dunder_bin="$(./tools/bootstrap.sh)"
 "$dunder_bin" build examples/hello.ddr --target wasm32
 "$dunder_bin" build examples/hello.ddr --target wasm32-wasi
 "$dunder_bin" build examples/hello.ddr --target x86_64-windows
+"$dunder_bin" build examples/hello.ddr --target esp32
 ```
 
-Utdata går till `build/<target>/<name>` om `-o` saknas. Wasm-filer får ändelsen `.wasm` och Windowsbinärer `.exe`. Samma regler gäller
+Utdata går till `build/<target>/<name>` om `-o` saknas. Wasm-filer får ändelsen `.wasm`, Windowsbinärer `.exe` och ESP32-bilder `.bin`. Samma regler gäller
 projekt med `dunder.toml`. Måltripplarna `aarch64-apple-darwin`,
 `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `wasm32-unknown-unknown`,
-`wasm32-wasip1`/`wasi` och `x86_64-pc-windows-msvc`/`windows` accepteras också som
+`wasm32-wasip1`/`wasi`, `x86_64-pc-windows-msvc`/`windows` samt `xtensa-esp32`/`xtensa-esp32-none` accepteras också som
 alias. Vanliga Linuxbinärer använder direkta systemanrop. Program med
 nåbara externa anrop använder systemets dynamiska loader och de bibliotek
 som programmet deklarerar.
@@ -42,15 +44,15 @@ kiri run --rm --platform linux/amd64 -v "$PWD/build/x86_64-linux:/out:ro" amd64/
 [Kompilatorns verifiering](../selfhost/README.md#verifiering) använder samma
 uppdelning för att prova den korsbyggda Linuxkompilatorn och dess verktyg.
 
-Alla sex mål ingår i samma kompilator. Dunderbyggen behöver inga installerade
+Alla sju mål ingår i samma kompilator. Dunderbyggen behöver inga installerade
 målpaket, headers, sysroot, C-kompilatorer, LLVM, assemblers, länkare eller
-signeringsverktyg. macOS kan därmed skriva Linux-, Wasm-, WASI- och Windowsbinärer och Linux kan skriva
-macOS-, WASI- och Windowsbinärer. Kompilering kräver ingen körning av målplattformens kod.
+signeringsverktyg. macOS kan därmed skriva Linux-, Wasm-, WASI-, Windows- och ESP32-bilder och Linux kan skriva
+macOS-, WASI-, Windows- och ESP32-bilder. Kompilering kräver ingen körning av målplattformens kod.
 
 `run` och `test` kör bara program för den egna plattformen. Ett annat mål ger
 ett tydligt fel före publicering eller körning. Använd `build` och flytta
-filen till målplattformen för att köra den där. `check` behöver ingen native
-backend, och `--list-targets` listar alla sex stödda mål. Flaggan `-g` / `--debug` (stöds för `build`, `run` och `install`)
+filen till målplattformen för att köra den där (eller `dunder flash` för ESP32). `check` behöver ingen native
+backend, och `--list-targets` listar alla sju stödda mål. Flaggan `-g` / `--debug` (stöds för `build`, `run` och `install`)
 emitterar DWARF v4-debuginformation och symboltabeller för macOS och Linux.
 För finstyrning av binärer finns även `--subsystem console|gui` (Windows),
 `--rpath <sökväg>` (macOS/Linux) och `--libc gnu|musl` (Linux). `dunder lsp`
@@ -111,7 +113,7 @@ standardbibliotek för alla mål. Frysta Dunder-kompilatorer för de tre
 nativa värdarna kan bygga om källorna offline. Bootstrap-skriptet
 verifierar två byteidentiska självbyggen. [Återbyggnad](../bootstrap/README.md)
 
-Samtliga sex mål kompileras genom Dunder 1.0:s gemensamma enkelriktade pipeline
+Samtliga sju mål kompileras genom Dunder 1.0:s gemensamma enkelriktade pipeline
 (`parser -> HIR -> MIR2 -> SSA MIR`) och därefter direkt till respektive måls
 nativa instruktionsväljare och binärformat:
 
@@ -137,11 +139,28 @@ nativa instruktionsväljare och binärformat:
   två modulglobaler och per-signatur `call_indirect`. `wasm32` använder
   värdimporten `dunder` medan `wasm32-wasi` kopplar standardutskrift och exit
   till `wasi_snapshot_preview1`.
+- **ESP32 (`esp32`):**
+  [`xtensa_isel.ddr`](../selfhost/backend/xtensa_isel.ddr) sänker verifierad SSA MIR
+  direkt till Xtensa LX6-maskinkod (`call0`-ABI) via
+  [`xtensa_enc.ddr`](../selfhost/backend/xtensa_enc.ddr) och paketerar resultatet
+  som en direkt ROM-bootbar ESP32-firmwarebild (`0xE9` utökat huvud med
+  IRAM på `0x40080000` och DRAM på `0x3FFB0000`) via
+  [`esp_image.ddr`](../selfhost/backend/esp_image.ddr). En egen bare-metal
+  startsekvens stänger av WDT-timers, sätter stackpekaren i DRAM, initierar en
+  DRAM-heap och skriver `print(...)` direkt till UART0 utan ESP-IDF eller GCC.
+
+## Externa underkommandon (`dunder-<cmd>`) och ESP32
+
+`dunder <cmd>` slår upp en körbar fil vid namn `dunder-<cmd>` i `dunder`-binärens
+katalog, `$DUNDER_HOME/bin` (`~/.dunder/bin`) eller `$PATH` (motsvarande Cargo)
+när `<cmd>` inte är ett inbyggt underkommando. Det gör att maskinvaruverktyg som
+`dunder-flash` kan köras sömlöst med `dunder flash`, `dunder help flash` och listas
+i `dunder --help`.
 
 Callback-bryggan sparar, nollar och återställer trådens arenaregister i
 `extern`-funktioners prolog och epilog (`X19`–`X21` på ARM64, `R15` på SysV
 x86-64), vilket isolerar allokeringar över nästlade anrop och främmande OS-trådar.
-[SSA-drivrutin](../selfhost/backend/ssa_driver.ddr) · [ARM64-ISel](../selfhost/backend/arm64_isel.ddr) · [x86-64-ISel](../selfhost/backend/x86_isel.ddr) · [Wasm-ISel](../selfhost/backend/wasm_isel.ddr) · [PE32+-skrivare](../selfhost/backend/pe.ddr)
+[SSA-drivrutin](../selfhost/backend/ssa_driver.ddr) · [ARM64-ISel](../selfhost/backend/arm64_isel.ddr) · [x86-64-ISel](../selfhost/backend/x86_isel.ddr) · [Wasm-ISel](../selfhost/backend/wasm_isel.ddr) · [Xtensa-ISel](../selfhost/backend/xtensa_isel.ddr) · [PE32+-skrivare](../selfhost/backend/pe.ddr)
 
 Vanliga Linuxbilder innehåller egen startkod och direkta systemanrop, utan
 dynamisk laddare eller libc. Compile-time-predikatet `target_is("...")` i

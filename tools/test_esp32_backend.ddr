@@ -1,0 +1,194 @@
+capability process, filesystem, stdio
+
+import .harness as harness
+import std.fs as fs
+import std.text as text
+import sys
+
+fn read_u32_le(data: &[]u8, off: i32) -> u32 {
+    u32(data[off])
+        .bit_or(u32(data[off + 1]).shl(8))
+        .bit_or(u32(data[off + 2]).shl(16))
+        .bit_or(u32(data[off + 3]).shl(24))
+}
+
+fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
+    raw := sys.read_u8(bin_path.clone())
+    if !raw.ok {
+        return harness.fail("cannot read built ESP32 binary: " + bin_path)
+    }
+    data := &raw.value
+    if data.len < 48 {
+        return harness.fail(f"ESP32 image too small ({data.len} bytes): {bin_path}")
+    }
+    if (data.len % 16) != 0 {
+        return harness.fail(f"ESP32 image size {data.len} is not a multiple of 16: {bin_path}")
+    }
+    if data[0] != 0xE9 {
+        return harness.fail(f"invalid ESP32 magic {data[0]} (expected 0xE9) in {bin_path}")
+    }
+    seg_count := i32(data[1])
+    if seg_count < 1 || seg_count > 8 {
+        return harness.fail(f"unexpected ESP32 segment count {seg_count} in {bin_path}")
+    }
+    chip_id := u32(data[12]).bit_or(u32(data[13]).shl(8))
+    if chip_id != 0 {
+        return harness.fail(f"unexpected ESP32 chip_id {chip_id} (expected 0) in {bin_path}")
+    }
+    entry := read_u32_le(data, 4)
+    if entry < 0x40080000 || entry >= 0x400A0000 {
+        return harness.fail(f"entry address {entry} outside ESP32 IRAM (0x40080000..0x400A0000) in {bin_path}")
+    }
+
+    mut pos := 24
+    mut has_iram := false
+    mut has_dram := false
+    mut chk: u8 = 0xEF
+    for _ in 0..seg_count {
+        if pos + 8 > data.len {
+            return harness.fail("truncated ESP32 segment header in " + bin_path)
+        }
+        load_addr := read_u32_le(data, pos)
+        seg_len := i32(read_u32_le(data, pos + 4))
+        pos += 8
+        if seg_len < 0 || (seg_len % 4) != 0 || pos + seg_len > data.len {
+            return harness.fail(f"invalid segment len {seg_len} at {load_addr} in {bin_path}")
+        }
+        if load_addr == 0x40080000 { has_iram = true }
+        if load_addr == 0x3FFB0000 { has_dram = true }
+        for bi in 0..seg_len {
+            chk = chk.bit_xor(data[pos + bi])
+        }
+        pos += seg_len
+    }
+    if !has_iram {
+        return harness.fail("missing IRAM segment (0x40080000) in " + bin_path)
+    }
+    if expect_dram && !has_dram {
+        return harness.fail("expected DRAM segment (0x3FFB0000) in " + bin_path)
+    }
+    if pos >= data.len {
+        return harness.fail("missing XOR checksum footer in " + bin_path)
+    }
+    actual_chk := data[data.len - 1]
+    if actual_chk != chk {
+        return harness.fail(f"XOR checksum mismatch in {bin_path}: expected {chk}, got {actual_chk}")
+    }
+    true
+}
+
+fn check_list_targets(compiler: string, work: string) -> bool {
+    mut res := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["--list-targets"], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !text.contains(res.stdout_text(), "esp32\n") {
+        return harness.fail("dunder --list-targets missing esp32:\n" + res.stdout_text())
+    }
+    true
+}
+
+fn check_compile_esp32_programs(compiler: string, work: string) -> bool {
+    mut res := harness.empty_output()
+
+    // 1. Minimal hello + arithmetic
+    hello_src := work + "/hello_esp.ddr"
+    hello_bin := work + "/hello_esp.bin"
+    if !sys.write_text(hello_src, "fn main() {\n    print(\"Hello ESP32\")\n}\n").ok {
+        return harness.fail("cannot write hello_esp.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", hello_src.clone(), "--target", "esp32", "-o", hello_bin.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(hello_bin, true) { return false }
+
+    // 2. Alias xtensa-esp32 + MMIO
+    mmio_src := work + "/mmio_esp.ddr"
+    mmio_bin := work + "/mmio_esp.bin"
+    mmio_code := "capability unsafe\n\n" +
+        "@target_is(\"esp32\")\n" +
+        "const LED_REG: usize = 0x3FF44008\n\n" +
+        "@target_is(\"bare_metal\")\n" +
+        "fn toggle() {\n" +
+        "    unsafe {\n" +
+        "        cur := load_u32(ptr(0x3FF4403C))\n" +
+        "        store_u32(ptr(LED_REG), cur.bit_xor(4))\n" +
+        "    }\n" +
+        "}\n\n" +
+        "fn main() {\n" +
+        "    toggle()\n" +
+        "}\n"
+    if !sys.write_text(mmio_src, mmio_code).ok {
+        return harness.fail("cannot write mmio_esp.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", mmio_src.clone(), "--target", "xtensa-esp32", "-o", mmio_bin.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(mmio_bin, false) { return false }
+
+    // 3. Rich language features: structs, enums, loops, recursion, 64-bit, dynamic array, f-string
+    rich_src := work + "/rich_esp.ddr"
+    rich_bin := work + "/rich_esp.bin"
+    rich_code := "struct Pair { a: i32, b: i64 }\n" +
+        "enum Mode { Idle, Active(i32) }\n\n" +
+        "fn fib(n: i32) -> i32 {\n" +
+        "    if n <= 1 { return n }\n" +
+        "    fib(n - 1) + fib(n - 2)\n" +
+        "}\n\n" +
+        "fn main() {\n" +
+        "    p := Pair { a: 7, b: 1000000000 }\n" +
+        "    big := p.b * 3 + 123456789\n" +
+        "    div := big / 7\n" +
+        "    rem := big % 7\n" +
+        "    m := Mode::Active(fib(7))\n" +
+        "    v := match m {\n" +
+        "        .Idle => 0,\n" +
+        "        .Active(x) => x,\n" +
+        "    }\n" +
+        "    mut xs: []i32 = []\n" +
+        "    for i in 0..10 { xs.push(i + 1) }\n" +
+        "    mut sum := 0\n" +
+        "    for x in &xs { sum += x }\n" +
+        "    print(f\"a={p.a} v={v} sum={sum} div={div} rem={rem}\")\n" +
+        "}\n"
+    if !sys.write_text(rich_src, rich_code).ok {
+        return harness.fail("cannot write rich_esp.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", rich_src.clone(), "--target", "esp32", "-o", rich_bin.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(rich_bin, true) { return false }
+
+    // 4. Reject host-only subcommands on bare-metal esp32
+    if !harness.run_checked_timeout(compiler, ["run", hello_src.clone(), "--target", "esp32"], work, 1, false, 30000, &mut res) {
+        return false
+    }
+    if !text.contains(res.stderr_text(), "cannot run target 'esp32'") &&
+       !text.contains(res.stderr_text(), "selected target cannot run on this host") {
+        return harness.fail("expected clear bare-metal run error, got:\n" + res.stderr_text())
+    }
+    if !harness.run_checked_timeout(compiler, ["test", hello_src, "--target", "esp32"], work, 1, false, 30000, &mut res) {
+        return false
+    }
+    if !text.contains(res.stderr_text(), "cannot run target 'esp32'") &&
+       !text.contains(res.stderr_text(), "selected target cannot run on this host") {
+        return harness.fail("expected clear bare-metal test error, got:\n" + res.stderr_text())
+    }
+    true
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    if cli.extra_args.len > 0 {
+        _ := sys.eprint("unexpected argument: " + cli.extra_args[0])
+        return 2
+    }
+    tmp := fs.temp_dir("dunder-esp32-test-")
+    if !tmp.ok { return 1 }
+    work := tmp.value
+    defer { _ := fs.remove_all(work) }
+    ok := check_list_targets(cli.compiler, work) &&
+        check_compile_esp32_programs(cli.compiler, work)
+    if ok { 0 } else { 1 }
+}
