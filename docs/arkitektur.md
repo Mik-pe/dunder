@@ -16,8 +16,9 @@ GC, snabb kompilering och självhosting. [Syntax](syntax.md) · [Fortsatt utveck
 Automatisk frigöring för arrayer, strängar och `@resource(dispose)`, platta
 POD-värden samt verifierad SSA-optimering (Mem2Reg/SROA, enad SSA-inlining,
 GVN, gränskontrollseliminering och DCE) ingår som standard.
-Byggen för macOS och Linux kan bädda in DWARF v4-debuginformation (`-g`/`--debug`)
-samt använda [funktionscachen](incremental.md). `dunder lsp` föreslår
+Byggen för macOS och Linux kan bädda in DWARF v4-debuginformation (`-g`/`--debug`),
+och oförändrade projektbyggen återanvänder verifierade
+[byggkvitton](incremental.md). `dunder lsp` föreslår
 `mut` vid tilldelning till en oföränderlig lokal variabel. När en importerad
 modul redigeras uppdateras diagnostiken även i de öppna filer som beror på den.
 Språkservern samlar ändringar som redan väntar på stdin och kontrollerar den
@@ -33,7 +34,7 @@ lexikala scope. Fält och metoder identifieras utifrån mottagarens typ.
 
 Dunder vilar på fem grundläggande designlöften:
 
-1. **Inga överraskningsallokeringar**: vanliga värdeoperationer — platta POD-värden på stacken och avboxade element i `[]T`, `[T; N]`, `Map` och `Set` för nästlade `Copy`-structar, tupler, `Copy`-enums och fasta arrayer `[T; N]` upp till 16 åttabyte-ord / 128 byte (inklusive `[f64; 2]`, `[f32; 4]`, `Option<(i32, i32)>`-iteratorer och `Result`-propagering med `?`) samt statiska fältlösa enumvarianter (`.None`, `.Err`) — undviker oväntade heapallokeringar.
+1. **Inga överraskningsallokeringar**: vanliga värdeoperationer — platta POD-värden och data-enums inline på stacken och avboxade element i `[]T`, `[T; N]`, `Map` och `Set` för nästlade `Copy`-structar, tupler, `Copy`-enums och fasta arrayer `[T; N]` (inklusive `[f64; 2]`, `[f32; 4]`, `Option<(i32, i32)>`-iteratorer och `Result`-propagering med `?`) — undviker oväntade heapallokeringar.
 2. **Inga överraskningskopior**: kopierbara värden kopieras direkt, medan resursägande värden (`string`, samlingar, fångande `Fn`-closures m.fl.) flyttas som standard och kräver uttrycklig `.clone()` eller `move`.
 3. **Säkert som standard**: overflowkontroll, indexgränser och låne- och ägarskapsregler gäller på samma sätt även i optimerade byggen.
 4. **Snabbt av konstruktion**: direkt maskinkodsgenerering, innehållsadresserad fragmentcache och behovsstyrd generisk specialisering håller kompileringstiden förutsägbar.
@@ -51,8 +52,8 @@ ersätter och frigör gamla resurser; scope-slut, `break`, `continue` och retur
 städar ägda värden. Nästlade structar och aktiva enumpayloads städas rekursivt.
 Strängkloner och snapshotiteratorer behåller sin strängägare; lokala
 intervallvyer lånar i stället originalets lagring till blockslut.
-Referensräkningen är icke-atomär och omfattar enbart oföränderliga löv utan
-cykler. Läs [layout, allokering, tester och gränser](memory.md).
+Strängars referensräkning uppdateras atomärt på nativa mål och omfattar enbart
+oföränderliga löv utan cykler. Läs [layout, allokering, tester och gränser](memory.md).
 
 Lånemodellen omfattar läs- och skrivlån i funktionsparametrar, lokala
 bindningar och returvärden vars livstid hör till en källparameter.
@@ -118,15 +119,16 @@ kontrolleras före UTF-8-gränser (status 103 respektive 106), och eftersom
 vyerna är vanliga `Copy`-värden kan `Option<&str>`, `Result<&str, E>`, tupler
 och användarstructar med vyer returneras fritt med `from`.
 
-Funktionscachen hoppar inte över dessa kontroller: källkroppar och lån
-kontrolleras även när färdiga objekt kan återanvändas.
+Verifierade byggkvitton hoppar inte över kontroller när indata ändras: varje
+ändring kör fullständig typ- och lånekontroll över hela källträdet.
 [Körbara låneprov](../tools/test_local_borrows.ddr) ·
 [Fas 0-regressioner](../tools/test_phase0_soundness.ddr).
 
-På macOS, Linux och Windows kan isolerade uppgifter köras på flera trådar med
-`Sendable` + `Sync`, per-tråd-arenor, OS-sidallokerade synkroniseringsprimitiver
-samt gränskontrollerad `.rodata`-tabell (`TYPE_DESC_TABLE`) för frysta
-sammansatta nyttolaster. [Uppgifter och ägarskap](tasks.md)
+På macOS och Linux kan isolerade uppgifter köras på flera OS-trådar med
+`Sendable` + `Sync`, per-tråd-arenor och OS-sidallokerade
+synkroniseringsprimitiver (i `std.sync` stöds `VirtualAlloc`/`VirtualFree` även
+på Windows, medan flertrådig `task scope`-kodgenerering för Windows ännu återstår).
+[Uppgifter och ägarskap](tasks.md)
 
 ## Enkelriktad kompilatorpipeline (från källkod till maskinkod)
 
@@ -135,7 +137,7 @@ Källkod (.ddr)
   → Lexer + förlustfritt AST       (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr)
   → Typad HIR + monomorfisering    (selfhost/hir/hir_types.ddr, hir_body.ddr, hir_lower.ddr, hir_mono.ddr)
   → Högnivå-CFG MIR + lånekontroll (selfhost/mir2/mir_body, mir_build, mir_verify, mir_init, mir_borrowck, mir_escape, mir_drop_elab, mir_check)
-  → Måloberoende typad SSA MIR     (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr, ssa_runtime.ddr)
+  → Måloberoende typad SSA MIR     (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr; valfri ssa_runtime.ddr)
   → Nativ LIR/ISel + regalloc      (selfhost/backend/arm64_isel.ddr, x86_isel.ddr, wasm_isel.ddr)
   → Tillståndslösa kodare          (selfhost/backend/arm64_enc.ddr, x86_enc.ddr, wasm_bytes.ddr)
   → Drivrutin, cache & ObjectModule(selfhost/backend/ssa_driver.ddr, ssa_fragments.ddr, object_module.ddr, imports.ddr)
@@ -149,7 +151,7 @@ Källkod (.ddr)
 | `selfhost/frontend/` | Lexer, förlustfri parser, AST, diagnostik, derivater och typ-/platshjälpare (`ast`, `derive`, `diagnostics`, `frontend_types`, `iteration`, `lexer`, `parser`, `place_operation`, `region_operation`, `scalar_rules`, `source_diagnostics`, `source_types`, `type_keys`, `type_syntax`, `typed_places`, `unsigned`). |
 | `selfhost/hir/` | Enkelriktad typkontroll, trait-upplösning, monomorfisering och förseglad `TypeTable` (`hir_types`, `hir_body`, `hir_lower`, `hir_mono`). |
 | `selfhost/mir2/` | Högnivå-CFG MIR, verifiering, definitiv initiering, Polonius-lik CFG-lånekontroll, råpekarescapekontroll och drop-elaborering (`mir_body`, `mir_build`, `mir_verify`, `mir_init`, `mir_borrowck`, `mir_escape`, `mir_drop_elab`, `mir_check`). |
-| `selfhost/ssa/` | Måloberoende typad SSA MIR, sänkning från post-drop MIR2, semantisk verifierare, enad SSA-optimerare och SSA-syntetiserad runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_verify`, `ssa_opt`, `ssa_runtime`). |
+| `selfhost/ssa/` | Måloberoende typad SSA MIR, sänkning från post-drop MIR2, semantisk verifierare, enad SSA-optimerare och valfri SSA-syntetiserad runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_verify`, `ssa_opt`, `ssa_runtime`; i standardbyggen emitteras runtimehjälpare direkt i respektive ISel-backend). |
 | `selfhost/backend/` | Nativa instruktionsväljare (`arm64_isel`, `x86_isel`, `wasm_isel`), tillståndslösa kodare (`arm64_enc`, `x86_enc`, `wasm_bytes`), SSA-drivrutin och SHA-256-fragmentcache (`ssa_driver`, `ssa_fragments`), måloberoende `object_module`, `imports` samt formatemittrar (`macho`, `elf`, `pe`, `dwarf`). |
 | `selfhost/driver/` | CLI, byggdrivrutin, modulladdare, manifest, Git-/paketberoenden, kvitton, inkrementell cache-I/O, testkörare, formaterare (`fmt`), språkserver (`lsp`), app-bundling och självuppgradering (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `fmt`, `git_dependencies`, `json_compat`, `lsp`, `lsp_positions`, `manifest`, `modules`, `paths`, `process`, `project_tools`, `receipts`, `shim`, `stderr`, `test_suite`, `timings`, `upgrade`). |
 | `selfhost/tasks/` | Parallell modullexning och parallell Mach-O-sidhashning/signering (`lex_modules`, `sign_macho`). |
@@ -173,8 +175,9 @@ Källkod (.ddr)
    med explicita `StackSlot(size, align)` (inga inbakade ARM64-register eller
    flaggor). Optimeraren kör Mem2Reg/SROA, enad SSA MIR-inlining (över structar,
    metoder, generics, `Option`/`Result` och vyer), dominatorbaserad GVN/konstantvikning,
-   gränskontrollseliminering och DCE, med fullständig semantisk
-   [`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr) efter varje pass.
+   gränskontrollseliminering och DCE. [`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr)
+   verifierar SSA-invarianterna när verifiering är aktiverad (exempelvis i
+   enhetstesterna), medan vanliga CLI-byggen hoppar över den extra kontrollrundan.
    [Kodgenerering](optimization.md#gemensam-helfunktionskedja)
 5. **Nativ mål-ISel, `ObjectModule` och länkning**:
    [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr),
@@ -224,12 +227,9 @@ Dunders interna funktions-ABI är inte ett publikt C-ABI. Se
 
 ## Byggkontraktet
 
-`dunder build` hittar närmaste `dunder.toml` från arbetskatalogen uppåt. Första manifestet behöver bara programnamn och rotmodul. Rotmodulens uttryckliga importer bestämmer vad som byggs. Beroenden kan vara lokala kataloger eller [Git-källor med låsta commits](dependencies.md). Standardkommandot bygger optimerat för värddatorns stödda mål och skriver till `build/<mål>/<program>`. Lokala och cachade beroenden kan byggas utan nätverk; `--offline` förbjuder hämtning. Git-källor hämtas med Git, utan bakgrundsprocess eller användarskrivna byggskript. `--target arm64-macos` väljer målet uttryckligen. `--timings` redovisar faser och återanvändning. Ett fel ger källposition, felkod från kommandot och inget halvskrivet resultat.
+`dunder build` hittar närmaste `dunder.toml` från arbetskatalogen uppåt. Första manifestet behöver bara programnamn och rotmodul. Rotmodulens uttryckliga importer bestämmer vad som byggs. Beroenden kan vara lokala kataloger eller [Git-källor med låsta commits](dependencies.md). Standardkommandot bygger optimerat för värddatorns stödda mål och skriver till `build/<mål>/<program>`. Lokala och cachade beroenden kan byggas utan nätverk; `--offline` förbjuder hämtning. Git-källor hämtas med Git, utan bakgrundsprocess eller användarskrivna byggskript. `--target arm64-macos` väljer målet uttryckligen. `--timings` redovisar faslängder och antal på stdout. Ett fel ger källposition, felkod från kommandot och inget halvskrivet resultat.
 
-Med `--incremental` lagras maskinkodsfragment och symboliska korrigeringsposter.
-Cacheidentiteten omfattar den körande kompilatorn.
-Kompilatorn kontrollerar hela källträdet inför varje bygge. Tester jämför
-varma och rena bilder byte för byte på de tre bootstrapmålen.
+Oförändrade projektbyggen använder byggkvitton under `dunder/builds` (inklusive kompilatorns identitet) för att återanvända tidigare binärer. [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) implementerar dessutom per-funktionscachning via `ssa_driver`s `cache_dir`-API (verifierad i enhetstesterna), medan CLI:t i `driver.ddr` för närvarande skickar en tom `cache_dir` så att `--incremental` i stället gör ett fullständigt bygge utan byggkvitto.
 [Användning och cachekontrakt](incremental.md).
 
 ## Återbyggnad

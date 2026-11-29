@@ -46,11 +46,12 @@ returns `Result<Database, SqliteError>`. Read-only connections use SQLite's
 five-second busy timeout and `FULLMUTEX`.
 
 Parameters are `&[]SqlValue` with the enum variants `Null`, `Int(i64)`,
-`Real(f64)`, `Text(string)` and `Blob([]u8)` (with `is_null`/`as_i64`/`as_f64`/
-`as_text`/`as_blob` returning `Option`). Binding uses explicit byte lengths
-and `SQLITE_TRANSIENT`; an empty `Blob` binds an empty BLOB rather than SQL
-NULL. Parameter counts must match exactly, and only one statement is accepted
-per call, including a complete trigger definition.
+`Real(f64)`, `Text(string)` and `Blob([]u8)` (with `is_null` returning `bool`,
+and `as_i64`/`as_f64`/`as_text`/`as_blob` returning `Option`). `Text` binding
+uses explicit byte lengths and `SQLITE_TRANSIENT`, while `Blob` copies into
+`sqlite3_malloc` storage freed by `sqlite3_free`; an empty `Blob` still binds
+an empty BLOB rather than SQL NULL. Parameter counts must match exactly, and
+only one statement is accepted per call, including a complete trigger definition.
 
 `exec(sql, &params)` returns `Result<ExecInfo, SqliteError>` with `changes`
 and `last_id` (64-bit). `query(sql, &params)` returns `Result<[]Row,

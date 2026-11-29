@@ -1,11 +1,13 @@
 # Isolerade uppgifter
 
-`task scope`, `.spawn` och `.join()` använder OS-trådar. ARM64/macOS använder
-`libdispatch`. ARM64/Linux och x86-64/Linux använder en långlivad POSIX-trådpool
-med futex-väckning. För x86-64/Windows genererar kompilatorn en trådpool med
-`CreateThread`, `WaitOnAddress` och `WakeByAddressSingle`. Windowskoden
-korsbyggs i testsviten. Nåbara taskoperationer på wasm-målen (`wasm32`,
-`wasm32-wasi`) och med `--runtime-profile` avvisas före kodemission.
+`task scope`, `.spawn` och `.join()` använder OS-trådar (`pthread_create` /
+`pthread_join`). På ARM64/macOS (`libc`, med 8 MiB stack per arbetartråd),
+ARM64/Linux (`libpthread`) och x86-64/Linux (`libpthread`) skapas en ny tråd
+per `.spawn(...)`-anrop. Flertrådig `task scope`-kodgenerering för
+`x86_64-windows` är ännu inte inkopplad i backend (`!ctx.is_win64`). Nåbara
+taskoperationer på wasm-målen (`wasm32`, `wasm32-wasi`) avvisas före
+kodemission, och `--runtime-profile` avvisar varje kompilerad funktionskropp
+som innehåller `task scope`.
 
 ```dunder
 fn sum(values: []i64) -> i64 {
@@ -25,13 +27,14 @@ fn main() {
 ```
 
 Programmet skriver `6` och `30`. Om kapaciteten utelämnas i `task scope jobs { ... }`
-(eller `task scope jobs(shared cfg) { ... }`) används standardgränsen `4` samtidiga
-arbetare; med explicit parameter anges ett positivt `i32`-värde `task scope jobs(N)`.
-När gränsen är nådd samlar nästa `.spawn(...)` in det äldsta aktiva jobbet innan
-nästa jobb lämnas till poolen. Ett fristående uttryckssatsanrop
+(eller `task scope jobs(shared cfg) { ... }`) används standardvärdet `4`;
+med explicit parameter anges ett positivt `i32`-värde `task scope jobs(N)`
+(värden under `1` ger fällan `112`). Kapaciteten dimensionerar scopets
+arbetsyteplatser (`clamp(N, 1, 16)`), medan varje `.spawn(...)` allokerar en
+egen `TaskNode` och startar en arbetartråd som sedan inväntas vid `.join()`
+eller vid scopets stängning (`TaskScopeJoin`). Ett fristående uttryckssatsanrop
 `jobs.spawn(worker, arg)` (eller `jobs.spawn(worker)`) där `worker` returnerar
-`()` körs automatiskt som detached utan resultat­handtag och återanvänder slutna
-kontrollposter i O(kapacitet) minne.
+`()` körs utan resultat­handtag och inväntas vid `TaskScopeJoin`.
 `jobs.wait_any(&tasks)` tar en `[]Task<T>` (eller lån därav) och returnerar
 indexet för första färdiga jobbet, eller `-1` för en tom lista.
 
@@ -58,12 +61,13 @@ fn main() {
 Granskade bindningar i `std.net`, `std.fs`, `std.crypto`, `std.time`,
 `std.sync` och paketet `sqlite` är märkta `@thread_safe` så de får anropas från
 arbetare med motsvarande beviljade kapabilitet, medan godtycklig C-FFI fortfarande
-avvisas utan `unsafe`. På Linux återanvänder scopet långlivade arbetartrådar
-inom scopets livstid. For koordinering i minnet utan delad muterbar heap erbjuder
-[`std.sync`](standard.md#moduler) begränsade kanaler (`Channel<T>` med `Sender`/`Receiver`
-och `select2`/`select2_cancel`), uppdaterbara frysta ögonblicksbilder (`Published<T>`
-och `ReadGuard<T>`), `Semaphore`, `CancelToken` (kopplad till [`std.signal`](standard.md#moduler))
-samt skalära `AtomicI64` och `AtomicBool`.
+avvisas utan `unsafe`. `arena <storlek>` kontrolleras av frontenden men fungerar
+i 1.0.0 som en rådgivande klausul (varje arbetartråd allokerar i stället sin
+egen `ThreadArena` vid behov). För koordinering i minnet utan delad muterbar heap
+erbjuder [`std.sync`](standard.md#moduler) begränsade kanaler via `channel<T>(kapacitet)`
+(`Sender<T>`/`Receiver<T>` samt `select2`/`select2_cancel`), uppdaterbara frysta
+ögonblicksbilder (`Published<T>` och `ReadGuard<T>`), `Semaphore`, `CancelToken`
+(kopplad till [`std.signal`](standard.md#moduler)) samt skalära `AtomicI64` och `AtomicBool`.
 
 Resultatvärden sparas tills scopet avslutas eller tas över en gång av `.join()`.
 
@@ -85,7 +89,7 @@ eller `task.clone()` stoppas redan vid kompilering.
 Resultatvärdet flyttas till anroparen och överlever scopet precis som andra ägda värden.
 
 Om ett `Task<R>`-handtag lämnas tillbaka ut ur ett redan stängt `task scope` kontrollerar
-`.join()` den levande scopelistan i samordnaren och avslutar kontrollerat med status `112`
+`.join()` stängningsflaggan i scopehuvudet (`[scope_hdr + 72]`) och avslutar kontrollerat med status `112`
 i stället för att läsa friat minne. Scope-namnet är en lexikal kapabilitet som bara får
 användas med `.spawn(...)` och `.wait_any(...)`; det får inte kopieras, lånas eller
 lämna sitt block.
@@ -146,24 +150,28 @@ Varje worker får samma snapshot som sista parametern `world: &World`. För ett
 scope med arbetsyta skrivs `task scope jobs(limit, initialize, shared world)`
 och parametrarna blir `(input: Job, workspace: &mut Workspace, world: &World)`.
 
-Föräldern kan ändra sitt ursprungliga värde efter öppningen. Den ägda
-snapshoten djupklonas isolerat och samtliga nåbara referensräknare i `[ptr - 8]`
-fryses innan någon arbetare observerar `&T`:
+Föräldern kan ändra sitt ursprungliga värde efter öppningen. I den vanliga
+nativa kodgenereringen (`arm64_isel.ddr` / `x86_isel.ddr`) djupklonas den
+delade snapshoten isolerat vid `TaskScopeEnter` (och i den valfria
+SSA-syntetiserade runtimen `ssa_runtime.ddr` fryses nåbara RC-huvuden via
+`TYPE_DESC_TABLE` enligt tabellen nedan). På nativa mål uppdateras strängars
+`rc > 0` atomärt (`ldaxr`/`stlxr` på ARM64, `lock xadd` på x86-64); i
+runtimen används dessutom följande sentineltillstånd:
 
 | RC-värde (`[ptr - 8]`) | Betydelse | `retain` | `release` |
 | --- | --- | --- | --- |
-| `rc > 0` | Vanlig icke-atomär per-tråd-RC | `rc += 1` | `rc -= 1`, frigör vid `0` |
+| `rc > 0` | Aktiv referensräkning (atomär för strängar på nativa mål) | `rc += 1` | `rc -= 1`, frigör vid `0` |
 | `rc == 0` | Statisk/odödlig literal | no-op | no-op |
-| `rc == -1` | Frigjord-objekt-fälla (UAF/dubbel-free-skydd) | fälla | fälla |
-| `rc == -2` | Fryst oföränderlig sträng | `string_isolated_clone` till anroparens lokala arena | no-op |
+| `rc == -1` | Frigjord-objekt-fälla (UAF/dubbel-free-skydd) | fälla (`110`) | fälla (`110`) |
+| `rc == -2` | Fryst oföränderlig sträng (`ssa_runtime.ddr`) | `string_isolated_clone` till anroparens lokala arena | no-op |
 | `rc <= -3` | Fryst sammansatt nyttolast (`desc_id = (-rc) - 3`) | gränskontrollerat uppslag i skrivskyddad `.rodata`-tabell `TYPE_DESC_TABLE[desc_id]` (status `112` vid ogiltigt index) | no-op |
 
-**`Sync` + fryst-RC-förutsättning:** `string`, `[]T`, `Map` och `Set` är `Sync`
-*enbart* därför att `Published<T>` och `task scope (shared ...)` fryser nåbara
-RC-huvuden (`rc <= -2`) innan andra trådar observerar `&T`. Varje `unsafe`-primitiv
-som exponerar `&T` över trådgränser för `T: Sync` måste antingen frysa `T` först
-eller förhindra icke-atomär RC-kloning. När scopet stängs inväntas alla jobb och
-alla workerarenor avmappas innan snapshoten frigörs.
+**`Sync`- och isoleringsförutsättning:** `string`, `[]T`, `Map` och `Set` är
+`Sync` därför att `Published<T>` och `task scope (shared ...)` isolerar eller
+fryser delade ögonblicksbilder innan andra trådar observerar `&T`. Varje
+`unsafe`-primitiv som exponerar `&T` över trådgränser för `T: Sync` måste
+antingen isolera/frysa `T` först eller förhindra osynkroniserad kloning. När
+scopet stängs inväntas alla jobb innan snapshoten frigörs.
 
 ## Vad en worker får använda
 
@@ -208,7 +216,7 @@ eller `Sync` och avvisas statiskt. Strängar, payload-enums och sammansatta arra
 isolerad djupkloning så att varje tråd får helt egna allokeringar med egen
 referensräkning i sin arena utan delade icke-atomära räknare.
 Samtliga tvärtrådsprimitiver i `std.sync` (`AtomicI64`, `AtomicBool`, `Semaphore`,
-`CancelToken`, `Channel`, `Published`) och `std.net.Waker` allokerar sitt delade
+`CancelToken`, `channel<T>` med `Sender`/`Receiver`, `Published`) och `std.net.Waker` allokerar sitt delade
 tillstånd direkt från operativsystemets sidor (`mmap`/`munmap` på macOS/Linux,
 `VirtualAlloc`/`VirtualFree` på `x86_64-windows`) — aldrig från en trådlokal
 minnespool.
@@ -222,21 +230,20 @@ anrop och semantiskt kontrollerad död kod ingår. Enbart en funktionssignatur
 bevisar inte att en worker är tillåten.
 
 Vid `.spawn` klonas (eller, för flyttbara `Sendable`-`@resource`, flyttas med
-`move`) den typgodkända indatan till en exklusiv workerarena.
-Runtimen lämnar över arenans allokerartillstånd och ägarkopian till
-ett jobb. På macOS används libdispatch och en dispatchgrupp per jobb. På Linux
-och Windows återanvänder scopet arbetstrådarna. Skalärer skickas som värdebitar. Efter avslutat jobb
-kopieras det efterfrågade resultatet till förälderns arena och `.join()` tar över ägarskapet.
-Som standard har en arbetare 16 MiB reserverat virtuellt arenautrymme (minst
-256 KiB, avrundat till 16 KiB; kan anpassas med `arena <storlek>`) och en
-stack på 8 MiB, åtskilda av ett skyddat adressintervall på 16 MiB. Scopet
-avmappar reservationen vid utgång. Ett scope utan arbetsyta behåller högst
-64 lediga arenor. Med arbetsyta begränsar scopets kapacitet antalet arenor.
+`move`) den typgodkända indatan till jobbnoden. Varje arbetartråd startas med
+`pthread_create` (`libc` med 8 MiB stack på ARM64/macOS; `libpthread` på
+ARM64/Linux och x86-64/Linux) med tomma arenaregister (`X19..X21 = 0` respektive
+`R15 = 0`) och allokerar sin egen trådlokala `ThreadArena` vid behov.
+Skalärer och upp till fyra flyttalsargument (`d0`–`d3` på ARM64) skickas
+via jobbnoden. Efter avslutat jobb inväntas tråden med `pthread_join`, det
+efterfrågade resultatet överförs till anroparen och `.join()` tar över
+ägarskapet. `arena <storlek>` är för närvarande en rådgivande klausul utan
+fast förallokerad 16 MiB-reservation eller 64-arenapool.
 
 ## Fel och kompilering
 
-Felaktig kapacitet, stängt eller felaktigt scope vid `.join()`, ogiltigt
-`TYPE_DESC_TABLE`-index samt fel vid skapande, inväntan eller avmappning
+Felaktig kapacitet (`< 1`), stängt eller felaktigt scope vid `.join()`, ogiltigt
+`TYPE_DESC_TABLE`-index samt fel vid `pthread_create` eller `pthread_join`
 avslutar processen med status 112. En misslyckad inväntan bevisar inte att arbetaren
 har avslutats; felvägen får därför inte läsa eller frigöra dess lagring.
 Vanliga runtimefällor och `panic()` i en worker följer Dunder 1.0:s abort-only-kontrakt
@@ -246,30 +253,20 @@ Vanliga runtimefällor och `panic()` i en worker följer Dunder 1.0:s abort-only
 Typkontrollen registrerar direkta effekter, anrop och spawnplatser under
 den vanliga kroppsvandringen. Både build och check certifierar grafen när
 även onåbara kroppar har kontrollerats. Ett bygge binder taskruntimens
-symboler efter godkänd certifiering, före publicering. Funktionscachen
-stöder även taskprogram via innehållsadresserade fragment.
+symboler efter godkänd certifiering, före publicering.
 
 ### Taskruntimens minneslayout
 
-Varje offset nedan räknas i byte från postens början. Föräldern äger
-samordnaren och indexet. Varje aktivt jobb har ensam tillgång till sin
-allokeringsarena. Scopet inväntar aktiva jobb före frigöring av resultaten.
-[SSA-syntetiserad taskruntime](../selfhost/ssa/ssa_runtime.ddr)
+I standardbyggen emitterar [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr)
+och [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) två poster för varje
+`task scope` och jobb (medan den valfria SSA-syntetiserade runtimen i
+[`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr) använder en 64-bytes
+`TASK_DESC_BYTES`-post):
 
 | Post | Storlek | Fält vid byteoffset |
 | --- | ---: | --- |
-| Samordnare | 32 | 0 initierad (`-1` för ext-samordnare), 8 ägartråd, 16 senast utfärdad generation, 24 huvud för lista av levande scope |
-| Scope | 192 | 0 generation, 8 tillstånd (1 öppet, 2 stängt), 16 gräns, 24 aktiva jobb, 32 utfärdade jobb, 40 indexkapacitet, 48 indexpekare, 56/64 köhuvud/-slut, 72 ägartråd, 80/88 ledig lista/antal, 96 arbetsytans initierare, 104 delat värde, 112 dess städfunktion, samt utökade fält vid 120–184 (arena-storlek per arbetare, ledig lista för detached-jobb, semafor/väntcell för worker-lane, 152 nästa levande scope, 160 samordnarpekare) |
-| Indexpost | 16 | 0 lånad jobbpekare, 8 exakt resultattyp |
-| Jobbpost | 192 | 0 jobbtyp, 8 nästa jobb i kön, 16 ordningsnummer (−1 för detached), 24 scope, 32 aktiv, 40 nästa lediga post, 48 resultatstatus (4 cachad, 10 övertagen av `.join()`), 64 nativ kontrollpost, samt utökade fält vid 96–184 (återvunnen arena, arbetsyta, delad plats, arena-storlek, lane) |
-| Jobbtyp | 64 | 0 initierad, 8 resultattyp, 16 starta, 24 hämta, 32 kassera, 40 klona resultat, 48 städa resultat, 56 reserverat |
-| Nativ kontrollpost | 144 | 0 tillstånd, 8 dispatchgrupp eller `pthread_t`, 16 indata, 24 resultat, 32 arenabas, 40 förälderns resultat, 48 allokeringsposition, 56 väntfel, 64 avmappningsfel, 72 återvunnen arena, 80 arbetsytans initierare, 88 arbetsyta, 96 lån av scopets delade plats, samt utökade fält vid 104–136 (worker-pool-lane) |
-
-Kontrollpostens tillstånd är 0 klar för start, 1 inlämnad, 4 cachad, 5 startfel,
-6 väntfel, 8 kasserad och 9 avmappningsfel. (Resultatstatus 10, övertagen av
-`.join()`, finns på jobbpostens fält vid byteoffset 48, inte på kontrollposten.)
-Vid väntfel kan arbetaren fortfarande köra. Kontrollpost, trådresurser och
-arena måste då förbli giltiga.
+| `ScopeHdr` | 80 | 0 `task_head`, 8 `cap`, 16 `shared_val`, 24 `has_shared`, 32 `ws_slots`, 40 `ws_count`, 48 `next_ticket`, 56 `cur_ticket`, 64 `ws_drop_fn`, 72 `closed` |
+| `TaskNode` | 208 | 0 `pthread_t`, 8 `joined`, 16 `fn`, 24–80 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 `res_fp`, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `ticket`, 152 `res_drop_fn`, 160–184 flyttalsargument `D0`–`D3`, 192 `done` |
 
 ## Kompilatorn som taskkonsument
 
@@ -278,24 +275,23 @@ värdar (ARM64/macOS, ARM64/Linux och x86-64/Linux). Utan `--jobs` väljs
 arbetsbudgeten från värddatorns tillgängliga CPU-kapacitet via
 [`budget.ddr`](../selfhost/driver/budget.ddr); `--jobs N` eller `--jobs=N`
 väljer ett explicit tak på 1–256. Värddatorns kompilatorjobb kör på trådar även
-vid korskompilering till andra mål eller Wasm, medan `--jobs 1` och
-`--profile-compiler` kör i enkelspår utan arbetartrådar.
+vid korskompilering till andra mål eller Wasm, medan `--jobs 1`, `-g`/`--debug`
+och `--profile-compiler` kör i enkelspår utan arbetartrådar.
 
 1. **Parallell modullexning ([`lex_modules.ddr`](../selfhost/tasks/lex_modules.ddr)):**
-   Modulladdaren kan lexa flera upptäckta moduler parallellt. Arbetarna returnerar
-   källspann och avkodade stavningar för literaler; samordnaren tar emot resultaten
-   i modulordning, löser deklarationer och importer och bevarar ordningen på
-   diagnostiken.
-2. **Deterministisk SSA-kodgenerering och fragmentcache ([`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr), [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr)):**
-   Efter HIR-monomorfisering och MIR2-verifiering sänks nåbara funktioner till
-   verifierad SSA MIR och nativa målinstruktioner (`arm64_isel`, `x86_isel`,
-   `wasm_isel`) in i `ObjectModule`. Med `--incremental` återanvänds redan
-   sänkta funktionsfragment via SHA-256-innehållshashar utan ny SSA-optimering
-   eller kodemission, och antalet arbetare ingår aldrig i cacheidentiteten.
-3. **Parallell Mach-O-sidhashning ([`sign_macho.ddr`](../selfhost/tasks/sign_macho.ddr)):**
-   Efter länkning hashar kompilatorn kodsidorna i större Mach-O-bilder parallellt
-   inom samma `--jobs`-budget och skriver digesterna i strikt sidordning. Det
-   gäller både fristående binärer och `.app`-paket.
+   Lexar upptäckta moduler parallellt och bevarar diagnostikordningen.
+2. **Parallell parsning ([`driver.ddr`](../selfhost/driver/driver.ddr)):**
+   Parsar modulerna parallellt in i förlustfria AST:er.
+3. **Parallell HIR-sänkning ([`hir_lower.ddr`](../selfhost/hir/hir_lower.ddr)):**
+   Sänker funktionskroppar till typad HIR parallellt över den delade deklarationsbilden.
+4. **Parallell MIR2-kontroll ([`mir_check.ddr`](../selfhost/mir2/mir_check.ddr)):**
+   Kör `mir_build`, definitiv initiering, `mir_borrowck`, `mir_escape` och drop-elaborering parallellt per funktion.
+5. **Parallell SSA-sänkning och -optimering ([`ssa_lower.ddr`](../selfhost/ssa/ssa_lower.ddr), [`ssa_opt.ddr`](../selfhost/ssa/ssa_opt.ddr), [`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr)):**
+   Sänker och optimerar nåbara SSA-funktioner parallellt (inklusive sammanslagen lower+fold+Mem2Reg) och stödjer per-funktionscache via `ssa_fragments.ddr` när `cache_dir` anges i `ssa_driver`-API:t (CLI `driver.ddr` skickar för närvarande `""`).
+6. **Parallell nativ kodgenerering ([`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr), [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr)):**
+   Genererar målets maskinkod parallellt per funktion innan objekten länkas i deterministisk ordning.
+7. **Parallell Mach-O-sidhashning ([`sign_macho.ddr`](../selfhost/tasks/sign_macho.ddr)):**
+   Hashar kodsidorna i större Mach-O-bilder parallellt inom samma `--jobs`-budget och skriver digesterna i strikt sidordning för både fristående binärer och `.app`-paket.
 
 Fulluttryckets exakt identifierade, unikt ägda recordtemporär kan överföras
 utan en extra djupkopia inom samma runtime. Isoleringskopiorna vid spawn/join

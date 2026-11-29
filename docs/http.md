@@ -29,7 +29,7 @@ accepterar en giltig 64-bitars Content-Length utan att allokera kroppen.
 `read_body` och `read_request` har en explicit gräns på högst 64 MiB.
 
 Stora uppladdningar använder `http.BodyReader::new(&head, max_bytes, timeout_ms)`.
-Kontrollera `.ok()`, `.status()` och `.error()` innan någon lagringsyta skapas.
+Kontrollera `.ok()`, `.status()`, `.count()` och `.error()` innan någon lagringsyta skapas.
 Efter autentisering och staging anropas `.read(&stream, &mut chunk, max_chunk)`
 upprepade gånger. Varje anrop tömmer bufferten och returnerar
 `BodyResult { ok, eof, count, status, error }`; positivt `count` följs av ett
@@ -55,15 +55,17 @@ egna headers med `Connection: close` och korrekta kroppslösa HEAD/204-svar.
 
 För strukturerad svarsuppbyggnad och persistent HTTP/1.1 finns byggaren
 `http.Response` (`Response::new(status)`, `ok`, `text`, `html`, `json`,
-`bytes`, `empty`, `redirect`, `.header`/`.with_header`, `.set_content_type`/`.with_content_type`,
-`.set_body_text`/`.set_body_bytes`, `.set_keep_alive` och `.set_cookie`) tillsammans
-med `connection_wants_close`, `connection_wants_keep_alive`, `should_keep_alive`,
+`bytes`, `empty`, `redirect`, `.set_status`, `.header`/`.with_header`,
+`.set_content_type`/`.with_content_type`, `.set_body_text`/`.set_body_bytes`,
+`.set_keep_alive`/`.with_keep_alive`, `.set_cookie`/`.with_cookie`) tillsammans
+med `Header`, `connection_wants_close`, `connection_wants_keep_alive`, `should_keep_alive`,
 `encode_response`, `send_response` och `graceful_close` (ordnad half-close-tömning).
 
 För fleranvändarservrar erbjuder `packages/http` en multiplexerad HTTP/1.1
-keep-alive-server via `http.serve(listener, config, cancel, &handler)` (samt
-`http.serve_channel`) byggd på `std.net.PollSet`/`Waker`, `std.sync.Channel`
-och en `task scope`-arbetarpool: en händelseloop multiplexar vilande
+keep-alive-server via `http.serve(&listener, &config, &cancel, &handler)` (där
+`handler` implementerar `Handler + Clone + Sendable`; även `http.serve_channel`
+finns) byggd på `std.net.PollSet`/`Waker`, `std.sync.channel` (`Sender`/`Receiver`,
+`CancelToken`) och en `task scope`-arbetarpool: en händelseloop multiplexar vilande
 anslutningar och lämnar aktiva förfrågningar till arbetartrådar som implementerar
 traiten `http.Handler`. Dessutom finns webbprimitiv utan inbyggd router:
 `percent_encode` / `percent_decode` / `percent_decode_bytes`,
@@ -108,6 +110,7 @@ Klientsviten använder OpenSSL för lokala TLS-fixturer.
 
 ```sh
 /absolute/path/to/dunder run tools/test_http.ddr -- --compiler /absolute/path/to/dunder
+/absolute/path/to/dunder run tools/test_http_web.ddr -- --compiler /absolute/path/to/dunder
 /absolute/path/to/dunder run tools/test_http_client.ddr -- /absolute/path/to/dunder
 ```
 

@@ -1,9 +1,9 @@
 # Dunder 1.0 Architecture Specification: Memory Safety, Borrow Checking, Calls & IR Pipeline
 
-**Status:** **Phases 0–5 COMPLETE (`6d9c418`)** — Sole 1.0 pipeline live (`parser -> HIR -> MIR2 -> SSA MIR -> Native ISel [arm64_isel, x86_isel, wasm_isel] -> ObjectModule -> {Mach-O | ELF64 | PE32+ | WASM32/WASI}`); 127 legacy files (~65,500 LOC) deleted across Phase 2C-2 (61 files / 31,664 LOC) and the Phase 3/4 native cutover (66 files / 33,863 LOC); 3-stage byte-identical selfhost (`7.5M`, 0 warnings, `75/75` suites PASS in `26.69s` on `arm64-macos`).  
+**Status:** **Phases 0–5 COMPLETE (`v1.0.0`, `4f97c22`)** — Sole 1.0 pipeline live (`parser -> HIR -> MIR2 -> SSA MIR -> Native ISel [arm64_isel, x86_isel, wasm_isel] -> ObjectModule -> {Mach-O | ELF64 | PE32+ | WASM32/WASI}`); 127 legacy files (~65,500 LOC) deleted across Phase 2C-2 (61 files / 31,664 LOC) and the Phase 3/4 native cutover (66 files / 33,863 LOC); Phase 5 soundness closure (`c45dd4d`), 3-host parity (`b5c5a54`, `c1d5dac` with `R15_MEM=0`), lock-free per-thread `ThreadArena` and parallel SSA/ISel (`7eba99c`–`4d22168`), and frozen 3-host `1.0.0` bootstrap seeds (`9.1 MB` `arm64-macos`, `9.0 MB` `arm64-linux`, `13.1 MB` `x86_64-linux`, 0 warnings).
 **Audit Baseline:** `dunder 0.13.1` (HEAD `ee96969`) -> `1.0`  
 **Scope:** Language semantics, ownership/borrow model, concurrency & runtime boundaries, unidirectional compiler IR pipeline, and staged `0.13.2 -> 1.0` self-host migration plan.  
-**Core Goals Preserved:** Self-hosted in `.ddr`, fast native compilation (~300k LOC/s clean, <100 ms p95 incremental), zero LLVM / zero GC, ergonomic syntax without lifetime soup, unboxed POD values (`<= 128B`), structured concurrency with per-thread arenas, and all 6 targets (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`).
+**Core Goals Preserved:** Self-hosted in `.ddr`, fast native compilation (~300k LOC/s clean, <100 ms p95 incremental), zero LLVM / zero GC, ergonomic syntax without lifetime soup, unboxed POD values, structured concurrency with per-thread arenas, and all 6 targets (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`).
 
 ---
 
@@ -39,7 +39,7 @@ An adversarial soundness audit of `0.13.1` (`build/selfhost/arm64-macos/dunder`,
 
 To keep engineering focus strictly on verified reality, four initial audit hypotheses were **empirically refuted** on `0.13.1`:
 1. User modules **cannot** call `__sys_*` directly (blocked by `E2006: reserved compiler identifier`). *Remaining structural hazard:* internal dispatch at `compile.ddr:3001-3123` still leaves `ret = expected` untyped for 16 intrinsics and omits arg checks (latent stdlib footgun).
-2. `Channel<T>` / `Published<T>` **do** deep-clone (`same_ptr=false`) and freeze (`rc=-2`) body-synthesized `[]string`..`[][][]string`. *Remaining structural hazard:* splitting `TypeRegistry.declared` vs `body` remains a recurring trap for helper synthesis.
+2. `channel<T>` (`Sender<T>`/`Receiver<T>`) / `Published<T>` **do** deep-clone (`same_ptr=false`) and freeze (`rc=-2`) body-synthesized `[]string`..`[][][]string`. *Remaining structural hazard:* splitting `TypeRegistry.declared` vs `body` remains a recurring trap for helper synthesis.
 3. `[]Holder` and `(Holder, i32)` stored-borrow escapes are properly rejected (`E5004`, `E4003`).
 4. `borrow_h(&h).cb` / `rh.r.cb` `FnOnce`/`FnMut` calls properly materialize transient `_` locals (`place != 0`), and `take_s(move s)` properly moves with `0` retains. *Remaining structural hazard:* `call_loaded_callable` (`compile.ddr:4859-4892`) still relies on a fragile `place == 0` guard.
 
@@ -78,10 +78,10 @@ Patching this design cannot achieve a 1.0 soundness guarantee:
 | Duplicate scalar optimizer (`selfhost/opt/*`), `prefixing` replay, `stack_option_argument`, `catalog.predicates`/`converters` | **DELETE** | Replaced by a single typed SSA MIR inliner + SROA/GVN/bounds/DCE pipeline. |
 | `borrowed_view.ddr` 48B stack descriptors & `return_optional_view` | **DELETE** | Replaced by first-class 2-word `Copy` fat values `(ptr, len)` for `&str` and `&[]T`. |
 | `backend_emit.ddr` + `runtime.ddr` + `program_emit.ddr` + `task_scope_emit.ddr` + `task_native.ddr` | **REWRITE TO SSA MIR / `.ddr`** | Required prerequisite before native x86_64/WASM ISel (eliminates ARM64-ABI coupling, `blr -rc`, and 1,500 LOC of raw ARM64 opcodes). |
-| `arm64.ddr`, `x86.ddr`, `wasm_bytes.ddr`, `mir_link.ddr` | **SPLIT & REUSE ENCODERS** | Extract stateless `arm64_enc.ddr` and `x86_enc.ddr`; retain `wasm_bytes.ddr` LEB128/section primitives (delete global-bank helpers); replace `LinkedImage { code: arm.Code }` with target-neutral `ObjectModule` feeding existing `macho.ddr`, `elf.ddr`, `pe.ddr`, `dwarf.ddr`, `wasm_memory.ddr`, `wasm_abi.ddr`, `ffi_arm64.ddr`. |
+| `arm64.ddr`, `x86.ddr`, `wasm_bytes.ddr`, `mir_link.ddr` *(pre-1.0)* | **SPLIT & REUSE ENCODERS** | Replaced by stateless `arm64_enc.ddr`, `x86_enc.ddr`, `wasm_bytes.ddr`, `object_module.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`, `wasm_isel.ddr`, and `macho.ddr`/`elf.ddr`/`pe.ddr`/`dwarf.ddr`. |
 | `lexer.ddr`, `parser.ddr`, `ast.ddr` | **EVOLVE** | Complete full expression/pattern/type AST coverage and unify as the sole parser for `build`, `check`, `fmt`, and `lsp`. |
 | `ownership_state.ddr` sparse place tree | **SALVAGE CONCEPT** | Reuse canonical sparse `PlaceId` trie & field-disjointness logic inside CFG `mir_init` and `mir_borrowck`. |
-| `modules.ddr`, `fragments.ddr`, `compile_parallel.ddr`, `task_data/effects/certify.ddr`, core stdlib containers | **EVOLVE / TARGETED FIX** | Keep architecture; seal `std.alloc` (`pub opaque struct`), mark `sys.net_*` `unsafe fn`, add `Sync`, fix Windows `VirtualAlloc`, cache per-function HIR->MIR->Object units. |
+| `modules.ddr`, `fragments.ddr`, `compile_parallel.ddr`, `task_data/effects/certify.ddr` *(pre-1.0)*, core stdlib containers | **EVOLVE / TARGETED FIX** | Seal `std.alloc` (`pub opaque struct`), mark `sys.net_*` `unsafe fn`, add `Sync`, fix Windows `VirtualAlloc`; 1.0 roles live in `modules.ddr`, `ssa_fragments.ddr`, `mir_check.ddr`, and `ssa_driver.ddr`. |
 
 ---
 
@@ -149,19 +149,19 @@ Dunder 1.0 retains **zero-lifetime-soup ergonomics** (no mandatory `'a` paramete
    - Compiler intrinsics (`__sys_*`, `__sync_*`) are private to blessed stdlib modules and declared with explicit typed signatures (eliminating untyped `ret = expected`).
    - All stdlib types maintaining memory/FD/allocation invariants (`OwnedBuf`, `Bump`, `Arena`, `FrozenArena`, `Capped`, `Block`, `Layout`, `File`, `TcpStream`, etc.) MUST be `pub opaque struct` (**S-2**).
    - Raw OS file-descriptor wrappers (`sys.net_read`, `sys.net_write`, `sys.net_close`, `sys.net_poll`, `sys.fd_*`) are `unsafe fn` (**S-13**). Safe code with `capability network` uses owned `@resource` handles in `std.net`.
-   - `@thread_safe` FFI declarations continue to require `capability unsafe` (already enforced at `compile.ddr:2299-2300, 2440-2441`).
+   - `@thread_safe` FFI declarations continue to require `capability unsafe` (enforced in `selfhost/hir/hir_lower.ddr`).
 2. **`Sendable` + `Sync` Trait Hierarchy**:
    - `Sendable`: safe to transfer ownership across thread/arena boundaries.
    - `Sync`: safe to share `&T` concurrently across threads.
    - **Auto-derivation:** Non-opaque structs/enums/tuples/arrays/closures automatically derive `Sendable` / `Sync` from their fields (excluding `ptr`, borrowed refs, and non-`Sendable`/`Sync` fields).
    - **Verified safe `impl Sendable / Sync for T {}`:** Allowed in safe modules (no `capability unsafe`) for non-`@resource` `opaque struct`s (e.g. `MethodIndex`, `Map`, `Set`, `toml.Tree`) and generic wrappers (`Reverse<T>`) as a SemVer stability opt-in; the compiler **structurally verifies** every private field (rejecting `@resource` and `ptr`).
-   - **`unsafe impl Sendable / Sync for T {}`:** Required **only** for unchecked trust assertions (`@resource`, raw `ptr`, interior mutability — e.g. `fs.File`, `TcpStream`, `AtomicI64`, `Channel`, `Published`).
+   - **`unsafe impl Sendable / Sync for T {}`:** Required **only** for unchecked trust assertions (`@resource`, raw `ptr`, interior mutability — e.g. `fs.File`, `TcpStream`, `AtomicI64`, `Sender`/`Receiver`, `Published`).
    - **Bounds:** `Published<T>` and `task scope (shared ...)` require `T: Sendable + Sync` (**S-10**).
-   - **`Sync` + Non-Atomic RC Precondition (Mandatory Runtime Invariant):** `string`, `[]T`, `Map`, and `Set` are `Sync` *only* because `Published<T>` and `task scope (shared ...)` freeze all reachable RC headers (`rc <= -2`) before another thread observes `&T`. Any `unsafe` concurrency primitive exposing `&T` across threads for `T: Sync` MUST either freeze `T` first or disallow non-atomic-RC cloning (`runtime.ddr:376`).
+   - **`Sync` + Frozen/Atomic RC Precondition (Mandatory Runtime Invariant):** Native string RC updates are atomic (`ldaxr`/`stlxr` on ARM64, `lock xadd` on x86-64). `string`, `[]T`, `Map`, and `Set` are `Sync` because `Published<T>` and `task scope (shared ...)` isolate/freeze shared snapshots (`rc <= -2` in `ssa_runtime.ddr` / deep-cloning in `arm64_isel`/`x86_isel`) before another thread observes `&T`. Any `unsafe` concurrency primitive exposing `&T` across threads for `T: Sync` MUST either freeze/isolate `T` first or disallow unsynchronized cloning.
 3. **Per-Thread Arena Isolation & Safe RC Header Sentinels**:
-   - Cross-thread synchronization structures (`AtomicI64`, `Semaphore`, `CancelToken`, `Channel`, `Published`, `Waker`) MUST allocate strictly from OS pages (`mmap`/`munmap` on macOS/Linux; `VirtualAlloc`/`VirtualFree` on `x86_64-windows`) — never from the per-thread arena (**R-1**).
+   - Cross-thread synchronization structures (`AtomicI64`, `Semaphore`, `CancelToken`, `Sender`/`Receiver`, `Published`, `Waker`) MUST allocate strictly from OS pages (`mmap`/`munmap` on macOS/Linux; `VirtualAlloc`/`VirtualFree` on `x86_64-windows`) — never from the per-thread arena (**R-1**).
    - **Preserved RC Header Encoding (`[ptr - 8]`)** replacing raw `-fn_ptr` `blr x16` (**R-2**):
-     - `rc > 0`: normal per-thread mutable RC (**zero hot-path overhead**; fast path branches on `rc < 0` only).
+     - `rc > 0`: normal mutable RC (updated atomically on native strings via `ldaxr`/`stlxr` or `lock xadd`; fast path branches on `rc < 0` only).
      - `rc == 0`: static/immortal literal (no-op `retain` & `release`).
      - `rc == -1`: **freed-object poison sentinel** (traps on `retain` & `release` to catch double-free/UAF — strictly preserved!).
      - `rc == -2`: frozen immutable string leaf (`retain` executes `string_isolated_clone` into caller's local arena so cloned strings outlive the frozen snapshot; `release` is a no-op).
@@ -199,20 +199,20 @@ Source (.ddr)
        |-- CFG Borrow & Origin Checker (mir_borrowck.ddr — Polonius-lite bitsets, invariance, dropck)
        |-- Raw-Pointer / Scratch Escape Check (mir_escape.ddr — unconditional over all callables)
        `-- Drop & Defer Elaboration (mir_drop_elab.ddr — minimal drop flags; unconditional drops)
-  -> Target-Independent SSA MIR (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr, ssa_runtime.ddr)
+  -> Target-Independent SSA MIR (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr; optional ssa_runtime.ddr)
        |-- Unified SSA MIR Inliner, Mem2Reg/SROA, GVN/ConstFold, Check Elision, CFG/DCE
-       `-- Semantic ssa_verify after every pass + SSA-synthesized runtime & TYPE_DESC_TABLE
-  -> Target ABI & Native LIR/ISel (selfhost/backend/ssa_driver.ddr + ssa_fragments.ddr SHA-256 cache)
+       `-- Semantic ssa_verify (when enabled) + optional SSA-synthesized runtime & TYPE_DESC_TABLE
+  -> Target ABI & Native LIR/ISel (selfhost/backend/ssa_driver.ddr + ssa_fragments.ddr SHA-256 cache via cache_dir API)
        |-- arm64_isel.ddr -> stateless arm64_enc.ddr -> object_module.ddr -> macho.ddr / elf.ddr / dwarf.ddr
        |-- x86_isel.ddr   -> stateless x86_enc.ddr   -> object_module.ddr -> elf.ddr / pe.ddr / dwarf.ddr (native SysV/Win64, 0 %r15 bank)
        `-- wasm_isel.ddr  -> wasm_bytes.ddr (LEB128, 2 globals, native typed locals & per-signature call_indirect)
 ```
 
-**Parallelism & Incremental Build Invariant:** `hir_mono` outputs an immutable frozen `HirProgram` + `TypeTable`. Per-function SSA lowering, optimization, and native ISel cache deterministically by SHA-256 content hash in `selfhost/backend/ssa_fragments.ddr`, driven by `selfhost/backend/ssa_driver.ddr`.
+**Parallelism & Incremental Build Invariant:** `hir_mono` outputs an immutable frozen `HirProgram` + `TypeTable`. `selfhost/backend/ssa_fragments.ddr` provides SHA-256 per-function caching via `ssa_driver.ddr`'s `cache_dir` API (verified in SSA runtime/E2E tests, while CLI `driver.ddr` currently passes `cache_dir = ""`).
 
-### 4.2 Concrete Self-Hosted Dunder Data Structures (Flat Arena / SoA)
+### 4.2 Concrete Self-Hosted Dunder Data Structures (Conceptual Schematic)
 
-Designed for Dunder's unboxed PODs (`<= 128B`), zero pointer chasing, and zero cyclic RC:
+Designed for unboxed PODs, zero pointer chasing, and zero cyclic RC. *(The snippet below is a conceptual schematic; in the 1.0 codebase, `hir_types.ddr` defines 39 `TypeKind` variants, `i64` flags, and `i32` slots/counts, `mir_body.ddr` adds `Loan.activate_bb` and uses `OpKind` + `Operand { kind, id }` with `i64` `MirLocal.flags` and `i32` counts, and `object_module.ddr` uses `symbols: []ObjSym` plus `bss_bytes` and `global_sites`/`global_offs`.)*
 
 ```dunder
 // --- Sealed Unified TypeTable (post-monomorphization; replaces declared/body split) ---
@@ -352,7 +352,7 @@ pub struct ObjectModule {
 
 ### 4.3 Concrete CFG Borrow-Check & Drop-Elaboration Algorithm
 
-All dataflow sets use packed `[]u64` bitsets (typically 1–2 `u64` words per function -> microseconds in native Dunder).
+All dataflow sets use packed `[]u64` bitsets (plus sparse inline-1 + pool `CurLoans`/`BbPairs` with RPO dirty worklists in `mir_borrowck.ddr` for microsecond-scale checking in native Dunder). *(Phase 5 soundness closure in `c45dd4d` also added `FnMut` mutability checks, closure capture borrow checking, generic origin propagation, per-field `FieldDropFlag` drop elaboration in `mir_drop_elab.ddr`, and `E3001` rejection when a borrowed closure escapes into an owned `Fn` struct field.)*
 
 1. **CFG & Shared `defer` Construction (`mir_build.ddr`)**:
    - Maintain a compile-time `scope_stack: []ScopeId`.
@@ -415,12 +415,12 @@ All dataflow sets use packed `[]u64` bitsets (typically 1–2 `u64` words per fu
    - Closures pass `env_ptr` as hidden ABI arg 0; owned closures carry `[entry_fn, drop_fn, caps...]`; borrowed closures use a typed `StackSlot`.
    - Native per-target calling conventions in Phase 4 (`x0..x7` on ARM64; SysV `rdi..r9`/`xmm0..7` and Win64 `rcx..r9` + 32B shadow on x86_64; native typed locals + per-signature `call_indirect` type indices on WASM).
 
-2. **Thread-Safe, Re-Entrant FFI Callback Bridge (Wave 2B `extern "<abi>" fn` + Per-Thread `CallbackFrame` / OS-TLS)**:
+2. **Thread-Safe, Re-Entrant FFI Callback Bridge (Wave 2B `extern "<abi>" fn` + Per-Callback Arena Isolation)**:
    - Legacy `callback(...)` was removed in Wave 2B (`cb8fa9d`) in favor of top-level `extern "<abi>" fn` callbacks.
-   - Per-thread stack-linked **`CallbackFrame { prev, saved_regs }`** (`ssa_runtime.ddr` / native ISel stubs: `callback_push`/`callback_pop`/`callback_find`) combined with OS dynamic TLS (`pthread_key_*` on macOS/Linux, `Tls*` on Windows — zero custom linker TLS sections needed) eliminates cross-thread arena register races across concurrent `task scope` workers, supports unbounded re-entrancy and registered event-loop callbacks (e.g., `objc_msgSend`), persists arena growth inside callbacks back to the caller, and attaches lightweight isolated TLS contexts on foreign OS threads (WASM uses single-threaded linear memory + `__indirect_function_table`). Fixes **S-7** with zero cross-thread contention.
+   - In production `arm64_isel.ddr` and `x86_isel.ddr`, `extern` callback prologues/epilogues save, zero, and restore the thread's arena registers (`X19..X21` on ARM64; `R15` on SysV x86-64), isolating each callback activation with its own lazy `ThreadArena` and zero global slot or OS-TLS dependency — supporting unbounded re-entrancy, `task scope` concurrency, and foreign OS threads cleanly. (`ssa_runtime.ddr` additionally provides `__dunder_rt_cb_frame_push`/`pop` and `__dunder_rt_cb_trampoline_enter`/`exit` for the optional synthesized runtime path.) Fixes **S-7** with zero cross-thread contention.
 
 3. **Phase 3/4 Backend & Runtime Decoupling (Shipped in `6d9c418`)**:
-   - **SSA-Synthesized Runtime & Type Helpers (`selfhost/ssa/ssa_runtime.ddr`)**: All runtime helpers, `task scope` coordination, and `.rodata` `TYPE_DESC_TABLE` emission are synthesized in target-independent SSA MIR and lowered through the native target ISel, leaving only tiny target-specific `_start`/syscall/TLS stubs. Legacy `selfhost/runtime/*`, `selfhost/mir/*`, and `selfhost/tasks/{task_scope_emit,task_native}.ddr` are deleted.
+   - **Native ISel & Optional SSA-Synthesized Runtime (`selfhost/ssa/ssa_runtime.ddr`)**: `ssa_runtime.ddr` provides target-independent SSA runtime synthesis (`opts.synthesize_runtime = true`, verified in SSA runtime and E2E tests), while default CLI builds emit target-specific runtime stubs directly in `arm64_isel.ddr`, `x86_isel.ddr`, and `wasm_isel.ddr`. Legacy `selfhost/runtime/*`, `selfhost/mir/*`, and `selfhost/tasks/{task_scope_emit,task_native}.ddr` are deleted.
    - **Stateless Encoders & `ObjectModule`**: Stateless `arm64_enc.ddr`, `x86_enc.ddr`, and `wasm_bytes.ddr` (2 globals, zero ARM64 global-bank ops) emit into target-neutral `object_module.ddr`, feeding `macho.ddr`, `elf.ddr`, `pe.ddr`, and `dwarf.ddr` directly via `ssa_driver.ddr`.
 
 ---
@@ -437,7 +437,7 @@ All dataflow sets use packed `[]u64` bitsets (typically 1–2 `u64` words per fu
 | **S-4** | `for x in <temp Iterator>` drops locks (P0 UAF) | Lock temp `iter_mode == 5` stored-borrow provenance | `for` lowers to explicit `mut iter = expr; loop { iter.next() }` in MIR; `iter`'s origin slots stay live across loop CFG. |
 | **S-5** | `defer` early-exit use-after-move (P0 SIGSEGV) | Check `defer` against `ownership` at `return`/`?`/`break`/`continue` | Shared `defer_bb` wired onto every exit CFG edge before `mir_init` and `mir_borrowck`. |
 | **S-6** | `&str ==` / `!=` skips `mutated_overlap` (P0 UAF) | Add `mutated_overlap` check to `&str` comparisons | Strict left-to-right MIR temp lowering (`t0 = lhs; t1 = rhs; eq(t0, t1)`): `t0`'s loan is active during `t1`. |
-| **S-7** | Global callback save slot races workers (P0 crash 109) | OS dynamic TLS key + stack-linked `CallbackFrame` | OS dynamic TLS (`pthread_key_*`/`Tls*`) + stack-linked `CallbackFrame { prev, regs }`; zero global mutable slot. |
+| **S-7** | Global callback save slot races workers (P0 crash 109) | OS dynamic TLS key + stack-linked `CallbackFrame` | Per-callback prologue/epilogue arena register save/zero/restore (`X19..X21` / `R15`); zero global mutable slot (`ssa_runtime.ddr` also provides `__dunder_rt_cb_frame_*`). |
 | **S-8** | Outer `defer` runs before `task scope` join (P1) | Move `task_close_slot`/`locals` before outer `defer` | Unified LIFO `ScopeNode` stack in `mir_build`: `TaskScopeJoin` always precedes outer `defer_bb` and `Drop`. |
 | **S-9** | Destructuring `@resource(dispose)` skips `dispose()` (P1) | Reject `@resource(dispose)` destructuring in safe code in `bind_struct` (allow only inside `unsafe {}` in declaring module) | `mir_init` rejects partial/destructuring moves on any `FLAG_DISPOSE` ancestor in safe code (permitted only inside `unsafe {}` in declaring module). |
 | **S-10** | Safe `impl Sendable` on `@resource` + `Published<T>` without `Sync` (P1) | Require `unsafe impl Sendable` on `@resource`; add `Sync` bound | Split `Sendable`/`Sync`; verified safe `impl` only for non-`@resource` `opaque struct`; `unsafe impl` for overrides; `Published<T: Sendable + Sync>`. |
@@ -447,7 +447,7 @@ All dataflow sets use packed `[]u64` bitsets (typically 1–2 `u64` words per fu
 | **C-1** | `match move opt` on `Option<&mut []T>` rejects `m.clear()` | Fix `match move` `&mut` binding reborrow | `m` is an initialized `&mut []T` local; `m.clear()` lowers to `&mut *m` reborrow, permitted by `mir_borrowck`. |
 | **C-2** | Token-scan NLL false positive on `Foo { r: 1 }` | *(Resolved in Phase 2)* | CFG liveness over `MirLocal` IDs; zero token scanning. |
 | **C-3** | Token-scan NLL false positive on disjoint `if`/`else` | *(Resolved in Phase 2)* | Backward CFG liveness kills `r`'s origin on branches without forward use. |
-| **R-1** | Windows `sync_mmap`/`waker_mmap` uses per-thread pool | Switch Windows `sync_mmap`/`waker_mmap` to `VirtualAlloc`/`VirtualFree` | All cross-thread sync allocations + `alloc.System` use OS pages on macOS/Linux/Windows. |
+| **R-1** | Windows `sync_mmap`/`waker_mmap` uses per-thread pool | Switch Windows `sync_mmap`/`waker_mmap` to `VirtualAlloc`/`VirtualFree` | Cross-thread sync primitives (`std.sync`, `std.net.Waker`) use OS pages on macOS/Linux/Windows (`alloc.System` supports macOS/Linux and returns `AllocError.Unsupported` on Windows). |
 | **R-2** | Negative RC `< -2` runs raw `blr -rc` (RCE hazard) | Switch `rc <= -3` to bounds-checked `TYPE_DESC_TABLE[(-rc)-3]` | Preserved sentinels (`-1` freed trap, `-2` frozen string clone, `<= -3` `.rodata` `TYPE_DESC_TABLE` index). |
 | **R-3** | Hand-encoded ARM64 task runtime + macOS `x29` + x86 8MiB stack | *(Resolved in Phase 3)* | Structured SSA MIR / `.ddr` task runtime + clean per-target thread entry stubs. |
 | **R-4** | Undocumented abort-only panics | Document in `docs/memory.md` | Explicit 1.0 abort-only panic contract; `Result` + `?` for recoverable LIFO cleanup. |
@@ -459,7 +459,7 @@ Every phase MUST maintain `tools/bootstrap.sh` (seed -> stage1 -> stage2 == stag
 
 #### Phase 0 (`0.13.2`) — Immediate P0/P1 Stopgap Patch Release `[DONE — 07c7c6e]`
 - Landed all Phase 0 stopgaps from the Traceability Matrix (**S-1..S-13, C-1, R-1, R-2, R-4**) and Wave 2B FFI cleanup (`cb8fa9d`).
-- Added permanent regression suite `tools/test_phase0_soundness.ddr` (32 checks, Tier 0).
+- Added permanent regression suite `tools/test_phase0_soundness.ddr` (expanded to 44 checks in Phase 5, Tier 0).
 - Verified via 3-stage `tools/bootstrap.sh` + `tools/verify-selfhost.sh` across `arm64-macos` (88/88), `arm64-linux` (84/84), `x86_64-linux` (84/84), and adversarial red-team verification (0/58 exploits).
 
 #### Phase 1 (`0.14`) — Dual-Check V2 Frontend (`AST -> Typed HIR -> HL-MIR`, Zero Throwaway Codegen) `[DONE]`
@@ -484,9 +484,9 @@ Every phase MUST maintain `tools/bootstrap.sh` (seed -> stage1 -> stage2 == stag
    - `selfhost/backend/arm64_isel.ddr` -> `arm64_enc.ddr` -> `object_module.ddr` -> `macho.ddr` / `elf.ddr` / `dwarf.ddr`.
    - `selfhost/backend/x86_isel.ddr` (native SysV & Win64 ABI, zero `%r15` virtual register bank) -> `x86_enc.ddr` -> `object_module.ddr` -> `elf.ddr` / `pe.ddr` / `dwarf.ddr`.
    - `selfhost/backend/wasm_isel.ddr` (native typed Wasm locals, 2 globals, per-signature `call_indirect`) -> `wasm_bytes.ddr`.
-2. Wired `selfhost/backend/ssa_driver.ddr` and SHA-256 per-function fragment cache `selfhost/backend/ssa_fragments.ddr`.
+2. Wired `selfhost/backend/ssa_driver.ddr` and SHA-256 per-function fragment cache `selfhost/backend/ssa_fragments.ddr` (via `ssa_driver`'s `cache_dir` API; CLI `driver.ddr` currently passes `cache_dir = ""`).
 3. **Deleted 66 legacy backend/MIR/runtime files (33,863 LOC)** in `6d9c418` (`mir_emit.ddr`, `mir_lift.ddr`, `arm64.ddr`, `x86.ddr`, `x86_mir.ddr`, `wasm_mir.ddr`, `wasm_native.ddr`, `selfhost/mir/*`, `selfhost/runtime/*`) — bringing total legacy deletion to **127 files / ~65,500 LOC**.
 
 #### Phase 5 (`1.0`) — Final Verification & Documentation Sync `[DONE]`
-1. Verified 3-stage byte-identical selfhost (`7.5M`, 0 warnings) and `75/75` test suites PASS in `26.69s` (< 30s) on `arm64-macos` at `6d9c418`.
-2. Synchronized all `docs/` (`arkitektur.md`, `memory-safety-1.0.md`, `next-steps.md`, `optimization.md`, `targets.md`, `tasks.md`, `generics-design.md`, `sys.md`, `ffi.md`, `incremental.md`) with the finalized 1.0 module tree and contracts, with zero stale references or broken links.
+1. Verified 3-stage byte-identical selfhost and `75/75` suites PASS (`26.69s`) at `6d9c418`, followed by Phase 5 soundness closure (`c45dd4d`), `arm64-linux` / `x86_64-linux` parity (`b5c5a54`, `c1d5dac`, `R15_MEM=0`), lock-free `ThreadArena` and parallel SSA/ISel speedups, and frozen 3-host `v1.0.0` seeds (`4f97c22`: `9.1 MB` `arm64-macos`, `9.0 MB` `arm64-linux`, `13.1 MB` `x86_64-linux`).
+2. Synchronized all `docs/` (`arkitektur.md`, `memory-safety-1.0.md`, `next-steps.md`, `optimization.md`, `targets.md`, `tasks.md`, `generics-design.md`, `sys.md`, `ffi.md`, `incremental.md`, etc.) with the finalized 1.0 module tree and contracts, with zero stale references or broken links.

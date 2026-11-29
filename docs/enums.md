@@ -1,7 +1,8 @@
 # Enums och match
 
 Dunder har både namngivna heltalsvärden och varianter som bär data.
-De är slutna, nominella typer: två deklarationer är olika typer även om
+Vanliga enums är slutna, nominella typer (medan `@repr(<heltal>) enum` deklarerar
+öppna C-ABI-enums): två deklarationer är olika typer även om
 varianterna råkar heta samma sak. `enum` är privat; `pub enum` exporterar
 typen och dess varianter. Importer har fortsatt inget suffix.
 
@@ -29,11 +30,12 @@ Ingen implicit konvertering till heltal görs. `i32(kind)` och `i64(kind)`
 läser talvärdet; `FileKind(number)` tar en `i32` och kontrollerar att värdet
 finns i deklarationen. Ett okänt värde avslutar processen med status 108.
 
-En enum utan data lagras som fyra byte och skickas direkt som värde i register
-över funktionsanrop, funktionspekare och `task`-gränser. Den stöder `==` och
-`!=` mot samma typ och kan vara structfält eller element i en fast eller
-dynamisk array. Heltalsaritmetik och ordningsjämförelser kräver en explicit
-konvertering.
+En vanlig enum utan data lagras som fyra byte och skickas direkt som värde i
+register över funktionsanrop, funktionspekare och `task`-gränser. En öppen
+`@repr(<heltal>) enum` använder angiven heltalsbredd och kräver ett
+jokertecken `_` i `match`. Den stöder `==` och `!=` mot samma typ och kan vara
+structfält eller element i en fast eller dynamisk array. Heltalsaritmetik och
+ordningsjämförelser kräver en explicit konvertering.
 
 ## Varianter med data
 
@@ -122,11 +124,10 @@ exempelvis `.Stop | .Reset => 0`; i payloadlistor täcker ett `..` alla
 Kompilatorn kräver att armarna utan villkor tillsammans täcker alla möjliga
 kombinationer av varianter. Detta gäller även när ett villkor är `if true`.
 Om en variant har två enumpayloads måste
-även kombinationerna av deras värden täckas. Armar får överlappa när den
+även kombinationerna av deras värden täckas (nästlad mönstertäckning kontrolleras
+upp till djup 6). Armar får överlappa när den
 senare armen fortfarande kan träffa ett nytt fall. Flyttas `.Err(fel)`
 före `.Err(.NotFound)` blir den specifika armen onåbar och bygget avvisas.
-För mycket stora mönster kan kompilatorn ge `match pattern coverage limit exceeded`.
-Dela då upp matchningen i flera `match` så att varje kontroll blir mindre.
 
 En payload kan bindas till ett namn (`v` eller `mut v`) eller hoppas över med `_`
 oavsett typ. För att fortsätta mönstret med en variant måste payloaden själv ha
@@ -209,10 +210,12 @@ på en ägd lokal eller ett ägt fält kan en arm också flytta ut `.Ok(v)` elle
 `.Err(e)` direkt utan `match move` (och lämnar `res` förbrukat efter den armen),
 medan `.Ok` eller `.Err` utan parenteser används när payloadtypen är `()`.
 Metoder på värdet anropas med parenteser: `.is_ok()`, `.is_err()`,
-`.unwrap_or(...)`, `.unwrap_or_else(...)`, `.ok()`, `.err()` och
-`.unwrap_or_default()` (den senare kräver `T: Default`). Samma metoder finns
+`.unwrap()`, `.expect(msg)`, `.unwrap_err()`, `.unwrap_or(...)`,
+`.unwrap_or_else(...)`, `.ok()`, `.err()` och `.unwrap_or_default()`
+(den senare kräver `T: Default`). Motsvarande metoder finns
 på preludiets `Option<T>` (`Some`/`None`): `.is_some()`, `.is_none()`,
-`.unwrap_or(...)`, `.unwrap_or_else(...)` och `.unwrap_or_default()`.
+`.unwrap()`, `.expect(msg)`, `.unwrap_or(...)`, `.unwrap_or_else(...)`,
+`.unwrap_or_default()` och `.ok_or(err)`.
 
 `map`, `and_then`, `map_err`, `ok_or_else` och `unwrap_or_else` lånar
 callbacken som `&mut FnMut`. De accepterar namngivna funktioner och
@@ -224,25 +227,21 @@ callback som får variantens innehåll tar över det med en `move`-parameter.
 ## Lagring och dispatch
 
 En enum med data innehåller en tagg och plats för den största variantens
-payload direkt i värdet. När en kopieringsbar data-enum (`Copy`, dvs. utan
-resursfält eller `@resource`) ryms inom 16 åttabyte-ord med tagg och platt
-payload — exempelvis `Option<i32>`, `Option<(i32, i32)>`, `Result<u64, ()>`,
-färgenums och enums med kopierbara struct- eller tupelpayloads — lagras den
-inline som ett platt POD-värde på stacken utan heapallokering eller
-referensräkning. Större eller resursägande data-enums lagras på heapen, medan
-alla fältlösa varianter (oavsett taggnummer, inklusive `.None`, `.Err`,
-`?`-propagering och `.clone()` av tomma varianter) återanvänder statiska
-skrivskyddade enkelinstanser utan heapallokering. Själva taggningen behöver
-inget extra heapobjekt eller vtables. Payloads följer sina typers ägarskapsregler.
-Flytt överför befintlig lagring. En uttrycklig `.clone()` klonar ägda arraybarn
-till oberoende buffertar; oföränderlig strängtext kan delas med referensräkning.
-Funktionsvärden i payloads kan vara namngivna funktioner eller closures.
+payload direkt i värdet. I Dunder 1.0 lagras samtliga data-enums — både `Copy`
+och resursägande, oavsett storlek — inline som platta taggade unioner (utan
+heapallokering och utan statiska enkelinstanser för fältlösa varianter; endast
+`Option<extern "..." fn(...)>` använder nollpekaroptimering). Själva taggningen
+behöver inget extra heapobjekt eller vtables. Payloads följer sina typers
+ägarskapsregler. Flytt överför befintlig lagring. En uttrycklig `.clone()`
+klonar ägda arraybarn till oberoende buffertar; oföränderlig strängtext kan
+delas med referensräkning. Funktionsvärden i payloads kan vara namngivna
+funktioner eller closures.
 
 `match` kompileras till taggjämförelser och direkta grenar. Resursägande
 structar, arrayer och resursägande data-enums flyttas vid bindning, tilldelning
-och retur, medan kopieringsbara POD-enums kopieras som vanliga värden. Vanliga
-parametrar lånar för läsning, där lån av POD-värden passerar buffertpekaren
-direkt (`Pod*`). Anroparen äger returvärdets lagring, även vid callbacks och
+och retur, medan kopieringsbara `Copy`-enums kopieras som vanliga värden. Vanliga
+parametrar lånar för läsning, där lån av sammansatta värden passerar
+adressen direkt. Anroparen äger resultatets lagring, även vid callbacks och
 rekursion. Minneslayouten är ännu inget stabilt externt ABI.
 
 Modellen ligger nära kombinationen av
@@ -269,10 +268,11 @@ Fasta och dynamiska arrayer kan innehålla enums med payload. Ett element
 kan i sin tur äga en array, en struct eller en annan enum. Ägarskap och
 kloning följer payloadens typ. [Körbart exempel](../tests/fixtures/aggregate_arrays/enums.ddr)
 
-Ett enumvärde får vara högst 64 KiB. För djup rekursiv layoutberäkning avvisas också.
-Alternativa mönster skrivs `.A | .B`. Likhet, hash, utskrift och standardvärde
-för structar och data-enums härleds med `@derive(Eq)`, `@derive(Hash)`,
-`@derive(Display)` och `@derive(Default)` (och med `std.json` även
-`@derive(Encode, Decode)`); utan härledning används `match` för att välja
-payload eller en textrepresentation. [sys](sys.md) använder konkreta
-`Result<...>` och `IoError`. `Option<T>` (`Some`/`None`) finns i preludiet.
+För djup rekursiv layoutberäkning avvisas.
+Alternativa mönster skrivs `.A | .B`. Likhet, hash och utskrift
+för structar och data-enums härleds med `@derive(Eq)`, `@derive(Hash)` och
+`@derive(Display)` (och med `std.json` även `@derive(Encode, Decode)`), medan
+`@derive(Default)` gäller för structar (enums implementerar `Default` manuellt);
+utan härledning används `match` för att välja payload eller en
+textrepresentation. [sys](sys.md) använder konkreta `Result<...>` och
+`IoError`. `Option<T>` (`Some`/`None`) finns i preludiet.

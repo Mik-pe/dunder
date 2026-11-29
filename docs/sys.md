@@ -1,8 +1,8 @@
-# sys på macOS och Linux
+# sys på macOS, Linux och Windows
 
-`import sys` laddar Dunders medföljande systembibliotek. Den första
-implementationen stöder ARM64/macOS, ARM64/Linux och x86-64/Linux med Dunders egen
-native-backend. Källfiler har ändelsen `.ddr`; importer skrivs utan suffix.
+`import sys` laddar Dunders medföljande systembibliotek. Implementationen
+stöder ARM64/macOS, ARM64/Linux, x86-64/Linux och x86-64/Windows med Dunders
+egen native-backend. Källfiler har ändelsen `.ddr`; importer skrivs utan suffix.
 
 ```dunder
 capability filesystem
@@ -53,19 +53,19 @@ implementeras i [SSA-runtimen och nativa ISel-stubbar](../selfhost/ssa/ssa_runti
 | `sys.write_u8(path, &bytes)` | `sys.Status` | Skriver `[]u8` som råa byte till fil. |
 | `sys.read_u8(path)` / `read_u8_limit(path, max)` | `sys.BytesResult` | Läser upp till 1 GiB (`1 073 741 823` byte) som `[]u8`. |
 | `sys.read_text_limit(path, max_bytes)` | `sys.TextResult` | Läser UTF-8-fil med explicit bytegräns. |
-| `sys.decode_u8(&bytes)` / `decode_u8_range(...)` | `sys.TextResult` | Validerar byteintervallet i `[]u8` och avkodar giltig UTF-8. |
+| `sys.decode_u8(&bytes)` / `decode_u8_range(&bytes, start, length)` | `sys.TextResult` | Validerar byteintervallet (`start` + `length: i64`) i `[]u8` och avkodar giltig UTF-8. |
 | `sys.arg_count()` | `i32` | Antal programargument, inklusive programnamnet. |
 | `sys.arg(index)` | `string` | Kopierar och UTF-8-validerar ett argument; `arg(0)` är programnamnet. |
 | `sys.same_file(first, second)` | `bool` | Jämför device/inode, följer länkar. Falskt om stat eller sökvägskontroll misslyckas. |
 | `sys.make_executable(path)` | `sys.Status` | Sätter läge 0755; används för färdigbyggda program. |
 | `sys.now_ms()` | `i64` | Monoton klocka i millisekunder. |
 | `sys.sleep_ms(ms)` | `()` | Pausar aktuell tråd minst `ms` millisekunder. |
-| `unsafe sys.envp()` | `ptr` | Aktuell miljövektor på Linux: libc:s levande `environ` när programmet importerar libc, annars startstackens `envp`. `null` på macOS. |
+| `unsafe sys.envp()` | `ptr` | Aktuell miljövektor på Linux: libc:s levande `environ` när programmet importerar libc, annars startstackens `envp`. `null` på macOS och Windows. |
 | `unsafe sys.linux_syscall(nr, a0..a5)` | `i64` | Rått Linux-systemanrop via ARM64-kanoniskt anropsnummer (`nr: i64, a0..a5: i64`; översätts automatiskt på `x86_64-linux`). |
 | `unsafe sys.memory_copy(destination, source, count)` | `()` | Kopierar `count: usize` byte mellan giltiga minnesområden; överlappning är tillåten. |
 | `unsafe sys.memory_equal(lhs, rhs, count)` | `bool` | Jämför `count: usize` byte i giltiga minnesområden. |
 | `unsafe sys.memory_zero(dst, count)` | `()` | Nollställer `count: usize` byte säkert med kompilatorbarriär. |
-| `unsafe sys.atomic_*_i64` | `i64` | Hårdvaruatomiska `atomic_load_i64`, `atomic_store_i64`, `atomic_cas_i64` och `atomic_fetch_add_i64`. |
+| `unsafe sys.atomic_*_i64` | `i64` / `()` | Hårdvaruatomiska `atomic_load_i64`, `atomic_cas_i64` och `atomic_fetch_add_i64` (returnerar `i64`), samt `atomic_store_i64` (returnerar `()`). |
 
 Samtliga sökvägar och textargument har typen `string`:
 
@@ -96,6 +96,7 @@ fel och läsgränser med. Motsvarande skrivning är `sys.write(path, text)?`.
 ```dunder
 pub struct Status { ok: bool, error: i32 }
 pub struct TextResult { ok: bool, value: string, error: i32 }
+pub struct BytesResult { ok: bool, value: []u8, error: i32 }
 pub struct Metadata {
     ok: bool,
     size: i64,
@@ -113,7 +114,8 @@ pub struct Metadata {
 }
 ```
 
-`.ok` är sant exakt när `.error` är noll. Vid fel är `TextResult.value`
+`.ok` är sant exakt när `.error` är noll. `Metadata` har även metoderna
+`.kind() -> FileKind` och `.permissions() -> u32`. Vid fel är `TextResult.value`
 tom och metadatafält noll/falska. Det skiljer en tom fil som lästes korrekt
 från ett misslyckat anrop. `.size` räknar byte, inte Unicode-kodpunkter.
 Ett normalt I/O-fel är ett resultat; det avbryter inte processen.
@@ -163,18 +165,24 @@ och `memory_equal` finns även som `std.bytes.copy_memory` och
 en C-biblioteksimport.
 
 För generell allokering finns dessutom `unsafe sys.pool_alloc_try(size)` och
-`unsafe sys.pool_free(pointer)` ovanpå Dunders inbyggda poolallokator. Till
-skillnad från automatiska array- och strängtillväxter fäller `pool_alloc_try`
-aldrig utan returnerar en nullpekare vid begäran om `0` byte, storlekar över
-`1 GiB` på nativa mål (`256 MiB` i WebAssembly) eller full pool. [Generell allokering](standard.md#generell-allokering).
+`unsafe sys.pool_free(pointer)`. Till skillnad från automatiska array- och
+strängtillväxter fäller `pool_alloc_try` aldrig: på ARM64 och x86-64/Linux
+allokerar den via `mmap`/`munmap` och returnerar null vid `size <= 0`,
+storleksöverflöd eller OS-minnesbrist; på x86-64/Windows returnerar
+`pool_alloc_try` för närvarande alltid null (`pool_free` är en no-op); och i
+WebAssembly avrundas `0` byte uppåt till `8` byte (icke-null) upp till cirka
+`2 GiB` (`2 147 483 632` byte) innan `memory.grow`-gränsen ger null.
+[Generell allokering](standard.md#generell-allokering).
 
 ## Sökvägar och filer
 
 Relativa sökvägar utgår från programmets arbetskatalog, inte källfilens
 katalog. Absoluta sökvägar fungerar också. Sökvägar måste vara giltig UTF-8;
 filnamn med andra byteföljder kan inte uttryckas med denna första API-version.
-Inbäddad NUL avvisas före OS-anropet så att en sökväg aldrig tyst kapas.
-Högst 4095 UTF-8-byte ryms i en sökväg (fel 63); OS:et kontrollerar också komponenter.
+Inbäddad NUL avvisas före OS-anropet så att en sökväg aldrig tyst kapas
+(skrivning ger fel `22`; `read_all` på ARM64 ger för närvarande `63`). På ARM64
+ryms högst 4095 UTF-8-byte i en sökväg (fel `63`), medan x86-64/Linux överlåter
+`ENAMETOOLONG` direkt till kärnan; OS:et kontrollerar också komponenter.
 
 `read_text`, `write_text` och `append_text` hanterar vanliga filer.
 Kataloger, enheter och FIFO:er används inte som textströmmar. Öppning är
@@ -212,11 +220,11 @@ Lästa strängar använder samma återanvändbara heap som andra strängar och a
 [Allokering och ägarskap](memory.md).
 
 `.error` använder Dunders ursprungliga Darwin-kompatibla felkoder. På Linux
-översätts kända errno-värden till samma koder, så exempelvis `NotFound`,
-`NotEmpty` och `InvalidUtf8` har samma betydelse på båda plattformarna.
-Linuxfel utan motsvarande kod representeras som `10000 + errno` och blir
-`Other(code)`; de råkar därför inte få betydelsen av ett annat Darwinfel.
-Vanliga värden:
+översätts de vanligaste errno-värdena till samma koder i `sys`-runtimen
+(och i högnivåmodulerna `std.fs`, `std.net` och `std.process` representeras
+övriga okända Linuxfel som `10000 + errno` så att de blir `Other(code)` och
+inte råkar få betydelsen av ett annat Darwinfel; `sys`-runtimens lågnivåhjälpare
+släpper övriga Linux-errno igenom oförändrade). Vanliga värden:
 
 | Fel | Betydelse |
 | --- | --- |
@@ -256,8 +264,8 @@ inne i det medföljande biblioteket.
 dunder test tests/net_loopback.ddr
 ```
 
-Testsviten `tests/net_loopback.ddr` provar klocka (`sys.now_ms`), råa
-byte-läsningar (`sys.read_u8_limit`, `fs.ReadDir` + `.resolve_read`),
+Testsviten `tests/net_loopback.ddr` provar klocka (`sys.now_ms`), begränsade
+byte-läsningar (`ReadFile.read_bytes_limit`, `fs.ReadDir` + `.resolve_read`),
 filflöde, felkoder och icke-blockerande TCP-sockets. [Filhandtagsprov](../tools/test_files.ddr).
 
 Implementationens syscallnummer och stat-layout är verifierade mot
@@ -273,7 +281,7 @@ också ändringar genom `setenv`, `unsetenv` och `clearenv`. En nullpekare
 betyder tom miljö; tidigare borttagna variabler återinförs inte från
 startstacken. Program som enbart använder systemanrop använder startstackens
 bevarade `envp` och behåller sitt statiska ELF-format. `sys.envp` ger fortsatt null
-på macOS, där `std.process` använder plattformens miljö-API. Se
+på macOS och Windows, där `std.process` använder plattformens miljö-API. Se
 [målplattformarnas verifiering](targets.md).
 Systemanropen är en plattformsdetalj som anpassas per mål.
 Binärläsning finns som `sys.read_u8`/`read_u8_limit`/`read_u8_into` och
@@ -324,8 +332,10 @@ deklarerar `capability unsafe, filesystem, stdio`, och dess funktioner är
 märkta därefter. Fil-, text- och klockfunktionerna i `sys` kräver alltså
 kapabiliteter: fil-I/O kräver `filesystem`, stderr kräver `stdio`, medan
 klocka, argument och process-ID inte kräver någon kapabilitet.
-Råa filbeskrivare (`sys.fd_*` och `io.fd_*_chunk`) kräver `capability unsafe`,
-och nätverksanropen (`sys.net_*`) kräver `capability network`.
+Råa filbeskrivare (`sys.fd_*` och `io.fd_*_chunk`) samt råa socketanrop med
+filbeskrivare (`sys.net_read`, `sys.net_write`, `sys.net_poll`, `sys.net_close`)
+kräver `capability unsafe`, medan nätverksanropen (`sys.net_*`) kräver
+`capability network`.
 Högre standardmoduler skyddar bredare OS-operationer med uttryckliga kapabiliteter
 (`@requires(...)`) så att beroendebibliotek inte tyst kan skaffa behörighet.
 
@@ -334,12 +344,12 @@ Högre standardmoduler skyddar bredare OS-operationer med uttryckliga kapabilite
 | `sys` (fil-I/O) | `capability filesystem` | `sys.read`, `sys.read_text`, `sys.write_text`, `sys.append_text`, `sys.metadata`, `sys.mkdir`, `sys.rename`, `sys.remove_file`, `sys.remove_dir`, `sys.same_file`, `sys.read_u8`, `sys.write_u8`, `sys.make_executable` |
 | `sys` (stderr, klocka, argument) | `capability stdio` för `write_stderr`/`eprint`; ingen för klocka/argument | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count` |
 | `sys` & `std.io` (råa FD, råminne & systemanrop) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free` |
-| `sys` (låg-nivå-sockets) | `capability network` | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
-| `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, samt skapande av handtagen `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `WriteFile::create` och `File::open` |
+| `sys` (låg-nivå-sockets) | `capability network` (samt `capability unsafe` för `net_read`/`net_write`/`net_poll`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
+| `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, samt skapande av handtagen `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create` och `File::open` |
 | `std.io` (standardströmmar) | `capability stdio` | `io.stdin()`, `io.stdout()`, `io.stderr()`, `io.read_stdin`, `io.read_stdin_bytes`, `io.read_stdin_limit` |
-| `std.net` | `capability network` | `TcpListener`, `TcpStream`, `UdpSocket`, `PollSet`, `StreamSet`, `net.Waker`, `net.resolve` |
-| `std.process` | `capability process` | `Command::spawn`/`exec`, `Executable::grant`, `process.run`, `process.replace`, `process.env`, `ChildSet` |
-| `std.dl`, `std.alloc.RawAllocator`, FFI | `capability unsafe` | `dl.open`/`sym`, `RawAllocator::alloc`/`dealloc`, `extern`, `addr`, `ptr`, `bytes_view` |
+| `std.net` | `capability network` | `TcpListener::listen`/`listen_addr`, `TcpStream::connect*`, `UdpSocket::bind`, `net.resolve` |
+| `std.process` | `capability process` | `Command::spawn`/`exec`, `Executable::grant`, `process.run`, `process.replace`, `process.env` |
+| `std.dl`, `std.alloc.RawAllocator`, FFI | `capability unsafe` | `dl.open`/`dl.symbol` (`Library::open`/`symbol`), `RawAllocator::alloc`/`dealloc`, `extern`, `addr`, `ptr`, `bytes_view` |
 
 Observera att även `sys.read_text` och `sys.write_text` nu kräver
 `capability filesystem` hos anroparen (`@requires(filesystem)` i

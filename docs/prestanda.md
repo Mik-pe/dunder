@@ -32,9 +32,12 @@ dunder run tools/performance_incremental.ddr -- /sökväg/till/baseline \
 
 Verktyget jämför varma inkrementella byggen med separata cacher.
 Rapporten sparar råvärden, median, p95, binärernas SHA-256 och cacheutfall
-från en separat körning. Byggresultaten kontrolleras mot rena byggen.
+från en separat körning. Byggresultaten kontrolleras mot rena byggen. *(Notera:
+`tools/performance_incremental.ddr` läser fortfarande det äldre `--timings=json`-
+och `.fn`-cacheformatet och behöver uppdateras när `--incremental` och
+`--timings=json` kopplas in i 1.0-drivrutinen.)*
 
-Det blandade genererade korpuset har 22 moduler med interna och importerade anrop, lånade arrayer, delad postlayout, heltalskod, grenar och loopar. Dess 1 042 funktioner ger summan 474 148. Följande prov kör ett jobb och autoläge från nya processer med varm OS-filcache. Varje omgång börjar med tom kompileringscache och tom utdatakatalog. Först ändras returvärdet i en privat funktion med en anropare. Sedan ändras en liten privat funktion som kan inlinas hos 50 anropare. Varje omgång använder nya returvärden. En ändrad postlayout jämförs byte för byte med ett rent bygge av samma källor. Låsta beroendens källor får ligga kvar i Dunders Git-katalog.
+Det blandade genererade korpuset har 22 moduler med interna och importerade anrop, lånade arrayer, delad postlayout, heltalskod, grenar och loopar. Dess 1 042 funktioner ger summan 474 148. Följande prov kör ett jobb och autoläge från nya processer med varm OS-filcache. Varje omgång börjar med tom kompileringscache och tom utdatakatalog. Först ändras returvärdet i en privat funktion med en anropare. Sedan ändras en liten privat funktion som kan inlinas hos 50 anropare. Varje omgång använder nya returvärden. En ändrad postlayout jämförs byte för byte med ett rent bygge av samma källor. Låsta beroendens källor får ligga kvar i Dunders Git-katalog. *(I Dunder 1.0.0 återanvänder `unchanged`-fallet projektkvittot i `build_receipt.ddr`, medan `private-edit` och `private-inline-edit` gör fullständiga v2-ombyggen tills per-funktionscachen är inkopplad i CLI:t.)*
 
 ```sh
 dunder run tools/performance_mixed.ddr -- build/mixed-input

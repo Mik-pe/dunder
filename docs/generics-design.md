@@ -25,7 +25,7 @@ När argumentet för `T` blir känt får arrayen sitt vanliga typ-ID.
 Kompilatorns instanstabell använder deklarationens ID och den ordnade
 följden av argumentens typ-ID:n. För funktionstyper ingår bland annat
 anropskonvention, parameterlägen och returlånets källparameter i identiteten.
-[Typparser](../selfhost/frontend/type_syntax.ddr) · [HIR-typtabell](../selfhost/hir/hir_types.ddr) · [Instanstabell](../selfhost/frontend/type_keys.ddr)
+[Parser](../selfhost/frontend/parser.ddr) · [HIR-typtabell](../selfhost/hir/hir_types.ddr) · [HIR-monomorfisering](../selfhost/hir/hir_mono.ddr)
 
 ## När kontrolleras koden?
 
@@ -38,9 +38,10 @@ anropskonvention, parameterlägen och returlånets källparameter i identiteten.
 Ett typkrav tillhör alla instanser av typen. Dunder använder pragmatisk,
 behovsstyrd specialisering kombinerad med uttryckliga kontrakt för publika
 API:er via namngivna traits (`where T: Trait1 + Trait2` eller `<T: Trait1 + Trait2>`)
-samt inbyggda strukturella traits (`Sendable`, `Storable`, `Clone`, `Copy`).
+samt inbyggda strukturella traits (`Sendable`, `Sync`, `Storable`, `Clone`, `Copy`).
 Exempelvis kräver `Map<K, V>` `K: Hash + Storable` och `V: Storable`, och deklarerar villkorligt
-`impl Sendable for Map<K, V> where K: Sendable, V: Sendable {}`.
+`impl Sendable for Map<K, V> where K: Sendable, V: Sendable {}` samt
+`impl Sync for Map<K, V> where K: Sync, V: Sync {}`.
 Villkorliga traitimplementationer (`impl Trait for Box<T> where T: Trait`)
 inklusive implementationer för sammansatta typer (`impl Eq for []T where T: Eq`,
 `impl Ord for (A, B) where A: Ord, B: Ord`) och standardbibliotekets `impl Encode for []T`
@@ -70,11 +71,11 @@ samma lånade jämförelsefunktion.
 
 Standardbibliotekets generiska deklarationer och förladdade traits (`Ordering`,
 `Eq`, `Ord`, `Hash`, `Display`, `Default`) samt deras implementationer för
-primitiver, `Result<T, E>` och sammansatta typer bäddas in från Dunderkällan.
+primitiver, `Option<T>`, `Result<T, E>` och sammansatta typer bäddas in från Dunderkällan.
 Operatorn `?` använder identiteten för det exporterade `Result` för att
 hitta dess framgångs- och feltyp. En användardeklarerad enum kan ha
 varianterna `Ok` och `Err` med vanlig enumsemantik.
-[Prelude](../runtime/prelude/result.ddr) · [Traits-preludium](../runtime/prelude/traits.ddr) · [Inbäddning](../selfhost/embed.ddr)
+[Option](../runtime/prelude/option.ddr) · [Result](../runtime/prelude/result.ddr) · [Kombinatorer](../runtime/prelude/combinators.ddr) · [Sammansatta](../runtime/prelude/compound.ddr) · [Traits-preludium](../runtime/prelude/traits.ddr) · [Inbäddning](../selfhost/embed.ddr)
 
 ## Från instans till körbar kod
 
@@ -89,11 +90,12 @@ Instanserna får vanlig maskinkod och vanliga städregler på native och Wasm.
 Kompilatorn skiljer mellan rekursion med samma argument och en återkommande
 deklaration som får nya argument för varje steg. En kedja av 70 olika
 deklarationer och en cykel som roterar 67 typargument godtas. Vid upprepad tillväxt som `grow<T>` till
-`grow<[]T>` avbryts specialiseringen med diagnostik. Kompilatorn har
-även en övre gräns på 65 536 instanser per program.
+`grow<[]T>` avbryts specialiseringen med diagnostik (`E3099`, när typens
+nästlingsdjup passerar 32).
 
-Generics-sviten bygger för alla fyra mål och kör programmet på värden och
-i Wasm. För vart och ett av de tre native-målen jämför den bilder från
-seriella och parallella byggen samt kalla och varma inkrementella byggen
-byte för byte. Den provar också ändrade mallkroppar med samma cache.
+Generics-sviten bygger för fyra av målen (`arm64-macos`, `arm64-linux`,
+`x86_64-linux`, `wasm32`) och kör programmet på värden och i Wasm. För alla
+tre nativa målen jämför den bilder från seriella och parallella byggen byte
+för byte, och på värdmålet jämför den dessutom kalla och varma `--incremental`-byggen
+samt ändrade mallkroppar.
 [Genericsproven](../tools/test_generics.ddr) · [Funktionscachen](incremental.md)

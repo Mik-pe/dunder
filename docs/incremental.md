@@ -11,128 +11,64 @@ dunder test --affected
 
 `dunder check --unused-functions` varnar med W1003 för privata toppnivåfunktioner som saknar referenser i paketet. Publika funktioner, metoder och funktioner med attribut undantas. En referens i ett test eller som funktionsvärde räknas också.
 
-`check --agent` skriver ett JSON-objekt per rad på stdout. En lyckad
-kontroll rapporterar namn och typ för parametrar och lokala bindningar,
-sedan en post med `kind: "ok"` och antal moduler. Ett källfel ger en post
-med `kind: "error"`, felkod, sökväg, meddelande och spann samt exitkod 1.
-`start` och `end` är nollbaserade UTF-8-byteoffset i den angivna filen.
-Slutpositionen är exklusiv. `--target wasm32` eller `wasm32-wasi` väljer Wasms
-pekarbredd även vid typkontrollen.
+`check --agent` (liksom `build --agent`) skriver ett JSON-objekt per rad på
+stdout. En lyckad kontroll rapporterar namn och typ för parametrar och lokala
+bindningar, sedan en post med `kind: "ok"` och antal moduler. Varningar emitteras
+som poster med `kind: "warning"`. Ett källfel ger en post med `kind: "error"`,
+felkod, sökväg, meddelande och spann (samt valfria `note`-, `note_path`-,
+`note_start`- och `note_end`-fält), följt av `kind: "failed"` med modul-, fel-
+och varningsantal samt exitkod 1. `start` och `end` är nollbaserade
+UTF-8-byteoffset i den angivna filen. Slutpositionen är exklusiv.
+`--target wasm32` eller `wasm32-wasi` väljer Wasms pekarbredd även vid
+typkontrollen.
 
 ## Bygg om ett projekt
 
 Vanlig `dunder build` från ett projekt återanvänder den publicerade binären när
 kompilatorn, byggargumenten, de upplösta källorna och inbäddade resurser är
 identiska. Kompilatorn läser projektet på nytt och kontrollerar binärens
-SHA-256. Projekt under 512 upplösta token kompileras direkt. En ändrad eller
-borttagen binär byggs om. Lyckade byggen sparar
+SHA-256. En ändrad eller borttagen binär byggs om. Lyckade byggen sparar
 ett kvitto i användarens cachekatalog under `dunder/builds`. Vid en träff
 skrivs byggets varningar ut igen.
 
-Byggen med explicit källfil, `--timings`, `--agent`, `--debug` eller `--app`
-kör hela byggkedjan. Med `--incremental` används funktionscachen nedan.
+Byggen med explicit källfil, `--timings`, `--agent`, `--debug`, `--app` eller
+`--incremental` kör hela byggkedjan.
 
 ## Återanvänd maskinkod
 
-`--incremental` aktiverar funktionscachen för alla mål (inklusive Wasm och
-Windows) och `run`.
-`--timings` rapporterar hur många nåbara funktioner som återanvändes och hur
-många som emitterades. Cachen finns i `build/.dunder-cache/selfhost` under
-aktuell arbetskatalog. Man kan radera hela katalogen mellan två byggen.
+Modulen [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) implementerar
+en innehållshashad fragmentcache per funktion via `ssa_driver`s `cache_dir`-API
+(lagrad som `.frag`-filer under `.dunder-ssa-cache`). Nyckeln i `ssa_fragments.ddr`
+omfattar `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`, målet, optimeringsläget
+(`run_opt`), startflagga, funktionens kanoniska HIR, refererade typer, direkta
+anropssignaturer och konstanter (däremot inte kompilatorbinärens identitet).
+Återställda fragment innehåller färdiggenererade `ObjectModule`-delar med
+rodata, importer och debuginformation som inte går genom SSA-optimeraren eller
+ISel en andra gång.
 
-Nyckeln i [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) innehåller
-kompilatorns kryptografiska identitet, målet, deklarationernas layout,
-optimeringsläget och funktionens SSA-innehållshash (SHA-256). CLI:t behåller
-separata cachekataloger för olika optimeringslägen.
-Återställda fragment innehåller slutligt sänkt kod i `ObjectModule`-format och
-går inte genom SSA-optimeraren eller ISel en andra gång.
-På macOS används SHA-256 av den laddade
-bildens kodsignatur och på Linux SHA-256 av den körande ELF-filen genom
-`/proc/self/exe`. Identiteten följer därmed processen även om ett nytt bygge
-ersätter dess sökväg. Symboliska hopp placeras om vid varje
-bygge. Funktioner som skapar nya typer, strängliteraler, importplatser eller
-statisk lagring emitteras på nytt. Program med C-callbacks emitteras på nytt.
-Det håller återanvändningen konservativ tills dessa resurser kan spelas upp
-från cacheformatet. `--timings` visar återanvända och emitterade funktioner.
+I Dunder 1.0:s CLI-drivrutin (`selfhost/driver/driver.ddr`) skickas för
+närvarande en tom `cache_dir` (`""`) till `ssa_driver`, så `--incremental`
+hoppar över projektkvittot i `dunder/builds` och gör ett fullständigt
+v2-bygge i stället för att aktivera per-funktionscachen.
 
 ## Mät byggkedjans faser
 
-`--timings` skriver också monotona väggtider på stderr. `--timings=json`
-skriver en JSON-post på stderr med `version: 1`, `unit: "ns"`, målet,
-modul- och funktionsantal samt följande faser:
+`--timings` skriver en sammanfattningsrad i textformat på stdout för `check`
+(`check-v2 timings: parse=... lower=... mono=... mir2=...`) och för `build`
+eller `install` (`build-v2 timings: parse=... lower=... mono=... mir2=... emit=... image=... total=...`),
+inklusive antal typer, funktioner och sänkta kroppar. Flaggan ger ingen
+tidsutskrift för `run` eller `test` och redovisar inga återanvändningsantal.
 
-- `module_load_lex_resolve`: modulladdning, lexning och namnupplösning.
-- `build_setup`: förberedelser, inklusive källskydd och cacheidentitet.
-- `compiler`: det samlade kompilatoranropet med semantisk kontroll,
-  kodgenerering, målsänkning och symboliska korrigeringar.
-- `image_format_sign`: bildformat och eventuell binärsignering.
-- `publication`: skrivning och atomisk publicering; för appar även
-  resursförsegling och appsignering.
+Flaggorna `--timings=json` och `--profile-compiler` är ännu inte inkopplade
+mot 1.0-drivrutinen: `--timings=json` dämpar textutskriften utan att ge någon
+JSON-tidsrapport, och `--profile-compiler` tvingar enbart enkeltrådad
+kompilering (`--jobs 1`) tillsammans med `--timings` (utan `compiler_detail`
+eller `slowest_mir_functions`, som tillhörde det äldre gränssnittet i
+`timings.ddr` och `compiler_profile.ddr`).
 
-`total` är summan av faserna. CLI-parsning, själva tidsrapporten och körning
-av det byggda programmet eller testerna ingår inte. `check` markerar bild
-och publicering som överhoppade. `functions.emitted` är då noll: kontrollen
-behåller inga maskinord eller relokeringar. Typ-, låne- och layoutkontroller
-körs fortfarande, även för oanropade funktioner.
-
-Fältet `optimizer` visar `enabled`, `modeled`, `emitted`, `rewrites`,
-`proven_bounds` och `fallbacks` för det lokala skalärpasset.
-`modeled` omfattar också validerade oanropade kroppar; `emitted` räknar
-bara modellens kodgenerering. `fallbacks` räknar försök som parsern
-avvisar, medan signaturer utanför delmängden hoppas över före försöket.
-Cacheträffar modelleras inte på nytt. `proven_bounds` räknar
-indexläsningar och elementskrivningar med bevisad gränskontroll.
-
-Fältet `mir` visar `enabled`, `functions`, `operations` och `opaque` för
-den gemensamma helfunktionskedjan. Antalen gäller nyemitterade funktioner,
-inklusive kroppar med anrop och ägda värden. Cacheträffar och kontroll utan
-emission ger inga nya IR-operationer. Byggen med `--mir=off` eller
-`--mir-opt=off` verifierar och sänker samma funktions-IR utan optimeringspass.
-
-`mir.optimization_enabled` anger effektiv policy; `optimized`, `promoted`,
-`removed_loads`, `removed_stores`, `analysis_units` och `budget_refusals`
-räknar faktiskt arbete. Full cacheåterställning kan därför ha aktiv policy
-och noll nytt arbete. Även detta läge och passversionen ingår i
-funktionscache och berörda testkvitton.
-
-Klockan väljs efter kompilatorns värdplattform, även vid korsbyggen. Ett
-klockfel ger `clock_ok: false` och otillgängliga intervall som `null`.
-Lyckade byggen och kontroller ger rapporter; misslyckade eller enbart
-listande kommandon ger ingen avslutad tidsrapport. Vanlig stdout och
-`check --agent` behåller sina format. Utan flaggan tas inga tidsstämplar.
-
-### Fördela kompilatorns eget arbete
-
-```sh
-dunder build selfhost/main.ddr --profile-compiler --timings=json -o build/measured
-```
-
-`--profile-compiler` aktiverar tidsrapporten och lägger till `compiler_detail`.
-Fältet delar kompilatorintervallet i tolv icke överlappande faser:
-`declarations`, `model_parse`, `verify_pre`, `simplify`, `verify_post`,
-`allocation`, `scalar_emit`, `legacy_body`, `fragment_cache`, `finalize`
-`range_analysis` och `mir_pipeline`. `model_parse` och `legacy_body` är historiska fältnamn
-för arbete i den gemensamma typkontrollen. Intervallanalysen omfattar preflight, fixpunkt,
-replay och applicering; arbetsenheten är abstrakta operationer inklusive
-kopiering och sammanfogning av tillstånd.
-`mir_pipeline` omfattar MIR2-/SSA-sänkning, verifiering och optimering;
-arbetsenheten är IR-operationer. Den besöks aldrig vid kontroll utan kodgenerering.
-`covered` summerar dessa intervall; `other` är återstoden av `compiler`.
-`calls` och `work` anger antal besök och arbetsenhet för varje fas. Samtliga
-klockor använder värdplattformen även när målet är ett annat.
-
-I textutskriften visas upp till tio funktioner som tog längst tid i `mir_pipeline`,
-med källfil, rad vid funktionskroppens början och antal MIR-operationer.
-I JSON finns samma rader i `compiler_detail.slowest_mir_functions`, sorterade
-efter `elapsed_ns`. Bara funktioner med ett uppmätt intervall tas med.
-Cacheträffar och `check` ger inga sådana intervall.
-
-Klockfel ger `null` för tidsfördelningen. En fas som inte körs har noll besök;
-den är inte ett uppmätt snabbt arbete. Kontroll utan emission besöker inte
-intervallanalys, registerallokering eller skaläremission. Profilering ändrar inte den byggda
-bilden. Utan flaggan tas inga inre tidsstämplar eller arbetsräknaruppdateringar.
-Profileringen har själv en kostnad, så vanliga byggen används i jämförande
-prestandaserier.
+`--mir=off` stänger av SSA-optimeringspassen (`ssa_opts.run_opt = false`),
+medan `--mir-opt=off` enbart påverkar kvittopolicyn för `test --affected`.
+Även `-g` / `--debug` stänger av SSA-optimering och tvingar `--jobs 1`.
 
 ### Räkna allokeringar i det byggda programmet
 
@@ -151,10 +87,11 @@ Rapportformatet allokerar inget och dess poolinitiering räknas inte som en
 vanlig allokering. Vanlig stdout och programmets exitstatus bevaras, även om
 stderr är stängd. Fällor och explicita processavslut har ingen slutrapport.
 
-Flaggan stöds för de fyra nativa målen (inklusive x86_64-windows).
-`check` accepterar inte flaggan.
-Cachefragment och `test --affected` skiljer profilerade och vanliga
-byggen åt. Kör allokering och kompilatorns fastider i separata observationer:
+Flaggan stöds för de tre POSIX-nativa målen (`arm64-macos`, `arm64-linux`,
+`x86_64-linux`), inte för `x86_64-windows` eller WebAssembly. `check` accepterar
+inte flaggan, och kompilatorn avvisar program vars kompilerade funktionskroppar
+innehåller `task scope`. `test --affected` skiljer profilerade och vanliga byggen åt.
+Kör allokering och kompilatorns fastider i separata observationer:
 klockans egna temporära värden skulle annars ingå i allokeringstrafiken.
 [Oberoende dogfood-fall](../benchmarks/dogfood/README.md) har ett verktyg för
 validerad allokeringsattribuering och en separat vanlig tidsserie.
@@ -172,6 +109,6 @@ externa anrop körs varje gång eftersom omvärlden kan ha ändrats.
 Misslyckade grupper behöver en ny godkänd körning. Vanlig `dunder test` kör
 alltid hela sviten.
 
-Resultatkvitton och kodfragment finns i den valda testutdatakatalogen
+Resultatkvitton sparas under `.affected/` i den valda testutdatakatalogen
 (`-o`). Sammanfattningen anger hur många grupper som hoppades över och hur
 många som gick igenom eller misslyckades.

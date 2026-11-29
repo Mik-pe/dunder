@@ -50,8 +50,10 @@ macOS-, WASI- och Windowsbinärer. Kompilering kräver ingen körning av målpla
 `run` och `test` kör bara program för den egna plattformen. Ett annat mål ger
 ett tydligt fel före publicering eller körning. Använd `build` och flytta
 filen till målplattformen för att köra den där. `check` behöver ingen native
-backend. Flaggan `-g` / `--debug` (stöds för `build`, `run` och `install`)
-emitterar DWARF v4-debuginformation och symboltabeller för macOS och Linux. `dunder lsp`
+backend, och `--list-targets` listar alla sex stödda mål. Flaggan `-g` / `--debug` (stöds för `build`, `run` och `install`)
+emitterar DWARF v4-debuginformation och symboltabeller för macOS och Linux.
+För finstyrning av binärer finns även `--subsystem console|gui` (Windows),
+`--rpath <sökväg>` (macOS/Linux) och `--libc gnu|musl` (Linux). `dunder lsp`
 startar en JSON-RPC-språkserver över standardströmmar. x86-64/macOS är ännu inte ett körmål.
 
 Detaljer för Windows- och WASI-målen verifieras i
@@ -66,7 +68,9 @@ initiala mappningen (med upp till `1 GiB` per enskild allokering), och
 `usize`. `i64` och `u64` behåller 64 bitar. `@repr(C)` använder målets
 fältstorlekar. Den självbyggda kompilatorn översätter samma typkontrollerade
 funktioner och minnesoperationer som de nativa målen till Wasm. Modulen exporterar
-`main`, `memory` och `__indirect_function_table`. Tabellen kan användas av
+`memory`, `__indirect_function_table`, `_start` (för `wasm32-wasi`) samt alla
+icke-externa användarfunktioner (inklusive `main` och publika
+biblioteksfunktioner). Tabellen kan användas av
 värden för att anropa en Dunder-callback.
 
 `@link("modul") extern "C" { ... }` blir typade funktioner i importtabellen när
@@ -86,7 +90,8 @@ node -e 'WebAssembly.instantiate(require("fs").readFileSync("hello.wasm"), {
 `print_string` får en pekare till strängens 64-bitars bytelängd i
 little-endian-format, följd av UTF-8-texten på offset 8. Läs `instance.exports.memory.buffer`
 i varje värdanrop eftersom `memory.grow` kan ge en ny buffert. Den kompakta
-Dunder-runtimen återanvänder block efter storleksklass till dynamiska arrayer,
+Dunder-runtimen använder en first-fit-frilista och en bump-pekare (`$hp`) med
+8-byte-storlekshuvuden i linjärt minne (`memory.grow`) för dynamiska arrayer,
 referensräknade strängar och scratch-regioner. Adresserbara lokaler ligger på
 en kontrollerad värdestack i linjärt minne. En
 Wasm-fälla avslutar anropet. Skapa en ny instans om programmet ska startas
@@ -129,13 +134,13 @@ nativa instruktionsväljare och binärformat:
   [`wasm_isel.ddr`](../selfhost/backend/wasm_isel.ddr) +
   [`wasm_bytes.ddr`](../selfhost/backend/wasm_bytes.ddr) sänker verifierad SSA MIR
   direkt till nativa typade Wasm-lokaler, strukturerade kontrollblock, endast
-  två modulgobaler och per-signatur `call_indirect`. `wasm32` använder
+  två modulglobaler och per-signatur `call_indirect`. `wasm32` använder
   värdimporten `dunder` medan `wasm32-wasi` kopplar standardutskrift och exit
   till `wasi_snapshot_preview1`.
 
-Callback-bryggan sparar trådens exekveringstillstånd i per-tråd stacklänkade
-`CallbackFrame`-poster över nästlade anrop och bevarar arenatillväxt tillbaka
-till anroparen.
+Callback-bryggan sparar, nollar och återställer trådens arenaregister i
+`extern`-funktioners prolog och epilog (`X19`–`X21` på ARM64, `R15` på SysV
+x86-64), vilket isolerar allokeringar över nästlade anrop och främmande OS-trådar.
 [SSA-drivrutin](../selfhost/backend/ssa_driver.ddr) · [ARM64-ISel](../selfhost/backend/arm64_isel.ddr) · [x86-64-ISel](../selfhost/backend/x86_isel.ddr) · [Wasm-ISel](../selfhost/backend/wasm_isel.ddr) · [PE32+-skrivare](../selfhost/backend/pe.ddr)
 
 Vanliga Linuxbilder innehåller egen startkod och direkta systemanrop, utan
@@ -155,10 +160,10 @@ till målet. Dunders interna funktions-ABI är inte ett publikt C-ABI.
 
 ## Lokal verifiering
 
-Vid en vanlig körning av `tools/verify-selfhost.sh` ingår Hundmats verifierare
-och Skrifts pakettester när respektive repo finns bredvid Dunder som
-`../dunder-hundmat` och `../dunder-skrift`. Båda använder den nybyggda
-värdkompilatorn. Med `--filter ecosystem:` väljer du dessa prov.
+Vid en vanlig körning av `tools/verify-selfhost.sh` ingår Skrifts pakettester
+när repot finns bredvid Dunder som `../dunder-skrift`. De körs med den nybyggda
+värdkompilatorn och väljs med `--filter ecosystem:`. Programmen i
+`../dunder-hundmat` provas separat i Hundmats repo.
 
 Kör interaktiva fönsterprov i en aktiv grafisk session. På Wayland kan en
 compositor pausa presentation när sessionen låses. Ett prov över SSH kan

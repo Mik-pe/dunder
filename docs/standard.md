@@ -15,7 +15,7 @@ relativ sökväg, till exempel `import .std.map as local`.
 | Bearbeta data i minnet | `std.text`, `std.bytes`, `std.math` och samlingarna. JSON och TOML ingår också. Kompilatorn använder båda formaten för projekt och verktyg. |
 | Läsa eller skriva en ström | `std.io.Read`, `Write` och `BufRead`. Samma funktion kan ta emot en fil, stdin eller en `Cursor` i ett test. `std.fs`, `std.net` och `std.process` öppnar resurser med respektive kapabilitet. |
 | Arbeta med filbeskrivare, systemets statuskoder eller FFI | `sys`, `std.ffi` och `std.dl`. Där finns C-typer, stränghjälpare och de primitiv som de typade standardmodulerna använder. |
-| Använda en databas, tala HTTP eller utforma ett kommandoradsprogram | Välj `sqlite`, `http`, `http_client`, `cli` eller `log` i projektets `[dependencies]`. Paket kan ha egna systemberoenden och uppgraderas via manifestet. |
+| Använda en databas, tala HTTP, avkoda zlib eller utforma ett kommandoradsprogram | Välj `sqlite`, `http`, `http_client`, `zlib`, `cli` eller `log` i projektets `[dependencies]`. Paket kan ha egna systemberoenden och uppgraderas via manifestet. |
 
 För JSON med känt schema ger `json.from_str<T>(text)?` ett typat värde.
 För dynamiskt innehåll ger `json.Doc::parse(text)?` och
@@ -23,7 +23,7 @@ För dynamiskt innehåll ger `json.Doc::parse(text)?` och
 byteposition. Ett uppslagsanrop som `doc.get_str(...)` ger `Option<string>`.
 För numerisk text kan `parse.value<i64>(text)?` på samma sätt lämna felet till anroparen.
 
-[Projektberoenden](dependencies.md) · [SQLite](sqlite.md) · [HTTP och TLS](http.md) · [CLI](../packages/cli/) · [Loggning](../packages/log/)
+[Projektberoenden](dependencies.md) · [SQLite](sqlite.md) · [HTTP och TLS](http.md) · [CLI](../packages/cli/) · [Loggning](../packages/log/) · [Zlib](../packages/zlib/)
 
 ```dunder
 import std.map as map
@@ -201,27 +201,28 @@ delar oföränderlig text.
 | `json.Doc::parse_bytes(move input)` | Dokumentet tar över bytebufferten utan kopia. |
 | `json.Doc::parse_bytes(input.clone())` | Begär uttryckligen ett dokument med en självständig snapshot. |
 | `json.Doc::parse_text(text)` | Lånar strängen och bygger dokumentets UTF-8-buffert. |
-| `StreamSet::insert(&mut streams, move stream)` | Flyttar en stream till mängden. |
+| `streams.insert(move stream)` | Flyttar en stream till mängden (`StreamSet::insert(&mut streams, move stream)`). |
 
 `Command::spawn` och `Command::exec` nollställer signalmasken i barnprocessen
 före programstart på macOS och Linux. Barnet startar med standardåtgärden för
 SIGINT, SIGTERM och SIGPIPE, även när föräldern bevakar eller ignorerar dem.
 `replace` och `replace_as` ersätter samma process och behåller dess signalmask
-på macOS och Linux. På Windows returnerar dessa anrop `Unsupported`.
+på macOS och Linux. På Windows returnerar dessa anrop `sys.Status` med felkod
+`45` (`IoError.Unsupported` via `.into_result()`).
 `Command::exec` och `Command::spawn` startar en ny Windowsprocess.
 
-`ChildSet::insert(&mut children, &mut child)` är ett fallibelt
+`children.insert(&mut child)` är ett fallibelt
 överföringsförsök: framgång lämnar barnet i mängden och tömmer källhandtaget;
 `-1` lämnar det oförändrat hos anroparen. Detta kräver ett skrivlån.
-`ChildSet.try_insert(move child)` tar emot ägaren och returnerar
+`children.try_insert(move child)` tar emot ägaren och returnerar
 `Result<i32, Child>`. `.Ok(slot)` innehåller platsen i mängden. `.Err(child)`
 ger tillbaka barnprocessens handtag till anroparen. För resultattyper med
 tom nyttolast (`Result<T, ()>`) skrivs varianten utan parenteser (`.Ok`
 respektive `.Err`), och metoder på `Result` skrivs alltid med parenteser:
 `.is_ok()`, `.is_err()`, `.unwrap_or(...)` och `.unwrap_or_default()`.
-`ChildSet::poll_io(timeout_ms)` väntar på körbar I/O och returnerar
+`children.poll_io(timeout_ms)` väntar på körbar I/O och returnerar
 `Result<i32, sys.IoError>` med antalet färdiga rörbeskrivare från `poll`;
-`ChildSet::wait_any` är ett alias med samma returvärde
+`children.wait_any(timeout_ms)` (`ChildSet::wait_any`) är ett alias med samma returvärde
 (antal färdiga filbeskrivare, inte en enskild slotindexering).
 
 Sockets, socketmängder, barnprocesser och barnprocessmängder är
@@ -276,7 +277,7 @@ du åt både nyttolasten i `.Ok(value)` och felet i `.Err(error)`.
 
 | Import | Innehåll |
 | --- | --- |
-| Preludium (`runtime/prelude`) | Inbyggda traits `Ordering` (`Less`, `Equal`, `Greater`), `Eq`, `Ord`, `Hash`, `Display`, `Default`, `Option<T>` (`Some(T)`, `None` med `is_some`/`is_none`/`unwrap`/`unwrap_or`/`map`/`ok_or`/`?`), `Result<T, E>` (med `is_ok`/`is_err`/`unwrap`/`unwrap_or`/`unwrap_or_default`/`map`/`map_err`/`and_then`/`ok`, `.Ok`/`.Err` utan parenteser för `()`, samt villkorliga `Eq`/`Ord`/`Hash`/`Display`) och implementationer för primitiver, `[]T` och tupler. |
+| Preludium (`runtime/prelude`) | Inbyggda traits `Ordering` (`Less`, `Equal`, `Greater`), `Eq`, `Ord`, `Hash`, `Display`, `Default`, `ReserveStatus`, generiska `Map`/`Set`, `Option<T>` (`Some(T)`, `None` med `is_some`/`is_none`/`unwrap`/`expect`/`unwrap_or`/`unwrap_or_else`/`unwrap_or_default`/`map`/`and_then`/`ok_or`/`ok_or_else`/`?`), `Result<T, E>` (med `is_ok`/`is_err`/`unwrap`/`expect`/`unwrap_err`/`unwrap_or`/`unwrap_or_else`/`unwrap_or_default`/`map`/`map_err`/`and_then`/`ok`/`err`, `.Ok`/`.Err` utan parenteser för `()`, samt villkorliga `Eq`/`Ord`/`Hash`/`Display`) och implementationer för primitiver, `[]T` och tupler. |
 | `std.cmp` | Trait-generisk ordning och gränser: `min<T>`, `max<T>`, `clamp<T>` (`T: Ord + Storable`), `Ordering`/`Eq`/`Ord` (re-exporterade) samt omslagstypen `Reverse<T>` med villkorliga `Eq`, `Ord`, `Hash`, `Display`, `Default` och `Sendable`. |
 | `std.array` | `ints`, `strings`, `sum` samt generiska algoritmer (`reverse`, `sort`, `sort_by`, `is_sorted`, `binary_search`, `contains`, `index_of`, `equal`, `min_index`, `max_index`, `dedup`, `append`, `fill`, `resize`, `resize_with`, `repeat`, `join`) ovanpå `Ord`/`Eq`/`Clone`/`Display`. `sort` och `sort_by` använder introsort på plats med heapsort-fallback, O(n log n); strängar jämförs som UTF-8-byte. |
 | `std.map` | [`Map<K, V>`](#generiska-samlingar) (`K: Hash + Storable`, `V: Storable`) med `Default`, villkorlig `Eq` och `Sendable`. |
@@ -287,18 +288,21 @@ du åt både nyttolasten i `.Ok(value)` och felet i `.Err(error)`.
 | `std.path` | Sökvägar utan disk-I/O. Normalisering bevarar enhetsrötter som `C:/` och nätverksresurser som `//server/share`. Modulen innehåller `is_absolute`, `join`, `basename`, `dirname`, `extension` (`Option<string>`), `stem`, `with_extension` och `normalize`. |
 | `std.time` | `monotonic_ns`, `monotonic_ms`, väggklocka (`unix_now`, `unix_now_secs`, `unix_now_ms`), `UnixTime`, `DateTime`, `utc_from_unix`, `unix_from_utc`, `format_rfc3339`, `format_rfc3339_ms` och `format_http_date`. |
 | `std.signal` | Portabel signalhantering för tjänster (`Signal`: `Int`, `Pipe`, `Term`; `ignore_sigpipe`/`restore_sigpipe`, `install_shutdown_handler`, `shutdown_fd`, `shutdown_requested`, `take_shutdown_signal`, `SignalWatcher`). |
-| `std.sync` | Trådsäkra koordineringsprimitiv utan delad muterbar heap: begränsad `Channel<T>` (`channel`, `Sender<T>`, `Receiver<T>`, `TryRecv<T>`, `SendResult<T>`, `select2`, `select2_cancel`, `select_ready`, `select_ready_cancel`), uppdaterbara frysta ögonblicksbilder (`Published<T>`, `ReadGuard<T>`), `Semaphore`/`SemaphorePermit`, `CancelToken` (kopplad till `std.signal`), `AtomicI64` och `AtomicBool`. |
-| `std.base64` | RFC 4648 Base64 och URL-säker Base64 (`encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`) med strikt kontroll av utfyllnad och avslutande bitar. |
+| `std.sync` | Trådsäkra koordineringsprimitiv utan delad muterbar heap: begränsade kanaler (`channel<T>`, `Sender<T>`, `Receiver<T>`, `TryRecv<T>`, `SendResult<T>`, `Select2<A, B>`, `select2`, `select2_cancel`, `select_ready`, `select_ready_cancel`), uppdaterbara frysta ögonblicksbilder (`Published<T>`, `ReadGuard<T>`), `Semaphore`/`SemaphorePermit`, `CancelToken` (kopplad till `std.signal`), `AtomicI64` och `AtomicBool`. |
+| `std.base64` | RFC 4648 Base64 och URL-säker Base64 (`encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`, `DecodeResult`) med strikt kontroll av utfyllnad och avslutande bitar. |
 | `std.bytes` | Packade bytebuffertar (`[]u8`), `from_text`, `from_i32`, `to_i32`, `append_utf8`, `extend`, `pad`, `zeroed`, nollfyllning, little-/big-endian-kodning (`append_le`, `append_be`, `set_be`, `u16_le`, `u16_be`, `i16_be`, `u32_le`, `u32_be`, `i32_le`, `i32_be`, `i64_le`, `i64_be`, `u64_le`, `u64_be`), `hex`, `hex_u8` och kontrollerad UTF-8-avkodning (`decode`, `decode_range`). |
+| `std.bytes.utf8` | Strömmande UTF-8-prefixavkodning (`decode_prefix(&bytes) -> Prefix`). |
+| `std.utf16` | UTF-16-kodning (`append`, `terminated`) för Win32- och FFI-strängar. |
+| `std.terminal` | Terminalstorlek (`size`, `window_size`), råläge (`RawMode`) och Unicode-cellbredd (`columns`). |
 | `std.wire` | Binär serialisering till anroparens `[]u8` (`u8`, `bool`, fasta little-endian-tal, `f32`/`f64`, LEB128 `uvarint`, ZigZag `varint`, längdprefixade `bytes` och `str`, `Reader::new`/`Default` samt traits `Encode`/`Decode` och `wire.encode<T>`/`wire.decode<T>`). |
 | `std.json` | `Writer` (`Default`, `.finish() -> Result<string, JsonError>`), `Encode` & `Decode` (`@derive(Encode, Decode)`), `json.encode<T>`/`json.field_value<T>`/`json.to_string<T>`/`json.to_bytes<T>` för skrivning och `json.decode<T>`/`json.decode_field<T>`/`json.from_bytes<T>`/`json.from_str<T>` för läsning, samt `Doc::parse`/`Doc::parse_utf8` (`Result<Doc, JsonError>`) och `Doc::parse_bytes`/`Doc::parse_text` med `Option<T>`-fält (`get_str`, `get_i64`, `get_u64`, `get_f64`, `get_bool`), `.raw_span` och `.raw_json`. |
 | `std.sha256` | `[]u8`-API:t `digest_bytes(&[]u8)`, `digest_text(string)`, `digest_range(&[]u8, start, len)`, `hex_bytes(&[]u8)` och `hex_text(string)` ger 32 byte respektive hexsträng; `digest(&[]u8)` är ett alias för `digest_bytes`. |
-| `std.parse` | `FromStr` och `parse.value<T: FromStr>` (implementerad för `bool`, `string`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`) samt `Integer::parse`/`Integer::hex`/`Integer::range`, `Unsigned::range`/`Unsigned::hex_range`, `Float32::parse`/`Float64::parse`. `parse` accepterar understreck mellan siffror. |
-| `std.math` | `clamp`, `min`, `max`, `sin`, `cos`, `tan`, `total_cmp_f64`/`total_cmp_f32` samt fällfri `checked_*`-heltalsaritmetik; se [Matematik](#matematik). |
-| `std.io` | Ström-traits (`Read`, `Write`, `BufRead: Read`, `Seek`), `SeekFrom`, `Line`, kapabilitetsstyrda `Stdin`/`Stdout`/`Stderr` (`capability stdio`) och `read_stdin`/`read_stdin_bytes`/`read_stdin_limit`, samt ägda omslag (`BufReader<R>`, `BufWriter<W>` med `FlushError<W>`, `Limited<R>`, `Cursor`, `Empty`, `Sink`) och generiska algoritmer (`copy`, `copy_limit`, `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`, `is_would_block`). |
+| `std.parse` | `FromStr` och `parse.value<T: FromStr + Storable>` (implementerad för `bool`, `string`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`) samt `Integer::parse`/`Integer::hex`/`Integer::range`, `Unsigned::range`/`Unsigned::hex_range`, `Float32::parse`/`Float32::range` och `Float64::parse`/`Float64::range`. `Integer::parse`, `Float32::parse`, `Float64::parse` samt `FromStr` för signerade heltal och flyttal accepterar understreck mellan siffror (till skillnad från `hex`, `range` och osignerad `FromStr`). |
+| `std.math` | `PI`, `exp`, `log`, `pow`, `atan2`, `clamp`, `min`, `max`, `sin`, `cos`, `tan`, `Trigonometry`, `total_cmp_f64`/`total_cmp_f32` samt fällfri `checked_*`-heltalsaritmetik; se [Matematik](#matematik). |
+| `std.io` | Ström-traits (`Read`, `Write`, `BufRead: Read`, `Seek`), `SeekFrom`, `Line`, kapabilitetsstyrda `Stdin`/`Stdout`/`Stderr` (`capability stdio`), `read_stdin`/`read_stdin_bytes`/`read_stdin_limit`, lågnivåhjälparna `fd_read_chunk`/`fd_write_chunk`, samt ägda omslag (`BufReader<R>`, `BufWriter<W>` med `FlushError<W>`, `Limited<R>`, `Cursor`, `Empty`, `Sink`) och generiska algoritmer (`copy`, `copy_limit`, `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`, `is_would_block`). |
 | `std.alloc` | Generellt allokerings-API: `AllocError`, `Layout`, `layout_of<T>`, `layout_array<T>`, `Block`, traiten `RawAllocator` (`unsafe fn alloc`/`dealloc`/`alloc_zeroed`/`realloc`), `Global`, `System`, `Capped<A>`, `Stats`, `Tracking<A>`, `Bump<A>`, `OwnedBuf<A>` (`as_bytes`, `io.Write`), `Span`, `Arena<A>`/`FrozenArena<A>` (`freeze_arena`, `read_into_arena`) samt generationssäkra `Pool<T: Storable>`/`Id<T>`. |
 | `std.net` | Kapabilitetsstyrd TCP och UDP för IPv4/IPv6 (`TcpStream` implementerar `io.Read` och `io.Write`; `TcpListener`, `TcpStream` och `UdpSocket` implementerar `Sendable`), `IpAddr`, `SocketAddr`, `PollSet`, `Waker` (`Sendable`), `StreamSet` och `resolve`. |
-| `sys` / `std.sys` | macOS-/Linux-filer, argument, byteutdata, UTF-8-avkodning, klocka, `sleep_ms`, process-ID, `Metadata` (inklusive `is_symlink`, `mode`, `uid`, `gid`, `nlink`, `dev`, `ino`, `mtime`), `IoError` (`Display`/`Eq`/`Hash`, inklusive `Interrupted`, `NoSpace`, `UnexpectedEof`, `WriteZero`, `would_block`, `is_would_block`), `FileKind`, `Status`, lågnivå-FD (`fd_read`/`fd_write`/`fd_close`), samt `unsafe`-primitiverna `memory_zero`, `pool_alloc_try`, `pool_free`, `atomic_*_i64`, `envp` och `linux_syscall`; se [sys](sys.md). |
+| `sys` / `std.sys` | macOS-, Linux- och Windows-filer, argument, byteutdata, UTF-8-avkodning, klocka, `sleep_ms`, process-ID, `Metadata` (inklusive `is_symlink`, `mode`, `uid`, `gid`, `nlink`, `dev`, `ino`, `mtime`), `IoError` (`Display`/`Eq`/`Hash`, inklusive `Interrupted`, `NoSpace`, `UnexpectedEof`, `WriteZero`, `would_block`, `is_would_block`), `FileKind`, `Status`, lågnivå-FD (`fd_read`/`fd_write`/`fd_close`), samt `unsafe`-primitiverna `memory_zero`, `pool_alloc_try`, `pool_free`, `atomic_*_i64`, `envp` och `linux_syscall`; se [sys](sys.md). |
 | `std.random` | Slumpbyte från operativsystemet. `bytes(antal)` skapar en buffert och `fill(&mut buffert)` fyller en befintlig. Båda returnerar `Result` med `sys.IoError`. |
 | `std.crypto` | Argon2id, HMAC-SHA256, HKDF-SHA256, konstanttidslikhet, AES-256-GCM, Ed25519-signaturer, `zeroize` och `SecretBytes`. `crypto.random` hämtar byte från `std.random`. Se [Kryptografi](crypto.md). |
 | `std.toml` / `std.toml.tree` | TOML-parser (`toml.parse`), DOM-träd (`Tree` med `Sendable` och `Default`) och JSON-rendering; se [TOML](toml.md). |
@@ -306,7 +310,7 @@ du åt både nyttolasten i `.Ok(value)` och felet i `.Err(error)`.
 | `std.dl` | Resurssäker dynamisk laddning av systembibliotek (`Library`, `LoadMode`) samt enhetlig symbol- och proc-uppslagning (`ProcResolver`, `ProcChain`, `load_required_symbols`, `load_optional_symbols`); se [FFI](ffi.md). |
 | `std.fs` | Delegerade läs-/skriv-/kataloghandtag med `impl` (`ReadFile::grant`/`.read`/`.open`, `WriteFile::grant`/`.write`/`.create`/`.open_append`, `ReadDir::grant`/`.resolve_read`/`.list`), strömmande `@resource(dispose)`-handtag (`OpenOptions` med `set_nofollow`, `FileReader`, `FileWriter`, `File` med `io.Read`/`io.Write`/`io.Seek`, `Sendable`) samt filsystemshjälpare (`cwd`, `realpath`, `mkdir_all`, `temp_dir`, `temp_file`, `list_dir`, `remove_all`, `symlink`, `hard_link`, `is_symlink`, `metadata`, `lstat`, `chmod`, `sync_dir`, `write_private_atomic`, `write_private_text_atomic`). Se [filsystemets kapabiliteter](ffi.md). |
 | `std.process` | Kapabilitetsstyrd processkörning (`capability process`): `Command::new` / `.exec` / `.spawn` / `.add_arg`, `Output::succeeded` / `.stdout_text`, `Executable::grant` / `.exec` / `.run` / `.spawn`, `Child` (`.wait`, `.try_wait`, `.read_stdout`, `.write_stdin`, `.take_stdin`, `.take_stdout`, `.take_stderr`, `.terminate`, `.kill`), strömhandtagen `ChildStdin`/`ChildStdout`/`ChildStderr`, `ChildSet::new` samt modulfunktioner och miljö-/värdfrågor (`env`, `host_os`, `host_arch`, `host_target`, `host_cpus`). På Linux körs den via direkta systemanrop (`sys.linux_syscall`) och start-`envp` (`sys.envp`) helt utan `libc` eller `libdl` (statisk ELF). |
-| `packages/http`, `packages/http_client`, `packages/cli`, `packages/log` | Fristående ekosystempaket i repots `packages/`: HTTP/1.1 keep-alive-server & webbprimitiv, TLS HTTP-klient, kapabilitetsfri CLI-parser (`cli.App`/`Command`/`parse`/`parse_argv`/`render_help`) samt strukturerad loggning till valfri `io.Write` (`log.Logger`, `Text`/`Json`, `Field`). |
+| `packages/http`, `packages/http_client`, `packages/sqlite`, `packages/cli`, `packages/log`, `packages/zlib` | Fristående ekosystempaket i repots `packages/`: HTTP/1.1 keep-alive-server & webbprimitiv, TLS HTTP-klient, SQLite-bindning, kapabilitetsfri CLI-parser (`cli.App`/`Command`/`parse`/`parse_argv`/`render_help`), strukturerad loggning till valfri `io.Write` (`log.Logger`, `Text`/`Json`, `Field`) samt kapabilitetsfri zlib-avkodning (`zlib.decompress`). |
 
 I `std.bytes` ger `u16_le` och `u16_be` ett `i32` som rymmer hela det
 osignerade 16-bitarsvärdet. Motsvarande `u32`-läsare ger `i64`.
@@ -357,7 +361,7 @@ gräns delar ett flerbytetecken. Slutindex är exklusivt.
 `send_to_range`, `send`, `recv_from_append`, `peek_from_append`, `recv_append`,
 `set_read_timeout`, `set_write_timeout`, `close`), samt `PollSet` (`new`/`Default`)
 och `StreamSet` (`new`/`Default`, `peek_append`, `shutdown_read`, `shutdown_both`,
-`local_addr`, `peer_addr`, timeouts) och motsvarande modulhjälpare. `peek_append` och
+`local_addr`, `peer_addr`, timeouts). `peek_append` och
 `peek_from_append` lämnar lästa byte kvar i socketens kö. TCP- och
 UDP-operationerna använder direkta systemanrop på Linux och behåller statiska
 ELF-binärer; `net.resolve` och `TcpStream::connect_host` använder `getaddrinfo`.
@@ -382,9 +386,9 @@ fn main() {
 ```
 
 Nyckeltypen `K` kräver `Hash + Storable` (vilket även innefattar supertraiten
-`Eq`). Strängar, heltal, `bool`, `rune`, `[]T`, tupler `(A, B)`/`(A, B, C)` och
-`Result<T, E>` (med `Eq`/`Hash`-element) uppfyller detta direkt; flyttal har
-avsiktligen ingen `Hash`/`Eq`-implementation. Egna typer implementerar `Eq` och
+`Eq`). Strängar, heltal, `bool`, `rune`, `[]T`, tupler `(A, B)`/`(A, B, C)`,
+`Option<T>` och `Result<T, E>` (med `Eq`/`Hash`-element) uppfyller detta direkt;
+flyttal har avsiktligen ingen `Hash`/`Eq`-implementation. Egna typer implementerar `Eq` och
 `Hash`:
 
 ```dunder
@@ -469,8 +473,10 @@ eller division/rest med noll i stället för processfälla):
 `checked_rem_*` för typerna `i32`, `i64`, `u32`, `u64` och `usize`, samt
 `checked_neg_i32` och `checked_neg_i64`.
 
-`x.abs()` ger absolutvärdet av ett `i32` eller `i64`. Typens minsta värde
-ger samma spillfel (101) som `-x`.
+`x.abs()` ger absolutvärdet för samtliga heltalstyper (`i8`..`i64`, `isize`,
+samt osignerade typer som identitet) liksom `f32`/`f64`. På nativa mål ger
+minsta värdet för ett signerat heltal samma spillfälla (101) som `-x` (i Wasm
+omsluts det utan fälla).
 
 Stora vinklar reduceras med binär fastpunktsaritmetik enligt
 [Payne–Hanek-metoden](https://perso.ens-lyon.fr/jean-michel.muller/RangeReductionIEEETC0305.pdf).
@@ -525,10 +531,15 @@ element och kontrollerar varje elements typ. En egen kodare kan anropa
 ## Bitoperationer
 
 Heltal har explicita `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`
-och logisk `.shr`. Skiftantal är `i32` och måste ligga inom typens bitbredd;
-annars ges status 103. `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul`
-väljer omslag uttryckligt; vanlig aritmetik behåller sina overflowkontroller.
-Bytekodning och SHA-256 dogfoodar dessa operationer.
+och `.shr` (samt `.min`, `.max`, `.clamp`, `.rotate_left`, `.rotate_right`,
+`.swap_bytes`, `.reverse_bits`, `.leading_zeros`, `.trailing_zeros`,
+`.count_ones` och `.count_zeros`). Skiftantalet typomvandlas till mottagarens
+heltalstyp och maskas direkt av hårdvaran (ingen 103-fälla); på nativa mål är
+`.shr` logisk högerskift, medan Wasm använder aritmetisk högerskift för
+signerade heltal. `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul` (samt
+`.saturating_add`, `.saturating_sub`, `.saturating_mul`) väljer omslag
+respektive mättnad uttryckligt; vanlig aritmetik behåller sina
+overflowkontroller. Bytekodning och SHA-256 dogfoodar dessa operationer.
 
 ## Strömmar och standardinmatning
 
@@ -542,7 +553,7 @@ nytillagda byte och behåller avgränsaren i utdata.
 
 `std.io` definierar de generiska ström-traitsen `Read` (`fn read(&mut self, out: &mut []u8, max_bytes: i32) -> Result<i32, sys.IoError>`), `Write` (`write`, `flush`, plus standardmetoderna `write_full`, `write_str` och `write_byte`), `BufRead: Read` (`fill`, `buffered(&self) -> &[]u8 from self`, `consume`, samt standardmetoderna `read_until`, `read_line_into` och `read_line -> Result<Line, sys.IoError>`) och `Seek` (`seek(&mut self, pos: SeekFrom) -> Result<i64, sys.IoError>`).
 
-Åtkomst till standardströmmar skyddas av `capability stdio` (`@requires(stdio)`): `io.stdin()`, `io.stdout()`, `io.stderr()` returnerar ägda `@resource`-handtag (`Stdin`, `Stdout`, `Stderr` med `.fd()` och `.is_tty()`), medan `io.read_stdin()`, `io.read_stdin_bytes()` och `io.read_stdin_limit(max_bytes)` läser hela standardinmatningen tills EOF. Strömmar byggs samman med ägda värdeomslag (`BufReader<R>`, `BufWriter<W>` med `FlushError<W>`, `Limited<R>`, `Cursor`, `Empty`, `Sink`) och generiska funktioner (`copy`, `copy_limit`, `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`). Samma traits implementeras av `fs.FileReader`, `fs.FileWriter` och `fs.File` i `std.fs` (via `ReadFile::open`, `WriteFile::create`/`open_append` och `File::open` med `OpenOptions`), av `net.TcpStream` i `std.net` samt av `ChildStdin`, `ChildStdout` och `ChildStderr` från `Child::take_stdin`/`take_stdout`/`take_stderr` i `std.process`.
+Åtkomst till standardströmmar skyddas av `capability stdio` (`@requires(stdio)`): `io.stdin()`, `io.stdout()`, `io.stderr()` returnerar ägda `@resource`-handtag (`Stdin`, `Stdout`, `Stderr` med `.fd()` och `.is_tty()`), medan `io.read_stdin()` och `io.read_stdin_bytes()` läser standardinmatningen tills EOF med en standardgräns på 256 MiB (`read_stdin_limit(max_bytes)` tillämpar i stället anroparens gräns och ger `.Err(.TooLarge)` vid överskridning). Strömmar byggs samman med ägda värdeomslag (`BufReader<R>`, `BufWriter<W>` med `FlushError<W>`, `Limited<R>`, `Cursor`, `Empty`, `Sink`) och generiska funktioner (`copy`, `copy_limit`, `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`). Samma traits implementeras av `fs.FileReader`, `fs.FileWriter` och `fs.File` i `std.fs` (via `ReadFile::open`, `WriteFile::create`/`open_append` och `File::open` med `OpenOptions`), av `net.TcpStream` i `std.net` samt av `ChildStdin`, `ChildStdout` och `ChildStderr` från `Child::take_stdin`/`take_stdout`/`take_stderr` i `std.process`.
 
 ```dunder
 capability stdio
@@ -564,9 +575,9 @@ fn main() {
 
 ## Generell allokering
 
-`std.alloc` erbjuder ett uttryckligt allokeringslager ovanpå `Layout`, `layout_of<T>()`, `layout_array<T>(count)`, `Block`, `AllocError` (`InvalidLayout`, `OutOfMemory`, `LimitExceeded`, `Unsupported`) och traiten `RawAllocator` med `unsafe fn`-metoderna `alloc`, `dealloc` samt standardmetoderna `alloc_zeroed` och `realloc`. Färdiga allokatorer är `Global` (ovanpå `sys.pool_alloc_try` / `sys.pool_free` utan fällor), `System` (OS-sidor via `mmap`/`munmap`), `Capped<A>`, `Tracking<A>` (som samlar `Stats`) och `Bump<A>` (snabb bump-allokator med LIFO-återvinning, `.reset()`, `.release()` och automatisk `dispose(&mut self)`).
+`std.alloc` erbjuder ett uttryckligt allokeringslager ovanpå `Layout`, `layout_of<T>()`, `layout_array<T>(count)`, `Block`, `AllocError` (`InvalidLayout`, `OutOfMemory`, `LimitExceeded`, `Unsupported`) och traiten `RawAllocator` med `unsafe fn`-metoderna `alloc`, `dealloc` samt standardmetoderna `alloc_zeroed` och `realloc`. Färdiga allokatorer är `Global` (ovanpå `sys.pool_alloc_try` / `sys.pool_free` utan fällor), `System` (OS-sidor via `mmap`/`munmap` på macOS och Linux, `.Unsupported` på Windows och `Global` som reserv i Wasm), `Capped<A>`, `Tracking<A>` (som samlar `Stats`) och `Bump<A>` (`@resource(dispose)`-bumpallokator med LIFO-återvinning, `.reset()`, `.release()` och automatisk `dispose(&mut self)`).
 
-För typat och lånekontrollerat minne finns tre `@resource(dispose)`-strukturer: `OwnedBuf<A>` (växande bytebuffert med `.as_bytes()`, `io.Write` och `into_allocator`/`buf_into_allocator`), `Arena<A>` / `FrozenArena<A>` med stabila `Span`-index (`push_bytes`, `push_str`, `alloc_zeroed`, `read_into_arena`, `freeze_arena`) samt generationssäkra `Pool<T: Storable>`/`Id<T>` (`Default`, och `Sendable` när `T: Sendable`).
+För typat och lånekontrollerat minne finns dessutom tre `@resource(dispose)`-strukturer: `OwnedBuf<A>` (växande bytebuffert med `.as_bytes()`, `io.Write` och `into_allocator`/`buf_into_allocator`), `Arena<A>` och `FrozenArena<A>` med stabila `Span`-index (`push_bytes`, `push_str`, `alloc_zeroed`, `read_into_arena`, `freeze_arena`), samt den opaka structen `Pool<T: Storable>` / `Id<T>` (`Default`, och `Sendable` när `T: Sendable`).
 
 ## Lagring och verifiering
 

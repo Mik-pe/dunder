@@ -17,13 +17,16 @@ CSV-programmet från Dunders testbädd som arbetslast. Indatan har 32 768 rade
 separat summering och sortering.
 
 `--suite runtime` och `--suite compiler` väljer en delmängd. `--include-check`
-mäter även `check` för det genererade korpuset och kompilatorkällan. C-referensen
+mäter även `check` för det genererade korpuset och kompilatorkällan *(notera
+att verktygets nuvarande utdatakontroll väntar `checked <fil> (...`, medan
+Dunder 1.0.0 skriver `checked (v2) <fil> (...`)*. C-referensen
 är valfri och byggs med `-O3 -ftrapv`. Kompilatorerna och runtimeprogrammen
 körs med tom miljö och en PATH utan externa verktyg. Kör mätningarna utan
 andra avsiktligt tunga arbeten på värddatorn.
 
-`--baseline-flag=--scalar-opt=off` med samma nya binär som baseline och
-kandidat jämför optimeringslägen utan att byta kompilatorbinär.
+`--baseline-flag=--mir=off` med samma nya binär som baseline och
+kandidat jämför optimeringslägen utan att byta kompilatorbinär (`--scalar-opt=off`
+är i Dunder 1.0.0 enbart en kompatibilitetsflagga utan effekt på kodgenereringen).
 
 Kompilatormatrisen jämför två revisioner eller kör samma kompilator med
 en, två och fyra workers. På ARM64/macOS kontrollerar `--validate-only`

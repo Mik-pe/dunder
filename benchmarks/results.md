@@ -1,15 +1,24 @@
 # Mätresultat
 
 Samla nya mätresultat här med revision, arbetslast och mätvärden.
-Tidigare körrecept finns i Git-historiken.
+Tidigare körrecept finns i Git-historiken. *(Mätserierna nedan från 10–26 november
+2026 gäller revisioner före Dunder 1.0.0 och växlingen till HIR/MIR2/SSA-pipelinen.)*
 
 Den 26 november jämfördes formattering, en loop med kontrollerad dubblering
 och två rena byggen på Apple M5. [Mätvärden och råprover](compiler/2026-11-26-parser-och-dubblering/README.md)
+
+Den 25 november mättes arrayminne och JSON-kodning i körtid på Apple M5 samt
+översatt Linux x86-64.
+[Arrayminne och nollning](runtime/2026-11-25-array-memory/README.md) ·
+[JSON-kodning och avkodning](runtime/2026-11-25-json/README.md)
 
 Den 25 november mättes rena och oförändrade byggen av Tabell, HTTP-servern
 och en terminalräknare. Serien omfattar även privata ändringar, ett blandat
 korpus på 123 188 rader och kompilatorns självbygge.
 [Projektbyggen med median, p95 och råprover](compiler/2026-11-25-project-builds/README.md)
+
+Den 24 november mättes tidiga projektbyggen av blandat korpus och självbygge.
+[Projektbyggen 24 november](compiler/2026-11-24-project-builds/README.md)
 
 Rader och kolumner kördes med samma kompilatorrevision på Apple M5 samt i
 en lokal, översatt Linux-gäst för x86-64. [Mätvärden och råprover](layout/2026-11-22/README.md)

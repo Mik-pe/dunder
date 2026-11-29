@@ -11,7 +11,7 @@ Kompilatorn länkar nativa program och signerar macOS-binärer. På macOS och Li
 kan bygget bädda in DWARF-debuginformation med `-g`. Verktygskedjan innehåller
 också en formaterare (`dunder fmt`) och en språkserver (`dunder lsp`).
 
-Dunder **0.13.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
+Dunder **1.0.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
 x86-64/Windows. Parallella jobb startas med `jobs.spawn(...)` och lämnar
 ett resultat genom `task.join()`. Projektbyggen kan återanvända verifierade
 byggresultat när källor och inställningar är oförändrade.
@@ -51,8 +51,9 @@ testrot i `tests/suite.ddr`. Vill du prova hälsningen ovan, spara den i
 `dunder run` för att skriva ut `Hej, världen!`.
 
 `dunder run program.ddr` bygger och kör en källfil. Med `dunder build program.ddr -o program`
-får du en körbar fil att distribuera. `dunder upgrade` uppdaterar kompilatorn.
-[Installationskrav och val av release](docs/releases.md#installera-en-kompilator)
+får du en körbar fil att distribuera. `dunder install` installerar ett projekt eller
+exempel, `dunder clean` rensar byggartefakter och `dunder upgrade` uppdaterar kompilatorn.
+[Installationskrav och val av release](docs/releases.md#installera-en-kompilator) · [Bygg-, installations- och rensningskommandon](docs/dependencies.md#körning-installation-och-tester)
 
 För Windows x86-64 finns en separat `.exe` med kontrollsumma. Releasen
 korsbyggs på macOS. Verifiering av hela kompilatorn på Windows återstår.
@@ -98,7 +99,7 @@ Kör `./tools/install.sh` för att installera den självbyggda versionen i
 - [Syntax](docs/syntax.md) beskriver funktioner, moduler, traits, råa/flerradiga strängar, `@embed_file`, `&str` och tester. [Små körbara exempel](examples/)
 - [Minnesmodellen](docs/memory.md) beskriver ägarskap, flyttar, dynamiska slabs och begränsade lån (`&[]T`, `&str`).
 - [Standardbiblioteket](docs/standard.md) innehåller samlingar, strömmar, matematik, serialisering och åtkomst till operativsystemet. [API-nivåer](docs/standard.md#välj-api-nivå) · [Systembibliotek](docs/sys.md) · [TOML](docs/toml.md) · [Kryptografi](docs/crypto.md)
-- [Paketen](packages/) ger applikationen [SQLite](docs/sqlite.md), [HTTP-server och HTTP-klient](docs/http.md), [kommandoradsparser](packages/cli/) och [strukturerad loggning](packages/log/).
+- [Paketen](packages/) ger applikationen [SQLite](docs/sqlite.md), [HTTP-server och HTTP-klient](docs/http.md), [kommandoradsparser](packages/cli/), [strukturerad loggning](packages/log/) och [zlib-avkodning](packages/zlib/).
 - [C-FFI](docs/ffi.md) beskriver externa anrop och datalayout. [Parallella uppgifter och synkronisering](docs/tasks.md)
 
 Hundmat är Dunders testbädd. Tabell, HTTP-servern och grafikexemplen för

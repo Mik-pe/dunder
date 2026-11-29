@@ -54,9 +54,7 @@ uttryck tillåts inte i `const`.
 
 | Typ | Betydelse |
 | --- | --- |
-| `i16` | Signerat 16-bitars heltal från −32768 till 32767. |
-| `i32` | Signerat 32-bitars heltal; standard för okontextualiserade heltalsliteraler. |
-| `i64` | Signerat 64-bitars heltal. |
+| `i8` .. `i64`, `isize` | Signerade heltal (8–64 bitar samt pekarbrett `isize`); `i32` är standard för okontextualiserade heltalsliteraler. |
 | `f32` | IEEE 754 binary32. |
 | `f64` | IEEE 754 binary64; standard för okontextualiserade flyttalsliteraler. |
 | `bool` | `true` eller `false`; ingen implicit konvertering till/från heltal. |
@@ -80,7 +78,7 @@ uttryck tillåts inte i `const`.
 Numeriska literaler kan få sin typ från en annotering, funktionens parameter
 eller returtyp, eller en typad operand på valfri sida. Om `n` är en `i64`
 blir både `1 + n` och `n + 1` en `i64`. Befintliga värden konverteras aldrig implicit
-mellan `i16`, `i32` och `i64`. Konvertering till en smalare typ, exempelvis
+mellan olika heltalsbredder (`i8`..`i64`, `isize`, `u8`..`u64`, `usize`). Konvertering till en smalare typ, exempelvis
 `i16(value)`, kontrollerar att värdet ryms. En literal utanför sitt typintervall är ett typfel.
 Flyttalsliteraler, konverteringar, NaN, avrundning och numeriska metoder
 beskrivs i [flyttalsreglerna](floating.md).
@@ -293,8 +291,11 @@ typer). Kompilatorn tillhandahåller fem inbyggda strukturella traits:
   råpekare. För `@resource`-typer, råpekare eller interiör muterbarhet krävs
   uttryckligen **`unsafe impl Sendable for Typ {}`** respektive
   **`unsafe impl Sync for Typ {}`** i en modul med `capability unsafe`.
-  Oklassificerade `@resource`- eller `opaque struct`-typer, råpekare, lån,
-  closures och `Task<R>` är varken `Sendable` eller `Sync`.
+  Oklassificerade `@resource`- eller `opaque struct`-typer, råpekare, lån och
+  `Task<R>` är varken `Sendable` eller `Sync`. En icke-lånande closure (`ClosureEnv`)
+  ärver strukturellt `Sendable` (och `Fn` även `Sync`) från sina fångade värden
+  för traitkrav, men `task scope`-isoleringen avvisar alla closures över
+  `task`-gränser.
 - `Storable` anger att typen får lagras som arrayelement eller fält.
 - `Clone` gäller strukturellt för typer utan `@resource`-fält och utan inbyggda
   lån (`Result<T, E>`, `[]T`, tupler, structar och enums vars delar är `Clone`).
@@ -302,10 +303,12 @@ typer). Kompilatorn tillhandahåller fem inbyggda strukturella traits:
   `f32`, `f64`, `rune`, pekare, råa `fn(...)`-funktionsvärden, delade vyer
   `&T`/`&str`/`&[]T`, fältlösa enums samt aggregat, tupler och fasta arrayer
   `[T; N]` vars delar är `Copy`, men inte `string`, `[]T`, `&mut T` eller
-  fångande closures `Fn(...)`). Positiva fasta POD-arrayer upp till 128 byte lagras inline på stacken.
-- Värden av typen `Fn(...)` följer flyttsemantik och implementerar `Clone` via
-  referensräkning i miljön **endast när alla fångade fält är `Clone`** (en `Fn`
-  som fångar en `@resource` kan inte klonas). `FnMut` och `FnOnce` är aldrig `Clone`.
+  fångande closures `Fn(...)`). Fasta arrayer `[T; N]` lagras alltid inline
+  på stacken eller i aggregat (upp till 1 048 575 byte) utan heapallokering.
+- Värden av typen `Fn(...)` följer flyttsemantik. En vanlig `Fn`-closure får
+  inte fånga en icke-`Clone` `@resource` genom värde (`E3099`; använd i stället
+  `move fn[...]` för `FnOnce` eller `fn[mut ...]` för `FnMut`), och `Fn`
+  implementerar `Clone` via referensräknad miljö. `FnMut` och `FnOnce` är aldrig `Clone`.
 - `Clone` och `Copy` är strukturella och kan inte implementeras manuellt.
 
 I preludiet finns `Eq`, `Ord: Eq`, `Hash: Eq`, `Display` och
@@ -318,8 +321,8 @@ stöder alla fem. Flyttal stöder `Display` och `Default`.
 när deras innehållstyper uppfyller motsvarande krav. Standardvärdet för
 `Option<T>` är `.None`. Dynamiska arrayer och tupler med två eller tre
 element stöder `Eq`, `Ord` och `Hash` på samma villkor. Standardvärdet för
-`[]T` är en tom array när `T: Storable`. En tupel kan skapas med `Default`
-när varje elementtyp har ett standardvärde.
+`[]T` är en tom array när `T: Storable`. En två- eller tretupel (`(A, B)` eller
+`(A, B, C)`) kan skapas med `Default` när varje elementtyp har ett standardvärde.
 
 En trait kan implementeras för alla fasta arraylängder med
 `impl Trait for [T; N] where T: ...`. Elementtypen `T` och längden `N` är
@@ -327,8 +330,9 @@ tillgängliga i metoden. `Self::from_array(move values)` tar en ägd `[]T`
 av samma längd. Vid längdskillnad stoppar programmets assertionskontroll.
 
 Structar och enum kan dessutom automatiskt härleda implementationer med
-`@derive(Eq, Hash, Display, Default)` samt JSON-serialisering med
-`@derive(Encode, Decode)` (kräver `std.json`).
+`@derive(Eq, Hash, Display)` samt JSON-serialisering med `@derive(Encode, Decode)`
+(kräver `std.json`); `@derive(Default)` stöds för structar (enums implementerar
+`Default` manuellt).
 För `@derive(Eq)` måste varje structfält och varje värde i en enumvariant
 ha en typ som implementerar `Eq`.
 Uttryck som `Result<T, ()>` och `Result<(), E>` konstrueras med bara `.Err`
@@ -388,8 +392,10 @@ fn tail(values: &[]i32) -> &[]i32 { &values[1..] }
 fn first(a: &i32, b: &i32) -> &i32 from a { a }
 ```
 
-Delade och exklusiva lån får ingå i en struct eller enum (inklusive
-`Option<&mut T>`, `Option<&str>` och `Result<&str, E>`). Källan följer med
+Delade lån (`&T`, `&str`, `&[]T`) får ingå i både structfält och enum-payloads,
+medan exklusiva lån (`&mut T`) får ingå i enum-payloads (inklusive
+`Option<&mut T>` och `Result<&mut T, E>`) men avvisas i structfält (`E3001`).
+Källan följer med
 genom anrop, fältåtkomst, mönsterbindningar och `?`. I exemplet får anroparen
 behålla resultatet så länge `values` lever och elementen ligger kvar.
 
@@ -451,8 +457,10 @@ fn main() {
 Destinationen måste redan vara initierad. Ersättningsuttrycket får inte
 flytta eller mutera samma rot som destinationen. [Minne och utvärderingsordning](memory.md#fält-element-och-begränsningar).
 
-De första åtta argumenten överförs i register och ytterligare argument på
-stacken. Nativ C-FFI följer det deklarerade C-ABI:t.
+Argument överförs i målplattformens register (`x0`–`x7` och `d0`–`d7` på ARM64,
+sex heltalsregister och åtta `xmm`-register på x86-64/Linux samt fyra
+positionsplatser på x86-64/Windows) med spill på stacken. Nativ C-FFI följer
+det deklarerade C-ABI:t.
 
 `main` tar inga argument och returnerar `()` eller `i32`. En `i32`-retur blir
 processens exitstatus enligt operativsystemets vanliga regler. Övriga
@@ -499,8 +507,9 @@ funktionen. Inuti en loop kan en gren också lämna varvet med `break` eller
 uttrycklig typ, exempelvis `x: i32 = ...`.
 
 Ett ägt slutvärde flyttas ut innan grenens `defer` körs och dess lokaler
-städas. Grenen får använda lokala lån. Kompilatorn avvisar ett lån som
-grenens slutvärde.
+städas. Grenen får använda lokala lån och returnera lånade vyer (`&[]T`,
+`&str`). Utanför en funktions returposition avvisar kompilatorn explicita
+`&x`/`&mut x`-referenser som `if`-grenens slutvärde (`E4003`).
 
 En kvalificerad variant med nyttolast kan användas som funktion. För
 `enum Bredd { Fast(u16), Fyll }` har `Bredd.Fast` typen
@@ -567,12 +576,14 @@ fn main() {
 ```
 
 Listan utvärderas när closuren skapas. `fn[x]` följer vanliga äganderegler:
-kopierbara värden kopieras, medan resursägande värden flyttas in. En fångande
-`Fn(...)` är själv flyttbunden (`move_only`) och stöder `.clone()` (via delad
-referensräknad miljö) **endast när alla fångade fält är `Clone`** — fångas en
-`@resource` avvisas `.clone()`. En rå `fn(...)` utan captures är `Copy`. `fn[mut x]` ger en `FnMut` som låter kroppen ändra sitt
-eget infångade värde mellan anrop. `move fn[x]` ger en `FnOnce` som förbrukas
-när den anropas. Resurser som miljön fortfarande äger städas när miljön släpps.
+kopierbara värden kopieras, medan resursägande värden flyttas in. En vanlig
+fångande `Fn(...)` är flyttbunden (`move_only`), får inte fånga en icke-`Clone`
+`@resource` genom värde (`E3099`) och stöder `.clone()` via delad
+referensräknad miljö. En rå `fn(...)` utan captures är `Copy`. `fn[mut x]` ger
+en `FnMut` (kan fånga `@resource`, aldrig `Clone`) som låter kroppen ändra sitt
+eget infångade värde mellan anrop. `move fn[x]` ger en `FnOnce` (kan fånga
+`@resource`, aldrig `Clone`) som förbrukas när den anropas. Resurser som miljön
+fortfarande äger städas när miljön släpps.
 
 `fn[&x]` och `fn[&mut x]` lånar den ursprungliga lagringen. Den senare
 kan ändra anroparens värde. En sådan closure får bindas lokalt eller
@@ -749,12 +760,11 @@ Rotfilen är filen som ges till kommandot eller manifestets `root`. Bara dess
 Fel i importerade filer anger deras egen fil, rad och kolumn. Ett missat eller
 oläsbart beroende anger importplatsen. `dunder check`, `build` och `run` läser
 hela det uttryckligt importerade trädet och ignorerar andra filer i katalogen.
-Ett nytt bygge läser om beroenden. Manifestet kan ange [lokala kataloger och Git-källor](dependencies.md); Git-källor låses till commits i `dunder.lock`. `--incremental` återanvänder verifierade funktionsfragment.
+Ett nytt bygge läser om beroenden. Manifestet kan ange [lokala kataloger och Git-källor](dependencies.md); Git-källor låses till commits i `dunder.lock`. Oförändrade projektbyggen återanvänder [byggkvitton](incremental.md).
 
 Hela programmet länkas av Dunders egen backend. Moduler är källnamnrymder,
 inte dynamiska bibliotek. Ingen GCC/LLVM-, assembler- eller länkprocess startas
-under Dunder-kompileringen. Bibliotekets strängbaserade `check`/`compile`
-använder en fil; filimporter kräver `modules::check_path` för en verklig rotfil.
+under Dunder-kompileringen.
 
 ## Structar och uttryck som argument
 
@@ -852,7 +862,8 @@ impl Counter {
   `mod.Typ::namn(...)`) och kan tas som funktionsvärden (`Typ::namn`). Metoder
   med `self` anropas med `val.namn(...)` eller med UFCS `Typ::namn(&val, ...)`.
 - `@requires(...)` och `unsafe fn` stöds på enskilda metoder i `impl`, men
-  `@test` är reserverat för fristående testfunktioner på modulnivå.
+  `@test` är reserverat för funktioner på modulnivå (både kopplade `@test { ... }`-block
+  och fristående `@test fn ...`).
 
 Ett fält eller metodanrop kan fortsätta på nästa rad. Ge raden med
 punkten större indrag än raden där satsen började. Följande anrop i
@@ -904,8 +915,8 @@ Literaler måste rymmas i den valda typen och typade element måste ha samma typ
 
 Dynamiska arrayer `[]T` samt fasta arrayer `[T; N]` med flyttbundna element
 flyttas vid bindning och retur. En fast array `[T; N]` av `Copy`-element är däremot
-själv `Copy` och kopieras automatiskt vid bindning och retur (utan heapallokering
-upp till 128 byte för POD-element). Vanliga parametrar lånar för
+själv `Copy` och kopieras automatiskt vid bindning och retur (fasta arrayer
+lagras inline på stacken eller i aggregat utan heapallokering). Vanliga parametrar lånar för
 läsning. `mut` krävs för att tilldela ett element. Index har typen `i32`; negativa index och index vid
 eller efter längden ger runtimefel. `len(values)` och `values.len` ger
 längden som `i32`. Fasta arrayer av flyttbundna element kan returneras genom ägaröverföring på samma sätt som
@@ -1117,8 +1128,10 @@ medan `utf8.as_bytes()` ger motsvarande `&[]u8`-bytevy.
 
 En rune är en Unicode-kodpunkt, inte ett grapheme-kluster. Exempelvis har
 `"é"` en rune och `"e\u{301}"` två; strängarna jämförs som olika.
-Normalisering, case folding, fullständig Unicode-klassificering och synliga
-teckenkluster stöds ännu inte. Dogfood-ordräknaren känner bara igen de
+Grafemklusteriteration (UAX #29) och Unicode-gemener finns i
+[`std.text`](standard.md#moduler) (`std.text.graphemes` och
+`std.text.lower_unicode`), medan normalisering, fullständig case folding och
+allmän Unicode-klassificering ännu inte stöds. Dogfood-ordräknaren känner bara igen de
 blanktecken som uttryckligen listas i dess Dunder-källa.
 
 Literalerna ligger i programbilden. Dynamiska strängar delar minnespool med
@@ -1147,8 +1160,8 @@ Statiska C- och UTF-16-strängliteraler skrivs `c"..."` (`&ffi.CStr`) och
 `static`/`static mut`-datasymboler) samt toppnivå-callbacks med
 `extern "<abi>" fn` och `Option<extern "<abi>" fn(...)>`.
 `capability filesystem`, `network`, `process` och `stdio` styr tillgången till
-delegerbara OS-handtag (råa filbeskrivarfunktioner i `std.sys` som `sys.net_*`
-och `sys.fd_*` är `unsafe fn`). `@resource(dispose)` stöder städmetoden
+delegerbara OS-handtag (alla `sys.fd_*` samt `sys.net_read`, `sys.net_write`,
+`sys.net_poll` och `sys.net_close` i `std.sys` är `unsafe fn`). `@resource(dispose)` stöder städmetoden
 `fn dispose(&self)` eller `fn dispose(&mut self)`; destrukturering av en
 `@resource(dispose)`-struct avvisas i säker kod och tillåts endast inuti
 `unsafe { ... }` i den deklarerande modulen. En `pub opaque struct`

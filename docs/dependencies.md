@@ -4,6 +4,7 @@ Ett projekt anger importerbara källbibliotek under `[dependencies]`:
 
 ```toml
 name = "app"
+version = "0.1.0"
 root = "src/main.ddr"
 test_root = "tests/suite.ddr"
 
@@ -25,7 +26,9 @@ vara en Dunder-identifierare och får inte vara `std` eller `sys`. Bibliotekets
 root = "src/lib.ddr"
 ```
 
-Biblioteksmanifest behöver inget `name`. `import matematik` läser rotmodulen;
+Biblioteksmanifest behöver inget `name`. Det valfria toppnivåfältet `version`
+(skapas också av `dunder init`) används bland annat i `Info.plist` för macOS
+`.app`-paket. `import matematik` läser rotmodulen;
 `import matematik.algebra` läser `algebra.ddr` i rotmodulens katalog. Saknas
 manifest kan katalogens moduler användas genom explicita submodulimporter.
 
@@ -53,8 +56,8 @@ obegränsad länkning):
 sqlite = { path = "../dunder/packages/sqlite", capabilities = ["filesystem", "unsafe"], native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"] }
 ```
 
-Se [FFI och manifestpolicy](ffi.md) för `[native]`-, `[native.libs.*]`- och
-`[app]`-sektionerna.
+Se [FFI och manifestpolicy](ffi.md) för `[native]`-, `[native.libs.*]`-,
+`[target.<mål>.native]`- och `[app]`-sektionerna.
 
 ## Välj en Git-version
 
@@ -107,13 +110,14 @@ commit kan behöva hämtas om den inte redan finns lokalt.
 
 `--offline` förbjuder hämtning och kräver att källan finns i den lokala cachen.
 Flaggan kan kombineras med `--locked` och användas med `build`, `run`, `check`,
-`test`, `build-tests` och `update`.
+`test`, `build-tests`, `install` och `update`.
 
 ## Cache och transitiva beroenden
 
 Git-källorna lagras i en delad cache under `$DUNDER_HOME/git` (eller
-`~/.dunder/git` när `DUNDER_HOME` saknas); utan någon av miljövariablerna
-används rotprojektets `build/.dunder/git`. Varje checkout har en bestämd,
+`~/.dunder/git` när `DUNDER_HOME` saknas, respektive `%USERPROFILE%/.dunder/git`
+på Windows när `HOME` saknas); utan någon av miljövariablerna används
+rotprojektets `build/.dunder/git`. Varje checkout har en bestämd,
 frikopplad commit. Källorna ska inte redigeras där; använd
 `path` för ett bibliotek som du utvecklar lokalt. En ändrad cache-checkout
 avvisas. Cachen kan tas bort och återskapas från manifest och låsfil.
@@ -126,10 +130,12 @@ Git-checkout måste stanna inom samma checkout, även genom symboliska länkar.
 Alla importer går genom Dunders vanliga modul- och kapabilitetskontroll.
 Upplösningen kör inga byggskript, Git-hooks eller submodulbyggen.
 
-Beroenden har för närvarande en gemensam namnrymd för hela programmet. Två
-krav med samma importnamn måste peka på samma källa och rotmodul. Olika
-versioner behöver olika importnamn. Cykler mellan paket och motstridiga namn
-ger fel vid manifestets rad innan kompileringen börjar.
+Varje paket har en egen isolerad beroendenamnrymd och ser endast de namn som
+deklareras i det egna `[dependencies]`. Två olika paket kan binda samma
+importnamn till olika källor eller versioner i samma bygge utan att kollidera,
+och transitiva beroenden läcker inte in i rotpaketets namnrymd. Däremot ger
+dubbla nycklar inom samma `dunder.toml` och cykler mellan paket fel innan
+kompileringen börjar.
 
 ## Körbara exempel
 
@@ -203,12 +209,14 @@ från `dunder shim zsh`.
   binären körs programmet alltid i anroparens aktuella arbetskatalog (även vid
   körning av `dunder.toml`, `--example` eller en fil i en annan katalog), så
   relativa filsökvägar och argument tolkas likadant som när binären körs direkt.
+- **`dunder init [namn] [--lib]`:** Skapar ett nytt projekt (eller ett bibliotek med `--lib`) med `dunder.toml`, `src/main.ddr` (respektive `src/lib.ddr`) och `tests/suite.ddr`.
+- **`dunder clean [--all]`:** Tar bort byggartefakter under `build/`. Utan flagga sparas cachen i `build/.dunder`; `--all` tar bort hela `build/`.
 - **`dunder install`:** Bygger projektets binär (eller ett valt `--example`
   respektive en positionell `.ddr`-fil) för värdplattformen och installerar den
   atomiskt som `<namn>` i målkatalogen. Utan `--dir` eller `--prefix` används
   samma katalog som `dunder`-binären (när den startats via `PATH` eller sökväg);
-  med `--dir KATALOG` respektive `--prefix PREFIX` installeras den i `KATALOG`
-  eller `PREFIX/bin`.
+  med `--dir=KATALOG` (eller `--dir KATALOG`) respektive `--prefix=PREFIX`
+  (eller `--prefix PREFIX`) installeras den i `KATALOG` eller `PREFIX/bin`.
 - `dunder test` kör varje test i det importerade källträdet en gång per kanonisk fil. Tester i importerade tredjepartspaket ingår och rapporteras med sin sökväg. Standardbibliotekets egna tester körs när biblioteket testas direkt.
 - Paketet `packages/zlib` avkodar en zlib-ström med `decompress(input, max_bytes) -> Result<[]u8, string>`. Gränsen gäller antalet okomprimerade byte. Ett tomt resultat ryms vid gränsen noll. Avkodaren kontrollerar Adler-32 och avvisar förinställda ordlistor. [Paket och tester](../packages/zlib)
 

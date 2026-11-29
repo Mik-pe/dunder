@@ -43,8 +43,8 @@ scaled := f64(count) * 0.25
 ```
 
 En f32-literal avrundas direkt från decimalstavningen till binary32; den
-passerar inte genom binary64 först. En literal som blir oändlig i sin typ
-avvisas med `E3099`. Mycket små literaler kan avrundas till noll. Använd
+passerar inte genom binary64 först. En literal i ett `const`-uttryck som blir
+oändlig i sin typ avvisas med `E3003`. Mycket små literaler kan avrundas till noll. Använd
 exponentform för mycket stora/små tal; syntaxen utan decimalpunkt eller
 exponent använder fortfarande lexerns heltalsgräns.
 
@@ -90,11 +90,12 @@ För ungefärliga jämförelser behöver programmet välja tolerans uttryckligt;
 till f64 är exakt. Övriga konverteringar kan förlora precision. Smalning
 från f64 kan ge oändlighet eller signerad noll enligt IEEE-reglerna.
 
-`i32(value)` och `i64(value)` trunkerar först mot noll och kräver sedan att
-resultatet ryms. NaN, oändlighet och ett trunkerat värde utanför intervallet
-avslutar processen med status **107**. Exempelvis ger `i32(3.9)` värdet 3,
-`i32(-3.9)` värdet -3 och `i32(-2147483648.9)` värdet -2147483648.
-Bool och rune konverteras inte direkt till flyttal.
+Heltalskonverteringar (`i8`..`i64`, `isize`, `u8`..`u64`, `usize`) trunkerar
+först mot noll och kräver sedan att resultatet ryms. NaN, oändlighet och ett
+trunkerat värde utanför intervallet avslutar processen med status **107**.
+Exempelvis ger `i32(3.9)` värdet 3, `i32(-3.9)` värdet -3 och
+`i32(-2147483648.9)` värdet -2147483648. Bool och rune konverteras inte direkt
+till flyttal.
 
 ## Decimalutskrift i Dunder
 
@@ -150,12 +151,11 @@ vinkeln före beräkningen och resultatet avrundas till `f32`. En modul som anv�
 metoderna kan skriva `import std.math`. Skriv `import std.math as _` för att
 ladda metoderna utan ett lokalt modulnamn.
 
-I Dunders interna ABI passerar skalära flyttalsargument som råbitar i
-x0–x7, precis som övriga skalära argument; från det nionde argumentet
-används stacken. Flyttalsresultat returneras som råbitar i x0.
-Registeruppdelningen v0–v7 för flyttalsargument och s0/d0 för
-flyttalsreturer enligt
-[AArch64:s anropsstandard](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
-gäller C-anrop, som har ett separat [FFI-kontrakt](ffi.md).
+I Dunder 1.0:s interna ABI passerar skalära flyttalsargument och flyttalsreturer
+i respektive måls egna flyttalsregister: `d0`–`d7` respektive `d0` på ARM64,
+`xmm0`–`xmm7` respektive `xmm0` på x86-64/Linux (System V) och `xmm0`–`xmm3`
+(delade positionsplatser med `rcx`–`r9`) respektive `xmm0` på x86-64/Windows,
+med överskjutande argument på stacken. Externa C-anrop har ett separat
+[FFI-kontrakt](ffi.md).
 Vanliga struct- och arrayparametrar använder Dunders interna lånekonvention;
 `move`-parametrar och resursägande returer överför ägarskapet.

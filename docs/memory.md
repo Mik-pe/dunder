@@ -33,14 +33,18 @@ flyttbundna värden (inklusive `Map`, `Set` och `@resource`). Tal, bool, runes, 
 funktionspekare (`fn(...)`), delade vyer (`&T`, `&str`, `&[]T`), fältlösa enums och `Copy`-värden (nästlade structar,
 tupler, data-enums och fasta arrayer `[T; N]` vars element är `Copy`) kopieras i stället vid tilldelning och retur.
 `&str` och `&[]T` är förstklassiga 2-ords `Copy`-värden `(ptr, len)` (16 byte på 64-bitars nativa mål, 8 byte på `wasm32`) som skickas och returneras direkt i register utan stackbeskrivare.
-`Fn(...)` implementerar `Clone` via referensräkning i miljön **endast när alla fångade fält är `Clone`**; en `Fn` som fångar en icke-klonbar `@resource` kan skapas och anropas, men `.clone()` avvisas statiskt. `FnMut` och `FnOnce` är aldrig `Clone`. När en `Copy`-struct,
-tupel, payload-enum eller positiv fast array `[T; N]` av POD-element ryms inom 16 åttabyte-ord (upp till 128 byte för fasta arrayer) lagras den som ett platt
-inline POD-värde på stacken (utan heapallokering eller referensräkning), och lån
-(`&T`/`&mut T`) passerar buffertpekaren direkt (`T*`) på samma sätt som för
-`@repr(C)`. Samma platta POD-värden lagras dessutom avboxade direkt intill
-varandra i bufferten för `[]T`, `[T; N]`, `Map` och `Set` utan separata
-elementallokeringar. Typens ägarskap bestämmer kopierings- och flyttreglerna,
-oberoende av om representationen ligger på stack eller heap (större `Copy`-värden kopieras automatiskt vid tilldelning och `.clone()`).
+En vanlig `Fn(...)` får inte fånga en icke-klonbar `@resource` genom värde (`E3099`;
+använd i stället `move fn[...]` för `FnOnce` eller `fn[mut ...]` för `FnMut`),
+implementerar `Clone` via referensräkning i miljön och får inte lämna sitt
+scope som ägt structfält när den innehåller lånade fångster (`E3001`). Anrop av
+`FnMut` kräver `mut`-bindning eller `&mut`-åtkomst. `FnMut` och `FnOnce` är
+aldrig `Clone`. `Copy`-structar, tupler, data-enums och fasta arrayer `[T; N]`
+av POD-element lagras som platta inline-värden på stacken (utan heapallokering
+eller referensräkning), och lån (`&T`/`&mut T`) passerar buffertpekaren direkt
+(`T*`) på samma sätt som för `@repr(C)`. Samma platta POD-värden lagras dessutom
+avboxade direkt intill varandra i bufferten för `[]T`, `[T; N]`, `Map` och `Set`
+utan separata elementallokeringar. Typens ägarskap bestämmer kopierings- och
+flyttreglerna.
 
 ### Unika externa resurser
 
@@ -97,9 +101,10 @@ släpps. Metoden måste vara säker och returnera `()`. Den körs synkront före
 frigöring av structens fält och kan därför blockera om stängningsoperationen
 blockerar. Samma regel gäller vid blockslut, `return` (även av ett felvärde via `?`),
 `break`, `continue`, ersättning av ett värde och när ägaren finns i ett aggregat.
-Muterbar `dispose(&mut self)` gör att resurser som `FileReader`, `Bump`,
-`OwnedBuf`, `Arena` och `FrozenArena` även kan dela på en explicit `.close()`
-eller `.release()` och lämna värdet tomt utan dubbel frigöring.
+Muterbar `dispose(&mut self)` gör att resurser som `FileReader`, `Bump` och
+`OwnedBuf` även kan dela på en explicit `.close()` eller `.release()` (medan
+`Arena` exponerar `.release_all()` och `FrozenArena` städas via
+`dispose(&mut self)`) och lämna värdet tomt utan dubbel frigöring.
 
 **Destrukturering, `dropck` och panikkontrakt (1.0):**
 - **Destrukturering och partiell flytt:** både partiell fältflytt (`r.fält`) och
@@ -114,8 +119,10 @@ eller `.release()` och lämna värdet tomt utan dubbel frigöring.
   ägare. Vanliga structar, enums och vyer utan `dispose` är `may_dangle` — deras
   implicita städning håller inte ursprungen vid liv efter sista användningen.
 - **Panik- och fällkontrakt (abort-only):** `panic()`, `assert()` samt runtimefällor
-  (heltalsspill `101`, index utanför gräns `103`, strängallokering `105`, ogiltig UTF-8 `106`,
-  flyttalsfälla `107`, okänd sluten enum `108`, kapacitets-/minnesgräns `109`,
+  (heltalsspill `101`, heltalsdivision/rest med noll `102`, index utanför gräns `103`,
+  misslyckad `assert` `104`, `panic()`/strängallokering `105`,
+  `unreachable`/ogiltig UTF-8 `106`, flyttalsfälla `107`, okänd sluten enum `108`,
+  kapacitets-/minnesgräns `109`, användning efter frigöring / sentinel `-1` `110`,
   ogiltig callback `111`, task-/deskriptorfälla `112`) avbryter processen omedelbart
   utan stackupprullning — varken `defer` eller `dispose` körs vid en panik.
   Återhämtningsbara fel uttrycks med `Result<T, E>` och `?`, som alltid rullar upp
@@ -141,6 +148,7 @@ fn retain(move values: []i32) -> []i32 { values }
 fn main() {
     mut values: []i32 = [1, 2, 3]
     values.reserve(32)
+    _ := values.try_reserve(64) // fallible alternativ med ReserveStatus
     print(total(values))
     print(total(values))
     independent := values.clone()
@@ -176,18 +184,20 @@ i en samling som utanför den. Ändliga rekursiva värden, exempelvis
 `for element in &values` lånar ägda element; `for element in move values`
 flyttar dem. Referenser och scratchvyer får inte lagras som arrayelement.
 Arrayer av ohanterade `@repr(C)`-structar och av POD-värden (kopierbara
-structar, tupler, data-enums och fasta arrayer `[T; N]` upp till 16 åttabyte-ord / 128 byte) lagrar elementen
+structar, tupler, data-enums och fasta arrayer `[T; N]`) lagrar elementen
 avboxade och direkt intill varandra i samma buffert utan separata
 heapallokeringar per element vid `push`, `pop`, `remove`, `swap`, `replace`,
 `clone`, skivning (`&values[a..b]`), `for`-loopar eller lagring i `Map` och `Set`.
 Fasta POD-arrayer `[T; N]` lagras dessutom helt på stacken även som fristående värden och literaler,
 och kopiering eller parameteröverföring av t.ex. `[f64; 2]` eller `[f32; 4]` gör noll heapallokeringar.
 
-Giltiga dynamiska arrayer har `0 <= len <= cap <= i32::MAX`, oberoende av
-minnespoolens storlek. Runtime kontrollerar önskat antal före växande
-allokering och begränsar dubblerad kapacitet till denna gräns. När en
-giltig befintlig kapacitet räcker bevisar den också att antalet ryms.
-Negativa eller för stora antal når samma kapacitetsfälla, kod 109.
+Giltiga dynamiska arrayer rymmer upp till `1 GiB / sizeof(T)` element (eller
+`268 435 456` för nollstora element), oberoende av minnespoolens storlek.
+Runtime kontrollerar önskat antal före växande allokering och begränsar
+dubblerad kapacitet till denna gräns. När en giltig befintlig kapacitet räcker
+bevisar den också att antalet ryms. Negativa eller för stora antal når
+kapacitetsfällan, kod 109 (eller returnerar `.Err`/felstatus från fallibla
+`try_reserve` med `ReserveStatus`).
 
 Direkt iteration med `for byte in text.bytes()` eller
 `for scalar in text.runes()` kan strömma från en behållen strängsnapshot
@@ -281,10 +291,10 @@ identitetsprov; råpekaren följer då kontraktet för `unsafe`.
 
 Delade och exklusiva lån kan ingå i structfält och enumpayloads, även via nästlade typer (inklusive `Option<&mut T>`, `Result<&str, E>` och användardefinierade markörer).
 En funktion som returnerar ett sådant värde anger källan med `from` när det finns flera möjliga källparametrar.
-Lokala värden — även från `if`- och `match`-uttryck (`r := if c { &a } else { &b }`) — kan låna från flera ägare; varje ägare förblir lånad till sista nåbara användningen. Vid retur måste samtliga ursprung härstamma från den deklarerade `from`-källan. Fältlösa enumvarianter som `.None` och `.Err` delar statisk lagring utan allokering eller ägare. Matchning och destrukturering bevarar sambandet med den ursprungliga lagringen.
+Lokala värden — även från `if`- och `match`-uttryck (`r := if c { &a } else { &b }`) — kan låna från flera ägare; varje ägare förblir lånad till sista nåbara användningen. Vid retur måste samtliga ursprung härstamma från den deklarerade `from`-källan. Fältlösa enumvarianter som `.None` och `.Err` har ingen ägare (och `Option<extern "..." fn(...)>` använder nollpekaroptimering). Matchning och destrukturering bevarar sambandet med den ursprungliga lagringen.
 
 Ett värde med lån kan bindas lokalt och skickas och returneras mellan funktioner.
-Arrayelement, ägda closuremiljöer som lämnar scopet och taskgränser kräver fristående värden.
+Arrayelement, ägda `Fn`-structfält (`E3001`), closures som lämnar scopet och taskgränser kräver fristående värden.
 Eftersom `&str` och `&[]T` är 2-ords `Copy`-värden `(ptr, len)` utan lokal stackramsbeskrivare kan även `Option<&str>`, `Result<&str, E>`, tupler och structar som lagrar delvyer returneras direkt när underliggande ägare anges med `from`.
 
 ### Fält, element och begränsningar
@@ -295,7 +305,10 @@ fältflytt får syskonfält fortfarande läsas och ändras; läsning, lån eller
 flytt av hela föräldern kräver att alla dess fält är initierade. Tilldelning
 till ett muterbart fält återinitierar det fältets subträd; tilldelning till
 hela bindningen återinitierar allt. Grenar och loopkanter följer samma
-fältplatser. Kvarvarande fält frigörs exakt en gång vid cleanup.
+fältplatser, och vid villkorliga partiella fältflyttar eller självtilldelning
+(`b.r = b.r`) på vanliga structar med `@resource(dispose)`-fält elaborerar
+kompilatorn fältvisa `FieldDropFlag`-droppar så att kvarvarande fält frigörs
+exakt en gång vid cleanup.
 Flytt ur ett lån avvisas.
 Arrayelement kan flyttas ut ur en dynamisk array med `pop` eller
 `remove(index)`. `remove` överför ägarskapet till returvärdet och flyttar
@@ -410,35 +423,36 @@ vyn används; se [FFI och råminne](ffi.md).
 
 ## Pool och kostnader
 
-Ett nativt program begär sin första heapregion när det behöver allokera.
-För små block begär runtimen 64 KiB. En större första allokering får en region
-som rymmer hela storleksklassen och dess metadata. En profilerad körning
-skapar regionen redan vid start för att lagra räknarna.
+På ARM64 (macOS/Linux) och x86-64/Linux använder varje tråd en låsfri
+trådlokal `ThreadArena` (i anroparsparat register `X21` på ARM64 respektive
+`R15` på x86-64/Linux) med 11 små- och mellanklasser (`32 B` till `32 KiB`
+totalstorlek inklusive 16-bytehuvud). ARM64 begär `4 MiB`-slabs med `64 KiB`
+som reserv vid minnesbrist; x86-64/Linux begär `64 KiB` för den första
+slaben och `4 MiB` vid påfyllning (med `64 KiB` reserv). Större allokeringar
+(`> 32 768` byte totalt) kringgår storleksklasserna helt och använder egen
+`mmap` (16 KiB-justerad på ARM64, 4 KiB-justerad på x86-64/Linux) samt direkt
+`munmap` vid frigöring. På x86-64/Windows reserveras en `4 MiB` bump-arena via
+`VirtualAlloc` vid programstart. Wasm32 använder en enkel first-fit-frilista
+kombinerad med bump-pekaren `$hp` och 8-bytehuvuden ovanpå `memory.grow`.
+Med `--runtime-profile` sparas räknarna i ett statiskt 128-byte `.bss`-block
+utan någon extra heapregion vid start.
 
-När den aktiva regionen blir full begär runtimen en ny. Den föredragna
-storleken fördubblas upp till 64 MiB. Ett större enskilt block styr självt
-storleken. Om operativsystemet nekar extra tillväxt försöker runtimen igen
-med utrymmet för just blocket och dess metadata, avrundat uppåt till 4 KiB.
-Resident minne beror på vilka sidor programmet använder. Wasm utökar sitt
-linjära minne vid behov. På alla mål delar strängar och arrayer samma pool.
-Frigjorda block läggs på en lista för sin storleksklass. Klasserna börjar vid
-16 byte och växer i tvåpotenser. En ny begäran kan återanvända ett block i rätt
-klass. Blandade storlekar kan lämna lediga block i andra klasser i en enskild slab innan ett nytt block mappas.
+Sträng- och objektlayouter är backend-interna. Statiska strängliteraler har
+referensräknare `0`; dynamiska strängar har `rc > 0` som uppdateras atomärt
+på nativa mål (`ldaxr`/`stlxr` på ARM64, `lock xadd` på x86-64), samt
+sentineltillstånd (`rc == -1` fälla, `rc <= -2` fryst ögonblicksbild).
+Strängar kan dela data utan cykler eftersom deras innehåll saknar referenser
+till andra objekt.
 
-Innanför ett dynamiskt stränghandtag ligger en 64-bitars bytelängd följd av
-UTF-8-data. Referensräknaren ligger åtta byte före handtaget. Sexton byte före
-ett dynamiskt handtag ligger en pekare till storleksklassens frilista. Statiska strängar
-har räknare noll. Strängar kan dela data utan cykler eftersom deras innehåll
-saknar referenser till andra objekt. Referensräkningen är icke-atomär.
-
-Dynamisk sammanslagning och snitt tillåter högst 1 GiB per strängblock
-inklusive längdordet på de nativa målen och 64 MiB på wasm. En misslyckad
-strängallokering i dessa operatorer ger status 105. En ogiltig UTF-8-gräns eller Unicode-kodpunkt ger 106.
-En ogiltig arraykapacitet eller otillräckligt utrymme för en array eller region ger 109.
-Wasm avbryter den aktuella körningen med en trap. För uttrycklig
-blockallokering utan dolda fällor erbjuder [`std.alloc`](standard.md#generell-allokering)
-`RawAllocator` (`Global`, `System`, `Capped<A>`, `Tracking<A>`, `Bump<A>`),
-`OwnedBuf<A>`, `Arena<A>`/`FrozenArena<A>` samt generationssäkra `Pool<T>`/`Id<T>`.
+Dynamisk sammanslagning och snitt tillåter högst `1 GiB - 1` byte
+(`1 073 741 823` UTF-8-byte) på de nativa målen (status `105` vid överskridning),
+medan Wasm32 styrs av linjärt minne och `i32`-allokeringsgränsen (`memory.grow`).
+En ogiltig UTF-8-gräns eller Unicode-kodpunkt ger `106`. En ogiltig arraykapacitet
+eller otillräckligt utrymme för en array ger `109`. Wasm avbryter den aktuella
+körningen med en trap. För uttrycklig blockallokering utan dolda fällor erbjuder
+[`std.alloc`](standard.md#generell-allokering) `RawAllocator` (`Global`,
+`System`, `Capped<A>`, `Tracking<A>`, `Bump<A>`), `OwnedBuf<A>`,
+`Arena<A>`/`FrozenArena<A>` samt generationssäkra `Pool<T>`/`Id<T>`.
 
 ## Verifiering
 
@@ -478,11 +492,13 @@ programmet som startar målbinären. RSS-gränsen gäller när målbinären kör
 ## Lexikala scratch-regioner
 
 En tidsbegränsad arena skapas med `region namn(antal_byte)`.
-Kapaciteten är ett `i32` som utvärderas en gång vid inträdet. Utan parenteser
-är kapaciteten 64 KiB. Regionen lånar en buffert från minnespoolen. Varje
-`alloc` flyttar en markör i bufferten, justerar adressen för elementtypen och
-nollställer de nya elementen. Underblock och loopar kan allokera från samma
-region. Den lämnar tillbaka sin buffert vid blockslut, retur och loopavbrott.
+Kapaciteten är ett `i32` som utvärderas en gång vid inträdet (utan parenteser
+är standardkapaciteten 64 KiB). Vid inträdet (`RegionEnter`) sparar runtimen
+trådens aktuella bump-markör (`X19`/`X20` på ARM64, `R15` på x86-64). Varje
+`alloc` allokerar nollställda element i trådens arena, och vid blockslut, retur
+eller loopavbrott (`RegionExit`) spolar runtimen tillbaka markören om den
+fortfarande befinner sig i samma slab. Underblock och loopar kan allokera från
+samma region.
 
 ```dunder
 struct Node { left: i32, right: i32, weight: i64 }
@@ -499,14 +515,11 @@ fn frame()->i64 {
 En vy har fast längd. Den tillåter indexering och `len` och dess element
 kan lånas under ett funktionsanrop. Element kan vara tal, `bool`, `rune`
 eller structar med motsvarande värdefält. En kopia av en nod är ett vanligt
-värde. En hel vy kan delas med en funktion som tar ett delat arraylån för
-en representation som matchar parameterlagringen. Vanliga structelement
-lagras inline i regionen och som pekarplatser i en ägd array, så hela
-scratchvyer av sådana structar kan inte lånas som `&[]Struct`.
-Kompilatorn avvisar tilldelning, retur, råadresser och
-storleksändringar av själva vyn. En för liten region, negativt elementantal
-eller index utanför vyn ger status 103. Negativ eller omöjlig begäran om
-regionkapacitet ger arrayallokerarens status 109.
+värde. En hel vy av skalärer kan delas med en funktion som tar `&[]T`;
+en `RegionSlice` av sammansatta element (`struct`, `enum`, `tuple`) avvisas
+däremot som hel `&[]T`-parameter (`E4005`).
+Kompilatorn avvisar tilldelning, retur och råadresser av själva vyn, medan
+index utanför vyn ger status `103` och allokeringsbrist i `rt.alloc` ger `109`.
 
 
 Självkompilatorn stöder markörallokering för skalärer, vanliga flata
@@ -518,8 +531,9 @@ fält eller en C-layout-struct använder regionens lagring. Ett muterbart lån
 av en hel vanlig struct använder en ägd tillfällig kopia och skriver tillbaka
 fältvärdena efter anropet. Självkompilatorn följer lån genom funktionsanrop,
 återlån och funktionspekare och avvisar lån som når `addr`. En kopia av ett
-enskilt element blir ett vanligt självständigt värde, medan `.clone()` på en
-hel scratch-vy avvisas (`scratch values cannot be cloned out of their region`).
+enskilt element (liksom `.clone()` på en hel scratch-vy, som skapar en ägd
+`[]T`) blir ett vanligt självständigt värde, medan direkt bindning eller retur
+av själva scratch-vyn avvisas (`scratch values cannot escape the region`).
 En inre region kan skugga en yttre. Namnet på regionen och dess direkta
 deklarationer tillhör samma scope. Se `tests/contracts/region_borrows.ddr`
 och de ogiltiga exemplen under `tests/fixtures/region_errors/`.
@@ -577,7 +591,8 @@ Både posten och fältens ägare förblir lånade medan callbacken kan anropas.
 En closure som returnerar ett lån härlett ur sin fångade miljö (t.ex. `fn[&v]() -> &i32 { &v[0] }`)
 binder returursprunget till miljöns fångade ursprung (`PARAM_ENV`), så att `v` förblir lånat så länge
 returvärdet används även efter att closuren själv gått ur bruk.
-En callback som ska överleva anropet behöver äga sina fångade data.
+En callback som ska överleva anropet behöver äga sina fångade data, och en
+lånande closure får inte lagras i ett ägt `Fn`-structfält (`E3001`).
 
 Traiten `Iterator` är **icke-lånande** i 1.0: en iterator som bär ett lagrat lån (exempelvis
 `std.text.Graphemes`) knyter resultatet från `next(&mut self)` till ett delat lånefält på typen

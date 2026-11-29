@@ -17,8 +17,9 @@ and `random_get` on WASI. Bare Wasm returns `.Unsupported` for nonempty requests
 `decode_hex(value)` returns `Result<[]u8, string>`.
 `argon2id_hash(password)` returns `Result<string, string>` containing
 a PHC string with time cost 2, memory cost 19,456 KiB, one lane, a random
-16-byte salt and a 32-byte hash. `argon2id_verify(password, phc)` accepts
-Argon2id version 19 and bounds memory, iterations and parallelism before
+16-byte salt and a 32-byte hash. `argon2id_verify(password, phc)` returns `bool`
+(returning `false` on malformed inputs or a missing dynamic library), accepts
+Argon2id version 19, and bounds memory, iterations and parallelism before
 calling the library. Password lengths are explicit, including embedded NUL.
 
 `hmac_sha256(&key, &data)` returns 32 bytes.
@@ -40,8 +41,9 @@ public key, returning `Result<Keypair, string>` (`Keypair { private_key: []u8, p
 `ed25519_public_key(&private_key)` derives the 32-byte public key from a
 32-byte seed (`Result<[]u8, string>`). `ed25519_sign(&private_key, &message)` produces a 64-byte
 PureEdDSA signature for messages up to 16 MiB (`Result<[]u8, string>`), and
-`ed25519_verify(&public_key, &message, &signature)` verifies a 64-byte
-signature against a 32-byte public key.
+`ed25519_verify(&public_key, &message, &signature)` returns `bool`, verifying a
+64-byte signature against a 32-byte public key (returning `false` on malformed
+inputs or a missing dynamic library).
 
 For handling sensitive key material and passwords safely, `crypto.zeroize(&mut buf)`
 wipes a `[]u8` buffer in place with a compiler barrier against dead-store
@@ -53,12 +55,13 @@ bytes when dropped.
 
 Libraries are loaded dynamically via `std.dl`: override paths explicitly with
 `DUNDER_CRYPTO_LIB`, `OPENSSL_LIB_DIR`, or `DUNDER_ARGON2_LIB`, or rely on standard
-system/Homebrew library names (`libcrypto.3.dylib`/`libcrypto.so.3` and
-`libargon2.1.dylib`/`libargon2.so.1`). No compiler, subprocess, or application shim
-implements the cryptographic operations.
+system/Homebrew library names (`libcrypto.3.dylib`/`libcrypto.so.3`/`libcrypto-3-x64.dll`
+with unversioned fallbacks, and `libargon2.1.dylib`/`libargon2.so.1`/`libargon2.dll`/`argon2.dll`).
+No compiler, subprocess, or application shim implements the cryptographic operations.
 
 Run `/absolute/path/to/dunder run tools/test_crypto.ddr -- /absolute/path/to/dunder`. Its native
-fixture checks published NIST AES-256-GCM and RFC HMAC/HKDF vectors,
+fixture checks published NIST AES-256-GCM, RFC HMAC/HKDF, and RFC 8032 Ed25519 vectors,
 authentication failures, zero-length inputs, bounds, password verification,
-random generation, zeroization, and `SecretBytes`. Additional runtimes can be selected with
+missing providers, and random generation; `zeroize` and `SecretBytes` are
+verified in `tools/test_service_foundations.ddr`. Additional runtimes can be selected with
 `--runner TARGET=COMMAND`.

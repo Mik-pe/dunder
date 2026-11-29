@@ -1,5 +1,14 @@
 # Attribute the compiler's own work
 
+> **Status in Dunder 1.0.0:** `tools/profile_compiler.ddr` and the JSON schema
+> described below target the pre-1.0 compiler's `--timings=json` and 12-phase
+> `--profile-compiler` output (`selfhost/driver/timings.ddr` and
+> `selfhost/driver/compiler_profile.ddr`). In `1.0.0`, `selfhost/driver/driver.ddr`
+> does not yet emit `--timings=json` or 1.0 HIR/MIR2/SSA phase breakdowns, and
+> rejects `--runtime-profile` when compiled code (including `selfhost/`)
+> contains `task scope`. This workflow therefore requires re-wiring to the 1.0
+> pipeline before running against a `1.0.0` compiler binary.
+
 `tools/profile_compiler.ddr` collects compiler phase clocks and executed
 allocation traffic as separate observations. It is an attribution tool, not a
 latency benchmark and not part of the four-kernel C acceptance suite.
@@ -16,10 +25,14 @@ silently describe different compiler implementations. An externally re-signed
 or otherwise changed compiler also fails this exact fixed-point check.
 
 It then builds the single-threaded allocation observer in
-`tools/profile_allocation_compiler.ddr` with `--runtime-profile`. Each default source is compiled twice per round:
+`tools/profile_allocation_compiler.ddr` with `--runtime-profile` (which requires
+a compiler version allowing `--runtime-profile` on the self-hosted source, or
+an updated observer without `task scope`). Each default source is compiled twice per round:
 
 1. The original compiler uses `--profile-compiler --timings=json` and supplies
-   the nonoverlapping compiler subphases, calls and work units.
+   the nonoverlapping compiler subphases, calls and work units (the 12 legacy
+   subphases listed under *Reading the report* below; in `1.0.0` this flag only
+   forces `--jobs 1` and plain text `--timings`).
 2. The allocation-instrumented compiler uses neither timing option nor a runtime
    profiling build flag. Its own executed allocation report supplies traffic;
    the program it produces remains uninstrumented.
@@ -82,12 +95,12 @@ the recorded compiler image; rebuild-source hashes are also retained.
 `summary.json` gives per-case phase-duration medians and allocation-counter lower medians as
 navigation aids. Read the raw records for per-round work counts and variation.
 Lower medians keep uint64 counters exact even with an even number of rounds.
-The twelve compiler detail intervals must sum to `covered`; `covered + other`
-must equal the driver compiler interval. Driver phases must sum to their total.
-Durations describe the clock-instrumented compiler and include its observer
-overhead; they do not measure the uninstrumented compiler's latency.
-The compiler phase named `allocation` is register allocation, not the heap
-allocator. Individual phase medians need not sum to a median total.
+The twelve pre-1.0 compiler detail intervals (`compiler_profile.ddr`) must sum
+to `covered`; `covered + other` must equal the driver compiler interval. Driver
+phases must sum to their total. Durations describe the clock-instrumented compiler
+and include its observer overhead; they do not measure the uninstrumented compiler's
+latency. The legacy compiler phase named `allocation` is register allocation, not
+the heap allocator. Individual phase medians need not sum to a median total.
 
 Allocation traffic covers the allocation-instrumented compiler's entire build,
 including arguments, loading, compilation, image generation and publication.
