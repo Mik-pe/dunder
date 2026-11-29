@@ -72,6 +72,12 @@ struct CallFixup {
     lit_idx: i32,
 }
 
+struct HelperFixup {
+    code_off: i32,
+    is_clone: bool,
+    ty: i32,
+}
+
 struct BranchFixup {
     code_off: i32,
     target_bb: i32,
@@ -99,7 +105,10 @@ const RT_SHL64: i32          = -18
 const RT_SHR64: i32          = -19
 const RT_STR_SLICE: i32      = -20
 const RT_UTF8_VALID: i32     = -21
-const RT_COUNT: i32          = 22
+const RT_FREE_BUF: i32       = -22
+const RT_STR_RETAIN: i32     = -23
+const RT_STR_DROP: i32       = -24
+const RT_COUNT: i32          = 25
 
 struct EspCtx {
     code: []u8,
@@ -107,9 +116,14 @@ struct EspCtx {
     literals: []u32,
     lit_fixups: []LitFixup,
     call_fixups: []CallFixup,
+    helper_fixups: []HelperFixup,
     str_cache: []StrCacheEntry,
     fn_offsets: []i32,     // indexed by fn_id
     rt_offsets: []i32,     // indexed by -target_id
+    drop_needed: []bool,
+    clone_needed: []bool,
+    drop_offsets: []i32,
+    clone_offsets: []i32,
     start_off: i32,
     heap_base_lit_idx: i32,
 }
@@ -139,9 +153,14 @@ fn new_ctx() -> EspCtx {
         literals: [],
         lit_fixups: [],
         call_fixups: [],
+        helper_fixups: [],
         str_cache: [],
         fn_offsets: [],
         rt_offsets: move rt_offs,
+        drop_needed: [],
+        clone_needed: [],
+        drop_offsets: [],
+        clone_offsets: [],
         start_off: 0,
         heap_base_lit_idx: -1,
     }
@@ -209,6 +228,12 @@ fn emit_call_fn(ctx: &mut EspCtx, fn_id: i32) {
     off := ctx.code.len
     xe.nop(&mut ctx.code)
     ctx.call_fixups.push(CallFixup { code_off: off, target_id: fn_id, is_lit: false, lit_idx: -1 })
+}
+
+fn emit_call_helper(ctx: &mut EspCtx, is_clone: bool, ty: i32) {
+    off := ctx.code.len
+    xe.nop(&mut ctx.code)
+    ctx.helper_fixups.push(HelperFixup { code_off: off, is_clone: is_clone, ty: ty })
 }
 
 fn emit_load_fn_addr(ctx: &mut EspCtx, reg: i32, fn_id: i32) {
@@ -545,29 +570,92 @@ fn emit_rt_memcpy_memzero_memeq(ctx: &mut EspCtx) {
 }
 
 fn emit_rt_alloc_and_free(ctx: &mut EspCtx) {
+    // Coalescing address-sorted free-list allocator with 8B header per block:
+    //   [blk+0] = total_size (u32, multiple of 8, min 16, includes 8B header)
+    //   [blk+4] = next_free  (u32, 0 when allocated or tail)
+    // Payload starts at blk + 8.
     // __rt_alloc_try(a2 = bytes) -> a2 = ptr or 0
     align_code4(&mut ctx)
     ctx.rt_offsets[-RT_ALLOC_TRY] = ctx.code.len
-    // Align size up to 8 bytes (min 8)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 12)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 8)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 4)
+
+    br_neg_req := ctx.code.len; xe.nop(&mut ctx.code) // bltz a2, oom_jmp
     xe.movi(&mut ctx.code, xe.A8, 8)
     xe.bge(&mut ctx.code, xe.A2, xe.A8, 6)
     xe.mov(&mut ctx.code, xe.A2, xe.A8)
     xe.addi(&mut ctx.code, xe.A2, xe.A2, 7)
     xe.movi(&mut ctx.code, xe.A8, -8)
     xe.and_(&mut ctx.code, xe.A2, xe.A2, xe.A8)
+    xe.addi(&mut ctx.code, xe.A2, xe.A2, 8) // total = align8(max(bytes, 8)) + 8
+
+    emit_load_u32(&mut ctx, xe.A12, DRAM_GLOB_FREE_HEAD)
+    xe.movi(&mut ctx.code, xe.A13, 0)         // prev = 0
+    xe.l32i(&mut ctx.code, xe.A14, xe.A12, 0) // cur = *free_head
+    fl_loop := ctx.code.len
+    br_fl_end := ctx.code.len; xe.nop(&mut ctx.code) // beqz a14, try_bump
+    xe.l32i(&mut ctx.code, xe.A8, xe.A14, 0)  // csz
+    br_too_small := ctx.code.len; xe.nop(&mut ctx.code) // bltu a8, a2, fl_next
+    xe.sub(&mut ctx.code, xe.A9, xe.A8, xe.A2) // rem
+    xe.l32i(&mut ctx.code, xe.A10, xe.A14, 4) // cur_next
+    xe.movi(&mut ctx.code, xe.A11, 16)
+    br_no_split := ctx.code.len; xe.nop(&mut ctx.code) // bltu a9, 16, no_split
+    xe.add(&mut ctx.code, xe.A11, xe.A14, xe.A2) // split = cur + total
+    xe.s32i(&mut ctx.code, xe.A9, xe.A11, 0)
+    xe.s32i(&mut ctx.code, xe.A10, xe.A11, 4)
+    xe.s32i(&mut ctx.code, xe.A2, xe.A14, 0)
+    xe.mov(&mut ctx.code, xe.A10, xe.A11) // next_link = split
+    no_split_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_no_split, xe.encode_br(3, xe.A9, xe.A11, no_split_off - br_no_split))
+    br_has_prev := ctx.code.len; xe.nop(&mut ctx.code) // bnez a13, set_prev
+    xe.s32i(&mut ctx.code, xe.A10, xe.A12, 0)
+    br_unlinked := ctx.code.len; xe.nop(&mut ctx.code)
+    set_prev_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_has_prev, xe.encode_bz(1, xe.A13, set_prev_off - br_has_prev))
+    xe.s32i(&mut ctx.code, xe.A10, xe.A13, 4)
+    unlinked_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_unlinked, xe.encode_j(unlinked_off - br_unlinked))
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A14, 4)
+    xe.addi(&mut ctx.code, xe.A2, xe.A14, 8)
+    br_ret_hit := ctx.code.len; xe.nop(&mut ctx.code)
+
+    fl_next_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_too_small, xe.encode_br(3, xe.A8, xe.A2, fl_next_off - br_too_small))
+    xe.mov(&mut ctx.code, xe.A13, xe.A14)
+    xe.l32i(&mut ctx.code, xe.A14, xe.A14, 4)
+    xe.j_rel(&mut ctx.code, fl_loop - ctx.code.len)
+
+    try_bump_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_fl_end, xe.encode_bz(0, xe.A14, try_bump_off - br_fl_end))
     emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HP)
     xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)   // cur_hp
     xe.add(&mut ctx.code, xe.A10, xe.A9, xe.A2) // next_hp
+    br_ovf := ctx.code.len; xe.nop(&mut ctx.code) // bltu a10, a9, oom
     emit_load_u32(&mut ctx, xe.A11, DRAM_GLOB_HEAP_END)
     xe.l32i(&mut ctx.code, xe.A11, xe.A11, 0)
-    br_oom := ctx.code.len
-    xe.nop(&mut ctx.code) // bltu a11, a10, oom (if heap_end < next_hp)
+    br_oom := ctx.code.len; xe.nop(&mut ctx.code) // bltu a11, a10, oom
     xe.s32i(&mut ctx.code, xe.A10, xe.A8, 0)
-    xe.mov(&mut ctx.code, xe.A2, xe.A9)
-    xe.ret(&mut ctx.code)
+    xe.s32i(&mut ctx.code, xe.A2, xe.A9, 0)
+    xe.movi(&mut ctx.code, xe.A11, 0)
+    xe.s32i(&mut ctx.code, xe.A11, xe.A9, 4)
+    xe.addi(&mut ctx.code, xe.A2, xe.A9, 8)
+    br_ret_bump := ctx.code.len; xe.nop(&mut ctx.code)
+
     oom_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_neg_req, xe.encode_bz(2, xe.A2, oom_off - br_neg_req))
+    xe.patch24(&mut ctx.code, br_ovf, xe.encode_br(3, xe.A10, xe.A9, oom_off - br_ovf))
     xe.patch24(&mut ctx.code, br_oom, xe.encode_br(3, xe.A11, xe.A10, oom_off - br_oom))
     xe.movi(&mut ctx.code, xe.A2, 0)
+    alloc_ret_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_ret_hit, xe.encode_j(alloc_ret_off - br_ret_hit))
+    xe.patch24(&mut ctx.code, br_ret_bump, xe.encode_j(alloc_ret_off - br_ret_bump))
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 4)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 8)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
     xe.ret(&mut ctx.code)
 
     // __rt_alloc(a2 = bytes) -> a2 = ptr (traps if OOM)
@@ -586,9 +674,193 @@ fn emit_rt_alloc_and_free(ctx: &mut EspCtx) {
     xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
     xe.ret(&mut ctx.code)
 
-    // __rt_free(a2 = ptr) -> no-op bump heap free (safe for static rodata & null)
+    // __rt_free(a2 = ptr) -> coalescing address-sorted free (safe for null, rodata, stack, and double-free)
     align_code4(&mut ctx)
     ctx.rt_offsets[-RT_FREE] = ctx.code.len
+    emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HEAP_BASE)
+    xe.l32i(&mut ctx.code, xe.A8, xe.A8, 0)
+    xe.addi(&mut ctx.code, xe.A8, xe.A8, 8) // heap_base + 8
+    br_bad_lo := ctx.code.len; xe.nop(&mut ctx.code)
+    emit_load_u32(&mut ctx, xe.A9, DRAM_GLOB_HP)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A9, 0) // cur_hp
+    br_bad_hi := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A2, xe.A2, -8) // blk
+    xe.extui(&mut ctx.code, xe.A10, xe.A2, 0, 3)
+    br_bad_al := ctx.code.len; xe.nop(&mut ctx.code)
+    j_skip_early := ctx.code.len; xe.nop(&mut ctx.code)
+    bad_early_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_bad_lo, xe.encode_br(3, xe.A2, xe.A8, bad_early_off - br_bad_lo))
+    xe.patch24(&mut ctx.code, br_bad_hi, xe.encode_br(11, xe.A2, xe.A9, bad_early_off - br_bad_hi))
+    xe.patch24(&mut ctx.code, br_bad_al, xe.encode_bz(1, xe.A10, bad_early_off - br_bad_al))
+    xe.ret(&mut ctx.code)
+    xe.patch24(&mut ctx.code, j_skip_early, xe.encode_j(ctx.code.len - j_skip_early))
+
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 12)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 8)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 4)
+    xe.s32i(&mut ctx.code, xe.A15, xe.SP, 0)
+
+    emit_load_u32(&mut ctx, xe.A12, DRAM_GLOB_FREE_HEAD) // &free_head
+    xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0)           // cur
+    xe.movi(&mut ctx.code, xe.A14, 0)                   // prev
+    xe.movi(&mut ctx.code, xe.A15, 0)                   // pprev
+
+    ins_loop := ctx.code.len
+    br_ins_end := ctx.code.len; xe.nop(&mut ctx.code)   // beqz cur, insert
+    xe.bne(&mut ctx.code, xe.A13, xe.A2, 6)
+    j_dup := ctx.code.len; xe.nop(&mut ctx.code)        // cur == blk -> free_done
+    br_ins_pos := ctx.code.len; xe.nop(&mut ctx.code)   // bgeu cur, blk, insert
+    xe.mov(&mut ctx.code, xe.A15, xe.A14)
+    xe.mov(&mut ctx.code, xe.A14, xe.A13)
+    xe.l32i(&mut ctx.code, xe.A13, xe.A13, 4)
+    xe.j_rel(&mut ctx.code, ins_loop - ctx.code.len)
+
+    ins_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_ins_end, xe.encode_bz(0, xe.A13, ins_off - br_ins_end))
+    xe.patch24(&mut ctx.code, br_ins_pos, xe.encode_br(11, xe.A13, xe.A2, ins_off - br_ins_pos))
+    xe.s32i(&mut ctx.code, xe.A13, xe.A2, 4) // blk.next = cur
+    br_lk_prev := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.s32i(&mut ctx.code, xe.A2, xe.A12, 0)
+    br_lk_dn := ctx.code.len; xe.nop(&mut ctx.code)
+    lk_prev_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_lk_prev, xe.encode_bz(1, xe.A14, lk_prev_off - br_lk_prev))
+    xe.s32i(&mut ctx.code, xe.A2, xe.A14, 4)
+    lk_dn_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_lk_dn, xe.encode_j(lk_dn_off - br_lk_dn))
+
+    // Coalesce with cur (a13)
+    br_no_next := ctx.code.len; xe.nop(&mut ctx.code) // beqz a13
+    xe.l32i(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.add(&mut ctx.code, xe.A9, xe.A2, xe.A8)
+    br_ne_next := ctx.code.len; xe.nop(&mut ctx.code) // bne a9, a13
+    xe.l32i(&mut ctx.code, xe.A10, xe.A13, 0)
+    xe.add(&mut ctx.code, xe.A8, xe.A8, xe.A10)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.l32i(&mut ctx.code, xe.A10, xe.A13, 4)
+    xe.s32i(&mut ctx.code, xe.A10, xe.A2, 4)
+    no_next_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_no_next, xe.encode_bz(0, xe.A13, no_next_off - br_no_next))
+    xe.patch24(&mut ctx.code, br_ne_next, xe.encode_br(9, xe.A9, xe.A13, no_next_off - br_ne_next))
+
+    // Coalesce with prev (a14)
+    br_no_prev := ctx.code.len; xe.nop(&mut ctx.code) // beqz a14
+    xe.l32i(&mut ctx.code, xe.A8, xe.A14, 0)
+    xe.add(&mut ctx.code, xe.A9, xe.A14, xe.A8)
+    br_ne_prev := ctx.code.len; xe.nop(&mut ctx.code) // bne a9, a2
+    xe.l32i(&mut ctx.code, xe.A10, xe.A2, 0)
+    xe.add(&mut ctx.code, xe.A8, xe.A8, xe.A10)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A14, 0)
+    xe.l32i(&mut ctx.code, xe.A10, xe.A2, 4)
+    xe.s32i(&mut ctx.code, xe.A10, xe.A14, 4)
+    xe.mov(&mut ctx.code, xe.A2, xe.A14)
+    xe.mov(&mut ctx.code, xe.A14, xe.A15)
+    no_prev_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_no_prev, xe.encode_bz(0, xe.A14, no_prev_off - br_no_prev))
+    xe.patch24(&mut ctx.code, br_ne_prev, xe.encode_br(9, xe.A9, xe.A2, no_prev_off - br_ne_prev))
+
+    // Shrink top of bump heap if blk.next == 0 && blk + blk.size == cur_hp
+    xe.l32i(&mut ctx.code, xe.A8, xe.A2, 4)
+    br_not_tail := ctx.code.len; xe.nop(&mut ctx.code) // bnez a8, free_done
+    xe.l32i(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.add(&mut ctx.code, xe.A9, xe.A2, xe.A8)
+    emit_load_u32(&mut ctx, xe.A10, DRAM_GLOB_HP)
+    xe.l32i(&mut ctx.code, xe.A11, xe.A10, 0)
+    br_not_top := ctx.code.len; xe.nop(&mut ctx.code) // bne a9, a11, free_done
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    br_sh_prev := ctx.code.len; xe.nop(&mut ctx.code) // bnez a14, sh_prev
+    xe.s32i(&mut ctx.code, xe.A8, xe.A12, 0)
+    br_sh_hp := ctx.code.len; xe.nop(&mut ctx.code)
+    sh_prev_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_sh_prev, xe.encode_bz(1, xe.A14, sh_prev_off - br_sh_prev))
+    xe.s32i(&mut ctx.code, xe.A8, xe.A14, 4)
+    sh_hp_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_sh_hp, xe.encode_j(sh_hp_off - br_sh_hp))
+    xe.s32i(&mut ctx.code, xe.A2, xe.A10, 0)
+
+    free_done_off := ctx.code.len
+    xe.patch24(&mut ctx.code, j_dup, xe.encode_j(free_done_off - j_dup))
+    xe.patch24(&mut ctx.code, br_not_tail, xe.encode_bz(1, xe.A8, free_done_off - br_not_tail))
+    xe.patch24(&mut ctx.code, br_not_top, xe.encode_br(9, xe.A9, xe.A11, free_done_off - br_not_top))
+    xe.l32i(&mut ctx.code, xe.A15, xe.SP, 0)
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 4)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 8)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 12)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.ret(&mut ctx.code)
+
+    // __rt_free_buf(a2 = arr_ptr) -> frees raw=arr_ptr-16 iff heap dynamic & [arr_ptr-16]==1
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_FREE_BUF] = ctx.code.len
+    emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HEAP_BASE)
+    xe.l32i(&mut ctx.code, xe.A8, xe.A8, 0)
+    xe.addi(&mut ctx.code, xe.A8, xe.A8, 24)
+    br_fb_lo := ctx.code.len; xe.nop(&mut ctx.code)
+    emit_load_u32(&mut ctx, xe.A9, DRAM_GLOB_HP)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A9, 0)
+    br_fb_hi := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A8, xe.A2, -16)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.movi(&mut ctx.code, xe.A10, 1)
+    br_fb_ne := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.movi(&mut ctx.code, xe.A10, 0)
+    xe.s32i(&mut ctx.code, xe.A10, xe.A8, 0)
+    xe.mov(&mut ctx.code, xe.A2, xe.A8)
+    xe.j_rel(&mut ctx.code, ctx.rt_offsets[-RT_FREE] - ctx.code.len)
+    fb_ret_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_fb_lo, xe.encode_br(3, xe.A2, xe.A8, fb_ret_off - br_fb_lo))
+    xe.patch24(&mut ctx.code, br_fb_hi, xe.encode_br(11, xe.A2, xe.A9, fb_ret_off - br_fb_hi))
+    xe.patch24(&mut ctx.code, br_fb_ne, xe.encode_br(9, xe.A9, xe.A10, fb_ret_off - br_fb_ne))
+    xe.ret(&mut ctx.code)
+
+    // __rt_str_retain(a2 = s_ptr) -> a2 = s_ptr (increments rc at [s_ptr-16] if dynamic)
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_STR_RETAIN] = ctx.code.len
+    emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HEAP_BASE)
+    xe.l32i(&mut ctx.code, xe.A8, xe.A8, 0)
+    xe.addi(&mut ctx.code, xe.A8, xe.A8, 24)
+    br_sr_lo := ctx.code.len; xe.nop(&mut ctx.code)
+    emit_load_u32(&mut ctx, xe.A9, DRAM_GLOB_HP)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A9, 0)
+    br_sr_hi := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A8, xe.A2, -16)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)
+    br_sr_z := ctx.code.len; xe.nop(&mut ctx.code)
+    br_sr_n := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A9, xe.A9, 1)
+    xe.s32i(&mut ctx.code, xe.A9, xe.A8, 0)
+    sr_ret_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_sr_lo, xe.encode_br(3, xe.A2, xe.A8, sr_ret_off - br_sr_lo))
+    xe.patch24(&mut ctx.code, br_sr_hi, xe.encode_br(11, xe.A2, xe.A9, sr_ret_off - br_sr_hi))
+    xe.patch24(&mut ctx.code, br_sr_z, xe.encode_bz(0, xe.A9, sr_ret_off - br_sr_z))
+    xe.patch24(&mut ctx.code, br_sr_n, xe.encode_bz(2, xe.A9, sr_ret_off - br_sr_n))
+    xe.ret(&mut ctx.code)
+
+    // __rt_str_drop(a2 = s_ptr) -> decrements rc at [s_ptr-16], frees when 0
+    align_code4(&mut ctx)
+    ctx.rt_offsets[-RT_STR_DROP] = ctx.code.len
+    emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HEAP_BASE)
+    xe.l32i(&mut ctx.code, xe.A8, xe.A8, 0)
+    xe.addi(&mut ctx.code, xe.A8, xe.A8, 24)
+    br_sd_lo := ctx.code.len; xe.nop(&mut ctx.code)
+    emit_load_u32(&mut ctx, xe.A9, DRAM_GLOB_HP)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A9, 0)
+    br_sd_hi := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A8, xe.A2, -16)
+    xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)
+    br_sd_z := ctx.code.len; xe.nop(&mut ctx.code)
+    br_sd_n := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A9, xe.A9, -1)
+    xe.s32i(&mut ctx.code, xe.A9, xe.A8, 0)
+    br_sd_alive := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.mov(&mut ctx.code, xe.A2, xe.A8)
+    xe.j_rel(&mut ctx.code, ctx.rt_offsets[-RT_FREE] - ctx.code.len)
+    sd_ret_off := ctx.code.len
+    xe.patch24(&mut ctx.code, br_sd_lo, xe.encode_br(3, xe.A2, xe.A8, sd_ret_off - br_sd_lo))
+    xe.patch24(&mut ctx.code, br_sd_hi, xe.encode_br(11, xe.A2, xe.A9, sd_ret_off - br_sd_hi))
+    xe.patch24(&mut ctx.code, br_sd_z, xe.encode_bz(0, xe.A9, sd_ret_off - br_sd_z))
+    xe.patch24(&mut ctx.code, br_sd_n, xe.encode_bz(2, xe.A9, sd_ret_off - br_sd_n))
+    xe.patch24(&mut ctx.code, br_sd_alive, xe.encode_bz(1, xe.A9, sd_ret_off - br_sd_alive))
     xe.ret(&mut ctx.code)
 }
 
@@ -774,6 +1046,10 @@ fn emit_rt_fmt_str_clean(ctx: &mut EspCtx) {
     xe.mov(&mut ctx.code, xe.A13, xe.A3) // len
     xe.addi(&mut ctx.code, xe.A2, xe.A13, 17)
     emit_call_rt(&mut ctx, RT_ALLOC)
+    xe.movi(&mut ctx.code, xe.A8, 1)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)
     xe.s32i(&mut ctx.code, xe.A13, xe.A2, 8)
     xe.s32i(&mut ctx.code, xe.A13, xe.A2, 12)
     xe.addi(&mut ctx.code, xe.A14, xe.A2, 16) // dst ptr
@@ -807,6 +1083,10 @@ fn emit_rt_fmt_str_clean(ctx: &mut EspCtx) {
     xe.add(&mut ctx.code, xe.A12, xe.A3, xe.A5) // total = l1 + l2
     xe.addi(&mut ctx.code, xe.A2, xe.A12, 17)
     emit_call_rt(&mut ctx, RT_ALLOC)
+    xe.movi(&mut ctx.code, xe.A8, 1)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)
     xe.s32i(&mut ctx.code, xe.A12, xe.A2, 8)
     xe.s32i(&mut ctx.code, xe.A12, xe.A2, 12)
     xe.addi(&mut ctx.code, xe.A13, xe.A2, 16) // dst
@@ -941,26 +1221,64 @@ fn emit_rt_fmt_int_and_print(ctx: &mut EspCtx) {
     xe.addi(&mut ctx.code, xe.SP, xe.SP, 112)
     xe.ret(&mut ctx.code)
 
-    // __rt_print_i64(a2=lo, a3=hi, a4=is_unsigned)
+    // __rt_print_i64(a2=lo, a3=hi, a4=is_unsigned) -> stack-only, zero heap allocation!
+    // Frame (64B): sp+0..31 = digit buf (32B), sp+32 = neg, sp+48..63 = saved a14,a13,a12,a0
     align_code4(&mut ctx)
     ctx.rt_offsets[-RT_PRINT_I64] = ctx.code.len
-    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
-    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 12)
-    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 8)
-    // call __rt_fmt_int(lo, hi, 10, 0, 32, uns << 1)
-    xe.mov(&mut ctx.code, xe.A7, xe.A4)
-    xe.slli(&mut ctx.code, xe.A7, xe.A7, 1)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -64)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 60)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 56)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 52)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 48)
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 32) // neg = 0
+    br_pi_uns := ctx.code.len; xe.nop(&mut ctx.code)
+    br_pi_pos := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.movi(&mut ctx.code, xe.A8, 1)
+    xe.s32i(&mut ctx.code, xe.A8, xe.SP, 32) // neg = 1
+    xe.movi(&mut ctx.code, xe.A8, 0)
+    xe.sub(&mut ctx.code, xe.A10, xe.A8, xe.A2)
+    xe.sub(&mut ctx.code, xe.A11, xe.A8, xe.A3)
+    xe.bgeu(&mut ctx.code, xe.A8, xe.A2, 6)
+    xe.addi(&mut ctx.code, xe.A11, xe.A11, -1)
+    xe.mov(&mut ctx.code, xe.A2, xe.A10)
+    xe.mov(&mut ctx.code, xe.A3, xe.A11)
+    pi_no_neg := ctx.code.len
+    xe.patch24(&mut ctx.code, br_pi_uns, xe.encode_bz(1, xe.A4, pi_no_neg - br_pi_uns))
+    xe.patch24(&mut ctx.code, br_pi_pos, xe.encode_bz(3, xe.A3, pi_no_neg - br_pi_pos))
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+    xe.mov(&mut ctx.code, xe.A13, xe.A3)
+    xe.movi(&mut ctx.code, xe.A14, 32)
+    pi_loop := ctx.code.len
+    xe.mov(&mut ctx.code, xe.A2, xe.A12)
+    xe.mov(&mut ctx.code, xe.A3, xe.A13)
     xe.movi(&mut ctx.code, xe.A4, 10)
     xe.movi(&mut ctx.code, xe.A5, 0)
-    xe.movi(&mut ctx.code, xe.A6, 32)
-    emit_call_rt(&mut ctx, RT_FMT_INT)
-    // Print returned string (ptr=a2, len=[a2-8])
-    xe.addi(&mut ctx.code, xe.A8, xe.A2, -8)
-    xe.l32i(&mut ctx.code, xe.A3, xe.A8, 0)
+    emit_call_rt(&mut ctx, RT_DIVMOD_U64)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+    xe.mov(&mut ctx.code, xe.A13, xe.A3)
+    xe.addi(&mut ctx.code, xe.A4, xe.A4, 48)
+    xe.addi(&mut ctx.code, xe.A14, xe.A14, -1)
+    xe.add(&mut ctx.code, xe.A8, xe.SP, xe.A14)
+    xe.s8i(&mut ctx.code, xe.A4, xe.A8, 0)
+    xe.or_(&mut ctx.code, xe.A8, xe.A12, xe.A13)
+    xe.bnez(&mut ctx.code, xe.A8, pi_loop - ctx.code.len)
+    xe.l32i(&mut ctx.code, xe.A8, xe.SP, 32)
+    br_pi_nminus := ctx.code.len; xe.nop(&mut ctx.code)
+    xe.addi(&mut ctx.code, xe.A14, xe.A14, -1)
+    xe.add(&mut ctx.code, xe.A8, xe.SP, xe.A14)
+    xe.movi(&mut ctx.code, xe.A9, 45)
+    xe.s8i(&mut ctx.code, xe.A9, xe.A8, 0)
+    xe.patch24(&mut ctx.code, br_pi_nminus, xe.encode_bz(0, xe.A8, ctx.code.len - br_pi_nminus))
+    xe.add(&mut ctx.code, xe.A2, xe.SP, xe.A14)
+    xe.movi(&mut ctx.code, xe.A3, 32)
+    xe.sub(&mut ctx.code, xe.A3, xe.A3, xe.A14)
     emit_call_rt(&mut ctx, RT_UART_PRINTLN)
-    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 8)
-    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 12)
-    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 48)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 52)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 56)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 60)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 64)
     xe.ret(&mut ctx.code)
 }
 
@@ -2038,6 +2356,10 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         xe.mull(&mut ctx.code, xe.A14, xe.A13, xe.A2) // data_bytes
         xe.addi(&mut ctx.code, xe.A2, xe.A14, 16)
         emit_call_rt(&mut ctx, RT_ALLOC)
+        xe.movi(&mut ctx.code, xe.A8, 1)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)  // [raw+0] = owner/rc (1)
+        xe.movi(&mut ctx.code, xe.A8, 0)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)  // [raw+4] = 0
         xe.s32i(&mut ctx.code, xe.A12, xe.A2, 8)  // [raw+8] = len
         xe.s32i(&mut ctx.code, xe.A13, xe.A2, 12) // [raw+12] = cap
         xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
@@ -2575,11 +2897,226 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         return
     }
 
+    if id == hb.INTRINSIC_DROP {
+        if tm.arg_len > 0 {
+            av := f.val_args[tm.arg_start]
+            ty := f.vals[av].ty
+            is_ref := types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef
+            inner := if is_ref { types.entries[ty].inner_a } else { ty }
+            if inner >= 0 && inner < types.entries.len {
+                ik := types.entries[inner].kind
+                if ik == .String {
+                    emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+                    if is_ref { xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0) }
+                    emit_call_rt(&mut ctx, RT_STR_DROP)
+                } else if ik == .Array && types.entries[inner].inner_a >= 0 &&
+                    types.entries[inner].inner_a < ctx.drop_needed.len &&
+                    !ctx.drop_needed[types.entries[inner].inner_a] {
+                    emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+                    if is_ref { xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0) }
+                    emit_call_rt(&mut ctx, RT_FREE_BUF)
+                } else if inner < ctx.drop_needed.len && ctx.drop_needed[inner] {
+                    irep := val_rep(&types, inner)
+                    if is_ref || irep == .RepAgg {
+                        emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+                        emit_call_helper(&mut ctx, false, inner)
+                    } else if irep == .RepI32 {
+                        emit_load_val32(&mut ctx, &f, &fr, av, xe.A3)
+                        xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+                        xe.s32i(&mut ctx.code, xe.A3, xe.SP, 0)
+                        xe.mov(&mut ctx.code, xe.A2, xe.SP)
+                        emit_call_helper(&mut ctx, false, inner)
+                        xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+                    }
+                }
+            }
+        }
+        return
+    }
+
     if id == hb.INTRINSIC_ARR_CLEAR && tm.arg_len >= 1 {
-        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
-        xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+        arr_ref := f.val_args[tm.arg_start]
+        arr_ref_ty := f.vals[arr_ref].ty
+        arr_ty := if types.entries[arr_ref_ty].kind == .Ref || types.entries[arr_ref_ty].kind == .MutRef {
+            types.entries[arr_ref_ty].inner_a
+        } else { arr_ref_ty }
+        elem_ty := if arr_ty >= 0 && arr_ty < types.entries.len && types.entries[arr_ty].kind == .Array {
+            types.entries[arr_ty].inner_a
+        } else { -1 }
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.l32i(&mut ctx.code, xe.A12, xe.A2, 0) // arr_ptr
+        if elem_ty >= 0 && elem_ty < ctx.drop_needed.len && ctx.drop_needed[elem_ty] {
+            elem_al := type_align(&types, elem_ty)
+            elem_sz := type_size(&types, elem_ty)
+            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+            emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8) // len
+            xe.movi(&mut ctx.code, xe.A14, 0)
+            clr_lp := ctx.code.len
+            br_clr_dn := ctx.code.len; xe.nop(&mut ctx.code)
+            emit_load_i32(&mut ctx, xe.A2, stride)
+            xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
+            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+            emit_esp_drop_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
+            xe.addi(&mut ctx.code, xe.A14, xe.A14, 1)
+            xe.j_rel(&mut ctx.code, clr_lp - ctx.code.len)
+            xe.patch24(&mut ctx.code, br_clr_dn, xe.encode_br(10, xe.A14, xe.A13, ctx.code.len - br_clr_dn))
+        }
         xe.movi(&mut ctx.code, xe.A3, 0)
-        emit_store_base_32(&mut ctx, xe.A3, xe.A2, -8)
+        emit_store_base_32(&mut ctx, xe.A3, xe.A12, -8)
+        return
+    }
+
+    if (id == hb.INTRINSIC_ARR_RESERVE || id == hb.INTRINSIC_ARR_TRY_RESERVE) && tm.arg_len >= 2 {
+        arr_ref := f.val_args[tm.arg_start]
+        need_v := f.val_args[tm.arg_start + 1]
+        arr_ref_ty := f.vals[arr_ref].ty
+        arr_ty := if types.entries[arr_ref_ty].kind == .Ref || types.entries[arr_ref_ty].kind == .MutRef {
+            types.entries[arr_ref_ty].inner_a
+        } else { arr_ref_ty }
+        elem_ty := types.entries[arr_ty].inner_a
+        elem_al := type_align(&types, elem_ty)
+        elem_sz := type_size(&types, elem_ty)
+        stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+        max_elems := if stride > 0 { 1048576 / stride } else { 262144 }
+
+        mut j_bad_cap_list: []i32 = []
+        if val_rep(&types, f.vals[need_v].ty) == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, need_v, xe.A14, xe.A8)
+            j_hi_zero := ctx.code.len; xe.nop(&mut ctx.code) // beqz a8, check_lo
+            j_hi_bad := ctx.code.len; xe.nop(&mut ctx.code)
+            j_bad_cap_list.push(j_hi_bad)
+            xe.patch24(&mut ctx.code, j_hi_zero, xe.encode_bz(0, xe.A8, ctx.code.len - j_hi_zero))
+        } else {
+            emit_load_val32(&mut ctx, &f, &fr, need_v, xe.A14)
+        }
+        br_neg := ctx.code.len; xe.nop(&mut ctx.code) // bltz a14, bad
+        xe.bgez(&mut ctx.code, xe.A14, 6)
+        j_bad_neg := ctx.code.len; xe.nop(&mut ctx.code)
+        j_bad_cap_list.push(j_bad_neg)
+        xe.patch24(&mut ctx.code, br_neg, xe.encode_bz(3, xe.A14, ctx.code.len - br_neg))
+
+        emit_load_i32(&mut ctx, xe.A8, max_elems)
+        xe.bge(&mut ctx.code, xe.A8, xe.A14, 6) // if max >= needed -> ok
+        j_bad_max := ctx.code.len; xe.nop(&mut ctx.code)
+        j_bad_cap_list.push(j_bad_max)
+
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.l32i(&mut ctx.code, xe.A12, xe.A2, 0)        // old_ptr
+        emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8) // cur_len
+        emit_load_base_32(&mut ctx, xe.A8, xe.A12, -4)  // cur_cap
+        xe.blt(&mut ctx.code, xe.A8, xe.A14, 6) // if cur_cap < needed -> grow
+        j_keep_ok := ctx.code.len; xe.nop(&mut ctx.code)
+
+        emit_load_i32(&mut ctx, xe.A2, stride)
+        xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
+        xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
+        mut j_oom_tr := -1
+        if id == hb.INTRINSIC_ARR_RESERVE {
+            emit_call_rt(&mut ctx, RT_ALLOC)
+        } else {
+            emit_call_rt(&mut ctx, RT_ALLOC_TRY)
+            xe.bnez(&mut ctx.code, xe.A2, 6)
+            j_oom_tr = ctx.code.len; xe.nop(&mut ctx.code)
+        }
+        xe.movi(&mut ctx.code, xe.A8, 1)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
+        xe.movi(&mut ctx.code, xe.A8, 0)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)
+        xe.s32i(&mut ctx.code, xe.A13, xe.A2, 8)
+        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 12)
+        xe.addi(&mut ctx.code, xe.A14, xe.A2, 16) // new_ptr
+
+        br_nz_cp := ctx.code.len; xe.nop(&mut ctx.code)
+        j_skip_cp := ctx.code.len; xe.nop(&mut ctx.code)
+        xe.patch24(&mut ctx.code, br_nz_cp, xe.encode_bz(1, xe.A13, ctx.code.len - br_nz_cp))
+        emit_load_i32(&mut ctx, xe.A4, stride)
+        xe.mull(&mut ctx.code, xe.A4, xe.A13, xe.A4)
+        xe.mov(&mut ctx.code, xe.A2, xe.A14)
+        xe.mov(&mut ctx.code, xe.A3, xe.A12)
+        emit_call_rt(&mut ctx, RT_MEMCPY)
+        xe.patch24(&mut ctx.code, j_skip_cp, xe.encode_j(ctx.code.len - j_skip_cp))
+
+        xe.mov(&mut ctx.code, xe.A2, xe.A12)
+        emit_call_rt(&mut ctx, RT_FREE_BUF)
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 0)
+
+        ok_res_off := ctx.code.len
+        xe.patch24(&mut ctx.code, j_keep_ok, xe.encode_j(ok_res_off - j_keep_ok))
+        if id == hb.INTRINSIC_ARR_TRY_RESERVE && tm.dest_val >= 0 {
+            xe.movi(&mut ctx.code, xe.A2, 0) // ReserveStatus.Ok
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        j_res_done := ctx.code.len; xe.nop(&mut ctx.code)
+
+        bad_cap_off := ctx.code.len
+        for jbi in 0..j_bad_cap_list.len {
+            xe.patch24(&mut ctx.code, j_bad_cap_list[jbi], xe.encode_j(bad_cap_off - j_bad_cap_list[jbi]))
+        }
+        if id == hb.INTRINSIC_ARR_RESERVE {
+            emit_load_i32(&mut ctx, xe.A2, hb.TRAP_PANIC)
+            emit_call_rt(&mut ctx, RT_TRAP)
+        } else {
+            if tm.dest_val >= 0 {
+                xe.movi(&mut ctx.code, xe.A2, 1) // ReserveStatus.InvalidCapacity
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            }
+            if j_oom_tr >= 0 {
+                j_done_inv := ctx.code.len; xe.nop(&mut ctx.code)
+                xe.patch24(&mut ctx.code, j_oom_tr, xe.encode_j(ctx.code.len - j_oom_tr))
+                if tm.dest_val >= 0 {
+                    xe.movi(&mut ctx.code, xe.A2, 2) // ReserveStatus.OutOfMemory
+                    emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                }
+                xe.patch24(&mut ctx.code, j_done_inv, xe.encode_j(ctx.code.len - j_done_inv))
+            }
+        }
+        xe.patch24(&mut ctx.code, j_res_done, xe.encode_j(ctx.code.len - j_res_done))
+        return
+    }
+
+    if id == hb.INTRINSIC_ARR_TRY_PUSH && tm.arg_len >= 2 {
+        arr_ref := f.val_args[tm.arg_start]
+        elem_v := f.val_args[tm.arg_start + 1]
+        elem_ty := f.vals[elem_v].ty
+        elem_al := type_align(&types, elem_ty)
+        elem_sz := type_size(&types, elem_ty)
+        stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+
+        emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
+        xe.l32i(&mut ctx.code, xe.A12, xe.A2, 0)        // arr_ptr
+        emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8) // len
+        emit_load_base_32(&mut ctx, xe.A14, xe.A12, -4) // cap
+        br_full := ctx.code.len; xe.nop(&mut ctx.code)  // bge a13, a14, full
+        emit_load_i32(&mut ctx, xe.A2, stride)
+        xe.mull(&mut ctx.code, xe.A2, xe.A13, xe.A2)
+        xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+        erep := val_rep(&types, elem_ty)
+        if erep == .RepFat || erep == .RepI64 {
+            emit_load_val64(&mut ctx, &types, &f, &fr, elem_v, xe.A4, xe.A5)
+            xe.s32i(&mut ctx.code, xe.A4, xe.A2, 0)
+            xe.s32i(&mut ctx.code, xe.A5, xe.A2, 4)
+        } else if erep == .RepAgg {
+            emit_load_val32(&mut ctx, &f, &fr, elem_v, xe.A3)
+            emit_memcpy_call(&mut ctx, xe.A2, xe.A3, elem_sz)
+        } else if erep != .RepVoid {
+            emit_load_val32(&mut ctx, &f, &fr, elem_v, xe.A3)
+            emit_mem_store_scalar(&mut ctx, &types, elem_ty, xe.A3, xe.A2, 0)
+        }
+        xe.addi(&mut ctx.code, xe.A13, xe.A13, 1)
+        emit_store_base_32(&mut ctx, xe.A13, xe.A12, -8)
+        if tm.dest_val >= 0 {
+            xe.movi(&mut ctx.code, xe.A2, 1)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        br_done := ctx.code.len; xe.nop(&mut ctx.code)
+        full_off := ctx.code.len
+        xe.patch24(&mut ctx.code, br_full, xe.encode_br(10, xe.A13, xe.A14, full_off - br_full))
+        if tm.dest_val >= 0 {
+            xe.movi(&mut ctx.code, xe.A2, 0)
+            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+        }
+        xe.patch24(&mut ctx.code, br_done, xe.encode_j(ctx.code.len - br_done))
         return
     }
 
@@ -2606,6 +3143,10 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
         xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
         emit_call_rt(&mut ctx, RT_ALLOC)
+        xe.movi(&mut ctx.code, xe.A8, 1)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
+        xe.movi(&mut ctx.code, xe.A8, 0)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)
         xe.s32i(&mut ctx.code, xe.A13, xe.A2, 8)
         xe.s32i(&mut ctx.code, xe.A14, xe.A2, 12)
         xe.addi(&mut ctx.code, xe.A14, xe.A2, 16) // new_ptr
@@ -2614,6 +3155,8 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         xe.mov(&mut ctx.code, xe.A2, xe.A14)
         xe.mov(&mut ctx.code, xe.A3, xe.A12)
         emit_call_rt(&mut ctx, RT_MEMCPY)
+        xe.mov(&mut ctx.code, xe.A2, xe.A12)
+        emit_call_rt(&mut ctx, RT_FREE_BUF)
         xe.mov(&mut ctx.code, xe.A12, xe.A14)
         emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
         xe.s32i(&mut ctx.code, xe.A12, xe.A2, 0)
@@ -2830,6 +3373,27 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
                 emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A12)
             }
         }
+        if id == hb.INTRINSIC_CLONE && dty >= 0 && dty < types.entries.len {
+            if types.entries[dty].kind == .String {
+                emit_load_val32(&mut ctx, &f, &fr, tm.dest_val, xe.A2)
+                emit_call_rt(&mut ctx, RT_STR_RETAIN)
+                emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+            } else if dty < ctx.clone_needed.len && ctx.clone_needed[dty] {
+                if drep == .RepAgg {
+                    emit_load_val32(&mut ctx, &f, &fr, tm.dest_val, xe.A2)
+                    emit_call_helper(&mut ctx, true, dty)
+                } else if drep == .RepI32 {
+                    emit_load_val32(&mut ctx, &f, &fr, tm.dest_val, xe.A3)
+                    xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+                    xe.s32i(&mut ctx.code, xe.A3, xe.SP, 0)
+                    xe.mov(&mut ctx.code, xe.A2, xe.SP)
+                    emit_call_helper(&mut ctx, true, dty)
+                    xe.l32i(&mut ctx.code, xe.A2, xe.SP, 0)
+                    xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+                    emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
+                }
+            }
+        }
         return
     }
 
@@ -2862,7 +3426,13 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
         return
     }
-    if (id == hb.INTRINSIC_SYS_FREE || id == hb.INTRINSIC_SYS_POOL_FREE) { return }
+    if (id == hb.INTRINSIC_SYS_FREE || id == hb.INTRINSIC_SYS_POOL_FREE) {
+        if tm.arg_len >= 1 {
+            emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
+            emit_call_rt(&mut ctx, RT_FREE)
+        }
+        return
+    }
     if id == hb.INTRINSIC_SYS_MEM_COPY && tm.arg_len >= 3 {
         emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
         emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
@@ -3227,7 +3797,412 @@ fn emit_func(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc) {
     }
 }
 
+fn esp_type_needs_drop_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    if state[ty] == 2 { return true }
+    if state[ty] == 1 || state[ty] == 3 { return false }
+    state[ty] = 1
+    te := &types.entries[ty]
+    k := te.kind
+    mut res := false
+    if te.dispose_fn >= 0 || k == .String || k == .Array {
+        res = true
+    } else if k == .FixedArr {
+        res = esp_type_needs_drop_rec(&types, te.inner_a, &mut state)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        res = false
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            if esp_type_needs_drop_rec(&types, types.fields[te.inner_a + fi].ty, &mut state) {
+                res = true
+                break
+            }
+        }
+    } else if k == .Enum && te.size > 4 {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for fi in 0..v.payload_count {
+                if esp_type_needs_drop_rec(&types, types.fields[v.payload_start + fi].ty, &mut state) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    }
+    state[ty] = if res { 2 } else { 3 }
+    res
+}
+
+fn esp_mark_reachable_drop_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed: &mut []bool) {
+    if ty < 0 || ty >= types.entries.len || !needs[ty] || needed[ty] { return }
+    needed[ty] = true
+    te := &types.entries[ty]
+    k := te.kind
+    if k == .Array || k == .FixedArr {
+        esp_mark_reachable_drop_ty(&types, te.inner_a, &needs, &mut needed)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        return
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            esp_mark_reachable_drop_ty(&types, types.fields[te.inner_a + fi].ty, &needs, &mut needed)
+        }
+    } else if k == .Enum && te.size > 4 {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for fi in 0..v.payload_count {
+                esp_mark_reachable_drop_ty(&types, types.fields[v.payload_start + fi].ty, &needs, &mut needed)
+            }
+        }
+    }
+}
+
+fn esp_type_needs_clone_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    if state[ty] == 2 { return true }
+    if state[ty] == 1 || state[ty] == 3 { return false }
+    state[ty] = 1
+    te := &types.entries[ty]
+    k := te.kind
+    mut res := false
+    if k == .String || k == .Array {
+        res = true
+    } else if k == .FixedArr {
+        res = esp_type_needs_clone_rec(&types, te.inner_a, &mut state)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        res = false
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            if esp_type_needs_clone_rec(&types, types.fields[te.inner_a + fi].ty, &mut state) {
+                res = true
+                break
+            }
+        }
+    } else if k == .Enum && te.size > 4 {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for fi in 0..v.payload_count {
+                if esp_type_needs_clone_rec(&types, types.fields[v.payload_start + fi].ty, &mut state) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    }
+    state[ty] = if res { 2 } else { 3 }
+    res
+}
+
+fn esp_mark_reachable_clone_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed: &mut []bool) {
+    if ty < 0 || ty >= types.entries.len || !needs[ty] || needed[ty] { return }
+    needed[ty] = true
+    te := &types.entries[ty]
+    k := te.kind
+    if k == .Array || k == .FixedArr {
+        esp_mark_reachable_clone_ty(&types, te.inner_a, &needs, &mut needed)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        return
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            esp_mark_reachable_clone_ty(&types, types.fields[te.inner_a + fi].ty, &needs, &mut needed)
+        }
+    } else if k == .Enum && te.size > 4 {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for fi in 0..v.payload_count {
+                esp_mark_reachable_clone_ty(&types, types.fields[v.payload_start + fi].ty, &needs, &mut needed)
+            }
+        }
+    }
+}
+
+fn emit_esp_drop_slot(ctx: &mut EspCtx, types: &ht.TypeTable, fty: i32, base_reg: i32, off: i32) {
+    if fty < 0 || fty >= ctx.drop_needed.len || !ctx.drop_needed[fty] { return }
+    fk := types.entries[fty].kind
+    if fk == .String {
+        emit_load_base_32(&mut ctx, xe.A2, base_reg, off)
+        emit_call_rt(&mut ctx, RT_STR_DROP)
+    } else if fk == .Array && types.entries[fty].inner_a >= 0 &&
+        types.entries[fty].inner_a < ctx.drop_needed.len &&
+        !ctx.drop_needed[types.entries[fty].inner_a] {
+        emit_load_base_32(&mut ctx, xe.A2, base_reg, off)
+        emit_call_rt(&mut ctx, RT_FREE_BUF)
+    } else {
+        emit_add_imm(&mut ctx, xe.A2, base_reg, off)
+        emit_call_helper(&mut ctx, false, fty)
+    }
+}
+
+fn emit_esp_clone_slot(ctx: &mut EspCtx, types: &ht.TypeTable, fty: i32, base_reg: i32, off: i32) {
+    if fty < 0 || fty >= ctx.clone_needed.len || !ctx.clone_needed[fty] { return }
+    fk := types.entries[fty].kind
+    if fk == .String {
+        emit_load_base_32(&mut ctx, xe.A2, base_reg, off)
+        emit_call_rt(&mut ctx, RT_STR_RETAIN)
+        emit_store_base_32(&mut ctx, xe.A2, base_reg, off)
+    } else {
+        emit_add_imm(&mut ctx, xe.A2, base_reg, off)
+        emit_call_helper(&mut ctx, true, fty)
+    }
+}
+
+fn emit_esp_drop_helper(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32) {
+    align_code4(&mut ctx)
+    ctx.drop_offsets[ty] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -32)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 28)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 24)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 20)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 16)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2)
+
+    te := &types.entries[ty]
+    k := te.kind
+    mut j_done_list: []i32 = []
+
+    if k == .String {
+        xe.l32i(&mut ctx.code, xe.A2, xe.A12, 0)
+        emit_call_rt(&mut ctx, RT_STR_DROP)
+    } else if k == .Array {
+        xe.l32i(&mut ctx.code, xe.A12, xe.A12, 0) // arr_ptr
+        emit_load_u32(&mut ctx, xe.A8, DRAM_GLOB_HEAP_BASE)
+        xe.l32i(&mut ctx.code, xe.A8, xe.A8, 0)
+        xe.addi(&mut ctx.code, xe.A8, xe.A8, 24)
+        xe.bgeu(&mut ctx.code, xe.A12, xe.A8, 6)
+        j_lo := ctx.code.len; xe.nop(&mut ctx.code)
+        j_done_list.push(j_lo)
+        emit_load_u32(&mut ctx, xe.A9, DRAM_GLOB_HP)
+        xe.l32i(&mut ctx.code, xe.A9, xe.A9, 0)
+        xe.bltu(&mut ctx.code, xe.A12, xe.A9, 6)
+        j_hi := ctx.code.len; xe.nop(&mut ctx.code)
+        j_done_list.push(j_hi)
+        xe.addi(&mut ctx.code, xe.A8, xe.A12, -16)
+        xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)
+        xe.movi(&mut ctx.code, xe.A10, 1)
+        xe.beq(&mut ctx.code, xe.A9, xe.A10, 6)
+        j_ow := ctx.code.len; xe.nop(&mut ctx.code)
+        j_done_list.push(j_ow)
+        xe.movi(&mut ctx.code, xe.A10, 0)
+        xe.s32i(&mut ctx.code, xe.A10, xe.A8, 0)
+
+        elem_ty := te.inner_a
+        if elem_ty >= 0 && elem_ty < ctx.drop_needed.len && ctx.drop_needed[elem_ty] {
+            elem_al := type_align(&types, elem_ty)
+            elem_sz := type_size(&types, elem_ty)
+            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+            emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8) // len
+            xe.movi(&mut ctx.code, xe.A14, 0)
+            lp := ctx.code.len
+            xe.blt(&mut ctx.code, xe.A14, xe.A13, 6)
+            j_free_arr := ctx.code.len; xe.nop(&mut ctx.code)
+            emit_load_i32(&mut ctx, xe.A2, stride)
+            xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
+            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+            emit_esp_drop_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
+            xe.addi(&mut ctx.code, xe.A14, xe.A14, 1)
+            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
+            xe.patch24(&mut ctx.code, j_free_arr, xe.encode_j(ctx.code.len - j_free_arr))
+        }
+        xe.addi(&mut ctx.code, xe.A2, xe.A12, -16)
+        emit_call_rt(&mut ctx, RT_FREE)
+    } else if k == .FixedArr {
+        elem_ty := te.inner_a
+        flen := te.count
+        if flen > 0 && elem_ty >= 0 && elem_ty < ctx.drop_needed.len && ctx.drop_needed[elem_ty] {
+            elem_al := type_align(&types, elem_ty)
+            elem_sz := type_size(&types, elem_ty)
+            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+            emit_load_i32(&mut ctx, xe.A13, flen)
+            xe.movi(&mut ctx.code, xe.A14, 0)
+            lp := ctx.code.len
+            xe.blt(&mut ctx.code, xe.A14, xe.A13, 6)
+            j_fd := ctx.code.len; xe.nop(&mut ctx.code)
+            j_done_list.push(j_fd)
+            emit_load_i32(&mut ctx, xe.A2, stride)
+            xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
+            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+            emit_esp_drop_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
+            xe.addi(&mut ctx.code, xe.A14, xe.A14, 1)
+            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
+        }
+    } else if (k == .Struct && ht.find_map_inst(&types, ty) < 0) || k == .Tuple {
+        if te.dispose_fn >= 0 && te.dispose_fn < ctx.fn_offsets.len && ctx.fn_offsets[te.dispose_fn] >= 0 {
+            xe.mov(&mut ctx.code, xe.A2, xe.A12)
+            emit_call_fn(&mut ctx, te.dispose_fn)
+        }
+        for fi in 0..te.count {
+            fld := &types.fields[te.inner_a + fi]
+            emit_esp_drop_slot(&mut ctx, &types, fld.ty, xe.A12, fld.offset)
+        }
+    } else if k == .Enum {
+        if te.dispose_fn >= 0 && te.dispose_fn < ctx.fn_offsets.len && ctx.fn_offsets[te.dispose_fn] >= 0 {
+            xe.mov(&mut ctx.code, xe.A2, xe.A12)
+            emit_call_fn(&mut ctx, te.dispose_fn)
+        }
+        if te.size > 4 {
+            xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0) // discriminant tag
+            for vi in 0..te.count {
+                v := &types.variants[te.inner_a + vi]
+                mut has_d := false
+                for fi in 0..v.payload_count {
+                    fty := types.fields[v.payload_start + fi].ty
+                    if fty >= 0 && fty < ctx.drop_needed.len && ctx.drop_needed[fty] { has_d = true; break }
+                }
+                if !has_d { continue }
+                emit_load_i32(&mut ctx, xe.A8, i32(v.tag_value))
+                xe.beq(&mut ctx.code, xe.A13, xe.A8, 6)
+                j_nx := ctx.code.len; xe.nop(&mut ctx.code)
+                for fi in 0..v.payload_count {
+                    fty := types.fields[v.payload_start + fi].ty
+                    off := enum_payload_offset(&types, ty, vi, fi)
+                    emit_esp_drop_slot(&mut ctx, &types, fty, xe.A12, off)
+                }
+                j_ed := ctx.code.len; xe.nop(&mut ctx.code)
+                j_done_list.push(j_ed)
+                xe.patch24(&mut ctx.code, j_nx, xe.encode_j(ctx.code.len - j_nx))
+            }
+        }
+    }
+
+    done_off := ctx.code.len
+    for jdi in 0..j_done_list.len {
+        xe.patch24(&mut ctx.code, j_done_list[jdi], xe.encode_j(done_off - j_done_list[jdi]))
+    }
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 16)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 20)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 24)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 28)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 32)
+    xe.ret(&mut ctx.code)
+}
+
+fn emit_esp_clone_helper(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32) {
+    align_code4(&mut ctx)
+    ctx.clone_offsets[ty] = ctx.code.len
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, -32)
+    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 28)
+    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 24)
+    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 20)
+    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 16)
+    xe.mov(&mut ctx.code, xe.A12, xe.A2) // ptr_to_val
+
+    te := &types.entries[ty]
+    k := te.kind
+    mut j_done_list: []i32 = []
+
+    if k == .String {
+        xe.l32i(&mut ctx.code, xe.A2, xe.A12, 0)
+        emit_call_rt(&mut ctx, RT_STR_RETAIN)
+        xe.s32i(&mut ctx.code, xe.A2, xe.A12, 0)
+    } else if k == .Array {
+        elem_ty := te.inner_a
+        elem_al := type_align(&types, elem_ty)
+        elem_sz := type_size(&types, elem_ty)
+        stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+        xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0) // old_ptr
+        emit_load_base_32(&mut ctx, xe.A14, xe.A13, -8) // len
+        br_non_empty := ctx.code.len; xe.nop(&mut ctx.code)
+        emit_load_u32(&mut ctx, xe.A8, DRAM_EMPTY_PTR)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A12, 0)
+        j_emp := ctx.code.len; xe.nop(&mut ctx.code)
+        j_done_list.push(j_emp)
+        xe.patch24(&mut ctx.code, br_non_empty, xe.encode_bz(1, xe.A14, ctx.code.len - br_non_empty))
+        emit_load_i32(&mut ctx, xe.A2, stride)
+        xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
+        xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
+        emit_call_rt(&mut ctx, RT_ALLOC)
+        xe.movi(&mut ctx.code, xe.A8, 1)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
+        xe.movi(&mut ctx.code, xe.A8, 0)
+        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)
+        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 8)
+        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 12)
+        xe.addi(&mut ctx.code, xe.A8, xe.A2, 16) // new_ptr
+        xe.s32i(&mut ctx.code, xe.A8, xe.A12, 0)  // *ptr_to_val = new_ptr
+        xe.mov(&mut ctx.code, xe.A12, xe.A8)     // a12 = new_ptr
+        emit_load_i32(&mut ctx, xe.A4, stride)
+        xe.mull(&mut ctx.code, xe.A4, xe.A14, xe.A4)
+        xe.mov(&mut ctx.code, xe.A2, xe.A12)
+        xe.mov(&mut ctx.code, xe.A3, xe.A13)
+        emit_call_rt(&mut ctx, RT_MEMCPY)
+        if elem_ty >= 0 && elem_ty < ctx.clone_needed.len && ctx.clone_needed[elem_ty] {
+            xe.movi(&mut ctx.code, xe.A13, 0) // i = 0
+            lp := ctx.code.len
+            xe.blt(&mut ctx.code, xe.A13, xe.A14, 6)
+            j_cd := ctx.code.len; xe.nop(&mut ctx.code)
+            j_done_list.push(j_cd)
+            emit_load_i32(&mut ctx, xe.A2, stride)
+            xe.mull(&mut ctx.code, xe.A2, xe.A13, xe.A2)
+            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+            emit_esp_clone_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
+            xe.addi(&mut ctx.code, xe.A13, xe.A13, 1)
+            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
+        }
+    } else if k == .FixedArr {
+        elem_ty := te.inner_a
+        flen := te.count
+        if flen > 0 && elem_ty >= 0 && elem_ty < ctx.clone_needed.len && ctx.clone_needed[elem_ty] {
+            elem_al := type_align(&types, elem_ty)
+            elem_sz := type_size(&types, elem_ty)
+            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+            emit_load_i32(&mut ctx, xe.A14, flen)
+            xe.movi(&mut ctx.code, xe.A13, 0)
+            lp := ctx.code.len
+            xe.blt(&mut ctx.code, xe.A13, xe.A14, 6)
+            j_cd := ctx.code.len; xe.nop(&mut ctx.code)
+            j_done_list.push(j_cd)
+            emit_load_i32(&mut ctx, xe.A2, stride)
+            xe.mull(&mut ctx.code, xe.A2, xe.A13, xe.A2)
+            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
+            emit_esp_clone_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
+            xe.addi(&mut ctx.code, xe.A13, xe.A13, 1)
+            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
+        }
+    } else if (k == .Struct && ht.find_map_inst(&types, ty) < 0) || k == .Tuple {
+        for fi in 0..te.count {
+            fld := &types.fields[te.inner_a + fi]
+            emit_esp_clone_slot(&mut ctx, &types, fld.ty, xe.A12, fld.offset)
+        }
+    } else if k == .Enum && te.size > 4 {
+        xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0)
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            mut has_c := false
+            for fi in 0..v.payload_count {
+                fty := types.fields[v.payload_start + fi].ty
+                if fty >= 0 && fty < ctx.clone_needed.len && ctx.clone_needed[fty] { has_c = true; break }
+            }
+            if !has_c { continue }
+            emit_load_i32(&mut ctx, xe.A8, i32(v.tag_value))
+            xe.beq(&mut ctx.code, xe.A13, xe.A8, 6)
+            j_nx := ctx.code.len; xe.nop(&mut ctx.code)
+            for fi in 0..v.payload_count {
+                fty := types.fields[v.payload_start + fi].ty
+                off := enum_payload_offset(&types, ty, vi, fi)
+                emit_esp_clone_slot(&mut ctx, &types, fty, xe.A12, off)
+            }
+            j_ed := ctx.code.len; xe.nop(&mut ctx.code)
+            j_done_list.push(j_ed)
+            xe.patch24(&mut ctx.code, j_nx, xe.encode_j(ctx.code.len - j_nx))
+        }
+    }
+
+    done_off := ctx.code.len
+    for jdi in 0..j_done_list.len {
+        xe.patch24(&mut ctx.code, j_done_list[jdi], xe.encode_j(done_off - j_done_list[jdi]))
+    }
+    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 16)
+    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 20)
+    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 24)
+    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 28)
+    xe.addi(&mut ctx.code, xe.SP, xe.SP, 32)
+    xe.ret(&mut ctx.code)
+}
+
 pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
+    types := &hir.types
+    nt := types.entries.len
     mut ctx := new_ctx()
     mut max_fid := hir.fns.len
     for i in 0..prog.funcs.len {
@@ -3235,12 +4210,70 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
     }
     for _ in 0..max_fid { ctx.fn_offsets.push(-1) }
 
+    // Pre-compute reachable drop & deep-clone type helpers before lowering functions
+    mut drop_state: []i8 = []
+    mut drop_needs: []bool = []
+    mut clone_state: []i8 = []
+    mut clone_needs: []bool = []
+    for _ in 0..nt {
+        drop_state.push(0); drop_needs.push(false); ctx.drop_needed.push(false); ctx.drop_offsets.push(-1)
+        clone_state.push(0); clone_needs.push(false); ctx.clone_needed.push(false); ctx.clone_offsets.push(-1)
+    }
+    for ty in 0..nt {
+        drop_needs[ty] = esp_type_needs_drop_rec(&types, ty, &mut drop_state)
+        clone_needs[ty] = esp_type_needs_clone_rec(&types, ty, &mut clone_state)
+    }
+    for i in 0..prog.funcs.len {
+        sf := &prog.funcs[i]
+        if sf.is_extern { continue }
+        for ti in 0..sf.terms.len {
+            tm := &sf.terms[ti]
+            if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_DROP && tm.arg_len > 0 {
+                av := sf.val_args[tm.arg_start]
+                if av >= 0 && av < sf.vals.len {
+                    ty := sf.vals[av].ty
+                    is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+                    inner := if is_ref { types.entries[ty].inner_a } else { ty }
+                    esp_mark_reachable_drop_ty(&types, inner, &drop_needs, &mut ctx.drop_needed)
+                }
+            } else if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_ARR_CLEAR && tm.arg_len > 0 {
+                av := sf.val_args[tm.arg_start]
+                if av >= 0 && av < sf.vals.len {
+                    ty := sf.vals[av].ty
+                    is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+                    a_ty := if is_ref { types.entries[ty].inner_a } else { ty }
+                    if a_ty >= 0 && a_ty < nt && types.entries[a_ty].kind == .Array {
+                        esp_mark_reachable_drop_ty(&types, types.entries[a_ty].inner_a, &drop_needs, &mut ctx.drop_needed)
+                    }
+                }
+            } else if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_CLONE &&
+                tm.dest_val >= 0 && tm.dest_val < sf.vals.len {
+                esp_mark_reachable_clone_ty(&types, sf.vals[tm.dest_val].ty, &clone_needs, &mut ctx.clone_needed)
+            }
+        }
+    }
+
     emit_start_entry(&mut ctx, prog.entry_fn)
     emit_runtime_helpers(&mut ctx)
     for i in 0..prog.funcs.len {
         sf := &prog.funcs[i]
         if sf.is_extern { continue }
         emit_func(&mut ctx, &hir, &sf)
+    }
+
+    // Emit lazily-needed drop & deep-clone helpers
+    for ty in 0..nt {
+        if ctx.drop_needed[ty] {
+            tk := types.entries[ty].kind
+            if tk != .String && !(tk == .Array && types.entries[ty].inner_a >= 0 && !ctx.drop_needed[types.entries[ty].inner_a]) {
+                emit_esp_drop_helper(&mut ctx, &types, ty)
+            }
+        }
+    }
+    for ty in 0..nt {
+        if ctx.clone_needed[ty] && types.entries[ty].kind != .String {
+            emit_esp_clone_helper(&mut ctx, &types, ty)
+        }
     }
 
     // Now that all static rodata is interned, finalize heap_base in literal pool
@@ -3269,6 +4302,15 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
             pc_va := ei.IRAM_BASE + u32(code_base + cf.code_off)
             xe.patch24(&mut ctx.code, cf.code_off, xe.encode_call0(pc_va, target_va))
         }
+    }
+
+    for hi in 0..ctx.helper_fixups.len {
+        hf := ctx.helper_fixups[hi]
+        target_off := if hf.is_clone { ctx.clone_offsets[hf.ty] } else { ctx.drop_offsets[hf.ty] }
+        assert(target_off >= 0)
+        target_va := ei.IRAM_BASE + u32(code_base + target_off)
+        pc_va := ei.IRAM_BASE + u32(code_base + hf.code_off)
+        xe.patch24(&mut ctx.code, hf.code_off, xe.encode_call0(pc_va, target_va))
     }
 
     for li in 0..ctx.lit_fixups.len {
