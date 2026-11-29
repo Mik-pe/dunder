@@ -25,7 +25,8 @@ import object_module as om
 const GL_SP: i32 = 0 // Linear-memory downward-growing stack pointer (mut i32)
 const GL_HP: i32 = 1 // Linear-memory upward-growing bump heap pointer (mut i32)
 
-const WASI_SCRATCH: i32 = 64  // 64..255: iovecs (16B), nwritten (4B), digit/str scratch
+const WASI_SCRATCH: i32 = 64  // 64..223: iovecs (16B), nwritten (4B), digit/str/map scratch
+const FREE_LIST_HEAD: i32 = 248 // 4B head pointer of bump/pool free list (< DATA_BASE=256)
 const DATA_BASE: i32    = 256 // Start of static read-only data segment
 const STACK_BYTES: i32  = 1048576 // 1 MiB shadow stack for StackSlots & aggregate temps
 
@@ -349,6 +350,8 @@ struct WasmCtx {
 
     // Internal native-local runtime helper function indices
     fn_rt_alloc: i32,
+    fn_rt_alloc_try: i32,
+    fn_rt_free: i32,
     fn_rt_mem_eq: i32,
     fn_rt_str_concat: i32,
     fn_rt_trap: i32,
@@ -374,6 +377,7 @@ struct WasmCtx {
     fn_fmt_float: i32,
     clone_fns: []i32,
     drop_fns: []i32,
+    closure_drop_fns: []i32,
     fnptr_thunk_fnptr_sigs: []i32,
     fnptr_thunk_slots: []i32,
     fnptr_thunk_nparams: []i32,
@@ -403,6 +407,8 @@ fn new_ctx(is_wasi: bool) -> WasmCtx {
         fn_host_print_string: -1,
         fn_rt_host_print_str: -1,
         fn_rt_alloc: -1,
+        fn_rt_alloc_try: -1,
+        fn_rt_free: -1,
         fn_rt_mem_eq: -1,
         fn_rt_str_concat: -1,
         fn_rt_trap: -1,
@@ -426,6 +432,7 @@ fn new_ctx(is_wasi: bool) -> WasmCtx {
         fn_fmt_float: -1,
         clone_fns: [],
         drop_fns: [],
+        closure_drop_fns: [],
         fnptr_thunk_fnptr_sigs: [],
         fnptr_thunk_slots: [],
         fnptr_thunk_nparams: [],
@@ -672,56 +679,123 @@ fn emit_narrow_normalize(out: &mut []u8, k: ht.TypeKind) {
 // =========================================================================
 
 // __rt_alloc(size: i32) -> i32
-// Bump-allocates 8-byte aligned memory from global $hp, calling memory.grow when needed.
-fn emit_rt_alloc_body(out: &mut []u8) {
+// Try-allocates 8-byte aligned memory: first checks free list at FREE_LIST_HEAD,
+// then bump-allocates from global $hp with an 8-byte size header, returning 0 on OOM.
+fn emit_rt_alloc_try_body(out: &mut []u8) {
     // param 0 = size: i32
-    // local 1 = ptr: i32, local 2 = new_end: i32, local 3 = need_pages: i32
-    emit_local_decls(&mut out, 3, 0, 0, 0)
-    // aligned_size = (size + 7) & ~7 (min 8 bytes so zero-size allocs have distinct non-null addr)
-    emit_local_get(&mut out, 0)
-    b.i32_const(&mut out, 7)
-    b.op(&mut out, OP_I32_ADD)
-    b.i32_const(&mut out, -8)
-    b.op(&mut out, OP_I32_AND)
-    emit_local_tee(&mut out, 0)
-    b.i32_const(&mut out, 0)
-    b.op(&mut out, OP_I32_LE_S)
+    // locals: 1 = raw/cur, 2 = new_end/prev, 3 = need_pages/next, 4 = ptr
+    emit_local_decls(&mut out, 4, 0, 0, 0)
+    // Reject negative or near-i32-max sizes
+    emit_local_get(&mut out, 0); b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_LT_S)
     b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
-    b.i32_const(&mut out, 8)
-    emit_local_set(&mut out, 0)
+    b.i32_const(&mut out, 0); b.op(&mut out, OP_RETURN)
+    b.op(&mut out, OP_END)
+    emit_local_get(&mut out, 0); b.i32_const(&mut out, 2147483632); b.op(&mut out, OP_I32_GT_S)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    b.i32_const(&mut out, 0); b.op(&mut out, OP_RETURN)
+    b.op(&mut out, OP_END)
+    // aligned_size = (size + 7) & ~7 (min 8 bytes so zero-size allocs have distinct non-null addr)
+    emit_local_get(&mut out, 0); b.i32_const(&mut out, 7); b.op(&mut out, OP_I32_ADD)
+    b.i32_const(&mut out, -8); b.op(&mut out, OP_I32_AND)
+    emit_local_tee(&mut out, 0)
+    b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_LE_S)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    b.i32_const(&mut out, 8); emit_local_set(&mut out, 0)
     b.op(&mut out, OP_END)
 
-    // ptr = $hp; new_end = ptr + size
-    emit_hp_get(&mut out)
-    emit_local_tee(&mut out, 1)
-    emit_local_get(&mut out, 0)
-    b.op(&mut out, OP_I32_ADD)
-    emit_local_tee(&mut out, 2)
+    // First-fit search in free list headed at [FREE_LIST_HEAD]
+    b.i32_const(&mut out, 0); emit_local_set(&mut out, 2) // prev = 0
+    b.i32_const(&mut out, FREE_LIST_HEAD); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, 1) // cur
+    b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+    b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+    emit_local_get(&mut out, 1); b.op(&mut out, OP_I32_EQZ); b.indexed(&mut out, OP_BR_IF, 1)
+    emit_local_get(&mut out, 1); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
+    emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
+    emit_local_get(&mut out, 0); b.op(&mut out, OP_I32_GE_U)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    emit_local_get(&mut out, 1); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, 3) // next
+    emit_local_get(&mut out, 2); b.op(&mut out, OP_I32_EQZ)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    b.i32_const(&mut out, FREE_LIST_HEAD); emit_local_get(&mut out, 3); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+    b.op(&mut out, OP_ELSE)
+    emit_local_get(&mut out, 2); emit_local_get(&mut out, 3); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+    b.op(&mut out, OP_END)
+    emit_local_get(&mut out, 1); b.i32_const(&mut out, 0); emit_local_get(&mut out, 0); emit_mem_fill(&mut out)
+    emit_local_get(&mut out, 1); b.op(&mut out, OP_RETURN)
+    b.op(&mut out, OP_END)
+    emit_local_get(&mut out, 1); emit_local_set(&mut out, 2) // prev = cur
+    emit_local_get(&mut out, 1); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, 1) // cur = next
+    b.indexed(&mut out, OP_BR, 0)
+    b.op(&mut out, OP_END)
+    b.op(&mut out, OP_END)
+
+    // Bump allocate: raw = $hp, ptr = raw + 8, new_end = ptr + aligned_size
+    emit_hp_get(&mut out); emit_local_tee(&mut out, 1)
+    b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_ADD); emit_local_tee(&mut out, 4)
+    emit_local_get(&mut out, 0); b.op(&mut out, OP_I32_ADD); emit_local_tee(&mut out, 2)
+    // Check unsigned wraparound (new_end <u ptr)
+    emit_local_get(&mut out, 4); b.op(&mut out, OP_I32_LT_U)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    b.i32_const(&mut out, 0); b.op(&mut out, OP_RETURN)
+    b.op(&mut out, OP_END)
 
     // if (new_end >u memory.size * 65536) grow!
+    emit_local_get(&mut out, 2)
     b.op(&mut out, OP_MEM_SIZE); b.op(&mut out, 0)
     b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_SHL)
     b.op(&mut out, OP_I32_GT_U)
     b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
-    emit_local_get(&mut out, 2)
-    b.i32_const(&mut out, 65535); b.op(&mut out, OP_I32_ADD)
+    emit_local_get(&mut out, 2); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_SUB)
     b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_SHR_U)
+    b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD)
     b.op(&mut out, OP_MEM_SIZE); b.op(&mut out, 0)
     b.op(&mut out, OP_I32_SUB)
-    emit_local_set(&mut out, 3)
-    emit_local_get(&mut out, 3)
+    emit_local_tee(&mut out, 3)
     b.op(&mut out, OP_MEM_GROW); b.op(&mut out, 0)
-    b.i32_const(&mut out, -1)
-    b.op(&mut out, OP_I32_EQ)
+    b.i32_const(&mut out, -1); b.op(&mut out, OP_I32_EQ)
     b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
-    b.op(&mut out, OP_UNREACHABLE)
+    b.i32_const(&mut out, 0); b.op(&mut out, OP_RETURN)
     b.op(&mut out, OP_END)
     b.op(&mut out, OP_END)
 
-    // $hp = new_end; return ptr
-    emit_local_get(&mut out, 2)
-    emit_hp_set(&mut out)
+    // [raw] = aligned_size; $hp = new_end; return ptr
+    emit_local_get(&mut out, 1); emit_local_get(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+    emit_local_get(&mut out, 2); emit_hp_set(&mut out)
+    emit_local_get(&mut out, 4)
+    b.op(&mut out, OP_END)
+}
+
+// Infallible allocator: delegates to __rt_alloc_try and traps on OOM.
+fn emit_rt_alloc_body(out: &mut []u8, fn_alloc_try: i32) {
+    // param 0 = size: i32; local 1 = ptr: i32
+    emit_local_decls(&mut out, 1, 0, 0, 0)
+    emit_local_get(&mut out, 0)
+    emit_call(&mut out, fn_alloc_try)
+    emit_local_tee(&mut out, 1)
+    b.op(&mut out, OP_I32_EQZ)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    b.op(&mut out, OP_UNREACHABLE)
+    b.op(&mut out, OP_END)
     emit_local_get(&mut out, 1)
+    b.op(&mut out, OP_END)
+}
+
+// Frees a block allocated by __rt_alloc / __rt_alloc_try onto the free list.
+fn emit_rt_free_body(out: &mut []u8) {
+    // param 0 = ptr: i32
+    emit_local_decls(&mut out, 0, 0, 0, 0)
+    emit_local_get(&mut out, 0); b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    emit_local_get(&mut out, 0); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
+    emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
+    b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_GT_S)
+    b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+    emit_local_get(&mut out, 0)
+    b.i32_const(&mut out, FREE_LIST_HEAD); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
+    emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+    b.i32_const(&mut out, FREE_LIST_HEAD); emit_local_get(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+    b.op(&mut out, OP_END)
+    b.op(&mut out, OP_END)
     b.op(&mut out, OP_END)
 }
 
@@ -1760,11 +1834,16 @@ fn type_needs_drop_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) -> bool 
     te := &types.entries[ty]
     k := te.kind
     mut res := false
-    if te.dispose_fn >= 0 {
+    if te.dispose_fn >= 0 || k == .ClosureEnv {
         res = true
     } else if k == .Array || k == .FixedArr {
         res = type_needs_drop_rec(&types, te.inner_a, &mut state)
-    } else if (k == .Struct && ht.find_map_inst(&types, ty) < 0) || k == .Tuple {
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        mi := ht.find_map_inst(&types, ty)
+        k_needs := type_needs_drop_rec(&types, types.map_insts[mi].key_ty, &mut state)
+        v_needs := !types.map_insts[mi].is_set && type_needs_drop_rec(&types, types.map_insts[mi].val_ty, &mut state)
+        res = k_needs || v_needs
+    } else if k == .Struct || k == .Tuple {
         for fi in 0..te.count {
             if type_needs_drop_rec(&types, types.fields[te.inner_a + fi].ty, &mut state) {
                 res = true
@@ -1794,7 +1873,13 @@ fn mark_reachable_drop_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed:
     k := te.kind
     if k == .Array || k == .FixedArr {
         mark_reachable_drop_ty(&types, te.inner_a, &needs, &mut needed)
-    } else if (k == .Struct && ht.find_map_inst(&types, ty) < 0) || k == .Tuple {
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        mi := ht.find_map_inst(&types, ty)
+        mark_reachable_drop_ty(&types, types.map_insts[mi].key_ty, &needs, &mut needed)
+        if !types.map_insts[mi].is_set {
+            mark_reachable_drop_ty(&types, types.map_insts[mi].val_ty, &needs, &mut needed)
+        }
+    } else if k == .Struct || k == .Tuple {
         for fi in 0..te.count {
             mark_reachable_drop_ty(&types, types.fields[te.inner_a + fi].ty, &needs, &mut needed)
         }
@@ -1809,10 +1894,72 @@ fn mark_reachable_drop_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed:
 }
 
 // __rt_drop_ty_<ty>(ptr: i32) -> ()
-// Recursively runs `@resource(dispose)` methods for owned Struct/Tuple/Enum/FixedArr/Array values at `ptr`.
-fn emit_rt_drop_body(out: &mut []u8, types: &ht.TypeTable, ty: i32, fn_id_to_wasm: &[]i32, drop_fns: &[]i32) {
+// Recursively runs `@resource(dispose)` methods for owned Struct/Tuple/Enum/FixedArr/Array/Map/ClosureEnv values at `ptr`.
+fn emit_rt_drop_body(out: &mut []u8, types: &ht.TypeTable, ty: i32, fn_id_to_wasm: &[]i32, drop_fns: &[]i32, sig_drop: i32) {
     te := &types.entries[ty]
     k := te.kind
+    if k == .ClosureEnv {
+        // param 0=ptr (points to env_ptr); locals: 1=env_ptr, 2=drop_slot
+        emit_local_decls(&mut out, 2, 0, 0, 0)
+        emit_local_get(&mut out, 0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_tee(&mut out, 1)
+        b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+        b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+        emit_local_get(&mut out, 1); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4); emit_local_tee(&mut out, 2)
+        b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+        b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+        emit_local_get(&mut out, 1)
+        emit_local_get(&mut out, 2)
+        emit_call_indirect(&mut out, sig_drop)
+        b.op(&mut out, OP_END)
+        b.op(&mut out, OP_END)
+        b.op(&mut out, OP_END)
+        return
+    }
+    if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        // param 0=ptr (points to map hdr ptr); locals: 1=hdr, 2=len, 3=i, 4=arr
+        emit_local_decls(&mut out, 4, 0, 0, 0)
+        mi := ht.find_map_inst(&types, ty)
+        k_ty := types.map_insts[mi].key_ty
+        v_ty := types.map_insts[mi].val_ty
+        is_set := types.map_insts[mi].is_set
+        kdf := if k_ty >= 0 && k_ty < drop_fns.len { drop_fns[k_ty] } else { -1 }
+        vdf := if !is_set && v_ty >= 0 && v_ty < drop_fns.len { drop_fns[v_ty] } else { -1 }
+        if kdf >= 0 || vdf >= 0 {
+            emit_local_get(&mut out, 0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_tee(&mut out, 1)
+            b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+            b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, 1); emit_mem_op(&mut out, OP_I32_LOAD, 2, 16); emit_local_set(&mut out, 2)
+            if kdf >= 0 {
+                ks := align_up_i32(if type_size(&types, k_ty) > 0 { type_size(&types, k_ty) } else { 4 }, type_align(&types, k_ty))
+                emit_local_get(&mut out, 1); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, 4)
+                b.i32_const(&mut out, 0); emit_local_set(&mut out, 3)
+                b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+                b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+                emit_local_get(&mut out, 3); emit_local_get(&mut out, 2); b.op(&mut out, OP_I32_GE_S); b.indexed(&mut out, OP_BR_IF, 1)
+                emit_local_get(&mut out, 4); emit_local_get(&mut out, 3); b.i32_const(&mut out, ks); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                emit_call(&mut out, kdf)
+                emit_local_get(&mut out, 3); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, 3)
+                b.indexed(&mut out, OP_BR, 0)
+                b.op(&mut out, OP_END); b.op(&mut out, OP_END)
+            }
+            if vdf >= 0 {
+                vs := align_up_i32(if type_size(&types, v_ty) > 0 { type_size(&types, v_ty) } else { 4 }, type_align(&types, v_ty))
+                emit_local_get(&mut out, 1); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4); emit_local_set(&mut out, 4)
+                b.i32_const(&mut out, 0); emit_local_set(&mut out, 3)
+                b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+                b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+                emit_local_get(&mut out, 3); emit_local_get(&mut out, 2); b.op(&mut out, OP_I32_GE_S); b.indexed(&mut out, OP_BR_IF, 1)
+                emit_local_get(&mut out, 4); emit_local_get(&mut out, 3); b.i32_const(&mut out, vs); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                emit_call(&mut out, vdf)
+                emit_local_get(&mut out, 3); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, 3)
+                b.indexed(&mut out, OP_BR, 0)
+                b.op(&mut out, OP_END); b.op(&mut out, OP_END)
+            }
+            b.op(&mut out, OP_END)
+        }
+        b.op(&mut out, OP_END)
+        return
+    }
     if k == .Array {
         // param 0=ptr (points to array data ptr); locals: 1=arr_ptr, 2=len, 3=i
         emit_local_decls(&mut out, 3, 0, 0, 0)
@@ -1825,8 +1972,11 @@ fn emit_rt_drop_body(out: &mut []u8, types: &ht.TypeTable, ty: i32, fn_id_to_was
             b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
             b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
             emit_local_get(&mut out, 1); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
-            emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, 2)
-            b.i32_const(&mut out, 0); emit_local_set(&mut out, 3)
+            emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_tee(&mut out, 2)
+            b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_GT_S)
+            b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, 1); b.i32_const(&mut out, 12); b.op(&mut out, OP_I32_SUB)
+            emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, 3)
             b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
             b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
             emit_local_get(&mut out, 3); emit_local_get(&mut out, 2); b.op(&mut out, OP_I32_GE_S)
@@ -1837,6 +1987,7 @@ fn emit_rt_drop_body(out: &mut []u8, types: &ht.TypeTable, ty: i32, fn_id_to_was
             emit_call(&mut out, drop_fns[elem_ty])
             emit_local_get(&mut out, 3); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, 3)
             b.indexed(&mut out, OP_BR, 0)
+            b.op(&mut out, OP_END)
             b.op(&mut out, OP_END)
             b.op(&mut out, OP_END)
             b.op(&mut out, OP_END)
@@ -1921,6 +2072,27 @@ fn emit_rt_drop_body(out: &mut []u8, types: &ht.TypeTable, ty: i32, fn_id_to_was
     if te.dispose_fn >= 0 && te.dispose_fn < fn_id_to_wasm.len && fn_id_to_wasm[te.dispose_fn] >= 0 {
         emit_local_get(&mut out, 0)
         emit_call(&mut out, fn_id_to_wasm[te.dispose_fn])
+    }
+    b.op(&mut out, OP_END)
+}
+
+// __rt_cl_drop_<ty>(env_ptr: i32) -> ()
+// Runs drop helpers on owned captures stored in a ClosureEnv starting at offset 8.
+fn emit_rt_closure_drop_body(out: &mut []u8, types: &ht.TypeTable, ty: i32, drop_fns: &[]i32) {
+    emit_local_decls(&mut out, 0, 0, 0, 0)
+    te := &types.entries[ty]
+    mut cap_off := 8
+    for ci in 0..te.count {
+        cty := ht.field_type(&types, ty, ci)
+        al := type_align(&types, cty)
+        cap_off = align_up_i32(cap_off, al)
+        if cty >= 0 && cty < drop_fns.len && drop_fns[cty] >= 0 {
+            emit_local_get(&mut out, 0)
+            if cap_off != 0 { b.i32_const(&mut out, cap_off); b.op(&mut out, OP_I32_ADD) }
+            emit_call(&mut out, drop_fns[cty])
+        }
+        sz := type_size(&types, cty)
+        cap_off += if sz > 0 { sz } else { 4 }
     }
     b.op(&mut out, OP_END)
 }
@@ -3486,8 +3658,12 @@ fn emit_ssa_inst(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         emit_local_tee(&mut out, fc.val_loc_a[ins.res])
         b.i32_const(&mut out, tbl_slot)
         emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+        mut drop_slot := 0
+        if ins.ty >= 0 && ins.ty < ctx.closure_drop_fns.len && ctx.closure_drop_fns[ins.ty] >= 0 {
+            drop_slot = add_table_entry(&mut ctx, ctx.closure_drop_fns[ins.ty])
+        }
         emit_local_get(&mut out, fc.val_loc_a[ins.res])
-        b.i32_const(&mut out, 0)
+        b.i32_const(&mut out, drop_slot)
         emit_mem_op(&mut out, OP_I32_STORE, 2, 4)
 
         mut cap_off := 8
@@ -3797,10 +3973,36 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
 
     if id == hb.INTRINSIC_ARR_CLEAR && tm.arg_len >= 1 {
         arr_ref := f.val_args[tm.arg_start]
+        arr_ref_ty := f.vals[arr_ref].ty
+        arr_ty := if types.entries[arr_ref_ty].kind == .Ref || types.entries[arr_ref_ty].kind == .MutRef {
+            types.entries[arr_ref_ty].inner_a
+        } else { arr_ref_ty }
+        elem_ty := types.entries[arr_ty].inner_a
+        edf := if elem_ty >= 0 && elem_ty < ctx.drop_fns.len { ctx.drop_fns[elem_ty] } else { -1 }
         emit_local_get(&mut out, fc.val_loc_a[arr_ref]); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
-        b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
-        b.i32_const(&mut out, 0)
-        emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+        emit_local_set(&mut out, fc.tmp_i32_0)
+        if edf >= 0 {
+            elem_al := type_align(&types, elem_ty)
+            elem_sz := type_size(&types, elem_ty)
+            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+            emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
+            emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); emit_local_set(&mut out, fc.tmp_i32_1)
+            b.i32_const(&mut out, 0); emit_local_set(&mut out, fc.tmp_i32_2)
+            b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+            b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, fc.tmp_i32_2); emit_local_get(&mut out, fc.tmp_i32_1); b.op(&mut out, OP_I32_GE_S)
+            b.indexed(&mut out, OP_BR_IF, 1)
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+            emit_call(&mut out, edf)
+            emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, fc.tmp_i32_2)
+            b.indexed(&mut out, OP_BR, 0)
+            b.op(&mut out, OP_END); b.op(&mut out, OP_END)
+        }
+        emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
+        b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+        emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 12); b.op(&mut out, OP_I32_SUB)
+        b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
         return
     }
 
@@ -3860,6 +4062,7 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         elem_al := type_align(&types, elem_ty)
         elem_sz := type_size(&types, elem_ty)
         stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+        max_elems: i64 = if stride > 0 { 1073741824 / i64(stride) } else { 268435456 }
 
         // tmp0 = old_ptr, tmp1 = len, tmp2 = cap
         emit_local_get(&mut out, fc.val_loc_a[arr_ref]); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
@@ -3871,47 +4074,112 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         emit_local_set(&mut out, fc.tmp_i32_2)
 
         // tmp_i64_0 = needed (as i64)
-        emit_push_val_as_i32(&mut out, &types, &f, &fc, need_v)
-        b.op(&mut out, OP_I64_EXTEND_I32_S); emit_local_set(&mut out, fc.tmp_i64_0)
+        if val_rep(&types, f.vals[need_v].ty) == .RepI64 {
+            emit_local_get(&mut out, fc.val_loc_a[need_v])
+        } else {
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, need_v)
+            b.op(&mut out, OP_I64_EXTEND_I32_S)
+        }
+        emit_local_set(&mut out, fc.tmp_i64_0)
 
-        // if needed > cap
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
-        emit_local_get(&mut out, fc.tmp_i32_2)
-        b.op(&mut out, OP_I32_GT_S)
-        b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
-        // new_cap = max(cap * 2, needed)
-        emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, 2); b.op(&mut out, OP_I32_MUL)
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
-        emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, 2); b.op(&mut out, OP_I32_MUL)
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
-        b.op(&mut out, OP_I32_GE_S)
-        b.op(&mut out, OP_SELECT)
-        emit_local_tee(&mut out, fc.tmp_i32_2)
-        b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL)
-        b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_ADD)
-        emit_call(&mut out, ctx.fn_rt_alloc)
-        b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_ADD)
-        b.op(&mut out, OP_I64_EXTEND_I32_U); emit_local_set(&mut out, fc.tmp_i64_0)
-        // header: [new_ptr-8] = len, [new_ptr-4] = new_cap
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
-        emit_local_get(&mut out, fc.tmp_i32_1); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 4); b.op(&mut out, OP_I32_SUB)
-        emit_local_get(&mut out, fc.tmp_i32_2); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
-        // copy old elements
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
-        emit_local_get(&mut out, fc.tmp_i32_0)
-        emit_local_get(&mut out, fc.tmp_i32_1); b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL)
-        emit_mem_copy(&mut out)
-        // *arr_ref = new_ptr
-        emit_local_get(&mut out, fc.val_loc_a[arr_ref])
-        emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
-        emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
-        b.op(&mut out, OP_END)
-
-        if id == hb.INTRINSIC_ARR_TRY_RESERVE && tm.dest_val >= 0 {
-            drep := val_rep(&types, f.vals[tm.dest_val].ty)
-            if drep == .RepI32 { b.i32_const(&mut out, 0); emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) }
-            else if drep == .RepI64 { b.constant(&mut out, 0); emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) }
+        // Validate: needed < 0 || needed > max_elems
+        emit_local_get(&mut out, fc.tmp_i64_0); b.constant(&mut out, 0); b.op(&mut out, OP_I64_LT_S)
+        emit_local_get(&mut out, fc.tmp_i64_0); b.constant(&mut out, max_elems); b.op(&mut out, OP_I64_GT_S)
+        b.op(&mut out, OP_I32_OR)
+        if id == hb.INTRINSIC_ARR_TRY_RESERVE {
+            // Return status (i32) on stack: 0=Ok, 1=InvalidCapacity, 2=OutOfMemory
+            b.op(&mut out, OP_IF); b.op(&mut out, VT_I32)
+            b.i32_const(&mut out, 1) // ReserveStatus.InvalidCapacity
+            b.op(&mut out, OP_ELSE)
+            // if needed > cap
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_local_get(&mut out, fc.tmp_i32_2)
+            b.op(&mut out, OP_I32_GT_S)
+            b.op(&mut out, OP_IF); b.op(&mut out, VT_I32)
+            // Exact capacity = needed
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_local_tee(&mut out, fc.tmp_i32_2)
+            b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL)
+            b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_ADD)
+            emit_call(&mut out, ctx.fn_rt_alloc_try)
+            b.op(&mut out, OP_I64_EXTEND_I32_U); emit_local_set(&mut out, fc.tmp_i64_0)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.op(&mut out, OP_I32_EQZ)
+            b.op(&mut out, OP_IF); b.op(&mut out, VT_I32)
+            b.i32_const(&mut out, 2) // ReserveStatus.OutOfMemory
+            b.op(&mut out, OP_ELSE)
+            // new_ptr = raw + 16
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_ADD)
+            b.op(&mut out, OP_I64_EXTEND_I32_U); emit_local_set(&mut out, fc.tmp_i64_0)
+            // header: [new_ptr-12] = 0, [new_ptr-8] = len, [new_ptr-4] = new_cap
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 12); b.op(&mut out, OP_I32_SUB)
+            b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
+            emit_local_get(&mut out, fc.tmp_i32_1); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 4); b.op(&mut out, OP_I32_SUB)
+            emit_local_get(&mut out, fc.tmp_i32_2); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            // copy old elements if len > 0
+            emit_local_get(&mut out, fc.tmp_i32_1); b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_GT_S)
+            b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_local_get(&mut out, fc.tmp_i32_1); b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL)
+            emit_mem_copy(&mut out)
+            b.op(&mut out, OP_END)
+            // *arr_ref = new_ptr
+            emit_local_get(&mut out, fc.val_loc_a[arr_ref])
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            b.i32_const(&mut out, 0) // ReserveStatus.Ok
+            b.op(&mut out, OP_END)
+            b.op(&mut out, OP_ELSE)
+            b.i32_const(&mut out, 0) // ReserveStatus.Ok (already has enough cap)
+            b.op(&mut out, OP_END)
+            b.op(&mut out, OP_END)
+            if tm.dest_val >= 0 {
+                drep := val_rep(&types, f.vals[tm.dest_val].ty)
+                if drep == .RepI32 { emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) }
+                else if drep == .RepI64 { b.op(&mut out, OP_I64_EXTEND_I32_S); emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) }
+                else { b.op(&mut out, OP_DROP) }
+            } else {
+                b.op(&mut out, OP_DROP)
+            }
+        } else {
+            b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+            b.op(&mut out, OP_UNREACHABLE)
+            b.op(&mut out, OP_END)
+            // if needed > cap
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_local_get(&mut out, fc.tmp_i32_2)
+            b.op(&mut out, OP_I32_GT_S)
+            b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_local_tee(&mut out, fc.tmp_i32_2)
+            b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL)
+            b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_ADD)
+            emit_call(&mut out, ctx.fn_rt_alloc)
+            b.i32_const(&mut out, 16); b.op(&mut out, OP_I32_ADD)
+            b.op(&mut out, OP_I64_EXTEND_I32_U); emit_local_set(&mut out, fc.tmp_i64_0)
+            // header: [new_ptr-12] = 0, [new_ptr-8] = len, [new_ptr-4] = new_cap
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 12); b.op(&mut out, OP_I32_SUB)
+            b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
+            emit_local_get(&mut out, fc.tmp_i32_1); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.i32_const(&mut out, 4); b.op(&mut out, OP_I32_SUB)
+            emit_local_get(&mut out, fc.tmp_i32_2); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            // copy old elements if len > 0
+            emit_local_get(&mut out, fc.tmp_i32_1); b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_GT_S)
+            b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_local_get(&mut out, fc.tmp_i32_1); b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL)
+            emit_mem_copy(&mut out)
+            b.op(&mut out, OP_END)
+            // *arr_ref = new_ptr
+            emit_local_get(&mut out, fc.val_loc_a[arr_ref])
+            emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            b.op(&mut out, OP_END)
         }
         return
     }
@@ -3919,6 +4187,12 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
     if id == hb.INTRINSIC_ARR_TRUNCATE && tm.arg_len >= 2 {
         arr_ref := f.val_args[tm.arg_start]
         n_v := f.val_args[tm.arg_start + 1]
+        arr_ref_ty := f.vals[arr_ref].ty
+        arr_ty := if types.entries[arr_ref_ty].kind == .Ref || types.entries[arr_ref_ty].kind == .MutRef {
+            types.entries[arr_ref_ty].inner_a
+        } else { arr_ref_ty }
+        elem_ty := types.entries[arr_ty].inner_a
+        edf := if elem_ty >= 0 && elem_ty < ctx.drop_fns.len { ctx.drop_fns[elem_ty] } else { -1 }
         emit_local_get(&mut out, fc.val_loc_a[arr_ref]); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
         emit_local_tee(&mut out, fc.tmp_i32_0)
         b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
@@ -3930,6 +4204,21 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
         emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB)
         emit_local_get(&mut out, fc.tmp_i32_2); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+        if edf >= 0 {
+            elem_al := type_align(&types, elem_ty)
+            elem_sz := type_size(&types, elem_ty)
+            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
+            b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+            b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+            emit_local_get(&mut out, fc.tmp_i32_2); emit_local_get(&mut out, fc.tmp_i32_1); b.op(&mut out, OP_I32_GE_S)
+            b.indexed(&mut out, OP_BR_IF, 1)
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+            emit_call(&mut out, edf)
+            emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, fc.tmp_i32_2)
+            b.indexed(&mut out, OP_BR, 0)
+            b.op(&mut out, OP_END); b.op(&mut out, OP_END)
+        }
         b.op(&mut out, OP_END)
         return
     }
@@ -4602,6 +4891,35 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
             return
         }
         if id == hb.INTRINSIC_MAP_CLEAR {
+            kdf := if k_ty >= 0 && k_ty < ctx.drop_fns.len { ctx.drop_fns[k_ty] } else { -1 }
+            vdf := if !is_set && v_ty >= 0 && v_ty < ctx.drop_fns.len { ctx.drop_fns[v_ty] } else { -1 }
+            if kdf >= 0 || vdf >= 0 {
+                emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 16); emit_local_set(&mut out, fc.tmp_i32_1)
+                if kdf >= 0 {
+                    b.i32_const(&mut out, 0); emit_local_set(&mut out, fc.tmp_i32_2)
+                    b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+                    b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+                    emit_local_get(&mut out, fc.tmp_i32_2); emit_local_get(&mut out, fc.tmp_i32_1); b.op(&mut out, OP_I32_GE_S); b.indexed(&mut out, OP_BR_IF, 1)
+                    emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, ks); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                    emit_call(&mut out, kdf)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, fc.tmp_i32_2)
+                    b.indexed(&mut out, OP_BR, 0)
+                    b.op(&mut out, OP_END); b.op(&mut out, OP_END)
+                }
+                if vdf >= 0 {
+                    b.i32_const(&mut out, 0); emit_local_set(&mut out, fc.tmp_i32_2)
+                    b.op(&mut out, OP_BLOCK); b.op(&mut out, BT_VOID)
+                    b.op(&mut out, OP_LOOP); b.op(&mut out, BT_VOID)
+                    emit_local_get(&mut out, fc.tmp_i32_2); emit_local_get(&mut out, fc.tmp_i32_1); b.op(&mut out, OP_I32_GE_S); b.indexed(&mut out, OP_BR_IF, 1)
+                    emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, vs); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                    emit_call(&mut out, vdf)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD); emit_local_set(&mut out, fc.tmp_i32_2)
+                    b.indexed(&mut out, OP_BR, 0)
+                    b.op(&mut out, OP_END); b.op(&mut out, OP_END)
+                }
+            }
             emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 16)
             emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB); b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
             emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4); b.i32_const(&mut out, 8); b.op(&mut out, OP_I32_SUB); b.i32_const(&mut out, 0); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
@@ -4700,6 +5018,75 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         }
 
         if id == hb.INTRINSIC_MAP_PUT || id == hb.INTRINSIC_MAP_PUT_NEW || id == hb.INTRINSIC_SET_INSERT {
+            kdf := if k_ty >= 0 && k_ty < ctx.drop_fns.len { ctx.drop_fns[k_ty] } else { -1 }
+            vdf := if !is_set && v_ty >= 0 && v_ty < ctx.drop_fns.len { ctx.drop_fns[v_ty] } else { -1 }
+            if id == hb.INTRINSIC_MAP_PUT && (kdf >= 0 || vdf >= 0) {
+                emit_local_get(&mut out, fc.tmp_i32_0); emit_local_get(&mut out, fc.tmp_i32_1)
+                emit_call(&mut out, ctx.fn_rt_map_find); emit_local_tee(&mut out, fc.tmp_i32_2)
+                b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_GE_S)
+                b.op(&mut out, OP_IF); b.op(&mut out, VT_I32)
+                if vdf >= 0 {
+                    emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, vs); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                    emit_call(&mut out, vdf)
+                }
+                if tm.arg_len >= 3 && vs > 0 {
+                    vv := f.val_args[tm.arg_start + 2]
+                    vrep := val_rep(&types, v_ty)
+                    emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, vs); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                    if vrep == .RepAgg {
+                        emit_local_get(&mut out, fc.val_loc_a[vv]); b.i32_const(&mut out, vs); emit_mem_copy(&mut out)
+                    } else if vrep == .RepFat {
+                        emit_local_tee(&mut out, fc.tmp_i32_2)
+                        emit_local_get(&mut out, fc.val_loc_a[vv]); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+                        emit_local_get(&mut out, fc.tmp_i32_2)
+                        emit_local_get(&mut out, fc.val_loc_b[vv]); emit_mem_op(&mut out, OP_I32_STORE, 2, fat_len_offset(&types))
+                    } else {
+                        emit_local_get(&mut out, fc.val_loc_a[vv]); emit_scalar_store(&mut out, &types, v_ty, 0)
+                    }
+                }
+                if kdf >= 0 {
+                    if krep == .RepAgg {
+                        emit_local_get(&mut out, fc.val_loc_a[kv]); emit_call(&mut out, kdf)
+                    } else {
+                        b.i32_const(&mut out, WASI_SCRATCH + 128); emit_local_get(&mut out, fc.val_loc_a[kv])
+                        if krep == .RepFat {
+                            emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+                            b.i32_const(&mut out, WASI_SCRATCH + 132); emit_local_get(&mut out, fc.val_loc_b[kv]); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+                        } else {
+                            emit_scalar_store(&mut out, &types, k_ty, 0)
+                        }
+                        b.i32_const(&mut out, WASI_SCRATCH + 128); emit_call(&mut out, kdf)
+                    }
+                }
+                b.i32_const(&mut out, 0)
+                b.op(&mut out, OP_ELSE)
+                if tm.arg_len >= 3 && vs > 0 {
+                    vv := f.val_args[tm.arg_start + 2]
+                    vrep := val_rep(&types, v_ty)
+                    if vrep == .RepAgg {
+                        emit_local_get(&mut out, fc.val_loc_a[vv]); emit_local_set(&mut out, fc.tmp_i32_2)
+                    } else {
+                        b.i32_const(&mut out, WASI_SCRATCH + 144); emit_local_set(&mut out, fc.tmp_i32_2)
+                        b.i32_const(&mut out, WASI_SCRATCH + 144); emit_local_get(&mut out, fc.val_loc_a[vv])
+                        if vrep == .RepFat {
+                            emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+                            b.i32_const(&mut out, WASI_SCRATCH + 148); emit_local_get(&mut out, fc.val_loc_b[vv]); emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+                        } else {
+                            emit_scalar_store(&mut out, &types, v_ty, 0)
+                        }
+                    }
+                } else {
+                    b.i32_const(&mut out, 0); emit_local_set(&mut out, fc.tmp_i32_2)
+                }
+                emit_local_get(&mut out, fc.tmp_i32_0); emit_local_get(&mut out, fc.tmp_i32_1); emit_local_get(&mut out, fc.tmp_i32_2)
+                b.i32_const(&mut out, 1)
+                emit_call(&mut out, ctx.fn_rt_map_put)
+                b.op(&mut out, OP_END)
+                if tm.dest_val >= 0 && fc.val_loc_a[tm.dest_val] >= 0 { emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) } else { b.op(&mut out, OP_DROP) }
+                return
+            }
             // Materialize val ptr into tmp2 (WASI_SCRATCH+144 = addr 208..223 < DATA_BASE=256)
             if tm.arg_len >= 3 && vs > 0 {
                 vv := f.val_args[tm.arg_start + 2]
@@ -4722,10 +5109,42 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
             emit_local_get(&mut out, fc.tmp_i32_0); emit_local_get(&mut out, fc.tmp_i32_1); emit_local_get(&mut out, fc.tmp_i32_2)
             b.i32_const(&mut out, if id == hb.INTRINSIC_MAP_PUT { 1 } else { 0 })
             emit_call(&mut out, ctx.fn_rt_map_put)
+            if (id == hb.INTRINSIC_SET_INSERT || id == hb.INTRINSIC_MAP_PUT_NEW) && (kdf >= 0 || vdf >= 0) {
+                b.op(&mut out, OP_I64_EXTEND_I32_S); emit_local_set(&mut out, fc.tmp_i64_0)
+                emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64); b.op(&mut out, OP_I32_EQZ)
+                b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+                if kdf >= 0 {
+                    emit_local_get(&mut out, fc.tmp_i32_1); emit_call(&mut out, kdf)
+                }
+                if vdf >= 0 && tm.arg_len >= 3 && vs > 0 {
+                    emit_local_get(&mut out, fc.tmp_i32_2); emit_call(&mut out, vdf)
+                }
+                b.op(&mut out, OP_END)
+                emit_local_get(&mut out, fc.tmp_i64_0); b.op(&mut out, OP_I32_WRAP_I64)
+            }
             if tm.dest_val >= 0 && fc.val_loc_a[tm.dest_val] >= 0 { emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) } else { b.op(&mut out, OP_DROP) }
             return
         }
         if id == hb.INTRINSIC_MAP_REMOVE {
+            kdf := if k_ty >= 0 && k_ty < ctx.drop_fns.len { ctx.drop_fns[k_ty] } else { -1 }
+            vdf := if !is_set && v_ty >= 0 && v_ty < ctx.drop_fns.len { ctx.drop_fns[v_ty] } else { -1 }
+            if kdf >= 0 || vdf >= 0 {
+                emit_local_get(&mut out, fc.tmp_i32_0); emit_local_get(&mut out, fc.tmp_i32_1)
+                emit_call(&mut out, ctx.fn_rt_map_find); emit_local_tee(&mut out, fc.tmp_i32_2)
+                b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_GE_S)
+                b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+                if kdf >= 0 {
+                    emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, ks); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                    emit_call(&mut out, kdf)
+                }
+                if vdf >= 0 {
+                    emit_local_get(&mut out, fc.tmp_i32_0); emit_mem_op(&mut out, OP_I32_LOAD, 2, 4)
+                    emit_local_get(&mut out, fc.tmp_i32_2); b.i32_const(&mut out, vs); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+                    emit_call(&mut out, vdf)
+                }
+                b.op(&mut out, OP_END)
+            }
             emit_local_get(&mut out, fc.tmp_i32_0); emit_local_get(&mut out, fc.tmp_i32_1)
             emit_call(&mut out, ctx.fn_rt_map_remove)
             if tm.dest_val >= 0 && fc.val_loc_a[tm.dest_val] >= 0 { emit_local_set(&mut out, fc.val_loc_a[tm.dest_val]) } else { b.op(&mut out, OP_DROP) }
@@ -5022,6 +5441,14 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         return
     }
 
+    if id == hb.INTRINSIC_BYTES_VIEW && tm.arg_len >= 3 && tm.dest_val >= 0 {
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1])
+        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 2])
+        emit_local_set(&mut out, fc.val_loc_b[tm.dest_val])
+        return
+    }
+
     if (id == hb.INTRINSIC_STR_BYTES || id == hb.INTRINSIC_BYTES_VIEW) && tm.arg_len >= 1 && tm.dest_val >= 0 {
         av := f.val_args[tm.arg_start]
         aty := f.vals[av].ty
@@ -5084,12 +5511,23 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         dty := f.vals[tm.dest_val].ty
         drep := val_rep(&types, dty)
         esz := type_size(&types, dty)
-        emit_local_get(&mut out, fc.val_loc_a[pv])
         if tm.arg_len >= 2 {
-            iv := f.val_args[tm.arg_start + 1]
-            stride := align_up_i32(if esz > 0 { esz } else { 1 }, type_align(&types, dty))
-            emit_push_val_as_i32(&mut out, &types, &f, &fc, iv); b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL); b.op(&mut out, OP_I32_ADD)
+            av := f.val_args[tm.arg_start + 1]
+            aty := f.vals[av].ty
+            if types.entries[aty].kind == .Array {
+                emit_local_get(&mut out, fc.val_loc_a[av])
+                emit_local_tee(&mut out, fc.tmp_i32_0)
+                b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+                b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+                emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 12); b.op(&mut out, OP_I32_SUB)
+                emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 12); b.op(&mut out, OP_I32_SUB)
+                emit_mem_op(&mut out, OP_I32_LOAD, 2, 0)
+                b.i32_const(&mut out, 1); b.op(&mut out, OP_I32_ADD)
+                emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+                b.op(&mut out, OP_END)
+            }
         }
+        emit_local_get(&mut out, fc.val_loc_a[pv])
         if drep == .RepAgg {
             emit_local_set(&mut out, fc.tmp_i32_0)
             buf_off := fc.term_agg_off[tid]
@@ -5105,25 +5543,42 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         return
     }
 
-    if (id == hb.INTRINSIC_SYS_ALLOC || id == hb.INTRINSIC_SYS_POOL_ALLOC_TRY) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+    if id == hb.INTRINSIC_SYS_ALLOC && tm.arg_len >= 1 && tm.dest_val >= 0 {
         emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
         emit_call(&mut out, ctx.fn_rt_alloc)
         emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
         return
     }
-    if id == hb.INTRINSIC_SYS_FREE || id == hb.INTRINSIC_SYS_POOL_FREE { return }
-    if id == hb.INTRINSIC_SYS_MEM_COPY && tm.arg_len >= 3 {
+    if id == hb.INTRINSIC_SYS_POOL_ALLOC_TRY && tm.arg_len >= 1 && tm.dest_val >= 0 {
         emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
-        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1])
-        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 2])
+        emit_call(&mut out, ctx.fn_rt_alloc_try)
+        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        return
+    }
+    if (id == hb.INTRINSIC_SYS_FREE || id == hb.INTRINSIC_SYS_POOL_FREE) && tm.arg_len >= 1 {
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
+        emit_call(&mut out, ctx.fn_rt_free)
+        return
+    }
+    if id == hb.INTRINSIC_SYS_MEM_COPY && tm.arg_len >= 3 {
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start]); emit_local_set(&mut out, fc.tmp_i32_0)
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1]); emit_local_set(&mut out, fc.tmp_i32_1)
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 2]); emit_local_tee(&mut out, fc.tmp_i32_2)
+        b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+        b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+        emit_local_get(&mut out, fc.tmp_i32_0); emit_local_get(&mut out, fc.tmp_i32_1); emit_local_get(&mut out, fc.tmp_i32_2)
         emit_mem_copy(&mut out)
+        b.op(&mut out, OP_END)
         return
     }
     if id == hb.INTRINSIC_SYS_MEM_ZERO && tm.arg_len >= 2 {
-        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
-        b.i32_const(&mut out, 0)
-        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1])
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start]); emit_local_set(&mut out, fc.tmp_i32_0)
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1]); emit_local_tee(&mut out, fc.tmp_i32_1)
+        b.i32_const(&mut out, 0); b.op(&mut out, OP_I32_NE)
+        b.op(&mut out, OP_IF); b.op(&mut out, BT_VOID)
+        emit_local_get(&mut out, fc.tmp_i32_0); b.i32_const(&mut out, 0); emit_local_get(&mut out, fc.tmp_i32_1)
         emit_mem_fill(&mut out)
+        b.op(&mut out, OP_END)
         return
     }
     if id == hb.INTRINSIC_SYS_MEM_EQUAL && tm.arg_len >= 3 && tm.dest_val >= 0 {
@@ -5410,6 +5865,124 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         emit_local_get(&mut out, fc.val_loc_a[f.val_args[tm.arg_start]])
         b.op(&mut out, OP_I32_EQZ)
         emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        return
+    }
+
+    if id == hb.INTRINSIC_PTR_AS_REF && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_local_get(&mut out, fc.val_loc_a[f.val_args[tm.arg_start]])
+        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        return
+    }
+
+    if (id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_OFFSET || id == hb.INTRINSIC_PTR_BYTE_SUB) &&
+        tm.arg_len >= 2 && tm.dest_val >= 0 {
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1])
+        b.op(&mut out, if id == hb.INTRINSIC_PTR_BYTE_SUB { OP_I32_SUB } else { OP_I32_ADD })
+        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        return
+    }
+
+    if (id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_OFFSET || id == hb.INTRINSIC_PTR_SUB) &&
+        tm.arg_len >= 2 && tm.dest_val >= 0 {
+        pv := f.val_args[tm.arg_start]
+        pty := f.vals[pv].ty
+        elem_ty := types.entries[pty].inner_a
+        elem_sz := if elem_ty >= 0 && elem_ty < types.entries.len { type_size(&types, elem_ty) } else { 1 }
+        stride := if elem_sz > 0 { elem_sz } else { 1 }
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start + 1])
+        if stride != 1 { b.i32_const(&mut out, stride); b.op(&mut out, OP_I32_MUL) }
+        b.op(&mut out, if id == hb.INTRINSIC_PTR_SUB { OP_I32_SUB } else { OP_I32_ADD })
+        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        return
+    }
+
+    if (id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        pv := f.val_args[tm.arg_start]
+        dty := f.vals[tm.dest_val].ty
+        drep := val_rep(&types, dty)
+        if drep == .RepAgg {
+            buf_off := fc.term_agg_off[tid]
+            sz := type_size(&types, dty)
+            emit_local_get(&mut out, fc.fp_local); if buf_off != 0 { b.i32_const(&mut out, buf_off); b.op(&mut out, OP_I32_ADD) }
+            emit_local_tee(&mut out, fc.val_loc_a[tm.dest_val])
+            if sz > 0 {
+                emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+                b.i32_const(&mut out, sz)
+                emit_mem_copy(&mut out)
+            } else {
+                b.op(&mut out, OP_DROP)
+            }
+        } else if drep == .RepFat {
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, pv); emit_local_tee(&mut out, fc.tmp_i32_0)
+            emit_mem_op(&mut out, OP_I32_LOAD, 0, 0); emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_mem_op(&mut out, OP_I32_LOAD, 0, fat_len_offset(&types)); emit_local_set(&mut out, fc.val_loc_b[tm.dest_val])
+        } else if drep != .RepVoid {
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+            emit_scalar_load(&mut out, &types, dty, 0)
+            emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        }
+        return
+    }
+
+    if (id == hb.INTRINSIC_PTR_WRITE || id == hb.INTRINSIC_PTR_WRITE_UNALIGNED) && tm.arg_len >= 2 {
+        pv := f.val_args[tm.arg_start]
+        vv := f.val_args[tm.arg_start + 1]
+        vty := f.vals[vv].ty
+        vrep := val_rep(&types, vty)
+        if vrep == .RepAgg {
+            sz := type_size(&types, vty)
+            if sz > 0 {
+                emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+                emit_local_get(&mut out, fc.val_loc_a[vv])
+                b.i32_const(&mut out, sz)
+                emit_mem_copy(&mut out)
+            }
+        } else if vrep == .RepFat {
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, pv); emit_local_tee(&mut out, fc.tmp_i32_0)
+            emit_local_get(&mut out, fc.val_loc_a[vv]); emit_mem_op(&mut out, OP_I32_STORE, 0, 0)
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_local_get(&mut out, fc.val_loc_b[vv]); emit_mem_op(&mut out, OP_I32_STORE, 0, fat_len_offset(&types))
+        } else if vrep != .RepVoid {
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+            emit_local_get(&mut out, fc.val_loc_a[vv])
+            emit_scalar_store(&mut out, &types, vty, 0)
+        }
+        return
+    }
+
+    if (id == hb.INTRINSIC_LOAD_PTR || id == hb.INTRINSIC_LOAD_I8 || id == hb.INTRINSIC_LOAD_I16 ||
+        id == hb.INTRINSIC_LOAD_I32 || id == hb.INTRINSIC_LOAD_I64 || id == hb.INTRINSIC_LOAD_U8 ||
+        id == hb.INTRINSIC_LOAD_U16 || id == hb.INTRINSIC_LOAD_U32 || id == hb.INTRINSIC_LOAD_U64) &&
+        tm.arg_len >= 1 && tm.dest_val >= 0 {
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
+        if id == hb.INTRINSIC_LOAD_I8 { emit_mem_op(&mut out, OP_I32_LOAD8_S, 0, 0) }
+        else if id == hb.INTRINSIC_LOAD_U8 { emit_mem_op(&mut out, OP_I32_LOAD8_U, 0, 0) }
+        else if id == hb.INTRINSIC_LOAD_I16 { emit_mem_op(&mut out, OP_I32_LOAD16_S, 0, 0) }
+        else if id == hb.INTRINSIC_LOAD_U16 { emit_mem_op(&mut out, OP_I32_LOAD16_U, 0, 0) }
+        else if id == hb.INTRINSIC_LOAD_I64 || id == hb.INTRINSIC_LOAD_U64 { emit_mem_op(&mut out, OP_I64_LOAD, 0, 0) }
+        else { emit_mem_op(&mut out, OP_I32_LOAD, 0, 0) }
+        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        return
+    }
+
+    if (id == hb.INTRINSIC_STORE_PTR || id == hb.INTRINSIC_STORE_I8 || id == hb.INTRINSIC_STORE_I16 ||
+        id == hb.INTRINSIC_STORE_I32 || id == hb.INTRINSIC_STORE_I64 || id == hb.INTRINSIC_STORE_U8 ||
+        id == hb.INTRINSIC_STORE_U16 || id == hb.INTRINSIC_STORE_U32 || id == hb.INTRINSIC_STORE_U64) &&
+        tm.arg_len >= 2 {
+        emit_push_val_as_i32(&mut out, &types, &f, &fc, f.val_args[tm.arg_start])
+        vv := f.val_args[tm.arg_start + 1]
+        if id == hb.INTRINSIC_STORE_I64 || id == hb.INTRINSIC_STORE_U64 {
+            emit_local_get(&mut out, fc.val_loc_a[vv])
+            emit_mem_op(&mut out, OP_I64_STORE, 0, 0)
+        } else {
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, vv)
+            if id == hb.INTRINSIC_STORE_I8 || id == hb.INTRINSIC_STORE_U8 { emit_mem_op(&mut out, OP_I32_STORE8, 0, 0) }
+            else if id == hb.INTRINSIC_STORE_I16 || id == hb.INTRINSIC_STORE_U16 { emit_mem_op(&mut out, OP_I32_STORE16, 0, 0) }
+            else { emit_mem_op(&mut out, OP_I32_STORE, 0, 0) }
+        }
         return
     }
 
@@ -6150,6 +6723,13 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
     ctx.fn_rt_alloc = n_imports + ctx.defined_sigs.len
     ctx.defined_sigs.push(sig_alloc)
 
+    ctx.fn_rt_alloc_try = n_imports + ctx.defined_sigs.len
+    ctx.defined_sigs.push(sig_alloc)
+
+    sig_trap := intern_sig(&mut ctx, &p_i32, &empty_vt)
+    ctx.fn_rt_free = n_imports + ctx.defined_sigs.len
+    ctx.defined_sigs.push(sig_trap)
+
     p_3i32: []om.WasmValType = [.I32, .I32, .I32]
     sig_mem_eq := intern_sig(&mut ctx, &p_3i32, &r_i32)
     ctx.fn_rt_mem_eq = n_imports + ctx.defined_sigs.len
@@ -6160,7 +6740,6 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
     ctx.fn_rt_str_concat = n_imports + ctx.defined_sigs.len
     ctx.defined_sigs.push(sig_concat)
 
-    sig_trap := intern_sig(&mut ctx, &p_i32, &empty_vt)
     ctx.fn_rt_trap = n_imports + ctx.defined_sigs.len
     ctx.defined_sigs.push(sig_trap)
 
@@ -6259,15 +6838,18 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
         }
     }
 
-    // 3b2. Lazily register recursive `@resource(dispose)` drop helpers reachable from INTRINSIC_DROP
+    // 3b2. Lazily register recursive `@resource(dispose)` drop helpers reachable from INTRINSIC_DROP, Map/Set ops, and ClosureMake
     mut drop_state: []i8 = []
     mut drop_needs: []bool = []
     mut drop_needed: []bool = []
+    mut cl_drop_needed: []bool = []
     for _ in 0..nt {
         drop_state.push(0)
         drop_needs.push(false)
         drop_needed.push(false)
+        cl_drop_needed.push(false)
         ctx.drop_fns.push(-1)
+        ctx.closure_drop_fns.push(-1)
     }
     for ty in 0..nt {
         drop_needs[ty] = type_needs_drop_rec(&types, ty, &mut drop_state)
@@ -6275,6 +6857,21 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
     for i in 0..prog.funcs.len {
         sf := &prog.funcs[i]
         if sf.is_extern { continue }
+        for ii in 0..sf.insts.len {
+            ins := sf.insts[ii]
+            if ins.kind == .ClosureMake && ins.ty >= 0 && ins.ty < nt {
+                cte := &types.entries[ins.ty]
+                mut any_cap_drop := false
+                for ci in 0..cte.count {
+                    cty := ht.field_type(&types, ins.ty, ci)
+                    if cty >= 0 && cty < nt && drop_needs[cty] {
+                        any_cap_drop = true
+                        mark_reachable_drop_ty(&types, cty, &drop_needs, &mut drop_needed)
+                    }
+                }
+                if any_cap_drop { cl_drop_needed[ins.ty] = true }
+            }
+        }
         for ti in 0..sf.terms.len {
             tm := sf.terms[ti]
             if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_DROP && tm.arg_len > 0 {
@@ -6286,11 +6883,47 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
                     mark_reachable_drop_ty(&types, inner, &drop_needs, &mut drop_needed)
                 }
             }
+            if tm.kind == .IntrinsicCall && tm.arg_len > 0 &&
+                (tm.callee == hb.INTRINSIC_ARR_CLEAR || tm.callee == hb.INTRINSIC_ARR_TRUNCATE) {
+                av := sf.val_args[tm.arg_start]
+                if av >= 0 && av < sf.vals.len {
+                    ty := sf.vals[av].ty
+                    is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+                    a_ty := if is_ref { types.entries[ty].inner_a } else { ty }
+                    if a_ty >= 0 && a_ty < nt && types.entries[a_ty].kind == .Array {
+                        mark_reachable_drop_ty(&types, types.entries[a_ty].inner_a, &drop_needs, &mut drop_needed)
+                    }
+                }
+            }
+            if tm.kind == .IntrinsicCall && tm.arg_len > 0 &&
+                (tm.callee == hb.INTRINSIC_MAP_CLEAR || tm.callee == hb.INTRINSIC_MAP_PUT ||
+                 tm.callee == hb.INTRINSIC_MAP_PUT_NEW || tm.callee == hb.INTRINSIC_SET_INSERT ||
+                 tm.callee == hb.INTRINSIC_MAP_REMOVE) {
+                av := sf.val_args[tm.arg_start]
+                if av >= 0 && av < sf.vals.len {
+                    ty := sf.vals[av].ty
+                    is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+                    m_ty := if is_ref { types.entries[ty].inner_a } else { ty }
+                    mi := ht.find_map_inst(&types, m_ty)
+                    if mi >= 0 {
+                        mark_reachable_drop_ty(&types, types.map_insts[mi].key_ty, &drop_needs, &mut drop_needed)
+                        if !types.map_insts[mi].is_set {
+                            mark_reachable_drop_ty(&types, types.map_insts[mi].val_ty, &drop_needs, &mut drop_needed)
+                        }
+                    }
+                }
+            }
         }
     }
     for ty in 0..nt {
         if drop_needed[ty] {
             ctx.drop_fns[ty] = n_imports + ctx.defined_sigs.len
+            ctx.defined_sigs.push(sig_trap) // (i32) -> ()
+        }
+    }
+    for ty in 0..nt {
+        if cl_drop_needed[ty] {
+            ctx.closure_drop_fns[ty] = n_imports + ctx.defined_sigs.len
             ctx.defined_sigs.push(sig_trap) // (i32) -> ()
         }
     }
@@ -6358,7 +6991,9 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
     b.uleb(&mut code_sec, ctx.defined_sigs.len)
 
     mut body_buf: []u8 = []
-    emit_rt_alloc_body(&mut body_buf); b.blob(&mut code_sec, &body_buf)
+    emit_rt_alloc_body(&mut body_buf, ctx.fn_rt_alloc_try); b.blob(&mut code_sec, &body_buf)
+    body_buf.clear(); emit_rt_alloc_try_body(&mut body_buf); b.blob(&mut code_sec, &body_buf)
+    body_buf.clear(); emit_rt_free_body(&mut body_buf); b.blob(&mut code_sec, &body_buf)
     body_buf.clear(); emit_rt_mem_eq_body(&mut body_buf); b.blob(&mut code_sec, &body_buf)
     body_buf.clear(); emit_rt_str_concat_body(&mut body_buf, ctx.fn_rt_alloc); b.blob(&mut code_sec, &body_buf)
     body_buf.clear(); emit_rt_trap_body(&mut body_buf, is_wasi, ctx.fn_wasi_proc_exit); b.blob(&mut code_sec, &body_buf)
@@ -6391,7 +7026,14 @@ pub fn emit_wasm(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool) -> [
     for ty in 0..nt {
         if ctx.drop_fns[ty] >= 0 {
             body_buf.clear()
-            emit_rt_drop_body(&mut body_buf, &types, ty, &ctx.fn_id_to_wasm, &ctx.drop_fns)
+            emit_rt_drop_body(&mut body_buf, &types, ty, &ctx.fn_id_to_wasm, &ctx.drop_fns, sig_trap)
+            b.blob(&mut code_sec, &body_buf)
+        }
+    }
+    for ty in 0..nt {
+        if ctx.closure_drop_fns[ty] >= 0 {
+            body_buf.clear()
+            emit_rt_closure_drop_body(&mut body_buf, &types, ty, &ctx.drop_fns)
             b.blob(&mut code_sec, &body_buf)
         }
     }
