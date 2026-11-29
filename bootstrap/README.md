@@ -21,8 +21,8 @@ som fristående ELF-binärer.
 
 ## Frönas ursprung
 
-De tre fröna kommer från Dunder-källrevision `e59eea011234115334b8128dc5e767e1738222b4`
-(Git-träd `67eb0e5b820b79f79c0fcc1b953004fb81c97bfe`). Kör
+De tre fröna kommer från Dunder-källrevision `4d22168e6205bff87c6b9c0ec953d67fee2491f8`
+(Git-träd `f380ed8d008cc1fab4b89cca2181f68348c9bb8f`). Kör
 `./tools/bootstrap.sh` på den revisionen för att reproducera
 den uppackade kompilatorn från föregående frö.
 Komprimeringen är `gzip -9 -n`.
@@ -31,9 +31,9 @@ Tabellen anger SHA-256 för den **uppackade** kompilatorn. Syskonfilerna
 
 | Värd | Ingångsfil | SHA-256 |
 | --- | --- | --- |
-| ARM64/macOS | `selfhost/main.ddr` | `69f4617c1e820ad8be21b88cab1c6d2ce54a7cd8dc2eb688f12e1292d67c663f` |
-| ARM64/Linux | `selfhost/main.ddr` | `21647d80c7d0b85764bdc95e6e4a4e46441716ccd26b6c897a7caeb127114e09` |
-| x86-64/Linux | `selfhost/main.ddr` | `f3eb3214e970944a6cf7611313493dbae1137fbb5c5331dfc8f993f819802475` |
+| ARM64/macOS | `selfhost/main.ddr` | `062d7d133ff001f9072dbd9f6f82c92d83083ae5b5bc0e5d20ee0aacbe2d07ee` |
+| ARM64/Linux | `selfhost/main.ddr` | `9e2eb8460ba9e92e5ddd388800ad7bf1f187ed5b8797df4c0dcc318e18ec8d08` |
+| x86-64/Linux | `selfhost/main.ddr` | `43bc90a0e2975706a3e75f7d50e7fa7d85c4948774736bb30e722505aef5d5f4` |
 
 Varje frö verifierades med byteidentiska självbyggen på ARM64/macOS, ARM64/Linux
 i Kiri samt nativ x86-64/Linux (med 0 `(%r15)`-emuleringar). ARM64/Linux-fröt är
