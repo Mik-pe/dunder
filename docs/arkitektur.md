@@ -134,13 +134,25 @@ sammansatta nyttolaster. [Uppgifter och ägarskap](tasks.md)
 Källkod (.ddr)
   → Lexer + förlustfritt AST       (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr)
   → Typad HIR + monomorfisering    (selfhost/hir/hir_types.ddr, hir_body.ddr, hir_lower.ddr, hir_mono.ddr)
-  → Högnivå-CFG MIR + lånekontroll (selfhost/mir2/mir_build, mir_verify, mir_init, mir_borrowck, mir_escape, mir_drop_elab)
-  → Måloberoende typad SSA MIR     (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr)
+  → Högnivå-CFG MIR + lånekontroll (selfhost/mir2/mir_body, mir_build, mir_verify, mir_init, mir_borrowck, mir_escape, mir_drop_elab, mir_check)
+  → Måloberoende typad SSA MIR     (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr, ssa_runtime.ddr)
   → Nativ LIR/ISel + regalloc      (selfhost/backend/arm64_isel.ddr, x86_isel.ddr, wasm_isel.ddr)
   → Tillståndslösa kodare          (selfhost/backend/arm64_enc.ddr, x86_enc.ddr, wasm_bytes.ddr)
-  → Måloberoende ObjectModule      (selfhost/backend/object_module.ddr)
-  → Binärformat & debuginfo        (macho.ddr, elf.ddr, pe.ddr, dwarf.ddr, wasm_memory.ddr, wasm_abi.ddr)
+  → Drivrutin, cache & ObjectModule(selfhost/backend/ssa_driver.ddr, ssa_fragments.ddr, object_module.ddr, imports.ddr)
+  → Binärformat & debuginfo        (selfhost/backend/macho.ddr, elf.ddr, pe.ddr, dwarf.ddr)
 ```
+
+### Levande 1.0-modulträd i `selfhost/`
+
+| Katalog | Ansvar och ingående moduler |
+| --- | --- |
+| `selfhost/frontend/` | Lexer, förlustfri parser, AST, diagnostik, derivater och typ-/platshjälpare (`ast`, `derive`, `diagnostics`, `frontend_types`, `iteration`, `lexer`, `parser`, `place_operation`, `region_operation`, `scalar_rules`, `source_diagnostics`, `source_types`, `type_keys`, `type_syntax`, `typed_places`, `unsigned`). |
+| `selfhost/hir/` | Enkelriktad typkontroll, trait-upplösning, monomorfisering och förseglad `TypeTable` (`hir_types`, `hir_body`, `hir_lower`, `hir_mono`). |
+| `selfhost/mir2/` | Högnivå-CFG MIR, verifiering, definitiv initiering, Polonius-lik CFG-lånekontroll, råpekarescapekontroll och drop-elaborering (`mir_body`, `mir_build`, `mir_verify`, `mir_init`, `mir_borrowck`, `mir_escape`, `mir_drop_elab`, `mir_check`). |
+| `selfhost/ssa/` | Måloberoende typad SSA MIR, sänkning från post-drop MIR2, semantisk verifierare, enad SSA-optimerare och SSA-syntetiserad runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_verify`, `ssa_opt`, `ssa_runtime`). |
+| `selfhost/backend/` | Nativa instruktionsväljare (`arm64_isel`, `x86_isel`, `wasm_isel`), tillståndslösa kodare (`arm64_enc`, `x86_enc`, `wasm_bytes`), SSA-drivrutin och SHA-256-fragmentcache (`ssa_driver`, `ssa_fragments`), måloberoende `object_module`, `imports` samt formatemittrar (`macho`, `elf`, `pe`, `dwarf`). |
+| `selfhost/driver/` | CLI, byggdrivrutin, modulladdare, manifest, Git-/paketberoenden, kvitton, inkrementell cache-I/O, testkörare, formaterare (`fmt`), språkserver (`lsp`), app-bundling och självuppgradering (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `fmt`, `git_dependencies`, `json_compat`, `lsp`, `lsp_positions`, `manifest`, `modules`, `paths`, `process`, `project_tools`, `receipts`, `shim`, `stderr`, `test_suite`, `timings`, `upgrade`). |
+| `selfhost/tasks/` | Parallell modullexning och parallell Mach-O-sidhashning/signering (`lex_modules`, `sign_macho`). |
 
 1. **Modulladdning och AST**: [Modulladdaren](../selfhost/driver/modules.ddr)
    löser importer, bevarar källpositioner och producerar ett gemensamt
@@ -228,9 +240,9 @@ Två efterföljande byggen måste bli byteidentiska innan skriptet publicerar
 kompilatorn. Den kan därefter bygga program för alla sex mål.
 [Frön och återbyggnad](../bootstrap/README.md).
 
-Wasm-backenden ([`wasm_isel`](../selfhost/backend/wasm_isel.ddr) samt
-[`wasm_mir`](../selfhost/backend/wasm_mir.ddr) under övergångsfasen) sänker
-verifierad SSA MIR / MIR direkt till Wasm. Den omvandlar kontrollflöde till
+Wasm-backenden ([`wasm_isel`](../selfhost/backend/wasm_isel.ddr) +
+[`wasm_bytes`](../selfhost/backend/wasm_bytes.ddr)) sänker
+verifierad SSA MIR direkt till Wasm (med endast 2 globaler och nativa typade lokaler). Den omvandlar kontrollflöde till
 strukturerade Wasm-block, anrop till typade Wasm-funktioner (`call` / per-signatur
 `call_indirect`) och minnesåtkomster till operationer på modulens linjära minne.
 Nåbara externa deklarationer blir typade importer. Filer och processer hör till

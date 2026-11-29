@@ -492,8 +492,8 @@ Garantier och semantik för `extern "<abi>" fn`-callbacks:
    callee-saved register enligt målets ABI (inklusive `x19..x28` och `d8..d15`
    på ARM64 samt `XMM6..XMM15` på Win64).
 3. **Trådisolerade callbackramar och OS-TLS för samtidighet, reentrans och främmande trådar**:
-   - Dunders trådlokala exekveringstillstånd (arenaregister `x19..x24` på ARM64,
-     registerbank `r15` på x86-64 och allokatorkontext) sparas i per-tråd
+   - Dunders trådlokala exekveringstillstånd (arenaregister och
+     allokatorkontext på ARM64 och nativ x86-64) sparas i per-tråd
      stacklänkade `CallbackFrame`-poster och operativsystemets trådlokala
      lagring (OS-TLS), aldrig i en enda delad global slot.
    - Flera `task scope`-arbetare kan samtidigt anropa `@thread_safe`-märkta

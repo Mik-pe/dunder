@@ -106,21 +106,37 @@ standardbibliotek för alla mål. Frysta Dunder-kompilatorer för de tre
 nativa värdarna kan bygga om källorna offline. Bootstrap-skriptet
 verifierar två byteidentiska självbyggen. [Återbyggnad](../bootstrap/README.md)
 
-ARM64-backenden emitterar maskininstruktioner direkt från MIR. x86-64/Linux och
-Wasm har nu också egna direkta MIR-backends: [x86-64-MIR-sänkning](../selfhost/backend/x86_mir.ddr)
-sänker MIR direkt till x86-64 med en 11-registersallokator (`callee-saved` m.fl.)
- och System V-ABI, medan [Wasm-MIR-sänkning](../selfhost/backend/wasm_mir.ddr)
-sänker MIR direkt till WebAssembly-lokaler och strukturerade kontrollblock.
-x86_64-windows sänker samma MIR-producerade symboliska ström till Win64 via
-[x86-sänkningen](../selfhost/backend/x86.ddr).
-På x86-64 pekar R15 på Dunders privata registerbank. Dunder använder en
-kontrollerad värdestack och nativa System V-anrop (eller Win64-anrop) använder värdstacken.
-På Wasm blir de nåbara funktionerna Wasm-funktioner med strukturerade hopp
-mellan grundblocken; `wasm32` använder värdimporten `dunder` medan `wasm32-wasi`
-kopplar standardutskrift och exit till `wasi_snapshot_preview1`. Callback-bryggan
-sparar tillståndet över nästlade anrop. Allokerarregistren X19–X21
-behåller sina nya värden så att anropets allokeringar finns kvar.
-[x86-64-MIR](../selfhost/backend/x86_mir.ddr) · [Wasm-MIR](../selfhost/backend/wasm_mir.ddr) · [PE32+-skrivare](../selfhost/backend/pe.ddr)
+Samtliga sex mål kompileras genom Dunder 1.0:s gemensamma enkelriktade pipeline
+(`parser -> HIR -> MIR2 -> SSA MIR`) och därefter direkt till respektive måls
+nativa instruktionsväljare och binärformat:
+
+- **ARM64 (`arm64-macos`, `arm64-linux`):**
+  [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) sänker verifierad SSA MIR
+  direkt till AArch64-maskinkod via den tillståndslösa kodaren
+  [`arm64_enc.ddr`](../selfhost/backend/arm64_enc.ddr) och
+  [`object_module.ddr`](../selfhost/backend/object_module.ddr), som sedan skrivs som
+  ad hoc-signerad Mach-O ([`macho.ddr`](../selfhost/backend/macho.ddr)) eller
+  ELF64 ([`elf.ddr`](../selfhost/backend/elf.ddr)).
+- **x86-64 (`x86_64-linux`, `x86_64-windows`):**
+  [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) sänker verifierad SSA MIR
+  direkt till nativ System V AMD64- respektive Win64-ABI (utan emulerad
+  `%r15`-registerbank) via den tillståndslösa kodaren
+  [`x86_enc.ddr`](../selfhost/backend/x86_enc.ddr) och
+  [`object_module.ddr`](../selfhost/backend/object_module.ddr) till
+  ELF64 ([`elf.ddr`](../selfhost/backend/elf.ddr)) eller
+  PE32+ ([`pe.ddr`](../selfhost/backend/pe.ddr)).
+- **WebAssembly (`wasm32`, `wasm32-wasi`):**
+  [`wasm_isel.ddr`](../selfhost/backend/wasm_isel.ddr) +
+  [`wasm_bytes.ddr`](../selfhost/backend/wasm_bytes.ddr) sänker verifierad SSA MIR
+  direkt till nativa typade Wasm-lokaler, strukturerade kontrollblock, endast
+  två modulgobaler och per-signatur `call_indirect`. `wasm32` använder
+  värdimporten `dunder` medan `wasm32-wasi` kopplar standardutskrift och exit
+  till `wasi_snapshot_preview1`.
+
+Callback-bryggan sparar trådens exekveringstillstånd i per-tråd stacklänkade
+`CallbackFrame`-poster över nästlade anrop och bevarar arenatillväxt tillbaka
+till anroparen.
+[SSA-drivrutin](../selfhost/backend/ssa_driver.ddr) · [ARM64-ISel](../selfhost/backend/arm64_isel.ddr) · [x86-64-ISel](../selfhost/backend/x86_isel.ddr) · [Wasm-ISel](../selfhost/backend/wasm_isel.ddr) · [PE32+-skrivare](../selfhost/backend/pe.ddr)
 
 Vanliga Linuxbilder innehåller egen startkod och direkta systemanrop, utan
 dynamisk laddare eller libc. Compile-time-predikatet `target_is("...")` i

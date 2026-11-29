@@ -40,13 +40,12 @@ Windows) och `run`.
 många som emitterades. Cachen finns i `build/.dunder-cache/selfhost` under
 aktuell arbetskatalog. Man kan radera hela katalogen mellan två byggen.
 
-Nyckeln innehåller kompilatorns kryptografiska identitet, målet, deklarationernas
-layout, skaläroptimeringens läge och funktionens tokenström. CLI:t behåller
-separata cachekataloger för `--scalar-opt=on` och `--scalar-opt=off` (och
-motsvarande underkataloger för övriga optimeringslägen).
-Helfunktionskedjans version och läget `--mir=on/off` ingår också i både
-funktions- och testidentitet. Återställda fragment innehåller slutligt
-sänkt kod och går inte genom IR-kedjan en andra gång.
+Nyckeln i [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) innehåller
+kompilatorns kryptografiska identitet, målet, deklarationernas layout,
+optimeringsläget och funktionens SSA-innehållshash (SHA-256). CLI:t behåller
+separata cachekataloger för olika optimeringslägen.
+Återställda fragment innehåller slutligt sänkt kod i `ObjectModule`-format och
+går inte genom SSA-optimeraren eller ISel en andra gång.
 På macOS används SHA-256 av den laddade
 bildens kodsignatur och på Linux SHA-256 av den körande ELF-filen genom
 `/proc/self/exe`. Identiteten följer därmed processen även om ett nytt bygge
@@ -116,9 +115,8 @@ Fältet delar kompilatorintervallet i tolv icke överlappande faser:
 för arbete i den gemensamma typkontrollen. Intervallanalysen omfattar preflight, fixpunkt,
 replay och applicering; arbetsenheten är abstrakta operationer inklusive
 kopiering och sammanfogning av tillstånd.
-`mir_pipeline` omfattar lyft av hela funktioner, verifiering och sänkning;
-arbetsenheten är IR-operationer. Den besöks också när skalärmodellen är
-avstängd, men aldrig vid kontroll utan kodgenerering.
+`mir_pipeline` omfattar MIR2-/SSA-sänkning, verifiering och optimering;
+arbetsenheten är IR-operationer. Den besöks aldrig vid kontroll utan kodgenerering.
 `covered` summerar dessa intervall; `other` är återstoden av `compiler`.
 `calls` och `work` anger antal besök och arbetsenhet för varje fas. Samtliga
 klockor använder värdplattformen även när målet är ett annat.

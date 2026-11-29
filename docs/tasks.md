@@ -254,7 +254,7 @@ stöder även taskprogram via innehållsadresserade fragment.
 Varje offset nedan räknas i byte från postens början. Föräldern äger
 samordnaren och indexet. Varje aktivt jobb har ensam tillgång till sin
 allokeringsarena. Scopet inväntar aktiva jobb före frigöring av resultaten.
-[Scopets emitter](../selfhost/tasks/task_scope_emit.ddr) · [Nativa jobb](../selfhost/tasks/task_native.ddr)
+[SSA-syntetiserad taskruntime](../selfhost/ssa/ssa_runtime.ddr)
 
 | Post | Storlek | Fält vid byteoffset |
 | --- | ---: | --- |
@@ -273,78 +273,32 @@ arena måste då förbli giltiga.
 
 ## Kompilatorn som taskkonsument
 
-Den taskbaserade kompilatorn är standardkompilator och självhostad på alla tre
-nativa värdar (ARM64/macOS, ARM64/Linux och x86-64/Linux). Utan `--jobs` väljs
-arbetsbudgeten från värddatorns tillgängliga CPU-kapacitet via `budget.ddr`;
-`--jobs N` eller `--jobs=N` väljer ett explicit tak på 1–256. Värddatorns
-kompilatorjobb kör på trådar även vid korskompilering till andra mål eller Wasm.
+Kompilatorn utnyttjar språkets egna `task scope`-primitiver på alla tre nativa
+värdar (ARM64/macOS, ARM64/Linux och x86-64/Linux). Utan `--jobs` väljs
+arbetsbudgeten från värddatorns tillgängliga CPU-kapacitet via
+[`budget.ddr`](../selfhost/driver/budget.ddr); `--jobs N` eller `--jobs=N`
+väljer ett explicit tak på 1–256. Värddatorns kompilatorjobb kör på trådar även
+vid korskompilering till andra mål eller Wasm, medan `--jobs 1` och
+`--profile-compiler` kör i enkelspår utan arbetartrådar.
 
-Byggsamordnaren äger symboler, nåbarhetsordning och imports. Vid rena och
-delvis cachade byggen kan den skicka tillgängliga funktioner till arbetarna
-medan tidigare funktionsobjekt sänks. Typning och MIR delar samma budgetpool;
-samordnaren räknas in i budgeten när den själv kompilerar kroppar, medan ren
-samordning vid dränering inte reserverar en plats. `check` parallelliserar
-semantisk kontroll utan kodemission, och `--jobs 1` samt `--profile-compiler`
-kör samma gemensamma jobbmodell i enkelspår utan arbetartrådar. Varje källjobb
-får bara sin funktions token. Deklarerade typer och signaturer delas genom en fryst bild och varje worker återanvänder sin egen session. Samordnaren tar emot typade resultat i samma ordning som den seriella genomgången och binder deras anrop, effekter och symbolbehov.
-`--timings=json` redovisar hur många skalära och generella kroppar som
-arbetarna typade och hur många frontend-arbetsytor som användes.
-`frontend.windows` räknar grupper av källjobb. `frontend.peak_total_jobs`
-räknar det största sammanlagda antalet utestående käll- och backendjobb.
-[Frontendarbetare](../selfhost/tasks/frontend_tasks.ddr)
-
-Modulladdaren kan lexa flera redan upptäckta moduler parallellt. Arbetarna
-returnerar källspann och avkodade stavningar för literaler. Samordnaren tar
-emot resultaten i modulordning, löser deklarationer och importer och bevarar
-ordningen på diagnostiken.
-
-När nåbarheten är känd uppskattar samordnaren återstående typkontroll från
-deklarationernas redan kända tokenspann och antalet kroppar. Med en worker
-eller liten återstående arbetsmängd kontrolleras dessa kroppar direkt i
-samordnarens session. Vid tillräckligt oberoende arbete delar arbetarna
-en fryst deklarationsbild och läser varsin funktionskropp. Båda fallen
-använder samma typkontroll och rapporterar fel i deklarationsordning.
-`compile_parallel` skickar funktionslokala operationer och metadata i separata
-kolumner i `mir_task.Batch`. Små startbatcher fyller lediga arbetsplatser.
-Därefter avgör både antalet funktioner och mängden maskinord när en batch skickas.
-Vid en tung backendkö använder samordnaren de platser som redan är lediga för
-nya typjobb och kan själv fortsätta typa kroppar medan MIR-jobben kör. När
-flera kroppar i följd har sänkts från den typade skalärmodellen reserverar
-samordnaren platser för typning även med en tung backendkö. Varje
-arbetstråd bygger MIR lokalt, verifierar, optimerar och sänker funktionerna i
-batchen med arbetsytor som återanvänds över batchgränserna.
-Passinställningar och terminal-ID:n delas som en snapshot för hela scopet.
-Svaret innehåller slutobjekt och statistik i `mir_task.BatchAnswer`.
-Föräldern tar över svaren med `.join()` och länkar i källordning. [Batchformat och worker](../selfhost/tasks/mir_task.ddr)
-
-`ObjectData` är en vanlig transparent post med primitiva arenor och går
-genom språkets befintliga snapshot-/klonregler. Den ger inget undantag för
-opaque-typer eller delat managed-minne. Föräldern kontrollerar version,
-ursprungsspann, plattform, lokala ord-/byteoffsetar, gränskarta, etiketter,
-relokeringar och import-site-ID:n före ordnad acceptans. Strukturell
-validering certifierar inte godtyckliga maskinords semantik: resultatet
-måste dessutom höra till exakt det utlämnade jobbet i samma taskscope,
-ordinal och deklaration. Föräldern kör ingen andra sänkning; den äger cache,
-ordnad länkning och slutlig bildpublicering.
-
-Efter länkning kan kompilatorn också hasha kodsidorna i större Mach-O-bilder
-parallellt. Hashningen använder samma `--jobs`-budget och skriver digesterna
-i sidordning. Det gäller både fristående binärer och `.app`-paket.
-
-Cacheträffar lämnar redan färdiga objekt utan ny MIR-verifiering eller
-optimering. Cacheformat och objektstruktur valideras fortfarande. Beroenden och budgetdebitering återspelas i samma ordning
-som vid ett kallt bygge. Tidigare jobb tas emot före senare källfel, så
-färdigordningen ändrar inte första diagnostiken. Workerantalet ingår inte
-i cacheidentiteten och ändrar inga optimeringsbudgetar.
-
-Kompilatorns funktionscache fungerar också med parallell MIR-bearbetning;
-begränsningen ovan gäller källprogram som själva innehåller tasksyntax.
+1. **Parallell modullexning ([`lex_modules.ddr`](../selfhost/tasks/lex_modules.ddr)):**
+   Modulladdaren kan lexa flera upptäckta moduler parallellt. Arbetarna returnerar
+   källspann och avkodade stavningar för literaler; samordnaren tar emot resultaten
+   i modulordning, löser deklarationer och importer och bevarar ordningen på
+   diagnostiken.
+2. **Deterministisk SSA-kodgenerering och fragmentcache ([`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr), [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr)):**
+   Efter HIR-monomorfisering och MIR2-verifiering sänks nåbara funktioner till
+   verifierad SSA MIR och nativa målinstruktioner (`arm64_isel`, `x86_isel`,
+   `wasm_isel`) in i `ObjectModule`. Med `--incremental` återanvänds redan
+   sänkta funktionsfragment via SHA-256-innehållshashar utan ny SSA-optimering
+   eller kodemission, och antalet arbetare ingår aldrig i cacheidentiteten.
+3. **Parallell Mach-O-sidhashning ([`sign_macho.ddr`](../selfhost/tasks/sign_macho.ddr)):**
+   Efter länkning hashar kompilatorn kodsidorna i större Mach-O-bilder parallellt
+   inom samma `--jobs`-budget och skriver digesterna i strikt sidordning. Det
+   gäller både fristående binärer och `.app`-paket.
 
 Fulluttryckets exakt identifierade, unikt ägda recordtemporär kan överföras
-utan en extra djupkopia inom samma runtime. Den generiska normaliseringen
-bevarar nästlade arrayers synliga kopieringskapacitet; strängar, delade
-enums och inline C-layout är stoppunkter. Lokaler och fältprojektioner
-är skild från språkets allmänna ägarflyttar. Isoleringskopiorna vid
-spawn/join behövs fortfarande mellan workerarenorna.
+utan en extra djupkopia inom samma runtime. Isoleringskopiorna vid spawn/join
+behövs fortfarande mellan workerarenorna.
 
 [Mätning av taskprogram](../benchmarks/tasks/README.md) · [Kompilatormätningar](../benchmarks/results.md)

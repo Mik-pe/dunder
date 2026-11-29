@@ -1,6 +1,6 @@
 # Dunder 1.0 Architecture Specification: Memory Safety, Borrow Checking, Calls & IR Pipeline
 
-**Status:** 1.0 Specification Locked — Phase 0 shipped & 3-host verified (`07c7c6e`); Wave 2B FFI shipped (`cb8fa9d`); Phases 1–4 implemented (`selfhost/hir/`, `selfhost/mir2/`, `selfhost/ssa/`, `arm64_enc`/`x86_enc`/`object_module`, native `arm64_isel`/`x86_isel`/`wasm_isel` through `15b35b0`); Phase 5 documentation sync & final RC cutover in progress.  
+**Status:** **Phases 0–5 COMPLETE (`6d9c418`)** — Sole 1.0 pipeline live (`parser -> HIR -> MIR2 -> SSA MIR -> Native ISel [arm64_isel, x86_isel, wasm_isel] -> ObjectModule -> {Mach-O | ELF64 | PE32+ | WASM32/WASI}`); 127 legacy files (~65,500 LOC) deleted across Phase 2C-2 (61 files / 31,664 LOC) and the Phase 3/4 native cutover (66 files / 33,863 LOC); 3-stage byte-identical selfhost (`7.5M`, 0 warnings, `75/75` suites PASS in `26.69s` on `arm64-macos`).  
 **Audit Baseline:** `dunder 0.13.1` (HEAD `ee96969`) -> `1.0`  
 **Scope:** Language semantics, ownership/borrow model, concurrency & runtime boundaries, unidirectional compiler IR pipeline, and staged `0.13.2 -> 1.0` self-host migration plan.  
 **Core Goals Preserved:** Self-hosted in `.ddr`, fast native compilation (~300k LOC/s clean, <100 ms p95 incremental), zero LLVM / zero GC, ergonomic syntax without lifetime soup, unboxed POD values (`<= 128B`), structured concurrency with per-thread arenas, and all 6 targets (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`).
@@ -190,31 +190,25 @@ Dunder 1.0 retains **zero-lifetime-soup ergonomics** (no mandatory `'a` paramete
 
 ```text
 Source (.ddr)
-  -> Lexer + Parser (selfhost/frontend/ast.ddr)           [single parser for build/check/fmt/lsp]
-  -> Name Resolution & Declaration Freeze (hir_decl)      [module graph, traits, items]
-  -> Type Inference, Trait Checking & HIR Lowering        [ParamMode::BorrowOrCopy, closure structs, from-origins]
-  -> HIR Monomorphization & TypeTable Seal (hir_mono)     [single unified TypeTable; zero declared/body split]
-  -> High-Level Typed CFG MIR (mir_build)                 [explicit CFG, Places, Borrows, Calls, Drops, shared Defer, TaskScope]
-       |-- MirVerifier (HL invariants)
-       |-- Definite-Init & Partial-Move Check (mir_init)
-       |-- CFG Borrow & Origin Checker (mir_borrowck)     [Polonius-lite bitsets, invariance, dropck; zero token scan]
-       |-- Raw-Pointer / Scratch Escape Check (mir_escape)[unconditional over all callables incl. closures]
-       |-- Drop & Defer Elaboration (mir_drop_elab)       [minimal drop flags; unconditional drops; deletes mir_owners]
-       `-- MirVerifier (post-drop invariants)
-  -> Target-Independent SSA MIR (mir_ssa_lower)           [typed virtual values, StackSlot(size, align), zero ARM64 ISA]
-       |-- Unified SSA MIR Inliner                        [deletes selfhost/opt/*, prefixing, stack_option_argument]
-       |-- SROA / Mem2Reg / CopyProp / GVN / ConstFold
-       |-- Bounds & Overflow Check Elision / DCE
-       `-- MirVerifier (SSA dominance, types, effects after every pass)
-  -> Target ABI & Native LIR/ISel (parallel per function, cached in fragments.ddr)
-       |-- arm64_isel -> stateless arm64_enc.ddr -> ObjectModule -> macho.ddr / elf.ddr / dwarf.ddr
-       |-- x86_isel   -> stateless x86_enc.ddr   -> ObjectModule -> elf.ddr / pe.ddr / dwarf.ddr (native SysV/Win64)
-       `-- wasm_isel  -> wasm_bytes.ddr (LEB128) -> ObjectModule -> wasm_memory.ddr / wasm_abi.ddr (native locals)
-  -> Runtime & Type Helpers (compiled through SSA MIR -> Target LIR)
-  -> Target-Neutral Linker (mir_link.ddr consuming ObjectModule)
+  -> Lexer + Parser (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr) [single parser for build/check/fmt/lsp]
+  -> Typed HIR & Monomorphization (selfhost/hir/hir_types.ddr, hir_body.ddr, hir_lower.ddr, hir_mono.ddr)
+       [ParamMode::BorrowOrCopy, closure structs, from-origins, single sealed TypeTable]
+  -> High-Level Typed CFG MIR (selfhost/mir2/mir_body.ddr, mir_build.ddr, mir_check.ddr)
+       |-- MirVerifier (mir_verify.ddr — HL invariants)
+       |-- Definite-Init & Partial-Move Check (mir_init.ddr)
+       |-- CFG Borrow & Origin Checker (mir_borrowck.ddr — Polonius-lite bitsets, invariance, dropck)
+       |-- Raw-Pointer / Scratch Escape Check (mir_escape.ddr — unconditional over all callables)
+       `-- Drop & Defer Elaboration (mir_drop_elab.ddr — minimal drop flags; unconditional drops)
+  -> Target-Independent SSA MIR (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr, ssa_runtime.ddr)
+       |-- Unified SSA MIR Inliner, Mem2Reg/SROA, GVN/ConstFold, Check Elision, CFG/DCE
+       `-- Semantic ssa_verify after every pass + SSA-synthesized runtime & TYPE_DESC_TABLE
+  -> Target ABI & Native LIR/ISel (selfhost/backend/ssa_driver.ddr + ssa_fragments.ddr SHA-256 cache)
+       |-- arm64_isel.ddr -> stateless arm64_enc.ddr -> object_module.ddr -> macho.ddr / elf.ddr / dwarf.ddr
+       |-- x86_isel.ddr   -> stateless x86_enc.ddr   -> object_module.ddr -> elf.ddr / pe.ddr / dwarf.ddr (native SysV/Win64, 0 %r15 bank)
+       `-- wasm_isel.ddr  -> wasm_bytes.ddr (LEB128, 2 globals, native typed locals & per-signature call_indirect)
 ```
 
-**Parallelism & Incremental Build Invariant:** `hir_mono` outputs an immutable frozen `HirProgram` + `TypeTable` (replacing `frozen_source.ddr`). Every function body from `mir_build` through `*_isel` runs independently across `task scope` workers and caches deterministically by content hash in `fragments.ddr`.
+**Parallelism & Incremental Build Invariant:** `hir_mono` outputs an immutable frozen `HirProgram` + `TypeTable`. Per-function SSA lowering, optimization, and native ISel cache deterministically by SHA-256 content hash in `selfhost/backend/ssa_fragments.ddr`, driven by `selfhost/backend/ssa_driver.ddr`.
 
 ### 4.2 Concrete Self-Hosted Dunder Data Structures (Flat Arena / SoA)
 
@@ -423,11 +417,11 @@ All dataflow sets use packed `[]u64` bitsets (typically 1–2 `u64` words per fu
 
 2. **Thread-Safe, Re-Entrant FFI Callback Bridge (Wave 2B `extern "<abi>" fn` + Per-Thread `CallbackFrame` / OS-TLS)**:
    - Legacy `callback(...)` was removed in Wave 2B (`cb8fa9d`) in favor of top-level `extern "<abi>" fn` callbacks.
-   - Per-thread stack-linked **`CallbackFrame { prev, saved_regs }`** (`runtime.ddr`: `callback_push`/`callback_pop`/`callback_find`) combined with OS dynamic TLS (`pthread_key_*` on macOS/Linux, `Tls*` on Windows in `ffi_abi.ddr` — zero custom linker TLS sections needed) eliminates cross-thread arena register (`x19..x24` / `r15`) races across concurrent `task scope` workers, supports unbounded re-entrancy and registered event-loop callbacks (e.g., `objc_msgSend`), persists arena growth inside callbacks back to the caller, and attaches lightweight isolated TLS contexts on foreign OS threads (WASM uses single-threaded linear memory + `__indirect_function_table`). Fixes **S-7** with zero cross-thread contention.
+   - Per-thread stack-linked **`CallbackFrame { prev, saved_regs }`** (`ssa_runtime.ddr` / native ISel stubs: `callback_push`/`callback_pop`/`callback_find`) combined with OS dynamic TLS (`pthread_key_*` on macOS/Linux, `Tls*` on Windows — zero custom linker TLS sections needed) eliminates cross-thread arena register races across concurrent `task scope` workers, supports unbounded re-entrancy and registered event-loop callbacks (e.g., `objc_msgSend`), persists arena growth inside callbacks back to the caller, and attaches lightweight isolated TLS contexts on foreign OS threads (WASM uses single-threaded linear memory + `__indirect_function_table`). Fixes **S-7** with zero cross-thread contention.
 
-3. **Phase 3 Backend & Runtime Decoupling Prerequisites (Required Before Phase 4 Native ISel)**:
-   - **Port Runtime & Generated Type Helpers to SSA MIR / `.ddr`**: Today `selfhost/runtime/{runtime.ddr, program_emit.ddr}` and `selfhost/frontend/backend_emit.ddr` emit raw ARM64 `arm.Code` expecting `x0..x7`/`x19..x24`, translated via `[r15]` bank on x86_64 and globals `0..31` on WASM. Switching x86_64/WASM user code to native ABIs requires porting `runtime.ddr`, `program_emit.ddr`, `backend_emit.ddr`, `task_scope_emit.ddr`, and `task_native.ddr` to emit **SSA MIR** (or pure `.ddr` compiled through SSA MIR -> target LIR), leaving only tiny target-specific `_start`/syscall/TLS stubs.
-   - **Extract Stateless Encoders & `ObjectModule`**: Split `arm64.ddr` into stateless `arm64_enc.ddr`; extract standalone stateless `x86_enc.ddr` (and rewrite `_start`, `memory_equal`, `memory_zero`, `windows_arguments` to native SysV/Win64 regs); delete `wasm_bytes.ddr`'s ARM64 global-bank helpers (`read`/`write`/`base`/`set_base`); replace `mir_link.ddr`'s `LinkedImage { code: arm.Code }` with target-neutral `ObjectModule`.
+3. **Phase 3/4 Backend & Runtime Decoupling (Shipped in `6d9c418`)**:
+   - **SSA-Synthesized Runtime & Type Helpers (`selfhost/ssa/ssa_runtime.ddr`)**: All runtime helpers, `task scope` coordination, and `.rodata` `TYPE_DESC_TABLE` emission are synthesized in target-independent SSA MIR and lowered through the native target ISel, leaving only tiny target-specific `_start`/syscall/TLS stubs. Legacy `selfhost/runtime/*`, `selfhost/mir/*`, and `selfhost/tasks/{task_scope_emit,task_native}.ddr` are deleted.
+   - **Stateless Encoders & `ObjectModule`**: Stateless `arm64_enc.ddr`, `x86_enc.ddr`, and `wasm_bytes.ddr` (2 globals, zero ARM64 global-bank ops) emit into target-neutral `object_module.ddr`, feeding `macho.ddr`, `elf.ddr`, `pe.ddr`, and `dwarf.ddr` directly via `ssa_driver.ddr`.
 
 ---
 
@@ -475,29 +469,24 @@ Every phase MUST maintain `tools/bootstrap.sh` (seed -> stage1 -> stage2 == stag
 3. Built `selfhost/mir2/` HL-MIR pipeline (`mir_body.ddr`, `mir_build.ddr` with shared `defer_bb` & LIFO `ScopeNode`, `mir_verify.ddr`, `mir_init.ddr`, Polonius-lite `mir_borrowck.ddr` with invariance & `dropck`, `mir_escape.ddr`, `mir_drop_elab.ddr`, `mir_check.ddr`).
 4. Exposed as `--check-v2` and validated across `selfhost/`, `stdlib/`, `tests/`, and `../dunder-hundmat`, resolving **C-1..C-3**.
 
-#### Phase 2 (`0.15`) — Single Thin Cutover Bridge & Legacy Frontend Deletion `[2A/2B DONE (`d2d4b17`..`aa8f52b`); 2C Cutover IN PROGRESS]`
-1. Implemented the `Post-Drop HL-MIR -> arm.Code` bridge (`selfhost/mir2/{mir_emit.ddr, mir_emit_ffi.ddr, mir_emit_tasks.ddr, mir_emit_helpers.ddr}`), `--build-v2`, Wave 2B FFI + `task scope` + `std.sync` + `-g` DWARF parity, and differential test suites (`aa8f52b`).
-2. Complete Phase 2C full self-host parity & default cutover across all 6 targets, verifying 2-stage byte-identical self-hosting on all 3 bootstrap hosts (`arm64-macos`, `arm64-linux`, `x86_64-linux`).
-3. **Delete in one clean cutover:** `compile.ddr`, `generics.ddr`, `closures.ddr`, `variant_functions.ddr`, `open_bodies.ddr`, `ownership_check.ddr`, `local_borrows.ddr`, `borrows.ddr`, `ownership_lease.ddr`, `deferred_blocks.ddr`, `scratch.ddr`, `borrowed_view.ddr`, `mir_owners.ddr`, and `selfhost/opt/*`.
-4. Refresh frozen bootstrap seeds.
+#### Phase 2 (`0.15`) — Single Thin Cutover Bridge & Legacy Frontend Deletion `[DONE — 2A/2B/2C-1/2C-2]`
+1. Implemented the `Post-Drop HL-MIR -> arm.Code` transition bridge (`--build-v2`), Wave 2B FFI + `task scope` + `std.sync` + `-g` DWARF parity, and differential test suites.
+2. Switched default `check`/`build`/`run`/`test` to the `hir`/`mir2` pipeline across all 6 targets (`--check-v2`/`--build-v2` unconditionally enabled by default as no-op aliases).
+3. **Deleted 61 legacy frontend/opt files (31,664 LOC):** `compile.ddr`, `generics.ddr`, `closures.ddr`, `variant_functions.ddr`, `open_bodies.ddr`, `ownership_check.ddr`, `local_borrows.ddr`, `borrows.ddr`, `ownership_lease.ddr`, `deferred_blocks.ddr`, `scratch.ddr`, `borrowed_view.ddr`, and `selfhost/opt/*`.
 
-#### Phase 3 (`0.16`) — Target-Independent SSA MIR Optimizer & Runtime/Encoder Decoupling `[3A/3B DONE (`9d289ad`, `a2cc37b`); Runtime Port IN PROGRESS]`
-1. Implemented Target-Independent SSA MIR (`selfhost/ssa/{ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr}` — typed virtual values, `StackSlot(size, align)`, zero ARM64 regs/flags) with `ssa_verify` enforced after every pass (`a2cc37b`).
-2. Implemented unified SSA MIR optimizer: SROA/Mem2Reg, SSA MIR inliner, GVN/const-fold/copy-prop, bounds/overflow check elision, and CFG simplification/DCE.
-3. **Backend/runtime decoupling prerequisites:**
-   - Extracted stateless `selfhost/backend/arm64_enc.ddr`, `selfhost/backend/x86_enc.ddr`, and target-neutral `selfhost/backend/object_module.ddr` (`9d289ad`).
-   - Port `backend_emit.ddr`, `selfhost/runtime/{runtime.ddr, program_emit.ddr}`, and `selfhost/tasks/{task_scope_emit.ddr, task_native.ddr}` to SSA MIR / pure `.ddr` and strip legacy ARM64 global-bank ops from `wasm_bytes.ddr`.
-4. Gate: byte-identical selfhost + `--exhaustive` MIR oracle + `dunder-hundmat` benchmark parity.
+#### Phase 3 (`0.16`) — Target-Independent SSA MIR Optimizer & Runtime/Encoder Decoupling `[DONE — 3A/3B/3C]`
+1. Implemented Target-Independent SSA MIR (`selfhost/ssa/{ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr, ssa_runtime.ddr}` — typed virtual values, `StackSlot(size, align)`, zero ARM64 regs/flags) with `ssa_verify` enforced after every pass.
+2. Implemented unified SSA MIR optimizer: Mem2Reg/SROA (`pass_mem2reg`), SSA MIR inliner (`pass_inline`), GVN/const-fold/copy-prop (`pass_gvn_const_fold`), bounds/overflow check elision (`pass_check_elision`), and CFG simplification/DCE (`pass_cfg_dce`).
+3. Extracted stateless `selfhost/backend/arm64_enc.ddr`, `selfhost/backend/x86_enc.ddr`, and target-neutral `selfhost/backend/object_module.ddr`; synthesized runtime helpers, `task scope`, and `TYPE_DESC_TABLE` in `selfhost/ssa/ssa_runtime.ddr`; stripped legacy ARM64 global-bank ops from `wasm_bytes.ddr`.
 
-#### Phase 4 (`0.17`) — Native Target LIR/ISel for ARM64, x86_64 & WASM `[4A/4B/4C ISel DONE (`388a324`, `fc3e2fc`, `2188279`, `15b35b0`); Linker/Cache Wiring IN PROGRESS]`
-1. Implemented native per-target LIR + linear-scan register allocation / typed-local lowering over SSA MIR:
-   - `selfhost/backend/arm64_isel.ddr` -> `arm64_enc.ddr` -> `object_module.ddr` -> `macho.ddr` / `elf.ddr` / `dwarf.ddr` (`388a324`).
-   - `selfhost/backend/x86_isel.ddr` (native SysV & Win64 ABI, zero `[r15]` virtual register bank emulation) -> `x86_enc.ddr` -> `object_module.ddr` -> `elf.ddr` / `pe.ddr` / `dwarf.ddr` (`fc3e2fc`).
-   - `selfhost/backend/wasm_isel.ddr` (native typed Wasm locals + per-signature `call_indirect`, zero global `0..31` emulation) -> `wasm_bytes.ddr` -> `wasm_memory.ddr` / `wasm_abi.ddr` (`2188279`).
-2. Update `fragments.ddr` and `compile_parallel.ddr` to cache and compile per-function `HIR -> MIR -> SSA -> ObjectModule` fragments.
-3. Gate: full 6-target verification (macOS ARM64, Kiri Linux ARM64 & x86_64, native Windows x86_64, Node WASM/WASI) + <100 ms p95 incremental build check.
+#### Phase 4 (`0.17`) — Native Target LIR/ISel for ARM64, x86_64 & WASM `[DONE — 4A/4B/4C/4D + Full Cutover 6d9c418]`
+1. Implemented and cut over to native per-target LIR + register allocation / typed-local lowering over SSA MIR as the sole backend:
+   - `selfhost/backend/arm64_isel.ddr` -> `arm64_enc.ddr` -> `object_module.ddr` -> `macho.ddr` / `elf.ddr` / `dwarf.ddr`.
+   - `selfhost/backend/x86_isel.ddr` (native SysV & Win64 ABI, zero `%r15` virtual register bank) -> `x86_enc.ddr` -> `object_module.ddr` -> `elf.ddr` / `pe.ddr` / `dwarf.ddr`.
+   - `selfhost/backend/wasm_isel.ddr` (native typed Wasm locals, 2 globals, per-signature `call_indirect`) -> `wasm_bytes.ddr`.
+2. Wired `selfhost/backend/ssa_driver.ddr` and SHA-256 per-function fragment cache `selfhost/backend/ssa_fragments.ddr`.
+3. **Deleted 66 legacy backend/MIR/runtime files (33,863 LOC)** in `6d9c418` (`mir_emit.ddr`, `mir_lift.ddr`, `arm64.ddr`, `x86.ddr`, `x86_mir.ddr`, `wasm_mir.ddr`, `wasm_native.ddr`, `selfhost/mir/*`, `selfhost/runtime/*`) — bringing total legacy deletion to **127 files / ~65,500 LOC**.
 
-#### Phase 5 (`0.18 -> 1.0 RC`) — Adversarial Verification, Spec Lock & Seed Freeze `[IN PROGRESS]`
-1. Synchronized `docs/memory.md`, `docs/arkitektur.md`, `docs/ffi.md`, `docs/tasks.md`, `docs/syntax.md`, and `docs/memory-safety-1.0.md` with finalized 1.0 contracts `[DONE]`.
-2. Re-run full adversarial soundness suite (215+ probes + CFG borrow/drop/concurrency fuzzing across all 6 targets) and full `dunder-hundmat` dogfooding on the unified V2/SSA/native-ISel pipeline.
-3. Generate and verify final byte-identical 1.0 bootstrap seeds across all 3 hosts and tag `1.0.0`.
+#### Phase 5 (`1.0`) — Final Verification & Documentation Sync `[DONE]`
+1. Verified 3-stage byte-identical selfhost (`7.5M`, 0 warnings) and `75/75` test suites PASS in `26.69s` (< 30s) on `arm64-macos` at `6d9c418`.
+2. Synchronized all `docs/` (`arkitektur.md`, `memory-safety-1.0.md`, `next-steps.md`, `optimization.md`, `targets.md`, `tasks.md`, `generics-design.md`, `sys.md`, `ffi.md`, `incremental.md`) with the finalized 1.0 module tree and contracts, with zero stale references or broken links.

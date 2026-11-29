@@ -25,7 +25,7 @@ När argumentet för `T` blir känt får arrayen sitt vanliga typ-ID.
 Kompilatorns instanstabell använder deklarationens ID och den ordnade
 följden av argumentens typ-ID:n. För funktionstyper ingår bland annat
 anropskonvention, parameterlägen och returlånets källparameter i identiteten.
-[Typparser](../selfhost/frontend/type_syntax.ddr) · [Typupplösning](../selfhost/frontend/type_reader.ddr) · [Instanstabell](../selfhost/frontend/type_keys.ddr)
+[Typparser](../selfhost/frontend/type_syntax.ddr) · [HIR-typtabell](../selfhost/hir/hir_types.ddr) · [Instanstabell](../selfhost/frontend/type_keys.ddr)
 
 ## När kontrolleras koden?
 
@@ -84,7 +84,7 @@ typargument lägger till en instans i arbetskön. Metodkroppar tas in när
 typkontrollen väljer dem. Den bundna källan och dess positioner återanvänds
 mellan upptäcktsvarven. Därefter får arbetarna en fryst deklarationsbild.
 Instanserna får vanlig maskinkod och vanliga städregler på native och Wasm.
-[Specialisering](../selfhost/frontend/generics.ddr) · [Kompilering](../selfhost/frontend/compile.ddr)
+[HIR-monomorfisering](../selfhost/hir/hir_mono.ddr) · [HIR-sänkning](../selfhost/hir/hir_lower.ddr)
 
 Kompilatorn skiljer mellan rekursion med samma argument och en återkommande
 deklaration som får nya argument för varje steg. En kedja av 70 olika
