@@ -87,6 +87,7 @@ Tab i zsh, lägg `eval "$(dunder shim zsh)"` i `~/.zshrc`.
 ```
 
 `check` typkontrollerar snabbt med flera fel, varningar och `--agent`-diagnos.
+Kör `dunder explain <KOD>` (t.ex. `dunder explain E4003`) för att få förklaring och kodexempel till en felkod. [Riktlinjer för diagnostik och felkoder](docs/diagnostics.md)
 Alla sex målen kan byggas med samma kompilator. [Målplattformar och körmiljöer](docs/targets.md)
 `build --app` paketerar ett ARM64/macOS-program som en signerad `.app`.
 [App-paket för macOS](docs/app-bundles.md)

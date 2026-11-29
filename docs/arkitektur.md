@@ -148,7 +148,7 @@ Källkod (.ddr)
 
 | Katalog | Ansvar och ingående moduler |
 | --- | --- |
-| `selfhost/frontend/` | Lexer, förlustfri parser, AST, diagnostik, derivater och typ-/platshjälpare (`ast`, `derive`, `diagnostics`, `frontend_types`, `iteration`, `lexer`, `parser`, `place_operation`, `region_operation`, `scalar_rules`, `source_diagnostics`, `source_types`, `type_keys`, `type_syntax`, `typed_places`, `unsigned`). |
+| `selfhost/frontend/` | Lexer, förlustfri parser, AST, diagnostik, felkodsförklaringar, derivater och typ-/platshjälpare (`ast`, `derive`, `diagnostics`, `explain`, `frontend_types`, `iteration`, `lexer`, `parser`, `place_operation`, `region_operation`, `scalar_rules`, `source_diagnostics`, `source_types`, `type_keys`, `type_syntax`, `typed_places`, `unsigned`). [Riktlinjer för diagnostik](diagnostics.md) |
 | `selfhost/hir/` | Enkelriktad typkontroll, trait-upplösning, monomorfisering och förseglad `TypeTable` (`hir_types`, `hir_body`, `hir_lower`, `hir_mono`). |
 | `selfhost/mir2/` | Högnivå-CFG MIR, verifiering, definitiv initiering, Polonius-lik CFG-lånekontroll, råpekarescapekontroll och drop-elaborering (`mir_body`, `mir_build`, `mir_verify`, `mir_init`, `mir_borrowck`, `mir_escape`, `mir_drop_elab`, `mir_check`). |
 | `selfhost/ssa/` | Måloberoende typad SSA MIR, sänkning från post-drop MIR2, semantisk verifierare, enad SSA-optimerare och valfri SSA-syntetiserad runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_verify`, `ssa_opt`, `ssa_runtime`; i standardbyggen emitteras runtimehjälpare direkt i respektive ISel-backend). |

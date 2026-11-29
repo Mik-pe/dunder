@@ -21,6 +21,9 @@ självbyggena jämförs. Alla tre värdar bygger [samma kompilator](main.ddr).
    förlustfritt [AST](frontend/ast.ddr) och expanderar
    [`@derive`](frontend/derive.ddr). Vid syntaxfel synkroniserar parsern mot
    nästa sats så att flera diagnostikmeddelanden kan samlas i samma körning.
+   [Diagnostiken](frontend/diagnostics.ddr) och
+   [felkodsförklaringarna](frontend/explain.ddr) ger sekundära `note:`-spann,
+   `help:`-råd och `dunder explain`. [Riktlinjer för diagnostik](../docs/diagnostics.md)
 3. [HIR-sänkningen](hir/hir_lower.ddr) löser deklarationer, metoder och traits
    in i den gemensamma [typtabellen](hir/hir_types.ddr) och
    [HIR-representationen](hir/hir_body.ddr), och

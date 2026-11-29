@@ -526,6 +526,93 @@ fn has_proj_kind(body: &mb.MirBody, place_id: i32, kind: mb.ProjKind) -> bool {
 }
 
 // Check if moving a partial/projected place violates TF_DISPOSE uniqueness (S-9).
+fn find_move_span_for_local(body: &mb.MirBody, root_local: i32, err_span_s: i32) -> (i32, i32) {
+    mut best_s := -1
+    mut best_e := -1
+    mut fb_s := -1
+    mut fb_e := -1
+    for bb in 0..body.blocks.len {
+        blk := &body.blocks[bb]
+        for si in blk.stmt_start..blk.stmt_end {
+            st := &body.stmts[si]
+            if st.kind != .Assign || st.rvalue < 0 || st.rvalue >= body.rvalues.len { continue }
+            rv := &body.rvalues[st.rvalue]
+            mut moved := false
+            if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
+                if rv.a >= 0 && rv.a < body.ops.len && body.ops[rv.a].kind == .Move &&
+                    body.places[body.ops[rv.a].id].local == root_local {
+                    moved = true
+                }
+            } else if rv.kind == .Binary {
+                if (rv.a >= 0 && rv.a < body.ops.len && body.ops[rv.a].kind == .Move && body.places[body.ops[rv.a].id].local == root_local) ||
+                   (rv.b >= 0 && rv.b < body.ops.len && body.ops[rv.b].kind == .Move && body.places[body.ops[rv.b].id].local == root_local) {
+                    moved = true
+                }
+            } else if rv.kind == .Aggregate || rv.kind == .Closure || rv.kind == .Slice || rv.kind == .BytesView {
+                for oi in 0..rv.op_len {
+                    op_id := body.call_args[rv.op_start + oi]
+                    if op_id >= 0 && op_id < body.ops.len && body.ops[op_id].kind == .Move &&
+                        body.places[body.ops[op_id].id].local == root_local {
+                        moved = true
+                        break
+                    }
+                }
+            }
+            if moved && st.span_start >= 0 {
+                if fb_s < 0 { fb_s = st.span_start; fb_e = st.span_end }
+                if st.span_start <= err_span_s && st.span_start > best_s {
+                    best_s = st.span_start; best_e = st.span_end
+                }
+            }
+        }
+        tm := &body.terms[blk.term_id]
+        if tm.kind == .Call && tm.span_start >= 0 {
+            mut moved_c := false
+            if tm.call_kind == .Indirect && tm.callee >= 0 && tm.callee < body.ops.len &&
+                body.ops[tm.callee].kind == .Move && body.places[body.ops[tm.callee].id].local == root_local {
+                moved_c = true
+            }
+            for ai in 0..tm.arg_len {
+                op_id := body.call_args[tm.arg_start + ai]
+                if op_id >= 0 && op_id < body.ops.len && body.ops[op_id].kind == .Move &&
+                    body.places[body.ops[op_id].id].local == root_local {
+                    moved_c = true
+                    break
+                }
+            }
+            if moved_c {
+                if fb_s < 0 { fb_s = tm.span_start; fb_e = tm.span_end }
+                if tm.span_start <= err_span_s && tm.span_start > best_s {
+                    best_s = tm.span_start; best_e = tm.span_end
+                }
+            }
+        }
+    }
+    if best_s >= 0 { return (best_s, best_e) }
+    (fb_s, fb_e)
+}
+
+fn emit_use_after_move_err(body: &mb.MirBody, root_local: i32, span_s: i32, span_e: i32, msg: string, diags: &mut []diag.Diagnostic) {
+    lname := body.locals[root_local].name.clone()
+    mv := find_move_span_for_local(&body, root_local, span_s)
+    mut npath := ""
+    mut nstart := -1
+    mut nend := -1
+    mut nmsg := ""
+    if mv.0 >= 0 && !(mv.0 == span_s && mv.1 == span_e) {
+        npath = body.path.clone()
+        nstart = mv.0
+        nend = mv.1
+        nmsg = if lname != "" && lname[0] != 95 { "value '" + lname + "' moved here" } else { "value moved here" }
+    }
+    help := if lname != "" && lname[0] != 95 {
+        "borrow with '&" + lname + "' or call '.clone()' if both places need the value"
+    } else {
+        "borrow with '&' or call '.clone()' if both places need the value"
+    }
+    hb.push_error_full(&mut diags, "E4001", body.path, span_s, span_e, msg, npath, nstart, nend, nmsg, help)
+}
+
 fn check_dispose_partial_move(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
     node: i32, in_unsafe: bool, span_s: i32, span_e: i32, diags: &mut []diag.Diagnostic) -> bool {
     mut p := trie.nodes[node].parent
@@ -583,8 +670,8 @@ pub fn step_stmt(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
             pnode := trie.place_to_prefix_node[st.place]
             if pnode >= 0 && check && subtree_may_be_uninit(&trie, &uninit, pnode) {
                 root := body.places[st.place].local
-                hb.push_error(&mut diags, "E4001", body.path, st.span_start, st.span_end,
-                    "use of moved or uninitialized value '" + body.locals[root].name + "'")
+                emit_use_after_move_err(&body, root, st.span_start, st.span_end,
+                    "use of moved or uninitialized value '" + body.locals[root].name + "'", &mut diags)
                 ok = false
             }
         }
@@ -624,23 +711,25 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
         if pl.proj_len > 0 {
             if has_proj_kind(&body, place_id, .Index) {
                 if check {
-                    hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-                        "cannot move out of an indexed element")
+                    hb.push_error_help(&mut diags, "E4001", body.path, span_s, span_e,
+                        "cannot move out of an indexed element",
+                        "borrow with '&arr[i]', copy with '.clone()', or remove from a dynamic array with '.remove(i)'")
                 }
                 return false
             }
             if has_proj_kind(&body, place_id, .Deref) {
                 if !ht.is_copy(&types, pl.ty) {
                     if check {
-                        hb.push_error(&mut diags, "E4003", body.path, span_s, span_e,
-                            "cannot move out of a borrowed value")
+                        hb.push_error_help(&mut diags, "E4003", body.path, span_s, span_e,
+                            "cannot move out of a borrowed value",
+                            "call '.clone()' to create an owned copy, or pass ownership with a 'move' parameter")
                     }
                     return false
                 }
                 pnode_d := trie.place_to_prefix_node[place_id]
                 if pnode_d >= 0 && check && subtree_may_be_uninit(&trie, &uninit, pnode_d) {
-                    hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-                        "use of moved value '" + body.locals[pl.local].name + "'")
+                    emit_use_after_move_err(&body, pl.local, span_s, span_e,
+                        "use of moved value '" + body.locals[pl.local].name + "'", &mut diags)
                     return false
                 }
                 return true
@@ -649,8 +738,9 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
         is_cp := if node >= 0 { trie.node_is_copy[node] } else { ht.is_copy(&types, pl.ty) }
         if !is_cp && body.locals[pl.local].flags.bit_and(mb.LF_BORROW_PARAM) != 0 {
             if check {
-                hb.push_error(&mut diags, "E4003", body.path, span_s, span_e,
-                    "cannot move out of a borrowed value")
+                hb.push_error_help(&mut diags, "E4003", body.path, span_s, span_e,
+                    "cannot move out of a borrowed value",
+                    "call '.clone()' to create an owned copy, or pass ownership with a 'move' parameter")
             }
             return false
         }
@@ -659,8 +749,8 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
                 un := uninit[node.shr(6)].bit_and(u64(1).shl(node.bit_and(63))) != u64(0) ||
                     (trie.nodes[node].first_child >= 0 && subtree_may_be_uninit(&trie, &uninit, node))
                 if un {
-                    hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-                        "use of moved value '" + body.locals[pl.local].name + "'")
+                    emit_use_after_move_err(&body, pl.local, span_s, span_e,
+                        "use of moved value '" + body.locals[pl.local].name + "'", &mut diags)
                     return false
                 }
                 if pl.proj_len > 0 && trie.nodes[node].parent >= 0 && !check_dispose_partial_move(&types, &body, &trie, node, in_unsafe, span_s, span_e, &mut diags) {
@@ -680,8 +770,8 @@ fn step_operand(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
     un_c := uninit[chk_node.shr(6)].bit_and(u64(1).shl(chk_node.bit_and(63))) != u64(0) ||
         (trie.nodes[chk_node].first_child >= 0 && subtree_may_be_uninit(&trie, &uninit, chk_node))
     if un_c {
-        hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-            "use of moved value '" + body.locals[pl.local].name + "'")
+        emit_use_after_move_err(&body, pl.local, span_s, span_e,
+            "use of moved value '" + body.locals[pl.local].name + "'", &mut diags)
         return false
     }
     true
@@ -696,8 +786,9 @@ fn check_place_readable(body: &mb.MirBody, trie: &PlaceTrie, uninit: &[]u64, pla
     un := uninit[chk_node.shr(6)].bit_and(u64(1).shl(chk_node.bit_and(63))) != u64(0) ||
         (trie.nodes[chk_node].first_child >= 0 && subtree_may_be_uninit(&trie, &uninit, chk_node))
     if un {
-        hb.push_error(&mut diags, "E4001", body.path, span_s, span_e,
-            "use of moved value '" + body.locals[body.places[place_id].local].name + "'")
+        root_loc := body.places[place_id].local
+        emit_use_after_move_err(&body, root_loc, span_s, span_e,
+            "use of moved value '" + body.locals[root_loc].name + "'", &mut diags)
         return false
     }
     true
@@ -751,8 +842,9 @@ pub fn step_term(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
         if node >= 0 { mark_subtree(&trie, &mut init, &mut uninit, node, false) }
     } else if tm.kind == .Return {
         if check && body.ret_ty != ht.TY_UNIT && subtree_may_be_uninit(&trie, &uninit, trie.local_to_root[0]) {
-            hb.push_error(&mut diags, "E4001", body.path, tm.span_start, tm.span_end,
-                "function can finish without returning a value")
+            hb.push_error_help(&mut diags, "E3002", body.path, tm.span_start, tm.span_end,
+                "function can finish without returning a value",
+                "return a value on every control-flow path, or remove the '-> Type' annotation if the function returns nothing")
             ok = false
         }
     }

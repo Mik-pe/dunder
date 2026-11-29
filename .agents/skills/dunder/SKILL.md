@@ -7,10 +7,11 @@ description: Write, review and debug Dunder (.ddr) programs. Use for Dunder synt
 
 Check the project's compiler version with `dunder --version`. The example below runs with 1.0.0. Look at nearby `.ddr` files for the project's imports and capabilities.
 
-- Declare a local with `name := value` or `name: Type = value`. Add `mut` when the binding needs reassignment. A diagnostic such as `unknown local 'let'` on a declaration points to this syntax.
+- Declare a local with `name := value` or `name: Type = value`. Add `mut` when the binding needs reassignment.
 - Convert integers to text with `n.str()`, or interpolate with `f"{n}"`. Widen operands before arithmetic if the result can exceed their original type.
 - A function's final expression supplies its return value. Use `.Some(value)` and `.None` for `Option<T>`, and `.Ok(value)` and `.Err(error)` for `Result<T, E>`. A compatible fallible call can propagate its error with `?`.
 - For a parameter of type `&[]T`, bind the caller's array as `items: []T = [...]` and pass `&items`. An unannotated array literal in a local binding infers a fixed-length array. Use `&mut` for an exclusive writable borrow, `move` to transfer an owned value and `.clone()` when both places need an independent copy.
+- When you encounter an unfamiliar compiler diagnostic code (such as `E4003`), run `dunder explain <CODE>` for examples and fix guidance.
 
 ```dunder
 pub fn numbered(label: string, index: i32) -> string {
