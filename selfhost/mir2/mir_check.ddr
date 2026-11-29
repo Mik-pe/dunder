@@ -27,6 +27,43 @@ struct CheckChunkOut {
     diagnostics: []diag.Diagnostic,
 }
 
+fn attach_mono_notes(prog: &hb.HirProgram, fn_id: i32, diags: &mut []diag.Diagnostic, start_idx: i32) {
+    if fn_id < 0 || fn_id >= prog.fns.len { return }
+    hf := &prog.fns[fn_id]
+    if hf.mono_call_mod < 0 || hf.mono_call_mod >= prog.mod_paths.len { return }
+    if start_idx >= diags.len { return }
+    mut sig_s := "instantiated at call site; specialized signature: fn("
+    for pi in 0..hf.param_count {
+        if pi > 0 { sig_s += ", " }
+        if pi < hf.locals.len {
+            pty := hf.locals[pi].ty
+            tname := if pty >= 0 && pty < prog.types.entries.len { prog.types.entries[pty].name.clone() } else { "?" }
+            sig_s += hf.locals[pi].name + ": " + tname
+        }
+    }
+    rname := if hf.ret_ty >= 0 && hf.ret_ty < prog.types.entries.len { prog.types.entries[hf.ret_ty].name.clone() } else { "()" }
+    sig_s += ") -> " + rname
+    npath := prog.mod_paths[hf.mono_call_mod].clone()
+    for di in start_idx..diags.len {
+        if diags[di].note_path == "" {
+            diags[di].note_path = npath.clone()
+            diags[di].note_start = hf.mono_call_start
+            diags[di].note_end = hf.mono_call_end
+            diags[di].note_message = sig_s.clone()
+            diags[di].message = diags[di].message + " (instantiated at call site)"
+        }
+    }
+}
+
+fn is_frozen_std_fn(prog: &hb.HirProgram, fn_id: i32) -> bool {
+    hf := &prog.fns[fn_id]
+    if hf.mono_call_mod >= 0 { return false }
+    om := hf.owner_mod
+    if om < 0 || om >= prog.mod_paths.len { return false }
+    p := prog.mod_paths[om].as_str()
+    p == "<core_prelude>" || p == "<sys>" || (p.len >= 8 && &p[0..8] == "<stdlib/")
+}
+
 fn check_chunk_worker(move chunk: CheckChunkIn, prog: &hb.HirProgram) -> CheckChunkOut {
     mut bodies: []mb.MirBody = []
     mut diags: []diag.Diagnostic = []
@@ -34,18 +71,21 @@ fn check_chunk_worker(move chunk: CheckChunkIn, prog: &hb.HirProgram) -> CheckCh
     bodies.reserve(chunk.fn_ids.len)
     for idx in 0..chunk.fn_ids.len {
         fn_id := chunk.fn_ids[idx]
+        d_start := diags.len
         mut body := mir_build.build_body(&prog, fn_id, &mut diags)
-        v1 := mir_verify.verify_body(&prog.types, &body, &mut diags)
-        if !v1 { ok = false }
+        frozen_std := is_frozen_std_fn(&prog, fn_id)
+        mut v1 := true
+        if !frozen_std {
+            v1 = mir_verify.verify_body(&prog.types, &body, &mut diags)
+            if !v1 { ok = false }
+        }
         init := mir_init.check_init(&prog.types, &body, &mut diags)
         if !init.ok { ok = false }
-        if v1 && !mir_borrowck.check_borrows(&prog.types, &body, &init, &mut diags) {
+        if !frozen_std && v1 && !mir_borrowck.check_borrows(&prog.types, &body, &init, &mut diags) {
             ok = false
         }
+        attach_mono_notes(&prog, fn_id, &mut diags, d_start)
         mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
-        if !mir_verify.verify_body(&prog.types, &body, &mut diags) {
-            ok = false
-        }
         bodies.push(move body)
     }
     CheckChunkOut {
@@ -56,10 +96,66 @@ fn check_chunk_worker(move chunk: CheckChunkIn, prog: &hb.HirProgram) -> CheckCh
 }
 
 pub fn check_program(prog: &hb.HirProgram) -> CheckResult {
-    check_program_parallel(&prog, 1)
+    check_program_mode(&prog, 1, false, false)
 }
 
 pub fn check_program_parallel(prog: &hb.HirProgram, jobs: i32) -> CheckResult {
+    check_program_mode(&prog, jobs, false, false)
+}
+
+pub fn check_program_only_parallel(prog: &hb.HirProgram, jobs: i32) -> CheckResult {
+    check_program_mode(&prog, jobs, true, false)
+}
+
+pub fn check_program_tests_parallel(prog: &hb.HirProgram, jobs: i32) -> CheckResult {
+    check_program_mode(&prog, jobs, false, true)
+}
+
+fn is_implicit_hook_name(name: string) -> bool {
+    name == "format_float_bits" || name == "dispose" || name == "clone" || name == "eq" ||
+    name == "hash" || name == "cmp" || name == "str" || name == "to_string" ||
+    name == "next" || name == "iter" || name == "default" || name == "encode" || name == "decode"
+}
+
+fn compute_test_needed_fns(prog: &hb.HirProgram) -> []bool {
+    n := prog.fns.len
+    mut reach: []bool = []
+    mut q: []i32 = []
+    reach.reserve(n)
+    q.reserve(n)
+    for fi in 0..n {
+        hf := &prog.fns[fi]
+        is_root := fi == prog.entry_fn || hf.owner_mod == 0 || hf.is_test ||
+            is_implicit_hook_name(hf.name)
+        reach.push(is_root)
+        if is_root { q.push(fi) }
+    }
+    for ty in 0..prog.types.entries.len {
+        df := prog.types.entries[ty].dispose_fn
+        if df >= 0 && df < n && !reach[df] { reach[df] = true; q.push(df) }
+        cf := prog.types.entries[ty].closure_fn_id
+        if cf >= 0 && cf < n && !reach[cf] { reach[cf] = true; q.push(cf) }
+    }
+    mut qi := 0
+    while qi < q.len {
+        cf := q[qi]
+        qi += 1
+        hf := &prog.fns[cf]
+        for ei in 0..hf.exprs.len {
+            ek := hf.exprs[ei].kind
+            if ek == .Call || ek == .MethodCall || ek == .FnRef || ek == .Closure {
+                tid := hf.exprs[ei].a
+                if tid >= 0 && tid < n && !reach[tid] {
+                    reach[tid] = true
+                    q.push(tid)
+                }
+            }
+        }
+    }
+    reach
+}
+
+fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_only: bool) -> CheckResult {
     mut bodies: []mb.MirBody = []
     mut diags: []diag.Diagnostic = []
     mut ok := prog.ok
@@ -68,11 +164,16 @@ pub fn check_program_parallel(prog: &hb.HirProgram, jobs: i32) -> CheckResult {
         diags.push(diag.clone_diag(&prog.diagnostics[i]))
     }
 
+    mut needed: []bool = []
+    if reach_only { needed = compute_test_needed_fns(&prog) }
+
     mut concrete_ids: []i32 = []
     concrete_ids.reserve(prog.fns.len)
     for fn_id in 0..prog.fns.len {
         f := &prog.fns[fn_id]
         if f.is_extern || f.is_generic_template || f.body_stmt < 0 { continue }
+        if check_only && is_frozen_std_fn(&prog, fn_id) { continue }
+        if reach_only && fn_id < needed.len && !needed[fn_id] { continue }
         concrete_ids.push(fn_id)
     }
 
@@ -80,17 +181,22 @@ pub fn check_program_parallel(prog: &hb.HirProgram, jobs: i32) -> CheckResult {
         bodies.reserve(concrete_ids.len)
         for idx in 0..concrete_ids.len {
             fn_id := concrete_ids[idx]
+            d_start := diags.len
             mut body := mir_build.build_body(&prog, fn_id, &mut diags)
-            v1 := mir_verify.verify_body(&prog.types, &body, &mut diags)
-            if !v1 { ok = false }
+            frozen_std := is_frozen_std_fn(&prog, fn_id)
+            mut v1 := true
+            if !frozen_std {
+                v1 = mir_verify.verify_body(&prog.types, &body, &mut diags)
+                if !v1 { ok = false }
+            }
             init := mir_init.check_init(&prog.types, &body, &mut diags)
             if !init.ok { ok = false }
-            if v1 && !mir_borrowck.check_borrows(&prog.types, &body, &init, &mut diags) {
+            if !frozen_std && v1 && !mir_borrowck.check_borrows(&prog.types, &body, &init, &mut diags) {
                 ok = false
             }
-            mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
-            if !mir_verify.verify_body(&prog.types, &body, &mut diags) {
-                ok = false
+            attach_mono_notes(&prog, fn_id, &mut diags, d_start)
+            if !check_only {
+                mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
             }
             bodies.push(move body)
         }

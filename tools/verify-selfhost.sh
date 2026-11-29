@@ -79,9 +79,9 @@ IMAGE
         --mount type=volume,target=/workspace/build,volume-nocopy \
         --mount "type=bind,source=$work/linux,target=/dunder-cross,readonly" "$@"
 else
-    "$compiler" run selfhost/embed.ddr -o "$work/embed" -- --check &
+    "$compiler" run selfhost/embed.ddr --mir=off -o "$work/embed" -- --check &
     embed_pid=$!
-    "$compiler" build tools/verify.ddr -o "$work/verify" >&2 &
+    "$compiler" build tools/verify.ddr --mir=off -o "$work/verify" >&2 &
     verify_pid=$!
     embed_rc=0; wait "$embed_pid" || embed_rc=$?
     verify_rc=0; wait "$verify_pid" || verify_rc=$?

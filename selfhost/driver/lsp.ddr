@@ -9,11 +9,16 @@ import lsp_positions as positions
 import manifest
 import modules
 import paths
+import ..bundled as bundled
 import ..frontend.ast as ast
-import ..frontend.compile as compiler
+import ..frontend.derive as derive
 import ..frontend.diagnostics as diag
 import ..frontend.lexer
 import ..frontend.parser as parser
+import ..hir.hir_body as hir_body
+import ..hir.hir_lower as hir_lower
+import ..hir.hir_mono as hir_mono
+import ..mir2.mir_check as mir_check
 import std.bytes as bytes
 import ...stdlib.bytes.utf8 as utf8
 import std.fs as fs
@@ -558,13 +563,79 @@ fn binding_module(raw_type: string, loaded: &modules.Loaded) -> i32 {
     loaded.symbol_owners[i32(id.value)]
 }
 
+fn lsp_parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge) {
+    n := loaded.paths.len
+    mut json_mod := -1
+    for i in 0..n {
+        if loaded.paths[i] == "<stdlib/json.ddr>" { json_mod = i; break }
+    }
+    has_json := json_mod >= 0
+    for i in 0..n {
+        path := loaded.paths[i].clone()
+        source := if i < loaded.sources.len { loaded.sources[i].clone() } else { "" }
+        caps := if i < loaded.module_caps.len { loaded.module_caps[i] } else { 0 }
+        mut toks := lexer.scan(source.clone(), false)
+        derive.expand_v2(&mut toks, has_json)
+        tree := parser.parse_tokens(path.clone(), &toks)
+        if has_json {
+            edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
+        }
+        for ii in 0..tree.items.len {
+            it := &tree.items[ii]
+            if it.kind == .Import && it.name != "" {
+                mut alias := it.name.clone()
+                mut last_dot := -1
+                for ci in 0..alias.len {
+                    if alias[ci] == 46 { last_dot = ci }
+                }
+                if last_dot >= 0 && last_dot + 1 < alias.len {
+                    alias = alias[(last_dot + 1)..alias.len]
+                }
+                tmod := modules.imported_module(&loaded, i, alias)
+                if tmod >= 0 {
+                    edges.push(hir_body.ImportEdge { owner_mod: i, alias: move alias, target_mod: tmod })
+                }
+            }
+        }
+        mods.push(hir_body.ModuleInput { mod_id: i, path: move path, source: move source, caps_mask: caps, ast: move tree })
+    }
+    for ik in 0..loaded.imports.len() {
+        k := loaded.imports.key_at(ik)
+        if k.len > 6 && k[0..6] == "__sym:" {
+            rest := k[6..k.len]
+            mut c1 := -1
+            mut c2 := -1
+            for ci in 0..rest.len {
+                if rest[ci] == 58 {
+                    if c1 < 0 { c1 = ci } else if c2 < 0 { c2 = ci; break }
+                }
+            }
+            if c1 > 0 && c2 > c1 + 1 && c2 + 1 < rest.len {
+                mut own := 0
+                for di in 0..c1 { own = own * 10 + i32(rest[di] - 48) }
+                al_sym := "__sym:" + rest[(c1 + 1)..rest.len]
+                tmod := i32(loaded.imports.get_or(k.clone(), -1))
+                if tmod >= 0 {
+                    edges.push(hir_body.ImportEdge { owner_mod: own, alias: move al_sym, target_mod: tmod })
+                }
+            }
+        }
+    }
+    pre_src := bundled.core_prelude()
+    pre_tree := parser.parse_source("<core_prelude>", pre_src.clone())
+    mods.push(hir_body.ModuleInput { mod_id: n, path: "<core_prelude>", source: move pre_src, caps_mask: 0, ast: move pre_tree })
+    ff_src := bundled.float_formatter()
+    ff_tree := parser.parse_source("<float_formatter>", ff_src.clone())
+    mods.push(hir_body.ModuleInput { mod_id: n + 1, path: "<float_formatter>", source: move ff_src, caps_mask: 0, ast: move ff_tree })
+}
+
 fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysis {
     mut inputs: []ConfigInput = []
     dep_graph := resolve_dep_graph(&state, directory, &mut inputs)
     mut lexing := modules.serial_lexing()
     lexing.symbol_owners = true
-    mut session := compiler.new_session()
-    mut loaded := compiler.load_group_with_overlays_into(&mut session, doc_path, .Check, -1, false,
+    mut empty_toks := lexer.empty(false)
+    mut loaded := modules.load_group_with_overlays(doc_path, false, false, -1, false, &mut empty_toks,
         &dep_graph, &lexing, &state.doc_paths, &state.doc_texts)
     source := source_for(&state, &loaded, doc_path)
     root := parser.parse_source(doc_path, source)
@@ -572,18 +643,41 @@ fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysi
     mut bindings: []Binding = []
     mut items: []diag.Diagnostic = []
     if loaded.ok {
-        mut records := compiler.bindings()
-        mut config := compiler.configuration()
-        config.workers = 1
-        result := compiler.compile_loaded(&mut session, state.default_target, &loaded.map_starts, &loaded.map_files,
-            true, true, &mut records, "", "", &config)
-        items = agent.resolve_compiler_diagnostics(&loaded, &result)
-        for i in 0..records.offsets.len {
-            loc := modules.location(&loaded, records.offsets[i])
-            if loc.path == loaded.paths[0] {
-                bindings.push(Binding { name: records.names[i].clone(),
-                    type_name: agent.public_name(records.types[i], &loaded.symbols),
-                    module: binding_module(records.types[i], &loaded), start: loc.offset })
+        mut mods: []hir_body.ModuleInput = []
+        mut edges: []hir_body.ImportEdge = []
+        lsp_parse_v2_modules(&loaded, &mut mods, &mut edges)
+        mut prog := hir_lower.lower_modules(&mods, &edges, state.default_target)
+        for i in 0..loaded.diagnostics.len { items.push(diag.clone_diag(&loaded.diagnostics[i])) }
+        for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
+        if prog.ok {
+            hir_mono.monomorphize(&mut prog)
+            res := mir_check.check_program_parallel(&prog, 1)
+            for i in 0..res.diagnostics.len { items.push(diag.clone_diag(&res.diagnostics[i])) }
+        }
+        diag.sort_resolved(&mut items)
+        for fi in 0..prog.fns.len {
+            f := &prog.fns[fi]
+            if f.is_generic_template || f.owner_mod != 0 { continue }
+            for li in 0..f.locals.len {
+                loc := &f.locals[li]
+                if loc.name == "" || loc.name[0] == 95 || loc.span_start < 0 { continue }
+                mut tname := ""
+                mut owner_m := -1
+                if loc.ty >= 0 && loc.ty < prog.types.entries.len {
+                    tname = prog.types.entries[loc.ty].name.clone()
+                    mut bt := loc.ty
+                    mut dc := 0
+                    while bt >= 0 && bt < prog.types.entries.len && dc < 8 &&
+                        (prog.types.entries[bt].kind == .Ref || prog.types.entries[bt].kind == .MutRef) {
+                        bt = prog.types.entries[bt].inner_a
+                        dc += 1
+                    }
+                    if bt >= 0 && bt < prog.types.entries.len {
+                        owner_m = prog.types.entries[bt].owner_mod
+                    }
+                    if owner_m >= loaded.paths.len { owner_m = -1 }
+                }
+                bindings.push(Binding { name: loc.name.clone(), type_name: move tname, module: owner_m, start: loc.span_start })
             }
         }
     } else {
