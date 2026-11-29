@@ -897,6 +897,9 @@ fn emit_normalize_int(buf: &mut a64.ArmBuf, types: &ht.TypeTable, ty: i32, dst: 
 
 struct RuntimeSyms {
     alloc: i32,
+    free: i32,
+    str_retain: i32,
+    str_release: i32,
     trap: i32,
     write_buf: i32,
     print_str: i32,
@@ -931,6 +934,7 @@ struct RuntimeSyms {
     map_clear: i32,
     map_clone: i32,
     clone_syms: []i32,
+    drop_syms: []i32,
     sys_arg: i32,
     sys_now_ms: i32,
     sys_read_all: i32,
@@ -938,6 +942,9 @@ struct RuntimeSyms {
     sys_stat: i32,
     pthread_tramp: i32,
     bss_args_off: i32,
+    bss_alloc_off: i32,
+    bss_prof_off: i32,
+    profile_report: i32,
     ro_true: i32,
     ro_false: i32,
     ro_nl: i32,
@@ -1046,7 +1053,42 @@ fn append_rodata_dunder_str(m: &mut obj.ObjectModule, name: string, text: string
     obj.add_symbol(&mut m, name, .RodataBlob, .Rodata, off + 8, blob.len - 8, false)
 }
 
-fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args_off: i32) -> RuntimeSyms {
+fn emit_prof_inc_imm(buf: &mut a64.ArmBuf, gsites: &mut []PendingGlobal, bss_prof_off: i32, idx: i32, delta: i64) {
+    if bss_prof_off < 0 { return }
+    emit_global_addr(&mut buf, &mut gsites, bss_prof_off)
+    a64.ldr(&mut buf, a64.X17, a64.X16, idx * 8, 8, false)
+    a64.add_imm(&mut buf, true, false, a64.X17, a64.X17, delta)
+    a64.str(&mut buf, a64.X17, a64.X16, idx * 8, 8)
+}
+
+fn emit_prof_inc_reg(buf: &mut a64.ArmBuf, gsites: &mut []PendingGlobal, bss_prof_off: i32, idx: i32, val_reg: i32) {
+    if bss_prof_off < 0 { return }
+    emit_global_addr(&mut buf, &mut gsites, bss_prof_off)
+    a64.ldr(&mut buf, a64.X17, a64.X16, idx * 8, 8, false)
+    a64.add_reg(&mut buf, true, false, a64.X17, a64.X17, val_reg)
+    a64.str(&mut buf, a64.X17, a64.X16, idx * 8, 8)
+}
+
+fn emit_spin_lock(buf: &mut a64.ArmBuf, base_reg: i32) {
+    lbl_lp := a64.label(&mut buf)
+    a64.mark(&mut buf, lbl_lp)
+    a64.ldaxr(&mut buf, true, a64.X15, base_reg)
+    a64.cbnz(&mut buf, true, a64.X15, lbl_lp)
+    a64.imm(&mut buf, a64.X15, 1)
+    a64.stlxr(&mut buf, true, a64.X11, a64.X15, base_reg)
+    a64.cbnz(&mut buf, false, a64.X11, lbl_lp)
+}
+
+fn emit_spin_unlock(buf: &mut a64.ArmBuf, base_reg: i32) {
+    lbl_ul := a64.label(&mut buf)
+    a64.mark(&mut buf, lbl_ul)
+    a64.ldaxr(&mut buf, true, a64.X15, base_reg)
+    a64.stlxr(&mut buf, true, a64.X11, a64.XZR, base_reg)
+    a64.cbnz(&mut buf, false, a64.X11, lbl_ul)
+}
+
+fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
+    bss_args_off: i32, bss_alloc_off: i32, bss_prof_off: i32, sym_prof_report: i32) -> RuntimeSyms {
     ro_true := append_rodata_cstr(&mut m, "__rt_str_true", "true\n")
     ro_false := append_rodata_cstr(&mut m, "__rt_str_false", "false\n")
     ro_nl := append_rodata_cstr(&mut m, "__rt_str_nl", "\n")
@@ -1060,78 +1102,282 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args
     mut r_trap: []PendingReloc = []
     sym_trap := flush_buf_to_module(&mut m, &mut b_trap, &r_trap, &empty_imp, "__dunder_rt_trap", false)
 
-    // 2. __dunder_rt_alloc(x0 = size_bytes) -> x0 = 16B-aligned pointer via x19..x21 + mmap slow-path
+    // 2. __dunder_rt_alloc(x0 = size_bytes) -> x0 = 16B-aligned pointer with 16B header [size_cls|large, rc=1]
     mut b_alloc := a64.new()
     mut r_alloc: []PendingReloc = []
-    // Round x0 up to 16-byte multiple (min 16)
-    lbl_nonzero := a64.label(&mut b_alloc)
-    a64.cbnz(&mut b_alloc, true, a64.X0, lbl_nonzero)
-    a64.imm(&mut b_alloc, a64.X0, 16)
-    a64.mark(&mut b_alloc, lbl_nonzero)
-    a64.add_imm(&mut b_alloc, true, false, a64.X10, a64.X0, 15)
-    a64.lsr_imm(&mut b_alloc, true, a64.X10, a64.X10, 4)
-    a64.lsl_imm(&mut b_alloc, true, a64.X10, a64.X10, 4)
+    mut g_alloc: []PendingGlobal = []
+    a64.mov(&mut b_alloc, a64.X14, a64.X0) // save req_bytes for profiling
+    // total = max(req + 16, 32)
+    a64.add_imm(&mut b_alloc, true, false, a64.X10, a64.X0, 16)
+    a64.cmp_imm(&mut b_alloc, true, a64.X10, 32)
+    lbl_min32 := a64.label(&mut b_alloc)
+    a64.b_cond(&mut b_alloc, a64.CC_HS, lbl_min32)
+    a64.imm(&mut b_alloc, a64.X10, 32)
+    a64.mark(&mut b_alloc, lbl_min32)
 
-    // Fast path: x19 != 0 && x19 + x10 <= x20
+    // Large allocations (> 32768B total) use dedicated mmap + munmap on free
+    lbl_large := a64.label(&mut b_alloc)
+    a64.imm(&mut b_alloc, a64.X11, 32768)
+    a64.cmp_reg(&mut b_alloc, true, a64.X10, a64.X11)
+    a64.b_cond(&mut b_alloc, a64.CC_HI, lbl_large)
+
+    // Small/medium: idx = 59 - clz(total - 1) in 0..10; cls_size = 32 << idx
+    a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X10, 1)
+    a64.clz(&mut b_alloc, true, a64.X12, a64.X11)
+    a64.imm(&mut b_alloc, a64.X11, 59)
+    a64.sub_reg(&mut b_alloc, true, false, a64.X12, a64.X11, a64.X12) // x12 = idx
+    a64.imm(&mut b_alloc, a64.X11, 32)
+    a64.lsl_reg(&mut b_alloc, true, a64.X10, a64.X11, a64.X12) // x10 = cls_size
+
+    // Quick unlocked peek at freelist[idx]
+    lbl_bump := a64.label(&mut b_alloc)
+    emit_global_addr(&mut b_alloc, &mut g_alloc, bss_alloc_off) // x16 = alloc_base
+    a64.add_imm(&mut b_alloc, true, false, a64.X17, a64.X16, 8)
+    a64.lsl_imm(&mut b_alloc, true, a64.X11, a64.X12, 3)
+    a64.add_reg(&mut b_alloc, true, false, a64.X17, a64.X17, a64.X11) // x17 = &freelist[idx]
+    a64.ldr(&mut b_alloc, a64.X15, a64.X17, 0, 8, false)
+    a64.cbz(&mut b_alloc, true, a64.X15, lbl_bump)
+
+    // Acquire spinlock and pop freelist[idx]
+    emit_spin_lock(&mut b_alloc, a64.X16)
+    a64.ldr(&mut b_alloc, a64.X0, a64.X17, 0, 8, false) // head
+    lbl_pop_ok := a64.label(&mut b_alloc)
+    a64.cbnz(&mut b_alloc, true, a64.X0, lbl_pop_ok)
+    emit_spin_unlock(&mut b_alloc, a64.X16)
+    a64.b(&mut b_alloc, lbl_bump)
+    a64.mark(&mut b_alloc, lbl_pop_ok)
+    a64.ldr(&mut b_alloc, a64.X15, a64.X0, 0, 8, false) // next
+    a64.str(&mut b_alloc, a64.X15, a64.X17, 0, 8)
+    emit_spin_unlock(&mut b_alloc, a64.X16)
+    a64.imm(&mut b_alloc, a64.X11, 1)
+    emit_str_off(&mut b_alloc, a64.X11, a64.X0, -8, 8) // rc = 1
+    // Zero reused payload [X0 .. X0 + X10 - 16) in 16-byte chunks so reused memory matches fresh mmap
+    a64.mov(&mut b_alloc, a64.X15, a64.X0)
+    a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X10, 16)
+    lbl_pop_z := a64.label(&mut b_alloc)
+    a64.mark(&mut b_alloc, lbl_pop_z)
+    a64.str(&mut b_alloc, a64.XZR, a64.X15, 0, 8)
+    a64.str(&mut b_alloc, a64.XZR, a64.X15, 8, 8)
+    a64.add_imm(&mut b_alloc, true, false, a64.X15, a64.X15, 16)
+    a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X11, 16)
+    a64.cbnz(&mut b_alloc, true, a64.X11, lbl_pop_z)
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 0, 1)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 1, a64.X14)
+        a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X10, 16)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 2, a64.X11)
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 4, 1)
+    }
+    a64.ret(&mut b_alloc)
+
+    // Bump fast path: x19 != 0 && x19 + cls_size <= x20
+    a64.mark(&mut b_alloc, lbl_bump)
     lbl_slow := a64.label(&mut b_alloc)
     a64.cbz(&mut b_alloc, true, a64.X19, lbl_slow)
     a64.add_reg(&mut b_alloc, true, false, a64.X11, a64.X19, a64.X10)
     a64.cmp_reg(&mut b_alloc, true, a64.X11, a64.X20)
     a64.b_cond(&mut b_alloc, a64.CC_HI, lbl_slow)
-    a64.mov(&mut b_alloc, a64.X0, a64.X19)
+    a64.mov(&mut b_alloc, a64.X15, a64.X19)
     a64.mov(&mut b_alloc, a64.X19, a64.X11)
+    a64.str(&mut b_alloc, a64.X10, a64.X15, 0, 8)      // [raw+0] = cls_size
+    a64.imm(&mut b_alloc, a64.X11, 1)
+    a64.str(&mut b_alloc, a64.X11, a64.X15, 8, 8)      // [raw+8] = rc = 1
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 0, 1)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 1, a64.X14)
+        a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X10, 16)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 2, a64.X11)
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 3, 1)
+    }
+    a64.add_imm(&mut b_alloc, true, false, a64.X0, a64.X15, 16)
     a64.ret(&mut b_alloc)
 
-    // Slow path: mmap max(4 MiB, align_page(x10)) — large slabs avoid VMA exhaustion & cut syscalls
+    // Slow path: refill 4 MiB bump slab
     a64.mark(&mut b_alloc, lbl_slow)
-    a64.emit_prologue(&mut b_alloc, 16)
-    a64.str(&mut b_alloc, a64.X10, a64.SP, 0, 8) // save requested size
-    // chunk = (x10 > 1 MiB) ? align_16k(x10) : 4 MiB
+    a64.emit_prologue(&mut b_alloc, 32)
+    a64.str(&mut b_alloc, a64.X10, a64.SP, 0, 8) // cls_size
+    a64.str(&mut b_alloc, a64.X14, a64.SP, 8, 8) // req_bytes
+    a64.imm(&mut b_alloc, a64.X0, 0)
+    a64.imm(&mut b_alloc, a64.X1, 4194304)
+    a64.imm(&mut b_alloc, a64.X2, 3)
+    if target == .Arm64Macos { a64.imm(&mut b_alloc, a64.X3, 4098) }
+    else { a64.imm(&mut b_alloc, a64.X3, 34) }
+    a64.imm(&mut b_alloc, a64.X4, -1)
+    a64.imm(&mut b_alloc, a64.X5, 0)
+    emit_syscall(&mut b_alloc, target, 33554629, 222) // mmap
+    lbl_oom := a64.label(&mut b_alloc)
+    if target == .Arm64Macos { a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom) }
+    else {
+        a64.cmp_imm(&mut b_alloc, true, a64.X0, 0)
+        a64.b_cond(&mut b_alloc, a64.CC_LT, lbl_oom)
+    }
+    a64.ldr(&mut b_alloc, a64.X10, a64.SP, 0, 8, false)
+    a64.ldr(&mut b_alloc, a64.X14, a64.SP, 8, 8, false)
+    a64.imm(&mut b_alloc, a64.X11, 4194304)
+    a64.mov(&mut b_alloc, a64.X21, a64.X0)
+    a64.add_reg(&mut b_alloc, true, false, a64.X20, a64.X0, a64.X11)
+    a64.add_reg(&mut b_alloc, true, false, a64.X19, a64.X0, a64.X10)
+    a64.str(&mut b_alloc, a64.X10, a64.X0, 0, 8)
+    a64.imm(&mut b_alloc, a64.X11, 1)
+    a64.str(&mut b_alloc, a64.X11, a64.X0, 8, 8)
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 0, 1)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 1, a64.X14)
+        a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X10, 16)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 2, a64.X11)
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 3, 1)
+    }
+    a64.add_imm(&mut b_alloc, true, false, a64.X0, a64.X0, 16)
+    a64.emit_epilogue(&mut b_alloc)
+
+    // Large path (> 32768B): dedicated mmap(align_16k(total)) with bit 63 set in [raw+0]
+    a64.mark(&mut b_alloc, lbl_large)
+    a64.emit_prologue(&mut b_alloc, 32)
     a64.imm(&mut b_alloc, a64.X11, 16383)
     a64.add_reg(&mut b_alloc, true, false, a64.X1, a64.X10, a64.X11)
     a64.lsr_imm(&mut b_alloc, true, a64.X1, a64.X1, 14)
     a64.lsl_imm(&mut b_alloc, true, a64.X1, a64.X1, 14)
-    a64.imm(&mut b_alloc, a64.X11, 1048576)
-    a64.cmp_reg(&mut b_alloc, true, a64.X10, a64.X11)
-    lbl_sized := a64.label(&mut b_alloc)
-    a64.b_cond(&mut b_alloc, a64.CC_HI, lbl_sized)
-    a64.imm(&mut b_alloc, a64.X1, 4194304)
-    a64.mark(&mut b_alloc, lbl_sized)
-    a64.str(&mut b_alloc, a64.X1, a64.SP, 8, 8) // save chunk size
-    a64.imm(&mut b_alloc, a64.X0, 0)            // addr = NULL
-    a64.imm(&mut b_alloc, a64.X2, 3)            // PROT_READ | PROT_WRITE
-    if target == .Arm64Macos {
-        a64.imm(&mut b_alloc, a64.X3, 4098)     // MAP_PRIVATE | MAP_ANON
-    } else {
-        a64.imm(&mut b_alloc, a64.X3, 34)       // MAP_PRIVATE | MAP_ANONYMOUS
-    }
-    a64.imm(&mut b_alloc, a64.X4, -1)           // fd = -1
-    a64.imm(&mut b_alloc, a64.X5, 0)            // offset = 0
+    a64.str(&mut b_alloc, a64.X1, a64.SP, 0, 8)  // chunk
+    a64.str(&mut b_alloc, a64.X14, a64.SP, 8, 8) // req_bytes
+    a64.imm(&mut b_alloc, a64.X0, 0)
+    a64.imm(&mut b_alloc, a64.X2, 3)
+    if target == .Arm64Macos { a64.imm(&mut b_alloc, a64.X3, 4098) }
+    else { a64.imm(&mut b_alloc, a64.X3, 34) }
+    a64.imm(&mut b_alloc, a64.X4, -1)
+    a64.imm(&mut b_alloc, a64.X5, 0)
     emit_syscall(&mut b_alloc, target, 33554629, 222) // mmap
-    lbl_oom := a64.label(&mut b_alloc)
-    if target == .Arm64Macos {
-        a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom)
-    } else {
+    if target == .Arm64Macos { a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom) }
+    else {
         a64.cmp_imm(&mut b_alloc, true, a64.X0, 0)
         a64.b_cond(&mut b_alloc, a64.CC_LT, lbl_oom)
     }
-    a64.ldr(&mut b_alloc, a64.X10, a64.SP, 0, 8, false) // req size
-    a64.ldr(&mut b_alloc, a64.X11, a64.SP, 8, 8, false) // chunk size
-    // If req > 1 MiB, return dedicated mmap without discarding current bump slab (X19..X21)!
-    a64.imm(&mut b_alloc, a64.X12, 1048576)
-    a64.cmp_reg(&mut b_alloc, true, a64.X10, a64.X12)
-    lbl_keep_slab := a64.label(&mut b_alloc)
-    a64.b_cond(&mut b_alloc, a64.CC_HI, lbl_keep_slab)
-    a64.mov(&mut b_alloc, a64.X21, a64.X0)              // slab root
-    a64.add_reg(&mut b_alloc, true, false, a64.X20, a64.X0, a64.X11)
-    a64.add_reg(&mut b_alloc, true, false, a64.X19, a64.X0, a64.X10)
-    a64.mark(&mut b_alloc, lbl_keep_slab)
+    a64.ldr(&mut b_alloc, a64.X10, a64.SP, 0, 8, false) // chunk
+    a64.ldr(&mut b_alloc, a64.X14, a64.SP, 8, 8, false) // req_bytes
+    a64.imm(&mut b_alloc, a64.X12, 1)
+    a64.lsl_imm(&mut b_alloc, true, a64.X12, a64.X12, 63)
+    a64.orr_reg(&mut b_alloc, true, a64.X11, a64.X10, a64.X12)
+    a64.str(&mut b_alloc, a64.X11, a64.X0, 0, 8) // chunk | (1<<63)
+    a64.imm(&mut b_alloc, a64.X11, 1)
+    a64.str(&mut b_alloc, a64.X11, a64.X0, 8, 8) // rc = 1
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 0, 1)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 1, a64.X14)
+        a64.sub_imm(&mut b_alloc, true, false, a64.X11, a64.X10, 16)
+        emit_prof_inc_reg(&mut b_alloc, &mut g_alloc, bss_prof_off, 2, a64.X11)
+        emit_prof_inc_imm(&mut b_alloc, &mut g_alloc, bss_prof_off, 3, 1)
+    }
+    a64.add_imm(&mut b_alloc, true, false, a64.X0, a64.X0, 16)
     a64.emit_epilogue(&mut b_alloc)
 
     a64.mark(&mut b_alloc, lbl_oom)
     a64.imm(&mut b_alloc, a64.X0, 109)
     emit_call_sym(&mut b_alloc, &mut r_alloc, sym_trap)
-    sym_alloc := flush_buf_to_module(&mut m, &mut b_alloc, &r_alloc, &empty_imp, "__dunder_rt_alloc", false)
+    sym_alloc := flush_buf_to_module_g(&mut m, &mut b_alloc, &r_alloc, &empty_imp, &g_alloc, "__dunder_rt_alloc", false)
+
+    // 2b. __dunder_rt_free(x0 = payload_ptr)
+    mut b_free := a64.new()
+    mut r_free: []PendingReloc = []
+    mut g_free: []PendingGlobal = []
+    lbl_fr_ret := a64.label(&mut b_free)
+    lbl_fr_large := a64.label(&mut b_free)
+    a64.cbz(&mut b_free, true, a64.X0, lbl_fr_ret)
+    // Mark rc = 0; load [ptr - 16] = size_cls | large_flag
+    emit_str_off(&mut b_free, a64.XZR, a64.X0, -8, 8)
+    emit_ldr_off(&mut b_free, a64.X10, a64.X0, -16, 8, false)
+    a64.cbz(&mut b_free, true, a64.X10, lbl_fr_ret)
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_free, &mut g_free, bss_prof_off, 6, 1)
+    }
+    a64.cmp_imm(&mut b_free, true, a64.X10, 0)
+    a64.b_cond(&mut b_free, a64.CC_LT, lbl_fr_large)
+    // Small/medium: push onto freelist[idx]
+    a64.sub_imm(&mut b_free, true, false, a64.X11, a64.X10, 1)
+    a64.clz(&mut b_free, true, a64.X12, a64.X11)
+    a64.imm(&mut b_free, a64.X11, 59)
+    a64.sub_reg(&mut b_free, true, false, a64.X12, a64.X11, a64.X12)
+    a64.cmp_imm(&mut b_free, true, a64.X12, 10)
+    a64.b_cond(&mut b_free, a64.CC_HI, lbl_fr_ret)
+    emit_global_addr(&mut b_free, &mut g_free, bss_alloc_off) // x16 = alloc_base
+    a64.add_imm(&mut b_free, true, false, a64.X17, a64.X16, 8)
+    a64.lsl_imm(&mut b_free, true, a64.X11, a64.X12, 3)
+    a64.add_reg(&mut b_free, true, false, a64.X17, a64.X17, a64.X11)
+    emit_spin_lock(&mut b_free, a64.X16)
+    a64.ldr(&mut b_free, a64.X15, a64.X17, 0, 8, false)
+    a64.str(&mut b_free, a64.X15, a64.X0, 0, 8)
+    a64.str(&mut b_free, a64.X0, a64.X17, 0, 8)
+    emit_spin_unlock(&mut b_free, a64.X16)
+    a64.ret(&mut b_free)
+    // Large: munmap(ptr - 16, chunk)
+    a64.mark(&mut b_free, lbl_fr_large)
+    a64.lsl_imm(&mut b_free, true, a64.X1, a64.X10, 1)
+    a64.lsr_imm(&mut b_free, true, a64.X1, a64.X1, 1)
+    a64.sub_imm(&mut b_free, true, false, a64.X0, a64.X0, 16)
+    emit_syscall(&mut b_free, target, 33554505, 215) // munmap
+    a64.mark(&mut b_free, lbl_fr_ret)
+    a64.ret(&mut b_free)
+    sym_free := flush_buf_to_module_g(&mut m, &mut b_free, &r_free, &empty_imp, &g_free, "__dunder_rt_free", false)
+
+    // 2c. __dunder_rt_str_retain(x0 = str) -> x0 = str (traps 112 if rc <= -3)
+    mut b_sret := a64.new()
+    mut r_sret: []PendingReloc = []
+    mut g_sret: []PendingGlobal = []
+    lbl_sr_done := a64.label(&mut b_sret)
+    lbl_sr_trap := a64.label(&mut b_sret)
+    lbl_sr_cas := a64.label(&mut b_sret)
+    a64.cbz(&mut b_sret, true, a64.X0, lbl_sr_done)
+    emit_ldr_off(&mut b_sret, a64.X10, a64.X0, -8, 8, false)
+    a64.cbz(&mut b_sret, true, a64.X10, lbl_sr_done) // immortal rodata string (rc == 0)
+    emit_cmp_imm_any(&mut b_sret, true, a64.X10, -3)
+    a64.b_cond(&mut b_sret, a64.CC_LE, lbl_sr_trap)
+    a64.cmp_imm(&mut b_sret, true, a64.X10, 0)
+    a64.b_cond(&mut b_sret, a64.CC_LT, lbl_sr_done) // sentinel -1/-2
+    a64.sub_imm(&mut b_sret, true, false, a64.X12, a64.X0, 8)
+    a64.mark(&mut b_sret, lbl_sr_cas)
+    a64.ldaxr(&mut b_sret, true, a64.X10, a64.X12)
+    a64.add_imm(&mut b_sret, true, false, a64.X10, a64.X10, 1)
+    a64.stlxr(&mut b_sret, true, a64.X11, a64.X10, a64.X12)
+    a64.cbnz(&mut b_sret, false, a64.X11, lbl_sr_cas)
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_sret, &mut g_sret, bss_prof_off, 5, 1)
+    }
+    a64.mark(&mut b_sret, lbl_sr_done)
+    a64.ret(&mut b_sret)
+    a64.mark(&mut b_sret, lbl_sr_trap)
+    a64.imm(&mut b_sret, a64.X0, 112)
+    emit_call_sym(&mut b_sret, &mut r_sret, sym_trap)
+    sym_str_retain := flush_buf_to_module_g(&mut m, &mut b_sret, &r_sret, &empty_imp, &g_sret, "__dunder_rt_str_retain", false)
+
+    // 2d. __dunder_rt_str_release(x0 = str)
+    mut b_srel := a64.new()
+    mut r_srel: []PendingReloc = []
+    mut g_srel: []PendingGlobal = []
+    lbl_sl_done := a64.label(&mut b_srel)
+    lbl_sl_cas := a64.label(&mut b_srel)
+    lbl_sl_free := a64.label(&mut b_srel)
+    a64.cbz(&mut b_srel, true, a64.X0, lbl_sl_done)
+    emit_ldr_off(&mut b_srel, a64.X10, a64.X0, -8, 8, false)
+    a64.cmp_imm(&mut b_srel, true, a64.X10, 0)
+    a64.b_cond(&mut b_srel, a64.CC_LE, lbl_sl_done)
+    a64.sub_imm(&mut b_srel, true, false, a64.X12, a64.X0, 8)
+    a64.mark(&mut b_srel, lbl_sl_cas)
+    a64.ldaxr(&mut b_srel, true, a64.X10, a64.X12)
+    a64.cmp_imm(&mut b_srel, true, a64.X10, 0)
+    a64.b_cond(&mut b_srel, a64.CC_LE, lbl_sl_done)
+    a64.sub_imm(&mut b_srel, true, false, a64.X10, a64.X10, 1)
+    a64.stlxr(&mut b_srel, true, a64.X11, a64.X10, a64.X12)
+    a64.cbnz(&mut b_srel, false, a64.X11, lbl_sl_cas)
+    a64.cbz(&mut b_srel, true, a64.X10, lbl_sl_free)
+    if bss_prof_off >= 0 {
+        emit_prof_inc_imm(&mut b_srel, &mut g_srel, bss_prof_off, 6, 1)
+    }
+    a64.mark(&mut b_srel, lbl_sl_done)
+    a64.ret(&mut b_srel)
+    a64.mark(&mut b_srel, lbl_sl_free)
+    a64.emit_prologue(&mut b_srel, 0)
+    a64.sub_imm(&mut b_srel, true, false, a64.X0, a64.X0, 8)
+    emit_call_sym(&mut b_srel, &mut r_srel, sym_free)
+    a64.emit_epilogue(&mut b_srel)
+    sym_str_release := flush_buf_to_module_g(&mut m, &mut b_srel, &r_srel, &empty_imp, &g_srel, "__dunder_rt_str_release", false)
 
     // 3. __dunder_rt_memcpy(x0 = dst, x1 = src, x2 = bytes)
     mut b_cpy := a64.new()
@@ -1484,6 +1730,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args
     // copy old elements
     a64.ldr(&mut b_ag, a64.X12, a64.SP, 0, 8, false) // hdr
     a64.ldr(&mut b_ag, a64.X1, a64.X12, 0, 8, false) // old_buf
+    a64.str(&mut b_ag, a64.X1, a64.SP, 24, 8)        // save old_buf
     a64.ldr(&mut b_ag, a64.X13, a64.X12, 8, 8, false) // len
     a64.ldr(&mut b_ag, a64.X14, a64.X12, 24, 8, false) // stride
     a64.mul(&mut b_ag, true, a64.X2, a64.X13, a64.X14)
@@ -1493,6 +1740,11 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args
     a64.ldr(&mut b_ag, a64.X11, a64.SP, 8, 8, false)  // new_cap
     a64.str(&mut b_ag, a64.X10, a64.X12, 0, 8)
     a64.str(&mut b_ag, a64.X11, a64.X12, 16, 8)
+    a64.ldr(&mut b_ag, a64.X0, a64.SP, 24, 8, false)  // old_buf
+    lbl_ag_nofree := a64.label(&mut b_ag)
+    a64.cbz(&mut b_ag, true, a64.X0, lbl_ag_nofree)
+    emit_call_sym(&mut b_ag, &mut r_ag, sym_free)
+    a64.mark(&mut b_ag, lbl_ag_nofree)
     a64.emit_epilogue(&mut b_ag)
     a64.mark(&mut b_ag, lbl_ag_ok)
     a64.ret(&mut b_ag)
@@ -3141,8 +3393,69 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args
     }
     sym_sys_stat := flush_buf_to_module(&mut m, &mut b_sst, &r_sst, &empty_imp, "__dunder_rt_sys_stat", false)
 
+    if bss_prof_off >= 0 && sym_prof_report >= 0 {
+        segs := [
+            "{\"kind\":\"runtime_profile\",\"version\":1,\"units\":{\"counts\":\"events\",\"bytes\":\"bytes\"},\"counter_arithmetic\":\"uint64_modulo\",\"allocation_header_bytes\":16,\"pool_header_bytes\":512,\"requested_bytes_exclude_allocator_header\":true,\"size_class_payload_excludes_header\":true,\"counters\":{\"allocation_count\":",
+            ",\"requested_bytes\":", ",\"size_class_payload_bytes\":", ",\"fresh_allocations\":", ",\"reused_allocations\":",
+            ",\"retain_calls\":", ",\"release_calls\":", ",\"array_clone_calls\":", ",\"array_clone_bytes\":",
+            ",\"string_slice_calls\":", ",\"string_slice_bytes\":", ",\"record_construct_calls\":", ",\"record_construct_bytes\":",
+            ",\"record_clone_calls\":", ",\"record_clone_bytes\":", ",\"copy_bytes\":", "}}\n",
+        ]
+        mut b_pr := a64.new()
+        mut r_pr: []PendingReloc = []
+        mut g_pr: []PendingGlobal = []
+        a64.emit_prologue(&mut b_pr, 32) // [sp..sp+31] = digit buf
+        for si in 0..segs.len {
+            seg_s := segs[si].clone()
+            seg_len := i64(seg_s.len)
+            seg_sym := append_rodata_cstr(&mut m, "__rt_prof_seg_" + si.str(), seg_s)
+            a64.imm(&mut b_pr, a64.X0, 2) // stderr
+            emit_adrp_sym(&mut b_pr, &mut r_pr, a64.X1, seg_sym, 0)
+            a64.imm(&mut b_pr, a64.X2, seg_len)
+            emit_call_sym(&mut b_pr, &mut r_pr, sym_write_buf)
+            if si < 16 {
+                emit_global_addr(&mut b_pr, &mut g_pr, bss_prof_off)
+                a64.ldr(&mut b_pr, a64.X1, a64.X16, si * 8, 8, false)
+                a64.add_imm(&mut b_pr, true, false, a64.X10, a64.SP, 32)
+                a64.imm(&mut b_pr, a64.X13, 10)
+                lbl_plp := a64.label(&mut b_pr)
+                a64.mark(&mut b_pr, lbl_plp)
+                a64.udiv(&mut b_pr, true, a64.X14, a64.X1, a64.X13)
+                a64.msub(&mut b_pr, true, a64.X15, a64.X14, a64.X13, a64.X1)
+                a64.add_imm(&mut b_pr, true, false, a64.X15, a64.X15, 48)
+                a64.sub_imm(&mut b_pr, true, false, a64.X10, a64.X10, 1)
+                a64.str(&mut b_pr, a64.X15, a64.X10, 0, 1)
+                a64.mov(&mut b_pr, a64.X1, a64.X14)
+                a64.cbnz(&mut b_pr, true, a64.X1, lbl_plp)
+                a64.imm(&mut b_pr, a64.X0, 2)
+                a64.mov(&mut b_pr, a64.X1, a64.X10)
+                a64.add_imm(&mut b_pr, true, false, a64.X2, a64.SP, 32)
+                a64.sub_reg(&mut b_pr, true, false, a64.X2, a64.X2, a64.X10)
+                emit_call_sym(&mut b_pr, &mut r_pr, sym_write_buf)
+            }
+        }
+        a64.emit_epilogue(&mut b_pr)
+        pr_code := a64.finish_at_offset(&mut b_pr, 0)
+        pr_start := obj.append_text(&mut m, &pr_code, 4)
+        m.symbols[sym_prof_report].offset = pr_start
+        m.symbols[sym_prof_report].size = pr_code.len
+        for ri in 0..r_pr.len {
+            r := r_pr[ri]
+            off := pr_start + a64.label_word(&b_pr, r.site_lbl) * 4
+            _ := obj.add_reloc(&mut m, .Text, off, r.kind, r.sym_id, r.addend, r.reg)
+        }
+        for gi in 0..g_pr.len {
+            g := g_pr[gi]
+            off := pr_start + a64.label_word(&b_pr, g.site_lbl) * 4
+            obj.add_global_site(&mut m, off, g.bss_off)
+        }
+    }
+
     RuntimeSyms {
         alloc: sym_alloc,
+        free: sym_free,
+        str_retain: sym_str_retain,
+        str_release: sym_str_release,
         trap: sym_trap,
         write_buf: sym_write_buf,
         print_str: sym_print_str,
@@ -3177,6 +3490,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args
         map_clear: sym_map_clear,
         map_clone: sym_map_clone,
         clone_syms: [],
+        drop_syms: [],
         sys_arg: sym_sys_arg,
         sys_now_ms: sym_sys_now_ms,
         sys_read_all: sym_sys_read_all,
@@ -3184,6 +3498,9 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind, bss_args
         sys_stat: sym_sys_stat,
         pthread_tramp: sym_pthread_tramp,
         bss_args_off: bss_args_off,
+        bss_alloc_off: bss_alloc_off,
+        bss_prof_off: bss_prof_off,
+        profile_report: sym_prof_report,
         ro_true: ro_true,
         ro_false: ro_false,
         ro_nl: ro_nl,
@@ -4181,7 +4498,7 @@ fn emit_inst(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         if cls == .Gp {
             sz := type_size(&types, ins.ty)
             w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
-            sext := is_signed_int_ty(&types, ins.ty)
+            sext := is_signed_int_ty(&types, ins.ty) || types.entries[ins.ty].kind == .Enum
             dst := dst_gp_reg(&fc, ins.res, a64.X1)
             emit_ldr_off(&mut fc.buf, dst, addr, ins.imm_i64, w, sext)
             commit_gp_dst(&mut fc, ins.res, dst)
@@ -4327,7 +4644,12 @@ fn emit_inst(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
             } else {
                 a64.imm(&mut fc.buf, a64.X0, if ins.imm_i64 > 0 { ins.imm_i64 } else { 16 })
             }
+            a64.stp_pre(&mut fc.buf, a64.X0, a64.XZR, a64.SP, -16)
             emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.alloc)
+            a64.ldr(&mut fc.buf, a64.X1, a64.SP, 0, 8, false)
+            a64.str(&mut fc.buf, a64.X0, a64.SP, 8, 8)
+            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.memzero)
+            a64.ldp_post(&mut fc.buf, a64.X1, a64.X0, a64.SP, 16)
             store_gp_val(&mut fc, ins.res, a64.X0)
         }
         return
@@ -5089,8 +5411,16 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
     }
     if id == hb.INTRINSIC_FOR_MOVE_ELEM && a_len >= 1 {
         load_gp_into(&mut fc, f.val_args[a_start], a64.X4)
+        a64.stp_pre(&mut fc.buf, a64.X4, a64.XZR, a64.SP, -16)
         emit_load_typed_to_dest(&mut fc, &types, &rt, &f, a64.X4, tm.dest_val)
-        a64.str(&mut fc.buf, a64.XZR, a64.X4, 0, 8)
+        a64.ldp_post(&mut fc.buf, a64.X4, a64.X5, a64.SP, 16)
+        if tm.dest_val >= 0 {
+            d_ty := f.vals[tm.dest_val].ty
+            d_sz := type_size(&types, d_ty)
+            if d_sz > 0 {
+                emit_memzero_size(&mut fc, &rt, a64.X4, d_sz)
+            }
+        }
         return true
     }
     if id == hb.INTRINSIC_BYTES_VIEW && a_len >= 3 && tm.dest_val >= 0 {
@@ -6346,18 +6676,19 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
             ty := f.vals[av].ty
             is_ref := types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef
             inner := if is_ref { types.entries[ty].inner_a } else { ty }
-            if type_has_dispose_rec(&types, inner, 0) {
+            dsym := if inner >= 0 && inner < rt.drop_syms.len { rt.drop_syms[inner] } else { -1 }
+            if dsym >= 0 {
                 if is_ref {
                     load_gp_into(&mut fc, av, a64.X0)
-                    emit_drop_resources_at(&mut fc, &types, &fn_syms, inner, 0)
+                    emit_call_sym(&mut fc.buf, &mut fc.relocs, dsym)
                 } else if fc.plan.locs[av].cls == .Agg {
                     emit_sub_imm_any(&mut fc.buf, a64.X0, a64.FP, i64(fc.plan.locs[av].spill_off))
-                    emit_drop_resources_at(&mut fc, &types, &fn_syms, inner, 0)
+                    emit_call_sym(&mut fc.buf, &mut fc.relocs, dsym)
                 } else if fc.plan.locs[av].cls == .Gp {
                     load_gp_into(&mut fc, av, a64.X16)
                     a64.stp_pre(&mut fc.buf, a64.X16, a64.XZR, a64.SP, -16)
                     a64.mov(&mut fc.buf, a64.X0, a64.SP)
-                    emit_drop_resources_at(&mut fc, &types, &fn_syms, inner, 0)
+                    emit_call_sym(&mut fc.buf, &mut fc.relocs, dsym)
                     a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 16)
                 }
             }
@@ -6470,6 +6801,34 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
             return
         }
         if id == hb.INTRINSIC_ARR_CLEAR {
+            edrop := if elem_ty >= 0 && elem_ty < rt.drop_syms.len { rt.drop_syms[elem_ty] } else { -1 }
+            if edrop >= 0 {
+                a64.sub_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+                a64.str(&mut fc.buf, a64.X4, a64.SP, 0, 8) // hdr
+                a64.ldr(&mut fc.buf, a64.X10, a64.X4, 8, 8, false) // len
+                a64.str(&mut fc.buf, a64.X10, a64.SP, 8, 8)
+                a64.str(&mut fc.buf, a64.XZR, a64.SP, 16, 8) // i = 0
+                lbl_clr_lp := a64.label(&mut fc.buf)
+                lbl_clr_dn := a64.label(&mut fc.buf)
+                a64.mark(&mut fc.buf, lbl_clr_lp)
+                a64.ldr(&mut fc.buf, a64.X10, a64.SP, 16, 8, false) // i
+                a64.ldr(&mut fc.buf, a64.X11, a64.SP, 8, 8, false)  // len
+                a64.cmp_reg(&mut fc.buf, true, a64.X10, a64.X11)
+                a64.b_cond(&mut fc.buf, a64.CC_HS, lbl_clr_dn)
+                a64.ldr(&mut fc.buf, a64.X12, a64.SP, 0, 8, false)  // hdr
+                a64.ldr(&mut fc.buf, a64.X12, a64.X12, 0, 8, false) // data
+                a64.cbz(&mut fc.buf, true, a64.X12, lbl_clr_dn)
+                a64.imm(&mut fc.buf, a64.X13, i64(if stride > 0 { stride } else { 1 }))
+                a64.madd(&mut fc.buf, true, a64.X0, a64.X10, a64.X13, a64.X12)
+                emit_call_sym(&mut fc.buf, &mut fc.relocs, edrop)
+                a64.ldr(&mut fc.buf, a64.X10, a64.SP, 16, 8, false)
+                a64.add_imm(&mut fc.buf, true, false, a64.X10, a64.X10, 1)
+                a64.str(&mut fc.buf, a64.X10, a64.SP, 16, 8)
+                a64.b(&mut fc.buf, lbl_clr_lp)
+                a64.mark(&mut fc.buf, lbl_clr_dn)
+                a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+                a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+            }
             a64.str(&mut fc.buf, a64.XZR, a64.X4, 8, 8)
             return
         }
@@ -6891,6 +7250,7 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
             store_gp_val(&mut fc, tm.dest_val, a64.X0)
         } else if ak == .String {
             load_gp_into(&mut fc, av, a64.X0)
+            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.str_retain)
             store_gp_val(&mut fc, tm.dest_val, a64.X0)
         } else if ak == .FatStr {
             // Allocate String from FatStr (ptr, len)
@@ -7038,17 +7398,8 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
                 emit_ldr_off(&mut fc.buf, a64.X0, a64.X0, 0, w, is_signed_int_ty(&types, d_ty))
             }
             if dk == .String {
-                // Validate RC sentinel at [str - 8]: rc <= -3 with out-of-bounds type desc traps 112!
-                lbl_rc_ok := a64.label(&mut fc.buf)
-                a64.cbz(&mut fc.buf, true, a64.X0, lbl_rc_ok)
-                emit_ldr_off(&mut fc.buf, a64.X16, a64.X0, -8, 8, false)
-                emit_cmp_imm_any(&mut fc.buf, true, a64.X16, -3)
-                a64.b_cond(&mut fc.buf, a64.CC_GT, lbl_rc_ok)
-                a64.imm(&mut fc.buf, a64.X0, 112)
-                emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.trap)
-                a64.mark(&mut fc.buf, lbl_rc_ok)
-            }
-            if deep_sym >= 0 {
+                emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.str_retain)
+            } else if deep_sym >= 0 {
                 a64.stp_pre(&mut fc.buf, a64.X0, a64.XZR, a64.SP, -16)
                 a64.mov(&mut fc.buf, a64.X0, a64.SP)
                 emit_call_sym(&mut fc.buf, &mut fc.relocs, deep_sym)
@@ -7305,7 +7656,9 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
         }
         if id == hb.INTRINSIC_FLOAT_TO_BITS {
             va := load_fp_val(&mut fc, av, 16)
-            a64.fmov_from_fp(&mut fc.buf, is_f64_ty(&types, f.vals[av].ty), a64.X0, va)
+            is64 := is_f64_ty(&types, f.vals[av].ty)
+            a64.fmov_from_fp(&mut fc.buf, is64, a64.X0, va)
+            if !is64 { a64.sxtw(&mut fc.buf, a64.X0, a64.X0) }
             store_gp_val(&mut fc, tm.dest_val, a64.X0)
             return
         }
@@ -8910,7 +9263,7 @@ fn type_needs_deep_clone_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) ->
     te := &types.entries[ty]
     k := te.kind
     mut needs := false
-    if k == .Array {
+    if k == .Array || k == .String {
         needs = true
     } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
         needs = true
@@ -9018,7 +9371,10 @@ fn emit_deep_clone_helpers(m: &mut obj.ObjectModule, types: &ht.TypeTable, prog:
         a64.mov(&mut b, a64.X22, a64.X0) // x22 = ptr
         lbl_done := a64.label(&mut b)
 
-        if k == .Array {
+        if k == .String {
+            a64.ldr(&mut b, a64.X0, a64.X22, 0, 8, false)
+            emit_call_sym(&mut b, &mut relocs, rt.str_retain)
+        } else if k == .Array {
             elem_ty := te.inner_a
             esz := align_up_i32(type_size(&types, elem_ty), type_align(&types, elem_ty))
             stride: i64 = if esz > 0 { i64(esz) } else { 1 }
@@ -9173,8 +9529,257 @@ fn emit_deep_clone_helpers(m: &mut obj.ObjectModule, types: &ht.TypeTable, prog:
     }
 }
 
+fn type_needs_drop_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    st := state[ty]
+    if st == 2 { return true }
+    if st == 3 { return false }
+    if st == 1 { return false }
+    state[ty] = 1
+    te := &types.entries[ty]
+    k := te.kind
+    mut needs := false
+    if te.dispose_fn >= 0 || k == .String || k == .Array {
+        needs = true
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        needs = false
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            if type_needs_drop_rec(&types, types.fields[te.inner_a + fi].ty, &mut state) {
+                needs = true; break
+            }
+        }
+    } else if k == .Enum {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for fi in 0..v.payload_count {
+                if type_needs_drop_rec(&types, types.fields[v.payload_start + fi].ty, &mut state) {
+                    needs = true; break
+                }
+            }
+            if needs { break }
+        }
+    } else if k == .FixedArr {
+        needs = type_needs_drop_rec(&types, te.inner_a, &mut state)
+    }
+    state[ty] = if needs { 2 } else { 3 }
+    needs
+}
+
+fn mark_reachable_drop_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed: &mut []bool) {
+    if ty < 0 || ty >= types.entries.len { return }
+    if !needs[ty] || needed[ty] { return }
+    needed[ty] = true
+    te := &types.entries[ty]
+    k := te.kind
+    if k == .Array {
+        mark_reachable_drop_ty(&types, te.inner_a, &needs, &mut needed)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        return
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            mark_reachable_drop_ty(&types, types.fields[te.inner_a + fi].ty, &needs, &mut needed)
+        }
+    } else if k == .Enum {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for fi in 0..v.payload_count {
+                mark_reachable_drop_ty(&types, types.fields[v.payload_start + fi].ty, &needs, &mut needed)
+            }
+        }
+    } else if k == .FixedArr {
+        mark_reachable_drop_ty(&types, te.inner_a, &needs, &mut needed)
+    }
+}
+
+// Emits lazily-synthesized in-place drop helpers `__dunder_rt_drop_ty_<ty>(x0 = ptr)`
+// for every type reachable from an `INTRINSIC_DROP` call site that owns String/Array/@resource(dispose).
+fn emit_drop_helpers(m: &mut obj.ObjectModule, types: &ht.TypeTable, prog: &ssa.SsaProgram,
+    fn_syms: &[]i32, rt: &mut RuntimeSyms) {
+    nt := types.entries.len
+    mut state: []i8 = []
+    mut needs: []bool = []
+    mut needed: []bool = []
+    rt.drop_syms.clear()
+    for _ in 0..nt {
+        state.push(0)
+        needs.push(false)
+        needed.push(false)
+        rt.drop_syms.push(-1)
+    }
+    for ty in 0..nt {
+        needs[ty] = type_needs_drop_rec(&types, ty, &mut state)
+    }
+    for fi in 0..prog.funcs.len {
+        sf := &prog.funcs[fi]
+        for ti in 0..sf.terms.len {
+            tm := sf.terms[ti]
+            if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_DROP && tm.arg_len > 0 {
+                av := sf.val_args[tm.arg_start]
+                ty := sf.vals[av].ty
+                is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+                inner := if is_ref { types.entries[ty].inner_a } else { ty }
+                mark_reachable_drop_ty(&types, inner, &needs, &mut needed)
+            } else if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_ARR_CLEAR && tm.arg_len > 0 {
+                av := sf.val_args[tm.arg_start]
+                ty := sf.vals[av].ty
+                is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+                arr_ty := if is_ref { types.entries[ty].inner_a } else { ty }
+                if arr_ty >= 0 && arr_ty < nt && types.entries[arr_ty].kind == .Array {
+                    mark_reachable_drop_ty(&types, types.entries[arr_ty].inner_a, &needs, &mut needed)
+                }
+            }
+        }
+    }
+    for ty in 0..nt {
+        if needed[ty] {
+            rt.drop_syms[ty] = obj.add_symbol(&mut m, "__dunder_rt_drop_ty_" + ty.str(), .Function, .Text, 0, 0, false)
+        }
+    }
+    for ty in 0..nt {
+        sym := rt.drop_syms[ty]
+        if sym < 0 { continue }
+        te := &types.entries[ty]
+        k := te.kind
+        mut b := a64.new()
+        mut relocs: []PendingReloc = []
+        a64.stp_pre(&mut b, a64.FP, a64.LR, a64.SP, -16)
+        a64.mov(&mut b, a64.FP, a64.SP)
+        a64.sub_imm(&mut b, true, false, a64.SP, a64.SP, 48)
+        a64.str(&mut b, a64.X22, a64.SP, 16, 8)
+        a64.str(&mut b, a64.X23, a64.SP, 24, 8)
+        a64.str(&mut b, a64.X24, a64.SP, 32, 8)
+        a64.mov(&mut b, a64.X22, a64.X0) // x22 = ptr
+        lbl_done := a64.label(&mut b)
+
+        if te.dispose_fn >= 0 {
+            dfid := te.dispose_fn
+            if dfid < fn_syms.len && fn_syms[dfid] >= 0 {
+                a64.mov(&mut b, a64.X0, a64.X22)
+                emit_call_sym(&mut b, &mut relocs, fn_syms[dfid])
+            }
+        }
+        if k == .String {
+            a64.ldr(&mut b, a64.X0, a64.X22, 0, 8, false)
+            emit_call_sym(&mut b, &mut relocs, rt.str_release)
+        } else if k == .Array {
+            elem_ty := te.inner_a
+            esz := align_up_i32(type_size(&types, elem_ty), type_align(&types, elem_ty))
+            stride: i64 = if esz > 0 { i64(esz) } else { 1 }
+            a64.ldr(&mut b, a64.X10, a64.X22, 0, 8, false) // hdr
+            a64.cbz(&mut b, true, a64.X10, lbl_done)
+            // Guard against already-freed / non-heap header via [hdr - 8] > 0
+            emit_ldr_off(&mut b, a64.X11, a64.X10, -8, 8, false)
+            a64.cmp_imm(&mut b, true, a64.X11, 0)
+            a64.b_cond(&mut b, a64.CC_LE, lbl_done)
+            a64.str(&mut b, a64.X10, a64.SP, 0, 8)         // save hdr
+            a64.ldr(&mut b, a64.X22, a64.X10, 0, 8, false) // x22 = data
+            a64.ldr(&mut b, a64.X24, a64.X10, 8, 8, false) // x24 = len
+            if elem_ty >= 0 && elem_ty < nt && rt.drop_syms[elem_ty] >= 0 {
+                lbl_dr_el_done := a64.label(&mut b)
+                a64.cbz(&mut b, true, a64.X22, lbl_dr_el_done)
+                a64.imm(&mut b, a64.X23, 0)
+                lbl_dr_lp := a64.label(&mut b)
+                a64.mark(&mut b, lbl_dr_lp)
+                a64.cmp_reg(&mut b, true, a64.X23, a64.X24)
+                a64.b_cond(&mut b, a64.CC_HS, lbl_dr_el_done)
+                a64.imm(&mut b, a64.X10, stride)
+                a64.madd(&mut b, true, a64.X0, a64.X23, a64.X10, a64.X22)
+                emit_call_sym(&mut b, &mut relocs, rt.drop_syms[elem_ty])
+                a64.add_imm(&mut b, true, false, a64.X23, a64.X23, 1)
+                a64.b(&mut b, lbl_dr_lp)
+                a64.mark(&mut b, lbl_dr_el_done)
+            }
+            // Free data buffer if data != 0 && cap > 0
+            a64.ldr(&mut b, a64.X10, a64.SP, 0, 8, false)  // hdr
+            a64.ldr(&mut b, a64.X11, a64.X10, 16, 8, false) // cap
+            lbl_no_data := a64.label(&mut b)
+            a64.cbz(&mut b, true, a64.X11, lbl_no_data)
+            a64.ldr(&mut b, a64.X0, a64.X10, 0, 8, false)  // data
+            a64.cbz(&mut b, true, a64.X0, lbl_no_data)
+            emit_call_sym(&mut b, &mut relocs, rt.free)
+            a64.mark(&mut b, lbl_no_data)
+            // Free hdr
+            a64.ldr(&mut b, a64.X0, a64.SP, 0, 8, false)
+            emit_call_sym(&mut b, &mut relocs, rt.free)
+        } else if k == .Struct || k == .Tuple {
+            for fi in 0..te.count {
+                fty := types.fields[te.inner_a + fi].ty
+                if fty < 0 || fty >= nt || rt.drop_syms[fty] < 0 { continue }
+                foff := types.fields[te.inner_a + fi].offset
+                if foff == 0 { a64.mov(&mut b, a64.X0, a64.X22) }
+                else { emit_add_imm_any(&mut b, a64.X0, a64.X22, i64(foff)) }
+                emit_call_sym(&mut b, &mut relocs, rt.drop_syms[fty])
+            }
+        } else if k == .Enum {
+            a64.ldr(&mut b, a64.X23, a64.X22, 0, 4, true)
+            for vi in 0..te.count {
+                v := &types.variants[te.inner_a + vi]
+                mut v_needs := false
+                for pi in 0..v.payload_count {
+                    pty := types.fields[v.payload_start + pi].ty
+                    if pty >= 0 && pty < nt && rt.drop_syms[pty] >= 0 { v_needs = true; break }
+                }
+                if !v_needs { continue }
+                lbl_nxt := a64.label(&mut b)
+                emit_cmp_imm_any(&mut b, true, a64.X23, v.tag_value)
+                a64.b_cond(&mut b, a64.CC_NE, lbl_nxt)
+                for pi in 0..v.payload_count {
+                    pty := types.fields[v.payload_start + pi].ty
+                    if pty < 0 || pty >= nt || rt.drop_syms[pty] < 0 { continue }
+                    poff := enum_payload_offset(&types, ty, vi, pi)
+                    emit_add_imm_any(&mut b, a64.X0, a64.X22, i64(poff))
+                    emit_call_sym(&mut b, &mut relocs, rt.drop_syms[pty])
+                }
+                a64.b(&mut b, lbl_done)
+                a64.mark(&mut b, lbl_nxt)
+            }
+        } else if k == .FixedArr {
+            elem_ty := te.inner_a
+            if elem_ty >= 0 && elem_ty < nt && rt.drop_syms[elem_ty] >= 0 && te.count > 0 {
+                esz := align_up_i32(type_size(&types, elem_ty), type_align(&types, elem_ty))
+                stride: i64 = if esz > 0 { i64(esz) } else { 1 }
+                a64.imm(&mut b, a64.X23, 0)
+                a64.imm(&mut b, a64.X24, i64(te.count))
+                lbl_flp := a64.label(&mut b)
+                a64.mark(&mut b, lbl_flp)
+                a64.cmp_reg(&mut b, true, a64.X23, a64.X24)
+                a64.b_cond(&mut b, a64.CC_HS, lbl_done)
+                a64.imm(&mut b, a64.X10, stride)
+                a64.madd(&mut b, true, a64.X0, a64.X23, a64.X10, a64.X22)
+                emit_call_sym(&mut b, &mut relocs, rt.drop_syms[elem_ty])
+                a64.add_imm(&mut b, true, false, a64.X23, a64.X23, 1)
+                a64.b(&mut b, lbl_flp)
+            }
+        }
+
+        a64.mark(&mut b, lbl_done)
+        a64.ldr(&mut b, a64.X24, a64.SP, 32, 8, false)
+        a64.ldr(&mut b, a64.X23, a64.SP, 24, 8, false)
+        a64.ldr(&mut b, a64.X22, a64.SP, 16, 8, false)
+        a64.mov(&mut b, a64.SP, a64.FP)
+        a64.ldp_post(&mut b, a64.FP, a64.LR, a64.SP, 16)
+        a64.ret(&mut b)
+
+        code := a64.finish_at_offset(&mut b, 0)
+        start := obj.append_text(&mut m, &code, 4)
+        m.symbols[sym].offset = start
+        m.symbols[sym].size = code.len
+        for ri in 0..relocs.len {
+            r := relocs[ri]
+            off := start + a64.label_word(&b, r.site_lbl) * 4
+            _ := obj.add_reloc(&mut m, .Text, off, r.kind, r.sym_id, r.addend, r.reg)
+        }
+    }
+}
+
 pub fn emit_program_with_sources(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, sources: &[]string) -> obj.ObjectModule {
+    emit_program_with_sources_opts(&prog, &hir, target, &sources, false)
+}
+
+pub fn emit_program_with_sources_opts(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
+    target: obj.TargetKind, sources: &[]string, runtime_profile: bool) -> obj.ObjectModule {
     assert(target == .Arm64Macos || target == .Arm64Linux)
     mut m := obj.new(target)
 
@@ -9197,6 +9802,13 @@ pub fn emit_program_with_sources(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     if program_uses_cli_args(&prog) {
         bss_args_off = obj.reserve_bss(&mut m, 24, 8)
     }
+    // Reserve 112B .bss for allocator [spinlock, freelist[0..10], reserved]
+    bss_alloc_off := obj.reserve_bss(&mut m, 112, 8)
+    // Reserve 128B .bss for 16 x u64 --runtime-profile counters only when enabled
+    bss_prof_off := if runtime_profile { obj.reserve_bss(&mut m, 128, 8) } else { -1 }
+    sym_prof_report := if runtime_profile {
+        obj.add_symbol(&mut m, "__dunder_rt_profile_report", .Function, .Text, 0, 0, false)
+    } else { -1 }
 
     // 1. Emit `_start` at byte offset 0 of .text (required entry point for Mach-O LC_MAIN and ELF e_entry)
     mut b_start := a64.new()
@@ -9239,14 +9851,20 @@ pub fn emit_program_with_sources(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     if !entry_returns_int {
         a64.imm(&mut b_start, a64.X0, 0)
     }
+    if sym_prof_report >= 0 {
+        a64.stp_pre(&mut b_start, a64.X0, a64.XZR, a64.SP, -16)
+        emit_call_sym(&mut b_start, &mut r_start, sym_prof_report)
+        a64.ldp_post(&mut b_start, a64.X0, a64.X1, a64.SP, 16)
+    }
     emit_syscall(&mut b_start, target, 33554433, 94) // exit / exit_group
     a64.brk(&mut b_start, 0)
     start_sym := flush_buf_to_module_g(&mut m, &mut b_start, &r_start, &empty_imp, &g_start, "_start", true)
     m.entry_sym = start_sym
 
-    // 2. Emit self-contained native runtime stubs (bump allocator, print, strings, arrays, maps, format, sys, traps)
-    mut rt := emit_runtime_stubs(&mut m, target, bss_args_off)
+    // 2. Emit self-contained native runtime stubs (reclaiming allocator, print, strings, arrays, maps, format, sys, traps)
+    mut rt := emit_runtime_stubs(&mut m, target, bss_args_off, bss_alloc_off, bss_prof_off, sym_prof_report)
     emit_deep_clone_helpers(&mut m, &hir.types, &prog, &mut rt)
+    emit_drop_helpers(&mut m, &hir.types, &prog, &fn_syms, &mut rt)
 
     // 3. Emit every SSA function into ObjectModule
     for i in 0..prog.funcs.len {

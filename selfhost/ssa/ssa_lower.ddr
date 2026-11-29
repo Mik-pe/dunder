@@ -12,6 +12,7 @@ import ssa_verify
 struct LowerCtx {
     f: ssa.SsaFunc,
     mir_pred_counts: []i32,
+    local_is_owned: []bool,
 }
 
 fn is_sret_ty(types: &ht.TypeTable, ty: i32) -> bool {
@@ -268,7 +269,27 @@ fn lower_operand(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
     if op.kind == .Const {
         return lower_const(&mut ctx, &types, &body, bb, op.id, span_s, span_e)
     }
-    lower_place_load(&mut ctx, &types, &body, bb, op.id, span_s, span_e)
+    v := lower_place_load(&mut ctx, &types, &body, bb, op.id, span_s, span_e)
+    if op.kind == .Move && op.id >= 0 && op.id < body.places.len {
+        pl := body.places[op.id]
+        mut can_zero := true
+        for pi in 0..pl.proj_len {
+            pk := body.projs[pl.proj_start + pi].kind
+            if pk == .Deref || pk == .Index { can_zero = false; break }
+        }
+        if can_zero && pl.ty >= 0 && pl.ty < types.entries.len {
+            pk := types.entries[pl.ty].kind
+            if pk == .String || pk == .Array {
+                z := ssa.emit_const_int(&mut ctx.f, bb, pl.ty, 0, span_s, span_e)
+                lower_place_store(&mut ctx, &types, &body, bb, op.id, z, span_s, span_e)
+            } else if pl.proj_len > 0 && !ht.is_copy(&types, pl.ty) && types.entries[pl.ty].size > 0 {
+                addr := lower_place_addr(&mut ctx, &types, &body, bb, op.id, false, span_s, span_e)
+                _ := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(.MemZero, ht.TY_UNIT, addr, -1, -1, 0, -1,
+                    i64(types.entries[pl.ty].size), -1, 0, 0, span_s, span_e))
+            }
+        }
+    }
+    v
 }
 
 fn emit_fat_view_of_place(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
@@ -298,15 +319,45 @@ fn emit_fat_view_of_place(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.Mi
     ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(.FatMake, res_ty, p, l, -1, 0, -1, 0, -1, 0, 0, span_s, span_e))
 }
 
+fn emit_retain_if_copy_str(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
+    bb_ref: &mut i32, op_id: i32, v: i32, s: i32, e: i32) -> i32 {
+    if op_id < 0 || op_id >= body.ops.len { return v }
+    op := body.ops[op_id]
+    if op.kind != .Copy { return v }
+    vty := ctx.f.vals[v].ty
+    if vty < 0 || vty >= types.entries.len || types.entries[vty].kind != .String { return v }
+    cur_bb := bb_ref
+    cont_bb := ssa.add_block(&mut ctx.f)
+    res_v := ssa.add_val(&mut ctx.f, vty, cur_bb, ssa.DEF_TERM_RESULT)
+    cargs: []i32 = [v]
+    cas := ssa.push_val_args(&mut ctx.f, &cargs)
+    mut ctm := ssa.make_term(.IntrinsicCall)
+    ctm.callee = hb.INTRINSIC_CLONE
+    ctm.arg_start = cas
+    ctm.arg_len = 1
+    ctm.dest_val = res_v
+    ctm.target_a = cont_bb
+    ctm.span_start = s
+    ctm.span_end = e
+    _ := ssa.set_term(&mut ctx.f, cur_bb, ctm)
+    bb_ref = cont_bb
+    res_v
+}
+
 fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
     bb_ref: &mut i32, st: mb.MirStmt) {
-    bb := bb_ref
+    mut bb := bb_ref
     rv := body.rvalues[st.rvalue]
     s := st.span_start
     e := st.span_end
 
     if rv.kind == .Use {
-        v := lower_operand(&mut ctx, &types, &body, bb, rv.a, s, e)
+        mut v := lower_operand(&mut ctx, &types, &body, bb, rv.a, s, e)
+        dpl := body.places[st.place]
+        if dpl.proj_len > 0 || (dpl.local >= 0 && dpl.local < ctx.local_is_owned.len && ctx.local_is_owned[dpl.local]) {
+            v = emit_retain_if_copy_str(&mut ctx, &types, &body, &mut bb_ref, rv.a, v, s, e)
+            bb = bb_ref
+        }
         lower_place_store(&mut ctx, &types, &body, bb, st.place, v, s, e)
         return
     }
@@ -518,7 +569,11 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
         if te.kind == .Struct || te.kind == .Tuple {
             mut fvs: []i32 = []
             for fi in 0..rv.op_len {
-                fvs.push(lower_operand(&mut ctx, &types, &body, bb, body.call_args[rv.op_start + fi], s, e))
+                op_id := body.call_args[rv.op_start + fi]
+                mut fv := lower_operand(&mut ctx, &types, &body, bb, op_id, s, e)
+                fv = emit_retain_if_copy_str(&mut ctx, &types, &body, &mut bb_ref, op_id, fv, s, e)
+                bb = bb_ref
+                fvs.push(fv)
             }
             _ := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(
                 .MemZero, ht.TY_UNIT, dst_addr, -1, -1, 0, rv.ty, i64(te.size), -1, 0, 0, s, e))
@@ -532,7 +587,11 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
         } else if te.kind == .Enum {
             mut pvs: []i32 = []
             for pi in 0..rv.op_len {
-                pvs.push(lower_operand(&mut ctx, &types, &body, bb, body.call_args[rv.op_start + pi], s, e))
+                op_id := body.call_args[rv.op_start + pi]
+                mut pv := lower_operand(&mut ctx, &types, &body, bb, op_id, s, e)
+                pv = emit_retain_if_copy_str(&mut ctx, &types, &body, &mut bb_ref, op_id, pv, s, e)
+                bb = bb_ref
+                pvs.push(pv)
             }
             _ := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(
                 .MemZero, ht.TY_UNIT, dst_addr, -1, -1, 0, rv.ty, i64(te.size), -1, 0, 0, s, e))
@@ -558,13 +617,59 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
                     body.consts[op0.id].int_val == 0
                 if !is_zero {
                     ev := lower_operand(&mut ctx, &types, &body, bb, body.call_args[rv.op_start], s, e)
-                    if te.count <= 8 {
+                    needs_clone := !ht.is_copy(&types, elem_ty)
+                    if !needs_clone && te.count <= 8 {
                         for ei in 0..te.count {
                             iv := ssa.emit_const_int(&mut ctx.f, bb, ht.TY_I64, i64(ei), s, e)
                             eaddr := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(
                                 .IndexAddr, ht.TY_PTR, dst_addr, iv, -1, 0, elem_ty, stride, -1, 0, 0, s, e))
                             ssa.emit_store(&mut ctx.f, bb, elem_ty, eaddr, ev, 0, -1, s, e)
                         }
+                    } else if needs_clone {
+                        // Store original at index 0, then clone into 1..te.count
+                        z0 := ssa.emit_const_int(&mut ctx.f, bb, ht.TY_I64, 0, s, e)
+                        ea0 := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(
+                            .IndexAddr, ht.TY_PTR, dst_addr, z0, -1, 0, elem_ty, stride, -1, 0, 0, s, e))
+                        ssa.emit_store(&mut ctx.f, bb, elem_ty, ea0, ev, 0, -1, s, e)
+                        si := ssa.add_slot(&mut ctx.f, ht.TY_I64, 8, 8, false, false, false, "__fill_i")
+                        si_a0 := ssa.emit_slot_addr(&mut ctx.f, bb, ht.TY_PTR, si, 0, s, e)
+                        one0 := ssa.emit_const_int(&mut ctx.f, bb, ht.TY_I64, 1, s, e)
+                        ssa.emit_store(&mut ctx.f, bb, ht.TY_I64, si_a0, one0, 0, si, s, e)
+                        hdr_bb := ssa.add_block(&mut ctx.f)
+                        body_bb := ssa.add_block(&mut ctx.f)
+                        cont_bb := ssa.add_block(&mut ctx.f)
+                        exit_bb := ssa.add_block(&mut ctx.f)
+                        _ := ssa.set_goto(&mut ctx.f, bb, hdr_bb, &[], s, e)
+
+                        si_ah := ssa.emit_slot_addr(&mut ctx.f, hdr_bb, ht.TY_PTR, si, 0, s, e)
+                        iv := ssa.emit_load(&mut ctx.f, hdr_bb, ht.TY_I64, si_ah, 0, si, s, e)
+                        lim := ssa.emit_const_int(&mut ctx.f, hdr_bb, ht.TY_I64, i64(te.count), s, e)
+                        cond := ssa.emit_binary(&mut ctx.f, hdr_bb, ht.TY_BOOL, hb.BINOP_LT, iv, lim, s, e)
+                        _ := ssa.set_branch(&mut ctx.f, hdr_bb, cond, body_bb, &[], exit_bb, &[], s, e)
+
+                        // Clone ev via INTRINSIC_CLONE(ea0) -> cloned_v
+                        cloned_v := ssa.add_val(&mut ctx.f, elem_ty, body_bb, ssa.DEF_TERM_RESULT)
+                        cargs: []i32 = [ev]
+                        cas := ssa.push_val_args(&mut ctx.f, &cargs)
+                        mut ctm := ssa.make_term(.IntrinsicCall)
+                        ctm.callee = hb.INTRINSIC_CLONE
+                        ctm.arg_start = cas
+                        ctm.arg_len = 1
+                        ctm.dest_val = cloned_v
+                        ctm.target_a = cont_bb
+                        ctm.span_start = s
+                        ctm.span_end = e
+                        _ := ssa.set_term(&mut ctx.f, body_bb, ctm)
+
+                        eaddr := ssa.emit_inst(&mut ctx.f, cont_bb, ssa.make_inst(
+                            .IndexAddr, ht.TY_PTR, dst_addr, iv, -1, 0, elem_ty, stride, -1, 0, 0, s, e))
+                        ssa.emit_store(&mut ctx.f, cont_bb, elem_ty, eaddr, cloned_v, 0, -1, s, e)
+                        one := ssa.emit_const_int(&mut ctx.f, cont_bb, ht.TY_I64, 1, s, e)
+                        iv2 := ssa.emit_binary(&mut ctx.f, cont_bb, ht.TY_I64, hb.BINOP_ADD, iv, one, s, e)
+                        si_an := ssa.emit_slot_addr(&mut ctx.f, cont_bb, ht.TY_PTR, si, 0, s, e)
+                        ssa.emit_store(&mut ctx.f, cont_bb, ht.TY_I64, si_an, iv2, 0, si, s, e)
+                        _ := ssa.set_goto(&mut ctx.f, cont_bb, hdr_bb, &[], s, e)
+                        bb_ref = exit_bb
                     } else {
                         si := ssa.add_slot(&mut ctx.f, ht.TY_I64, 8, 8, false, false, false, "__fill_i")
                         si_a0 := ssa.emit_slot_addr(&mut ctx.f, bb, ht.TY_PTR, si, 0, s, e)
@@ -594,7 +699,10 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
                 }
             } else {
                 for ei in 0..rv.op_len {
-                    ev := lower_operand(&mut ctx, &types, &body, bb, body.call_args[rv.op_start + ei], s, e)
+                    op_id := body.call_args[rv.op_start + ei]
+                    mut ev := lower_operand(&mut ctx, &types, &body, bb, op_id, s, e)
+                    ev = emit_retain_if_copy_str(&mut ctx, &types, &body, &mut bb_ref, op_id, ev, s, e)
+                    bb = bb_ref
                     iv := ssa.emit_const_int(&mut ctx.f, bb, ht.TY_I64, i64(ei), s, e)
                     eaddr := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(
                         .IndexAddr, ht.TY_PTR, dst_addr, iv, -1, 0, elem_ty, stride, -1, 0, 0, s, e))
@@ -610,7 +718,10 @@ fn lower_assign(ctx: &mut LowerCtx, types: &ht.TypeTable, body: &mb.MirBody,
                 .AllocHeap, rv.ty, cnt_v, -1, -1, 0, elem_ty, stride, -1, 0, 0, s, e))
             base_p := ssa.emit_cast(&mut ctx.f, bb, ht.TY_PTR, arr_v, s, e)
             for ei in 0..rv.op_len {
-                ev := lower_operand(&mut ctx, &types, &body, bb, body.call_args[rv.op_start + ei], s, e)
+                op_id := body.call_args[rv.op_start + ei]
+                mut ev := lower_operand(&mut ctx, &types, &body, bb, op_id, s, e)
+                ev = emit_retain_if_copy_str(&mut ctx, &types, &body, &mut bb_ref, op_id, ev, s, e)
+                bb = bb_ref
                 iv := ssa.emit_const_int(&mut ctx.f, bb, ht.TY_I64, i64(ei), s, e)
                 eaddr := ssa.emit_inst(&mut ctx.f, bb, ssa.make_inst(
                     .IndexAddr, ht.TY_PTR, base_p, iv, -1, 0, elem_ty, stride, -1, 0, 0, s, e))
@@ -717,9 +828,55 @@ pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Di
         pred_counts.push(body.blocks[bb].pred_end - body.blocks[bb].pred_start)
     }
 
+    mut local_owned: []bool = []
+    for _ in 0..body.locals.len { local_owned.push(false) }
+    if local_owned.len > 0 { local_owned[0] = true }
+    for ti in 0..body.terms.len {
+        tm := body.terms[ti]
+        if tm.kind == .Call {
+            if tm.call_kind == .Intrinsic && tm.callee == mb.INTRINSIC_DROP && tm.arg_len > 0 {
+                dop := body.ops[body.call_args[tm.arg_start]]
+                if dop.kind != .Const && dop.id >= 0 && dop.id < body.places.len {
+                    dl := body.places[dop.id].local
+                    if dl >= 0 && dl < local_owned.len { local_owned[dl] = true }
+                }
+            } else {
+                for ai in 0..tm.arg_len {
+                    aop := body.ops[body.call_args[tm.arg_start + ai]]
+                    if aop.kind == .Move && aop.id >= 0 && aop.id < body.places.len {
+                        al := body.places[aop.id].local
+                        if al >= 0 && al < local_owned.len { local_owned[al] = true }
+                    }
+                }
+            }
+        }
+    }
+    for si in 0..body.stmts.len {
+        st := body.stmts[si]
+        if st.kind == .Assign && st.rvalue >= 0 && st.rvalue < body.rvalues.len {
+            rv := body.rvalues[st.rvalue]
+            if (rv.kind == .Use || rv.kind == .Cast || rv.kind == .Unary) && rv.a >= 0 && rv.a < body.ops.len {
+                op := body.ops[rv.a]
+                if op.kind == .Move && op.id >= 0 && op.id < body.places.len {
+                    ml := body.places[op.id].local
+                    if ml >= 0 && ml < local_owned.len { local_owned[ml] = true }
+                }
+            } else if rv.kind == .Aggregate {
+                for oi in 0..rv.op_len {
+                    op := body.ops[body.call_args[rv.op_start + oi]]
+                    if op.kind == .Move && op.id >= 0 && op.id < body.places.len {
+                        ml := body.places[op.id].local
+                        if ml >= 0 && ml < local_owned.len { local_owned[ml] = true }
+                    }
+                }
+            }
+        }
+    }
+
     mut ctx := LowerCtx {
         f: move f,
         mir_pred_counts: move pred_counts,
+        local_is_owned: move local_owned,
     }
 
     // 3. Emit entry parameter SsaVals and store into param slots at start of bb 0
@@ -806,6 +963,20 @@ pub fn lower_body(prog: &hb.HirProgram, body: &mb.MirBody, diags: &mut []diag.Di
                 _ := ssa.set_term(&mut ctx.f, bb, stm)
             }
         } else if tm.kind == .Call {
+            if ctx.f.is_closure_body && cap_cnt > 0 && tm.call_kind == .Intrinsic && tm.callee == hb.INTRINSIC_DROP && tm.arg_len == 1 {
+                dop := body.ops[body.call_args[tm.arg_start]]
+                if dop.kind != .Const && dop.id >= 0 && dop.id < body.places.len {
+                    dpl := body.places[dop.id]
+                    if dpl.proj_len == 0 && dpl.local >= 1 + body.param_count && dpl.local < 1 + body.param_count + cap_cnt {
+                        mut gtm := ssa.make_term(.Goto)
+                        gtm.target_a = tm.target_bb
+                        gtm.span_start = s
+                        gtm.span_end = e
+                        _ := ssa.set_term(&mut ctx.f, bb, gtm)
+                        continue
+                    }
+                }
+            }
             mut callee_val := -1
             mut env_val := -1
             if tm.call_kind == .Indirect {
