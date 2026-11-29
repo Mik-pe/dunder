@@ -272,6 +272,15 @@ fn emit_place_to_place_edges(types: &ht.TypeTable, body: &mb.MirBody,
         bidir := invar && k >= 1
         push_edge(&mut edges, so, do, bb, stmt_idx, bidir)
     }
+    // Fold any excess source origins (e.g. concrete ClosureEnv coerced to abstract &Fn / &mut FnMut) into dst slot 0!
+    // Slot 0 is always covariant (never bidirectional), so `&mut make` never flows back into `make` itself.
+    if src_sl.count > dst_sl.count && dst_sl.count > 0 {
+        do0 := mb.local_origin_at(&body, body.places[dst_place].local, dst_sl.start_slot)
+        for k in dst_sl.count..src_sl.count {
+            so := mb.local_origin_at(&body, body.places[src_place].local, src_sl.start_slot + k)
+            push_edge(&mut edges, so, do0, bb, stmt_idx, false)
+        }
+    }
 }
 
 fn collect_reborrow_dep_origins(types: &ht.TypeTable, body: &mb.MirBody, place_id: i32, include_final_slice: bool) -> []i32 {
@@ -393,14 +402,17 @@ fn collect_all_edges(types: &ht.TypeTable, body: &mb.MirBody) -> []mb.OutlivesEd
                         push_edge(&mut edges, deps[di], do0, bb, rel, false)
                     }
                     // Propagate nested origins of borrowed place into slots 1.. of dst (&T covariant, &mut T INVARIANT!).
+                    // When dst has fewer slots (e.g. &mut cb coerced to &mut FnMut with 1 slot), fold into do0!
                     src_sl := place_origin_slice(&types, &body, ln.place)
                     if src_sl.start_slot >= 0 && src_sl.count > 0 {
                         invar := ht.is_invariant_container(&types, body.places[dst_pl].ty)
                         for k in 0..src_sl.count {
+                            so := mb.local_origin_at(&body, body.places[ln.place].local, src_sl.start_slot + k)
                             if 1 + k < dst_sl.count {
-                                so := mb.local_origin_at(&body, body.places[ln.place].local, src_sl.start_slot + k)
                                 do_k := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + 1 + k)
                                 push_edge(&mut edges, so, do_k, bb, rel, invar)
+                            } else {
+                                push_edge(&mut edges, so, do0, bb, rel, false)
                             }
                         }
                     }
@@ -434,6 +446,19 @@ fn collect_all_edges(types: &ht.TypeTable, body: &mb.MirBody) -> []mb.OutlivesEd
                         for k in 0..src_sl.count {
                             so := mb.local_origin_at(&body, body.places[op.id].local, src_sl.start_slot + k)
                             do_k := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + fslot + k)
+                            push_edge(&mut edges, so, do_k, bb, rel, false)
+                        }
+                    }
+                } else if dst_sl.start_slot >= 0 && dst_sl.count > 0 && (ak == .Array || ak == .FixedArr) {
+                    for i in 0..rv.op_len {
+                        op := body.ops[body.call_args[rv.op_start + i]]
+                        if op.kind == .Const { continue }
+                        src_sl := place_origin_slice(&types, &body, op.id)
+                        if src_sl.start_slot < 0 { continue }
+                        cnt := if src_sl.count < dst_sl.count { src_sl.count } else { dst_sl.count }
+                        for k in 0..cnt {
+                            so := mb.local_origin_at(&body, body.places[op.id].local, src_sl.start_slot + k)
+                            do_k := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + k)
                             push_edge(&mut edges, so, do_k, bb, rel, false)
                         }
                     }
@@ -482,37 +507,72 @@ fn collect_all_edges(types: &ht.TypeTable, body: &mb.MirBody) -> []mb.OutlivesEd
             dst_sl := place_origin_slice(&types, &body, dst_pl)
             dst_loc := body.places[dst_pl].local
             if dst_sl.start_slot >= 0 && dst_sl.count > 0 {
-                for fi in 0..sig.from_len {
-                    fe := types.from_edges[sig.from_start + fi]
-                    mut src_op_id := -1
-                    if fe.param_idx == ht.PARAM_ENV && tm.call_kind == .Indirect {
-                        src_op_id = tm.callee
-                    } else if fe.param_idx >= 0 && fe.param_idx < tm.arg_len {
-                        src_op_id = body.call_args[tm.arg_start + fe.param_idx]
+                if sig.from_len == 0 {
+                    // No explicit `from` clause (e.g. monomorphized generic `fn id<View>(move x: View) -> View`
+                    // or closure without `from`): conservatively propagate ALL borrow-bearing arg/env origins!
+                    if tm.call_kind == .Indirect && tm.callee >= 0 && tm.callee < body.ops.len {
+                        cop := body.ops[tm.callee]
+                        if cop.kind != .Const {
+                            csl := place_origin_slice(&types, &body, cop.id)
+                            if csl.start_slot >= 0 && csl.count > 0 {
+                                for rk in 0..dst_sl.count {
+                                    do_r := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + rk)
+                                    for k in 0..csl.count {
+                                        so := mb.local_origin_at(&body, body.places[cop.id].local, csl.start_slot + k)
+                                        push_edge(&mut edges, so, do_r, bb, -1, false)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if src_op_id < 0 || src_op_id >= body.ops.len { continue }
-                    op := body.ops[src_op_id]
-                    if op.kind == .Const { continue }
-                    src_sl := place_origin_slice(&types, &body, op.id)
-                    if src_sl.start_slot < 0 { continue }
-                    do_r := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + fe.ret_slot)
-                    if fe.field_slot >= 0 {
-                        // Project specific field origin slot (e.g. `from self.text` on Graphemes::next(&mut self)):
-                        // If arg is &mut Self / &Self, Self's field slot is at 1 + field_slot!
-                        arg_ty := body.places[op.id].ty
-                        offset := if types.entries[arg_ty].kind == .Ref || types.entries[arg_ty].kind == .MutRef {
-                            1 + fe.field_slot
+                    for ai in 0..tm.arg_len {
+                        aop_id := body.call_args[tm.arg_start + ai]
+                        if aop_id < 0 || aop_id >= body.ops.len { continue }
+                        aop := body.ops[aop_id]
+                        if aop.kind == .Const { continue }
+                        asl := place_origin_slice(&types, &body, aop.id)
+                        if asl.start_slot < 0 || asl.count == 0 { continue }
+                        for rk in 0..dst_sl.count {
+                            do_r := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + rk)
+                            for k in 0..asl.count {
+                                so := mb.local_origin_at(&body, body.places[aop.id].local, asl.start_slot + k)
+                                push_edge(&mut edges, so, do_r, bb, -1, false)
+                            }
+                        }
+                    }
+                } else {
+                    for fi in 0..sig.from_len {
+                        fe := types.from_edges[sig.from_start + fi]
+                        mut src_op_id := -1
+                        if fe.param_idx == ht.PARAM_ENV && tm.call_kind == .Indirect {
+                            src_op_id = tm.callee
+                        } else if fe.param_idx >= 0 && fe.param_idx < tm.arg_len {
+                            src_op_id = body.call_args[tm.arg_start + fe.param_idx]
+                        }
+                        if src_op_id < 0 || src_op_id >= body.ops.len { continue }
+                        op := body.ops[src_op_id]
+                        if op.kind == .Const { continue }
+                        src_sl := place_origin_slice(&types, &body, op.id)
+                        if src_sl.start_slot < 0 { continue }
+                        do_r := mb.local_origin_at(&body, dst_loc, dst_sl.start_slot + fe.ret_slot)
+                        if fe.field_slot >= 0 {
+                            // Project specific field origin slot (e.g. `from self.text` on Graphemes::next(&mut self)):
+                            // If arg is &mut Self / &Self, Self's field slot is at 1 + field_slot!
+                            arg_ty := body.places[op.id].ty
+                            offset := if types.entries[arg_ty].kind == .Ref || types.entries[arg_ty].kind == .MutRef {
+                                1 + fe.field_slot
+                            } else {
+                                fe.field_slot
+                            }
+                            if offset < src_sl.count {
+                                so := mb.local_origin_at(&body, body.places[op.id].local, src_sl.start_slot + offset)
+                                push_edge(&mut edges, so, do_r, bb, -1, false)
+                            }
                         } else {
-                            fe.field_slot
-                        }
-                        if offset < src_sl.count {
-                            so := mb.local_origin_at(&body, body.places[op.id].local, src_sl.start_slot + offset)
-                            push_edge(&mut edges, so, do_r, bb, -1, false)
-                        }
-                    } else {
-                        for k in 0..src_sl.count {
-                            so := mb.local_origin_at(&body, body.places[op.id].local, src_sl.start_slot + k)
-                            push_edge(&mut edges, so, do_r, bb, -1, false)
+                            for k in 0..src_sl.count {
+                                so := mb.local_origin_at(&body, body.places[op.id].local, src_sl.start_slot + k)
+                                push_edge(&mut edges, so, do_r, bb, -1, false)
+                            }
                         }
                     }
                 }
@@ -909,6 +969,62 @@ fn check_place_mutable(types: &ht.TypeTable, body: &mb.MirBody, place_id: i32, i
     false
 }
 
+fn check_fnmut_call_mutable(types: &ht.TypeTable, body: &mb.MirBody, place_id: i32) -> bool {
+    pl := body.places[place_id]
+    mut cur_ty := body.locals[pl.local].ty
+    mut saw_deref := false
+    mut downcast_var := -1
+    for i in 0..pl.proj_len {
+        pr := body.projs[pl.proj_start + i]
+        if pr.kind == .Deref {
+            k := types.entries[cur_ty].kind
+            if k == .Ref || k == .RawConst { return false }
+            saw_deref = true
+            cur_ty = types.entries[cur_ty].inner_a
+            downcast_var = -1
+        } else if pr.kind == .Downcast {
+            downcast_var = pr.index
+        } else if pr.kind == .Field {
+            if downcast_var >= 0 {
+                cur_ty = ht.variant_payload_type(&types, cur_ty, downcast_var, pr.index)
+                downcast_var = -1
+            } else {
+                cur_ty = ht.field_type(&types, cur_ty, pr.index)
+            }
+        } else if pr.kind == .Index {
+            k := types.entries[cur_ty].kind
+            if k == .FatSlice || k == .FatStr { return false }
+            if k == .Array || k == .FixedArr || k == .RegionSlice {
+                cur_ty = types.entries[cur_ty].inner_a
+            } else if k == .String {
+                cur_ty = ht.TY_U8
+            }
+            downcast_var = -1
+        }
+    }
+    if saw_deref { return true }
+    if pl.local == 0 { return true }
+    fl := body.locals[pl.local].flags
+    if fl.bit_and(mb.LF_MUT) != 0 || fl.bit_and(mb.LF_TEMP) != 0 ||
+        fl.bit_and(mb.LF_DROP_FLAG) != 0 || fl.bit_and(mb.LF_DEFER_FLAG) != 0 {
+        return true
+    }
+    // An abstract `&mut FnMut(...)` binding/parameter is itself a mutable reference to a closure.
+    pl.proj_len == 0 && cur_ty >= 0 && cur_ty < types.entries.len &&
+        types.entries[cur_ty].kind == .ClosureEnv &&
+        types.entries[cur_ty].count == 0 &&
+        ht.has_flag(&types, cur_ty, ht.TF_CLOSURE_MUT) &&
+        ht.has_flag(&types, cur_ty, ht.TF_CLOSURE_BORROWED)
+}
+
+fn is_fnmut_place(types: &ht.TypeTable, body: &mb.MirBody, place_id: i32) -> bool {
+    if place_id < 0 || place_id >= body.places.len { return false }
+    ty := body.places[place_id].ty
+    ty >= 0 && ty < types.entries.len &&
+        types.entries[ty].kind == .ClosureEnv &&
+        ht.has_flag(&types, ty, ht.TF_CLOSURE_MUT)
+}
+
 fn match_from_edges(types: &ht.TypeTable, body: &mb.MirBody, param_idx: i32, field_slot: i32,
     ret_slot: i32, borrow_param_count: i32, single_borrow_param: i32) -> bool {
     if body.sig_ty >= 0 && body.sig_ty < types.entries.len {
@@ -972,6 +1088,15 @@ pub fn check_borrows(types: &ht.TypeTable, body: &mb.MirBody, init: &mi.InitStat
                         "cannot mutate immutable binding, field, or shared borrow")
                     ok0 = false
                 }
+                if tm.call_kind == .Indirect && tm.callee >= 0 && tm.callee < body.ops.len {
+                    cop := body.ops[tm.callee]
+                    if cop.kind != .Const && is_fnmut_place(&types, &body, cop.id) &&
+                        !check_fnmut_call_mutable(&types, &body, cop.id) {
+                        hb.push_error(&mut diags, "E4002", body.path, tm.span_start, tm.span_end,
+                            "calling an FnMut closure requires 'mut' or '&mut'")
+                        ok0 = false
+                    }
+                }
                 for i in 0..tm.arg_len {
                     op_i := body.ops[body.call_args[tm.arg_start + i]]
                     if op_i.kind == .Const { continue }
@@ -1018,8 +1143,11 @@ pub fn check_borrows(types: &ht.TypeTable, body: &mb.MirBody, init: &mi.InitStat
             }
         }
     }
+    cap_start := body.param_count + 1
+    mut cap_end := cap_start
     if body.sig_ty >= 0 && body.sig_ty < types.entries.len && types.entries[body.sig_ty].kind == .ClosureEnv {
         cap_cnt := types.entries[body.sig_ty].count
+        cap_end = cap_start + cap_cnt
         for ci in 0..cap_cnt {
             loc := body.param_count + 1 + ci
             if loc >= body.locals.len { break }
@@ -1307,6 +1435,24 @@ pub fn check_borrows(types: &ht.TypeTable, body: &mb.MirBody, init: &mi.InitStat
                     bs_set(&mut cur_nonempty, 0, lo)
                 }
             }
+            // Re-seed closure capture PARAM_ENV syn_loans right after BB 0 synthetic zero-init (`Let cap = 0`)!
+            if bb == 0 && cap_end > cap_start && st.kind == .Assign {
+                cdst := body.places[st.place]
+                if cdst.proj_len == 0 && cdst.local >= cap_start && cdst.local < cap_end {
+                    crv := body.rvalues[st.rvalue]
+                    if crv.kind == .Use && crv.a >= 0 && crv.a < body.ops.len && body.ops[crv.a].kind == .Const {
+                        for k_c in 0..body.locals[cdst.local].origin_len {
+                            co := body.local_origins[body.locals[cdst.local].origin_start + k_c]
+                            for si_c in 0..syn_loans.len {
+                                if syn_loans[si_c].origin == co {
+                                    bs_set(&mut cur_contains, co * loan_words, n_loans + si_c)
+                                    bs_set(&mut cur_nonempty, 0, co)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if has_any_nonempty(&cur_nonempty, origin_words) {
                 // Close over outlives & bidirectional invariance edges at (bb, rel)
                 close_edges(&mut cur_contains, &mut cur_nonempty, &bb_edges, es, ee, rel, loan_words, &bidir_edges)
@@ -1505,6 +1651,24 @@ pub fn check_borrows(types: &ht.TypeTable, body: &mb.MirBody, init: &mi.InitStat
                     bs_set(&mut cur_nonempty, 0, lo)
                 }
             }
+            // Re-seed closure capture PARAM_ENV syn_loans right after BB 0 synthetic zero-init (`Let cap = 0`)!
+            if bb == 0 && cap_end > cap_start && st.kind == .Assign {
+                cdst := body.places[st.place]
+                if cdst.proj_len == 0 && cdst.local >= cap_start && cdst.local < cap_end {
+                    crv := body.rvalues[st.rvalue]
+                    if crv.kind == .Use && crv.a >= 0 && crv.a < body.ops.len && body.ops[crv.a].kind == .Const {
+                        for k_c in 0..body.locals[cdst.local].origin_len {
+                            co := body.local_origins[body.locals[cdst.local].origin_start + k_c]
+                            for si_c in 0..syn_loans.len {
+                                if syn_loans[si_c].origin == co {
+                                    bs_set(&mut cur_contains, co * loan_words, n_loans + si_c)
+                                    bs_set(&mut cur_nonempty, 0, co)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if has_any_nonempty(&cur_nonempty, origin_words) {
                 close_edges(&mut cur_contains, &mut cur_nonempty, &bb_edges, es, ee, rel, loan_words, &bidir_edges)
                 compute_live_origins(&body, &origin_local_mask, &stmt_live_after, rel * live.words, &ext_origins, origin_words, &mut live_origins)
@@ -1521,7 +1685,20 @@ pub fn check_borrows(types: &ht.TypeTable, body: &mb.MirBody, init: &mi.InitStat
             if !check_operand_access(&types, &body, &cur_contains, &active_loans, &live_origins, &loan_def_origin, loan_words, bb, tm.place_or_op, tm.span_start, tm.span_end, &mut diags) { ok = false }
         } else if tm.kind == .Call {
             if tm.call_kind == .Indirect {
-                if !check_operand_access(&types, &body, &cur_contains, &active_loans, &live_origins, &loan_def_origin, loan_words, bb, tm.callee, tm.span_start, tm.span_end, &mut diags) { ok = false }
+                if tm.callee >= 0 && tm.callee < body.ops.len && body.ops[tm.callee].kind != .Const &&
+                    is_fnmut_place(&types, &body, body.ops[tm.callee].id) {
+                    cpl := body.ops[tm.callee].id
+                    if !check_fnmut_call_mutable(&types, &body, cpl) {
+                        hb.push_error(&mut diags, "E4002", body.path, tm.span_start, tm.span_end,
+                            "calling an FnMut closure requires 'mut' or '&mut'")
+                        ok = false
+                    }
+                    if !check_single_access(&types, &body, &cur_contains, &active_loans, &live_origins, &loan_def_origin, loan_words, bb, -1, cpl, .MutRef, tm.span_start, tm.span_end, &mut diags) {
+                        ok = false
+                    }
+                } else {
+                    if !check_operand_access(&types, &body, &cur_contains, &active_loans, &live_origins, &loan_def_origin, loan_words, bb, tm.callee, tm.span_start, tm.span_end, &mut diags) { ok = false }
+                }
             }
             for i in 0..tm.arg_len {
                 if !check_operand_access(&types, &body, &cur_contains, &active_loans, &live_origins, &loan_def_origin, loan_words, bb, body.call_args[tm.arg_start + i], tm.span_start, tm.span_end, &mut diags) { ok = false }
