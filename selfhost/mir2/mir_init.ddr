@@ -89,6 +89,9 @@ fn find_or_add_child(trie: &mut PlaceTrie, parent: i32, kind: mb.ProjKind, index
 
 fn build_trie(types: &ht.TypeTable, body: &mb.MirBody) -> PlaceTrie {
     mut trie := PlaceTrie { nodes: [], place_to_node: [], place_to_prefix_node: [] }
+    trie.nodes.reserve(body.locals.len + body.places.len / 4)
+    trie.place_to_node.reserve(body.places.len)
+    trie.place_to_prefix_node.reserve(body.places.len)
     for l in 0..body.locals.len {
         trie.nodes.push(PlaceNode {
             local: l,
@@ -102,6 +105,11 @@ fn build_trie(types: &ht.TypeTable, body: &mb.MirBody) -> PlaceTrie {
     }
     for p in 0..body.places.len {
         pl := body.places[p]
+        if pl.proj_len == 0 {
+            trie.place_to_node.push(pl.local)
+            trie.place_to_prefix_node.push(pl.local)
+            continue
+        }
         mut node := pl.local
         mut cur_ty := body.locals[pl.local].ty
         mut downcast_var := -1
@@ -132,26 +140,28 @@ fn build_trie(types: &ht.TypeTable, body: &mb.MirBody) -> PlaceTrie {
 }
 
 fn mark_subtree(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32, is_init: bool) {
-    mut stack: []i32 = [node]
-    while stack.len > 0 {
-        cur := stack.pop()
-        if is_init {
-            bs_set(&mut init, 0, cur)
-            bs_clear(&mut uninit, 0, cur)
-        } else {
-            bs_clear(&mut init, 0, cur)
-            bs_set(&mut uninit, 0, cur)
-        }
-        mut ch := trie.nodes[cur].first_child
-        while ch >= 0 {
-            stack.push(ch)
-            ch = trie.nodes[ch].next_sibling
-        }
+    if is_init {
+        bs_set(&mut init, 0, node)
+        bs_clear(&mut uninit, 0, node)
+    } else {
+        bs_clear(&mut init, 0, node)
+        bs_set(&mut uninit, 0, node)
+    }
+    mut ch := trie.nodes[node].first_child
+    while ch >= 0 {
+        mark_subtree(&trie, &mut init, &mut uninit, ch, is_init)
+        ch = trie.nodes[ch].next_sibling
     }
 }
 
 fn set_initialized(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32) {
-    mark_subtree(&trie, &mut init, &mut uninit, node, true)
+    bs_set(&mut init, 0, node)
+    bs_clear(&mut uninit, 0, node)
+    mut ch0 := trie.nodes[node].first_child
+    while ch0 >= 0 {
+        mark_subtree(&trie, &mut init, &mut uninit, ch0, true)
+        ch0 = trie.nodes[ch0].next_sibling
+    }
     // Walk up ancestors: if an ancestor has maybe_init == 1 and ALL its tracked children
     // now have maybe_uninit == 0, clear ancestor's maybe_uninit (re-initialized after partial move).
     mut p := trie.nodes[node].parent
@@ -169,7 +179,13 @@ fn set_initialized(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node:
 }
 
 fn set_moved(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32) {
-    mark_subtree(&trie, &mut init, &mut uninit, node, false)
+    bs_clear(&mut init, 0, node)
+    bs_set(&mut uninit, 0, node)
+    mut ch0 := trie.nodes[node].first_child
+    while ch0 >= 0 {
+        mark_subtree(&trie, &mut init, &mut uninit, ch0, false)
+        ch0 = trie.nodes[ch0].next_sibling
+    }
     mut p := trie.nodes[node].parent
     while p >= 0 {
         bs_set(&mut uninit, 0, p)
@@ -178,15 +194,11 @@ fn set_moved(trie: &PlaceTrie, init: &mut []u64, uninit: &mut []u64, node: i32) 
 }
 
 fn subtree_may_be_uninit(trie: &PlaceTrie, uninit: &[]u64, node: i32) -> bool {
-    mut stack: []i32 = [node]
-    while stack.len > 0 {
-        cur := stack.pop()
-        if bs_get(&uninit, 0, cur) { return true }
-        mut ch := trie.nodes[cur].first_child
-        while ch >= 0 {
-            stack.push(ch)
-            ch = trie.nodes[ch].next_sibling
-        }
+    if bs_get(&uninit, 0, node) { return true }
+    mut ch := trie.nodes[node].first_child
+    while ch >= 0 {
+        if subtree_may_be_uninit(&trie, &uninit, ch) { return true }
+        ch = trie.nodes[ch].next_sibling
     }
     false
 }
@@ -393,6 +405,33 @@ pub fn step_term(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie,
     ok
 }
 
+fn extract_op_move_act(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie, op_id: i32, acts: &mut []i32) {
+    if op_id < 0 || op_id >= body.ops.len { return }
+    op := body.ops[op_id]
+    if op.kind != .Move { return }
+    place_id := op.id
+    pl := body.places[place_id]
+    if pl.proj_len > 0 && (has_proj_kind(&body, place_id, .Index) || has_proj_kind(&body, place_id, .Deref)) { return }
+    if body.locals[pl.local].flags.bit_and(mb.LF_BORROW_PARAM) != 0 && !ht.is_copy(&types, pl.ty) { return }
+    node := trie.place_to_node[place_id]
+    if node >= 0 && !ht.is_copy(&types, pl.ty) {
+        acts.push(node.shl(2).bit_or(1))
+    }
+}
+
+fn extract_rvalue_acts(types: &ht.TypeTable, body: &mb.MirBody, trie: &PlaceTrie, rv: mb.MirRvalue, acts: &mut []i32) {
+    if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
+        extract_op_move_act(&types, &body, &trie, rv.a, &mut acts)
+    } else if rv.kind == .Binary {
+        extract_op_move_act(&types, &body, &trie, rv.a, &mut acts)
+        extract_op_move_act(&types, &body, &trie, rv.b, &mut acts)
+    } else if rv.kind == .Slice || rv.kind == .BytesView || rv.kind == .Aggregate || rv.kind == .Closure {
+        for i in 0..rv.op_len {
+            extract_op_move_act(&types, &body, &trie, body.call_args[rv.op_start + i], &mut acts)
+        }
+    }
+}
+
 pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Diagnostic) -> InitState {
     trie := build_trie(&types, &body)
     n_nodes := trie.nodes.len
@@ -402,11 +441,109 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
     mut bb_in_init: []u64 = []
     mut bb_in_uninit: []u64 = []
     mut reachable: []bool = []
-    for _ in 0..(n_bbs * words) { bb_in_init.push(u64(0)); bb_in_uninit.push(u64(0)) }
+    total_w := n_bbs * words
+    bb_in_init.reserve(total_w)
+    bb_in_uninit.reserve(total_w)
+    reachable.reserve(n_bbs)
+    for _ in 0..total_w { bb_in_init.push(u64(0)); bb_in_uninit.push(u64(0)) }
     for _ in 0..n_bbs { reachable.push(false) }
 
-    // Seed entry block 0: params 1..=param_count initialized; rest uninitialized.
+    // Iterative DFS to compute Reverse Postorder (RPO) and reachability from BB 0.
+    mut rpo_pos: []i32 = []
+    rpo_pos.reserve(n_bbs)
+    for _ in 0..n_bbs { rpo_pos.push(-1) }
+    mut dfs_bb: []i32 = []
+    mut dfs_done: []bool = []
+    dfs_bb.reserve(n_bbs)
+    dfs_done.reserve(n_bbs)
+    mut post: []i32 = []
+    post.reserve(n_bbs)
+    mut succs: []i32 = []
+
     reachable[0] = true
+    dfs_bb.push(0)
+    dfs_done.push(false)
+    while dfs_bb.len > 0 {
+        b := dfs_bb.pop()
+        done := dfs_done.pop()
+        if done {
+            post.push(b)
+            continue
+        }
+        dfs_bb.push(b)
+        dfs_done.push(true)
+        mb.term_succs(&body, b, &mut succs)
+        mut si := succs.len - 1
+        while si >= 0 {
+            s := succs[si]
+            if !reachable[s] {
+                reachable[s] = true
+                dfs_bb.push(s)
+                dfs_done.push(false)
+            }
+            si -= 1
+        }
+    }
+    mut rpo: []i32 = []
+    rpo.reserve(post.len)
+    mut pi := post.len - 1
+    while pi >= 0 {
+        b := post[pi]
+        rpo_pos[b] = rpo.len
+        rpo.push(b)
+        pi -= 1
+    }
+
+    // Pre-extract compact per-block transfer actions for all reachable blocks (once!).
+    mut acts: []i32 = []
+    acts.reserve(body.stmts.len + n_bbs)
+    mut bb_act_start: []i32 = []
+    mut bb_act_end: []i32 = []
+    bb_act_start.reserve(n_bbs)
+    bb_act_end.reserve(n_bbs)
+    for _ in 0..n_bbs { bb_act_start.push(0); bb_act_end.push(0) }
+    for ri in 0..rpo.len {
+        bb := rpo[ri]
+        bb_act_start[bb] = acts.len
+        blk := body.blocks[bb]
+        for si in blk.stmt_start..blk.stmt_end {
+            st := body.stmts[si]
+            if st.kind == .Assign {
+                rv := body.rvalues[st.rvalue]
+                if !(st.aux == 1 && rv.kind == .Use && rv.a >= 0 && rv.a < body.ops.len && body.ops[rv.a].kind != .Const) {
+                    extract_rvalue_acts(&types, &body, &trie, rv, &mut acts)
+                }
+                node := trie.place_to_node[st.place]
+                if node >= 0 { acts.push(node.shl(2)) }
+            } else if st.kind == .SetDeferActive || st.kind == .SetUnwindTarget {
+                acts.push(st.place.shl(2))
+            } else if st.kind == .StorageDead {
+                acts.push(st.place.shl(2).bit_or(2))
+            } else if st.kind == .SetDiscriminant {
+                node := trie.place_to_node[st.place]
+                if node >= 0 { acts.push(node.shl(2).bit_or(3)) }
+            }
+        }
+        tm := body.terms[blk.term_id]
+        if tm.kind == .SwitchInt {
+            extract_op_move_act(&types, &body, &trie, tm.place_or_op, &mut acts)
+        } else if tm.kind == .Call {
+            if tm.call_kind == .Indirect {
+                extract_op_move_act(&types, &body, &trie, tm.callee, &mut acts)
+            }
+            for i in 0..tm.arg_len {
+                extract_op_move_act(&types, &body, &trie, body.call_args[tm.arg_start + i], &mut acts)
+            }
+            dest_node := trie.place_to_node[tm.place_or_op]
+            if dest_node >= 0 { acts.push(dest_node.shl(2)) }
+        } else if tm.kind == .Drop {
+            node := trie.place_to_node[tm.place_or_op]
+            if node >= 0 { acts.push(node.shl(2).bit_or(2)) }
+        }
+        bb_act_end[bb] = acts.len
+    }
+
+    // Seed entry block 0: params 1..=param_count initialized; rest uninitialized.
     for n in 0..n_nodes {
         loc := trie.nodes[n].local
         if loc >= 1 && loc <= body.param_count {
@@ -418,51 +555,74 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
 
     mut cur_init: []u64 = []
     mut cur_uninit: []u64 = []
+    cur_init.reserve(words)
+    cur_uninit.reserve(words)
     for _ in 0..words { cur_init.push(u64(0)); cur_uninit.push(u64(0)) }
 
-    mut work: []i32 = [0]
-    mut in_work: []bool = []
-    for _ in 0..n_bbs { in_work.push(false) }
-    in_work[0] = true
+    mut seen: []bool = []
+    mut dirty: []bool = []
+    seen.reserve(n_bbs)
+    dirty.reserve(n_bbs)
+    for _ in 0..n_bbs { seen.push(false); dirty.push(false) }
+    seen[0] = true
+    dirty[0] = true
 
-    mut succs: []i32 = []
-    mut dummy_diags: []diag.Diagnostic = []
-    mut work_head := 0
-    while work_head < work.len {
-        bb := work[work_head]
-        work_head += 1
-        in_work[bb] = false
-        base := bb * words
-        for w in 0..words {
-            cur_init[w] = bb_in_init[base + w]
-            cur_uninit[w] = bb_in_uninit[base + w]
-        }
-        blk := body.blocks[bb]
-        for si in blk.stmt_start..blk.stmt_end {
-            _ := step_stmt(&types, &body, &trie, &mut cur_init, &mut cur_uninit, body.stmts[si], false, &mut dummy_diags)
-        }
-        tm := body.terms[blk.term_id]
-        _ := step_term(&types, &body, &trie, &mut cur_init, &mut cur_uninit, tm, false, &mut dummy_diags)
-
-        mb.term_succs(&body, bb, &mut succs)
-        for si in 0..succs.len {
-            s := succs[si]
-            s_base := s * words
-            mut changed := !reachable[s]
-            reachable[s] = true
-            if bs_or_changed(&mut bb_in_init, s_base, &cur_init, 0, words) { changed = true }
-            if bs_or_changed(&mut bb_in_uninit, s_base, &cur_uninit, 0, words) { changed = true }
-            if changed && !in_work[s] {
-                in_work[s] = true
-                work.push(s)
+    mut any_dirty := true
+    while any_dirty {
+        any_dirty = false
+        for ri in 0..rpo.len {
+            bb := rpo[ri]
+            if !dirty[bb] { continue }
+            dirty[bb] = false
+            base := bb * words
+            for w in 0..words {
+                cur_init[w] = bb_in_init[base + w]
+                cur_uninit[w] = bb_in_uninit[base + w]
+            }
+            a_s := bb_act_start[bb]
+            a_e := bb_act_end[bb]
+            for ai in a_s..a_e {
+                a := acts[ai]
+                kind := a.bit_and(3)
+                node := a.shr(2)
+                if kind == 0 {
+                    set_initialized(&trie, &mut cur_init, &mut cur_uninit, node)
+                } else if kind == 1 {
+                    set_moved(&trie, &mut cur_init, &mut cur_uninit, node)
+                } else if kind == 2 {
+                    mark_subtree(&trie, &mut cur_init, &mut cur_uninit, node, false)
+                } else {
+                    bs_set(&mut cur_init, 0, node)
+                }
+            }
+            mb.term_succs(&body, bb, &mut succs)
+            for si in 0..succs.len {
+                s := succs[si]
+                s_base := s * words
+                mut changed := false
+                if !seen[s] {
+                    seen[s] = true
+                    for w in 0..words {
+                        bb_in_init[s_base + w] = cur_init[w]
+                        bb_in_uninit[s_base + w] = cur_uninit[w]
+                    }
+                    changed = true
+                } else {
+                    if bs_or_changed(&mut bb_in_init, s_base, &cur_init, 0, words) { changed = true }
+                    if bs_or_changed(&mut bb_in_uninit, s_base, &cur_uninit, 0, words) { changed = true }
+                }
+                if changed {
+                    dirty[s] = true
+                    if rpo_pos[s] <= ri { any_dirty = true }
+                }
             }
         }
     }
 
     // Final diagnostic pass over all reachable blocks at fixpoint.
     mut ok := true
-    for bb in 0..n_bbs {
-        if !reachable[bb] { continue }
+    for ri in 0..rpo.len {
+        bb := rpo[ri]
         base := bb * words
         for w in 0..words {
             cur_init[w] = bb_in_init[base + w]
@@ -481,6 +641,8 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
     }
 
     // Also diagnose unreachable (post-return / dead) blocks so use-after-move inside dead code is still caught!
+    if rpo.len < n_bbs {
+    mut dummy_diags: []diag.Diagnostic = []
     mut has_pred: []bool = []
     for _ in 0..n_bbs { has_pred.push(false) }
     for bb in 0..n_bbs {
@@ -545,6 +707,7 @@ pub fn check_init(types: &ht.TypeTable, body: &mb.MirBody, diags: &mut []diag.Di
                 ok = false
             }
         }
+    }
     }
 
     InitState {
