@@ -6,15 +6,15 @@
 
 Dunder är ett statiskt typat språk med filändelsen `.ddr`. Kompilatorn är
 skriven i Dunder och bygger program för ARM64/macOS, ARM64/Linux, x86-64/Linux,
-Windows x86-64 (`x86_64-windows`), WebAssembly (`wasm32`) och WASI (`wasm32-wasi`).
+Windows x86-64, WebAssembly, WASI, iOS på enhet och simulator,
+Android på ARM64 och ESP32 med Xtensa LX6.
 Kompilatorn länkar nativa program och signerar macOS-binärer. På macOS och Linux
 kan bygget bädda in DWARF-debuginformation med `-g`. Verktygskedjan innehåller
 också en formaterare (`dunder fmt`) och en språkserver (`dunder lsp`).
 
-Dunder **1.0.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
-x86-64/Windows. Parallella jobb startas med `jobs.spawn(...)` och lämnar
-ett resultat genom `task.join()`. Projektbyggen kan återanvända verifierade
-byggresultat när källor och inställningar är oförändrade.
+Dunder **1.1.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
+som förhandsversion för x86-64/Windows. Kompilatorn kan nu bygga iOS-appar,
+delade Androidbibliotek och firmware för ESP32.
 [Installation och kompatibilitet](docs/releases.md)
 
 ```dunder
@@ -88,8 +88,8 @@ Tab i zsh, lägg `eval "$(dunder shim zsh)"` i `~/.zshrc`.
 
 `check` typkontrollerar snabbt med flera fel, varningar och `--agent`-diagnos.
 Kör `dunder explain <KOD>` (t.ex. `dunder explain E4003`) för att få förklaring och kodexempel till en felkod. [Riktlinjer för diagnostik och felkoder](docs/diagnostics.md)
-Alla sex målen kan byggas med samma kompilator. [Målplattformar och körmiljöer](docs/targets.md)
-`build --app` paketerar ett ARM64/macOS-program som en signerad `.app`.
+Samma kompilator kan korsbygga för alla målen. [Målplattformar och körmiljöer](docs/targets.md)
+`build --app` paketerar ett program för macOS eller iOS som en `.app`.
 [App-paket för macOS](docs/app-bundles.md)
 
 Kör `./tools/install.sh` för att installera den självbyggda versionen i

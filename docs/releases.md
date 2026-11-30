@@ -1,5 +1,17 @@
 # Distribuera Dunder
 
+## Dunder 1.1
+
+Med 1.1.0 kan `dunder build` skapa iOS-appar för enhet och simulator på
+ARM64, delade bibliotek för Android på ARM64 och firmware för ESP32 med
+Xtensa LX6. Externa verktyg med namn som `dunder-flash` kan anropas som
+underkommandon, till exempel `dunder flash`. [Målplattformar och byggexempel](targets.md)
+
+`@no_alloc` låter kompilatorn kontrollera funktioner som ska köras utan
+heapallokering. När en dynamisk array redan har reserverat utrymme kan
+`try_push` lägga till ett element inom den befintliga kapaciteten.
+Kör `dunder explain E5005` för ett exempel på allokeringsdiagnostiken.
+
 ## Dunder 1.0
 
 `1.0.0` markerar den gemensamma enkelriktade native SSA-kompilatorn (`parser -> HIR -> MIR2 -> SSA MIR -> native/Wasm ISel`), med frysta fröbinärer för ARM64/macOS, ARM64/Linux och x86-64/Linux. Program som följer den dokumenterade 1.0-syntaxen, ägarskaps- och lånereglerna samt standardbibliotekets publika kontrakt fortsätter att bygga och behålla samma dokumenterade beteende i kompatibla 1.x-utgåvor på de tre primära värdarna. [Arkitekturöversikt](arkitektur.md) · [Målplattformar](targets.md)
@@ -71,7 +83,7 @@ dunder --version
 ```
 
 `--release` väljer senaste stabila version. För en bestämd tagg kan du
-exempelvis köra `sh install-dunder.sh --release v1.0.0`. Skriptet kontrollerar
+exempelvis köra `sh install-dunder.sh --release v1.1.0`. Skriptet kontrollerar
 SHA-256 för arkivet och den uppackade binären samt att kompilatorn rapporterar
 rätt version och värd innan den ersätter `dunder` i installationskatalogen.
 
@@ -115,10 +127,10 @@ ersättningsfilens ursprungliga plats.
 
 Bygg projektets release på ARM64/macOS. Ange versionsnumret från
 `compiler_version()` i `selfhost/driver/cli.ddr`. Med följande kommando
-hamnar de färdiga filerna i `build/release/v1.0.0/`.
+hamnar de färdiga filerna i `build/release/v1.1.0/`.
 
 ```sh
-./tools/release.sh v1.0.0
+./tools/release.sh v1.1.0
 ```
 
 Med en lokal versionstagg byggs den commit som taggen pekar ut. Utan tagg
@@ -150,14 +162,14 @@ När bygget ska bli tillgängligt för `dunder upgrade`, använd Git med
 skrivrättighet till repot och en autentiserad GitHub CLI.
 
 ```sh
-./tools/release.sh v1.0.0 --publish
+./tools/release.sh v1.1.0 --publish
 ```
 
 Om taggen saknades vid provbygget, sätt den på
 commitvärdet i `release.txt` innan publiceringskommandot körs.
 
 ```sh
-git tag v1.0.0 "$(sed -n 's/^commit=//p' build/release/v1.0.0/release.txt)"
+git tag v1.1.0 "$(sed -n 's/^commit=//p' build/release/v1.1.0/release.txt)"
 ```
 
 En befintlig tagg på GitHub styr källrevisionen. Om taggen saknas skapar
@@ -173,10 +185,10 @@ publicerad release jämför skriptet de publicerade filerna med det lokala
 bygget.
 
 Skriptet skriver en kort standardbeskrivning. En förberedd versionstext kan
-läggas i `build/release/v1.0.0/notes.md` och uppdateras separat:
+läggas i `build/release/v1.1.0/notes.md` och uppdateras separat:
 
 ```sh
-gh release edit v1.0.0 --repo Mik-pe/dunder --notes-file build/release/v1.0.0/notes.md
+gh release edit v1.1.0 --repo Mik-pe/dunder --notes-file build/release/v1.1.0/notes.md
 ```
 
 ## Filer som uppgraderaren läser
@@ -192,7 +204,7 @@ gh release edit v1.0.0 --repo Mik-pe/dunder --notes-file build/release/v1.0.0/no
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` läser manifestet från GitHubs senaste stabila release.
-`dunder upgrade --version v1.0.0` väljer den namngivna releasen.
+`dunder upgrade --version v1.1.0` väljer den namngivna releasen.
 `--check` kontrollerar om en nyare version finns utan att skriva till disk och
 `--force` installerar även när versionen redan är installerad.
 
