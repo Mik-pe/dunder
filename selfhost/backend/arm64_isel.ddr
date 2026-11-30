@@ -21,6 +21,7 @@
 import std.bytes as bytes
 import ..frontend.diagnostics as diag
 import ..frontend.lexer as lexer
+import ..target as targets
 import ..hir.hir_types as ht
 import ..hir.hir_body as hb
 import ..ssa.ssa_ir as ssa
@@ -967,7 +968,7 @@ fn emit_inline_memzero(buf: &mut a64.ArmBuf, dst_reg: i32, size: i32) {
 }
 
 fn emit_syscall(buf: &mut a64.ArmBuf, target: obj.TargetKind, darwin_nr: i64, linux_nr: i64) {
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.imm(&mut buf, a64.X16, darwin_nr)
         a64.svc(&mut buf, 128) // svc #0x80
     } else {
@@ -1203,56 +1204,114 @@ fn emit_spin_unlock(buf: &mut a64.ArmBuf, base_reg: i32) {
     a64.cbnz(&mut buf, false, a64.X11, lbl_ul)
 }
 
-fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
-    bss_args_off: i32, bss_alloc_off: i32, bss_prof_off: i32, sym_prof_report: i32) -> RuntimeSyms {
-    ro_true := append_rodata_cstr(&mut m, "__rt_str_true", "true\n")
-    ro_false := append_rodata_cstr(&mut m, "__rt_str_false", "false\n")
-    ro_nl := append_rodata_cstr(&mut m, "__rt_str_nl", "\n")
-    ro_ovf_msg := append_rodata_cstr(&mut m, "__rt_str_ovf", "integer overflow or conversion out of range")
+struct AllocatorSymbols { allocate: i32, try_allocate: i32, release: i32 }
 
-    empty_imp: []PendingImport = []
-
-    // 1. __dunder_rt_trap(x0 = exit_code)
-    mut b_trap := a64.new()
-    emit_syscall(&mut b_trap, target, 33554433, 94) // exit / exit_group
-    a64.brk(&mut b_trap, 1)
-    mut r_trap: []PendingReloc = []
-    sym_trap := flush_buf_to_module(&mut m, &mut b_trap, &r_trap, &empty_imp, "__dunder_rt_trap", false)
-
-    // 1b. Linux raw errno -> portable (Darwin/BSD) errno translation stubs
-    mut sym_linux_errno := -1
-    mut sym_linux_neg_errno := -1
-    if target != .Arm64Macos {
-        mut b_le := a64.new()
-        mut r_le: []PendingReloc = []
-        raw_codes: [i64; 17] = [11, 36, 39, 84, 90, 95, 97, 98, 99, 101, 103, 104, 107, 110, 111, 113, 115]
-        port_codes: [i64; 17] = [35, 63, 66, 92, 40, 45, 47, 48, 49, 51, 53, 54, 57, 60, 61, 65, 36]
-        for ei in 0..17 {
-            lbl_nx := a64.label(&mut b_le)
-            a64.cmp_imm(&mut b_le, true, a64.X0, raw_codes[ei])
-            a64.b_cond(&mut b_le, a64.CC_NE, lbl_nx)
-            a64.imm(&mut b_le, a64.X0, port_codes[ei])
-            a64.ret(&mut b_le)
-            a64.mark(&mut b_le, lbl_nx)
-        }
-        a64.ret(&mut b_le)
-        sym_linux_errno = flush_buf_to_module(&mut m, &mut b_le, &r_le, &empty_imp, "__dunder_rt_linux_errno", false)
-
-        mut b_lne := a64.new()
-        mut r_lne: []PendingReloc = []
-        lbl_lne_ok := a64.label(&mut b_lne)
-        a64.cmp_imm(&mut b_lne, true, a64.X0, 0)
-        a64.b_cond(&mut b_lne, a64.CC_GE, lbl_lne_ok)
-        a64.emit_prologue(&mut b_lne, 0)
-        a64.neg(&mut b_lne, true, false, a64.X0, a64.X0)
-        emit_call_sym(&mut b_lne, &mut r_lne, sym_linux_errno)
-        a64.neg(&mut b_lne, true, false, a64.X0, a64.X0)
-        a64.emit_epilogue(&mut b_lne)
-        a64.mark(&mut b_lne, lbl_lne_ok)
-        a64.ret(&mut b_lne)
-        sym_linux_neg_errno = flush_buf_to_module(&mut m, &mut b_lne, &r_lne, &empty_imp, "__dunder_rt_linux_neg_errno", false)
+fn emit_host_allocators(m: &mut obj.ObjectModule, trap: i32, profile: i32) -> AllocatorSymbols {
+    calloc_id := obj.add_import(&mut m, &native_imports.symbol_spec("c", "calloc"))
+    free_id := obj.add_import(&mut m, &native_imports.symbol_spec("c", "free"))
+    mut allocate := a64.new()
+    mut calloc_sites: []PendingImport = []
+    mut allocate_profile: []PendingGlobal = []
+    a64.emit_prologue(&mut allocate, 16)
+    failed := a64.label(&mut allocate)
+    a64.cmp_imm(&mut allocate, true, a64.X0, 0)
+    a64.b_cond(&mut allocate, a64.CC_LE, failed)
+    a64.str(&mut allocate, a64.X0, a64.SP, 0, 8)
+    a64.add_imm(&mut allocate, true, false, a64.X0, a64.X0, 16)
+    a64.cmp_imm(&mut allocate, true, a64.X0, 16)
+    a64.b_cond(&mut allocate, a64.CC_LT, failed)
+    // Array ownership probes use the process allocator's small-block extents.
+    exact_extent := a64.label(&mut allocate)
+    a64.imm(&mut allocate, a64.X10, 32768)
+    a64.cmp_reg(&mut allocate, true, a64.X0, a64.X10)
+    a64.b_cond(&mut allocate, a64.CC_HI, exact_extent)
+    a64.sub_imm(&mut allocate, true, false, a64.X11, a64.X0, 1)
+    a64.clz(&mut allocate, true, a64.X11, a64.X11)
+    a64.imm(&mut allocate, a64.X10, 64)
+    a64.sub_reg(&mut allocate, true, false, a64.X11, a64.X10, a64.X11)
+    a64.imm(&mut allocate, a64.X10, 1)
+    a64.lsl_reg(&mut allocate, true, a64.X0, a64.X10, a64.X11)
+    a64.mark(&mut allocate, exact_extent)
+    a64.str(&mut allocate, a64.X0, a64.SP, 8, 8)
+    emit_host_allocator_call(&mut allocate, &mut calloc_sites, calloc_id, true)
+    a64.cbz(&mut allocate, true, a64.X0, failed)
+    a64.ldr(&mut allocate, a64.X10, a64.SP, 8, 8, false)
+    a64.str(&mut allocate, a64.X10, a64.X0, 0, 8)
+    a64.imm(&mut allocate, a64.X11, 1)
+    a64.str(&mut allocate, a64.X11, a64.X0, 8, 8)
+    if profile >= 0 {
+        emit_prof_inc_imm(&mut allocate, &mut allocate_profile, profile, 0, 1)
+        a64.ldr(&mut allocate, a64.X11, a64.SP, 0, 8, false)
+        emit_prof_inc_reg(&mut allocate, &mut allocate_profile, profile, 1, a64.X11)
+        a64.sub_imm(&mut allocate, true, false, a64.X10, a64.X10, 16)
+        emit_prof_inc_reg(&mut allocate, &mut allocate_profile, profile, 2, a64.X10)
     }
+    a64.add_imm(&mut allocate, true, false, a64.X0, a64.X0, 16)
+    a64.emit_epilogue(&mut allocate)
+    a64.mark(&mut allocate, failed)
+    a64.imm(&mut allocate, a64.X0, 0)
+    a64.emit_epilogue(&mut allocate)
+    empty_reloc: []PendingReloc = []
+    try_symbol := flush_buf_to_module_g(&mut m, &mut allocate, &empty_reloc, &calloc_sites, &allocate_profile, "__dunder_rt_alloc_try", false)
 
+    mut required := a64.new()
+    mut calls: []PendingReloc = []
+    no_imports: []PendingImport = []
+    a64.emit_prologue(&mut required, 0)
+    nonempty := a64.label(&mut required)
+    a64.cbnz(&mut required, true, a64.X0, nonempty)
+    a64.imm(&mut required, a64.X0, 1)
+    a64.mark(&mut required, nonempty)
+    emit_call_sym(&mut required, &mut calls, try_symbol)
+    returned := a64.label(&mut required)
+    a64.cbnz(&mut required, true, a64.X0, returned)
+    a64.imm(&mut required, a64.X0, 109)
+    emit_call_sym(&mut required, &mut calls, trap)
+    a64.mark(&mut required, returned)
+    a64.emit_epilogue(&mut required)
+    required_symbol := flush_buf_to_module(&mut m, &mut required, &calls, &no_imports, "__dunder_rt_alloc", false)
+
+    mut release := a64.new()
+    mut free_sites: []PendingImport = []
+    mut release_profile: []PendingGlobal = []
+    ignored := a64.label(&mut release)
+    a64.cbz(&mut release, true, a64.X0, ignored)
+    emit_ldr_off(&mut release, a64.X11, a64.X0, -8, 8, false)
+    a64.cmp_imm(&mut release, true, a64.X11, 1)
+    a64.b_cond(&mut release, a64.CC_NE, ignored)
+    emit_str_off(&mut release, a64.XZR, a64.X0, -8, 8)
+    if profile >= 0 { emit_prof_inc_imm(&mut release, &mut release_profile, profile, 6, 1) }
+    a64.sub_imm(&mut release, true, false, a64.X0, a64.X0, 16)
+    emit_host_allocator_call(&mut release, &mut free_sites, free_id, false)
+    a64.mark(&mut release, ignored)
+    a64.ret(&mut release)
+    free_symbol := flush_buf_to_module_g(&mut m, &mut release, &empty_reloc, &free_sites, &release_profile, "__dunder_rt_free", false)
+    AllocatorSymbols { allocate: required_symbol, try_allocate: try_symbol, release: free_symbol }
+}
+
+fn emit_host_allocator_call(buf: &mut a64.ArmBuf, imports: &mut []PendingImport, import_id: i32, allocate: bool) {
+    a64.sub_imm(&mut buf, true, false, a64.SP, a64.SP, 144)
+    for reg in 1..10 { a64.str(&mut buf, reg, a64.SP, (reg - 1) * 8, 8) }
+    a64.str(&mut buf, a64.LR, a64.SP, 72, 8)
+    for reg in 0..8 { a64.str_fp(&mut buf, true, reg, a64.SP, 80 + reg * 8) }
+    if allocate {
+        a64.mov(&mut buf, a64.X1, a64.X0)
+        a64.imm(&mut buf, a64.X0, 1)
+    }
+    at := a64.label(&mut buf)
+    a64.mark(&mut buf, at)
+    a64.nop(&mut buf)
+    a64.nop(&mut buf)
+    imports.push(PendingImport { site_lbl: at, imp_id: import_id })
+    a64.blr(&mut buf, a64.X16)
+    for reg in 1..10 { a64.ldr(&mut buf, reg, a64.SP, (reg - 1) * 8, 8, false) }
+    a64.ldr(&mut buf, a64.LR, a64.SP, 72, 8, false)
+    for reg in 0..8 { a64.ldr_fp(&mut buf, true, reg, a64.SP, 80 + reg * 8) }
+    a64.add_imm(&mut buf, true, false, a64.SP, a64.SP, 144)
+}
+
+fn emit_process_allocators(m: &mut obj.ObjectModule, target: obj.TargetKind, sym_trap: i32, bss_prof_off: i32) -> AllocatorSymbols {
+    empty_imp: []PendingImport = []
     // 2. __dunder_rt_alloc(x0 = size_bytes) -> x0 = 16B-aligned pointer with 16B header [size_cls|large, rc=1]
     mut b_alloc := a64.new()
     mut r_alloc: []PendingReloc = []
@@ -1341,14 +1400,14 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.imm(&mut b_alloc, a64.X0, 0)
     a64.mov(&mut b_alloc, a64.X1, a64.X11)
     a64.imm(&mut b_alloc, a64.X2, 3)
-    if target == .Arm64Macos { a64.imm(&mut b_alloc, a64.X3, 4098) }
+    if obj.is_darwin(target) { a64.imm(&mut b_alloc, a64.X3, 4098) }
     else { a64.imm(&mut b_alloc, a64.X3, 34) }
     a64.imm(&mut b_alloc, a64.X4, -1)
     a64.imm(&mut b_alloc, a64.X5, 0)
     emit_syscall(&mut b_alloc, target, 33554629, 222) // mmap
     lbl_slab_ok := a64.label(&mut b_alloc)
     lbl_oom := a64.label(&mut b_alloc)
-    if target == .Arm64Macos { a64.b_cond(&mut b_alloc, a64.CC_CC, lbl_slab_ok) }
+    if obj.is_darwin(target) { a64.b_cond(&mut b_alloc, a64.CC_CC, lbl_slab_ok) }
     else {
         a64.cmp_imm(&mut b_alloc, true, a64.X0, 0)
         a64.b_cond(&mut b_alloc, a64.CC_GE, lbl_slab_ok)
@@ -1358,12 +1417,12 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.imm(&mut b_alloc, a64.X0, 0)
     a64.mov(&mut b_alloc, a64.X1, a64.X11)
     a64.imm(&mut b_alloc, a64.X2, 3)
-    if target == .Arm64Macos { a64.imm(&mut b_alloc, a64.X3, 4098) }
+    if obj.is_darwin(target) { a64.imm(&mut b_alloc, a64.X3, 4098) }
     else { a64.imm(&mut b_alloc, a64.X3, 34) }
     a64.imm(&mut b_alloc, a64.X4, -1)
     a64.imm(&mut b_alloc, a64.X5, 0)
     emit_syscall(&mut b_alloc, target, 33554629, 222) // mmap
-    if target == .Arm64Macos { a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom) }
+    if obj.is_darwin(target) { a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom) }
     else {
         a64.cmp_imm(&mut b_alloc, true, a64.X0, 0)
         a64.b_cond(&mut b_alloc, a64.CC_LT, lbl_oom)
@@ -1404,12 +1463,12 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.str(&mut b_alloc, a64.X14, a64.SP, 8, 8) // req_bytes
     a64.imm(&mut b_alloc, a64.X0, 0)
     a64.imm(&mut b_alloc, a64.X2, 3)
-    if target == .Arm64Macos { a64.imm(&mut b_alloc, a64.X3, 4098) }
+    if obj.is_darwin(target) { a64.imm(&mut b_alloc, a64.X3, 4098) }
     else { a64.imm(&mut b_alloc, a64.X3, 34) }
     a64.imm(&mut b_alloc, a64.X4, -1)
     a64.imm(&mut b_alloc, a64.X5, 0)
     emit_syscall(&mut b_alloc, target, 33554629, 222) // mmap
-    if target == .Arm64Macos { a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom) }
+    if obj.is_darwin(target) { a64.b_cond(&mut b_alloc, a64.CC_CS, lbl_oom) }
     else {
         a64.cmp_imm(&mut b_alloc, true, a64.X0, 0)
         a64.b_cond(&mut b_alloc, a64.CC_LT, lbl_oom)
@@ -1447,8 +1506,8 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.add_imm(&mut b_at, true, false, a64.X10, a64.X0, 16)
     a64.cmp_imm(&mut b_at, true, a64.X10, 16)
     a64.b_cond(&mut b_at, a64.CC_LT, lbl_at_fail)
-    page_shift: i32 = if target == .Arm64Macos { 14 } else { 12 }
-    page_mask: i64 = if target == .Arm64Macos { 16383 } else { 4095 }
+    page_shift: i32 = if obj.is_darwin(target) { 14 } else { 12 }
+    page_mask: i64 = if obj.is_darwin(target) { 16383 } else { 4095 }
     a64.imm(&mut b_at, a64.X11, page_mask)
     a64.add_reg(&mut b_at, true, false, a64.X1, a64.X10, a64.X11)
     a64.lsr_imm(&mut b_at, true, a64.X1, a64.X1, page_shift)
@@ -1456,12 +1515,12 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.str(&mut b_at, a64.X1, a64.SP, 0, 8) // chunk
     a64.imm(&mut b_at, a64.X0, 0)
     a64.imm(&mut b_at, a64.X2, 3)
-    if target == .Arm64Macos { a64.imm(&mut b_at, a64.X3, 4098) }
+    if obj.is_darwin(target) { a64.imm(&mut b_at, a64.X3, 4098) }
     else { a64.imm(&mut b_at, a64.X3, 34) }
     a64.imm(&mut b_at, a64.X4, -1)
     a64.imm(&mut b_at, a64.X5, 0)
     emit_syscall(&mut b_at, target, 33554629, 222) // mmap
-    if target == .Arm64Macos { a64.b_cond(&mut b_at, a64.CC_CS, lbl_at_fail) }
+    if obj.is_darwin(target) { a64.b_cond(&mut b_at, a64.CC_CS, lbl_at_fail) }
     else {
         a64.cmp_imm(&mut b_at, true, a64.X0, 0)
         a64.b_cond(&mut b_at, a64.CC_LT, lbl_at_fail)
@@ -1523,6 +1582,68 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.mark(&mut b_free, lbl_fr_ret)
     a64.ret(&mut b_free)
     sym_free := flush_buf_to_module_g(&mut m, &mut b_free, &r_free, &empty_imp, &g_free, "__dunder_rt_free", false)
+
+    AllocatorSymbols { allocate: sym_alloc, try_allocate: sym_alloc_try, release: sym_free }
+}
+
+fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
+    bss_args_off: i32, bss_alloc_off: i32, bss_prof_off: i32, sym_prof_report: i32) -> RuntimeSyms {
+    ro_true := append_rodata_cstr(&mut m, "__rt_str_true", "true\n")
+    ro_false := append_rodata_cstr(&mut m, "__rt_str_false", "false\n")
+    ro_nl := append_rodata_cstr(&mut m, "__rt_str_nl", "\n")
+    ro_ovf_msg := append_rodata_cstr(&mut m, "__rt_str_ovf", "integer overflow or conversion out of range")
+
+    empty_imp: []PendingImport = []
+
+    // 1. __dunder_rt_trap(x0 = exit_code)
+    mut b_trap := a64.new()
+    emit_syscall(&mut b_trap, target, 33554433, 94) // exit / exit_group
+    a64.brk(&mut b_trap, 1)
+    mut r_trap: []PendingReloc = []
+    sym_trap := flush_buf_to_module(&mut m, &mut b_trap, &r_trap, &empty_imp, "__dunder_rt_trap", false)
+
+    // 1b. Linux raw errno -> portable (Darwin/BSD) errno translation stubs
+    mut sym_linux_errno := -1
+    mut sym_linux_neg_errno := -1
+    if !obj.is_darwin(target) {
+        mut b_le := a64.new()
+        mut r_le: []PendingReloc = []
+        raw_codes: [i64; 17] = [11, 36, 39, 84, 90, 95, 97, 98, 99, 101, 103, 104, 107, 110, 111, 113, 115]
+        port_codes: [i64; 17] = [35, 63, 66, 92, 40, 45, 47, 48, 49, 51, 53, 54, 57, 60, 61, 65, 36]
+        for ei in 0..17 {
+            lbl_nx := a64.label(&mut b_le)
+            a64.cmp_imm(&mut b_le, true, a64.X0, raw_codes[ei])
+            a64.b_cond(&mut b_le, a64.CC_NE, lbl_nx)
+            a64.imm(&mut b_le, a64.X0, port_codes[ei])
+            a64.ret(&mut b_le)
+            a64.mark(&mut b_le, lbl_nx)
+        }
+        a64.ret(&mut b_le)
+        sym_linux_errno = flush_buf_to_module(&mut m, &mut b_le, &r_le, &empty_imp, "__dunder_rt_linux_errno", false)
+
+        mut b_lne := a64.new()
+        mut r_lne: []PendingReloc = []
+        lbl_lne_ok := a64.label(&mut b_lne)
+        a64.cmp_imm(&mut b_lne, true, a64.X0, 0)
+        a64.b_cond(&mut b_lne, a64.CC_GE, lbl_lne_ok)
+        a64.emit_prologue(&mut b_lne, 0)
+        a64.neg(&mut b_lne, true, false, a64.X0, a64.X0)
+        emit_call_sym(&mut b_lne, &mut r_lne, sym_linux_errno)
+        a64.neg(&mut b_lne, true, false, a64.X0, a64.X0)
+        a64.emit_epilogue(&mut b_lne)
+        a64.mark(&mut b_lne, lbl_lne_ok)
+        a64.ret(&mut b_lne)
+        sym_linux_neg_errno = flush_buf_to_module(&mut m, &mut b_lne, &r_lne, &empty_imp, "__dunder_rt_linux_neg_errno", false)
+    }
+
+    allocators := if target == .Arm64Android || target == .Arm64Ios || target == .Arm64IosSimulator {
+        emit_host_allocators(&mut m, sym_trap, bss_prof_off)
+    } else {
+        emit_process_allocators(&mut m, target, sym_trap, bss_prof_off)
+    }
+    sym_alloc := allocators.allocate
+    sym_alloc_try := allocators.try_allocate
+    sym_free := allocators.release
 
     // 2c. __dunder_rt_str_retain(x0 = str) -> x0 = str (traps 112 if rc <= -3)
     mut b_sret := a64.new()
@@ -3609,7 +3730,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.emit_prologue(&mut b_now, 16)
     a64.str(&mut b_now, a64.XZR, a64.SP, 0, 8)
     a64.str(&mut b_now, a64.XZR, a64.SP, 8, 8)
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.mov(&mut b_now, a64.X0, a64.SP)
         a64.imm(&mut b_now, a64.X1, 0)
         a64.imm(&mut b_now, a64.X2, 0)
@@ -3662,7 +3783,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.add_imm(&mut b_sra, true, false, a64.X12, a64.X12, 1)
     a64.b(&mut b_sra, lbl_sra_nul_lp)
     a64.mark(&mut b_sra, lbl_sra_nul_ok)
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.add_imm(&mut b_sra, true, false, a64.X0, a64.X0, 8) // path cstr
         a64.imm(&mut b_sra, a64.X1, 0) // O_RDONLY
         a64.imm(&mut b_sra, a64.X2, 0)
@@ -3693,7 +3814,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.mov(&mut b_sra, a64.X1, a64.SP)
     a64.imm(&mut b_sra, a64.X2, 4096)
     emit_syscall(&mut b_sra, target, 33554435, 63) // read
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.b_cond(&mut b_sra, a64.CC_CS, lbl_sra_rerr)
     } else {
         a64.cmp_imm(&mut b_sra, true, a64.X0, 0)
@@ -3735,7 +3856,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     lbl_sra_cl_err := a64.label(&mut b_sra)
     a64.b(&mut b_sra, lbl_sra_cl_err)
     a64.mark(&mut b_sra, lbl_sra_rerr)
-    if target != .Arm64Macos {
+    if !obj.is_darwin(target) {
         a64.neg(&mut b_sra, true, false, a64.X0, a64.X0)
         emit_call_sym(&mut b_sra, &mut r_sra, sym_linux_errno)
     }
@@ -3750,7 +3871,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.imm(&mut b_sra, a64.X0, 63)
     a64.b(&mut b_sra, lbl_sra_ret_err)
     a64.mark(&mut b_sra, lbl_sra_oerr)
-    if target != .Arm64Macos {
+    if !obj.is_darwin(target) {
         a64.neg(&mut b_sra, true, false, a64.X0, a64.X0)
         emit_call_sym(&mut b_sra, &mut r_sra, sym_linux_errno)
     }
@@ -3790,12 +3911,12 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.b(&mut b_swf, lbl_swf_nul)
     a64.mark(&mut b_swf, lbl_swf_nul_ok)
     a64.cbnz(&mut b_swf, true, a64.X3, lbl_swf_app)
-    a64.imm(&mut b_swf, a64.X10, if target == .Arm64Macos { 1537 } else { 577 }) // O_WRONLY|O_CREAT|O_TRUNC
+    a64.imm(&mut b_swf, a64.X10, if obj.is_darwin(target) { 1537 } else { 577 }) // O_WRONLY|O_CREAT|O_TRUNC
     a64.b(&mut b_swf, lbl_swf_open)
     a64.mark(&mut b_swf, lbl_swf_app)
-    a64.imm(&mut b_swf, a64.X10, if target == .Arm64Macos { 521 } else { 1089 }) // O_WRONLY|O_CREAT|O_APPEND
+    a64.imm(&mut b_swf, a64.X10, if obj.is_darwin(target) { 521 } else { 1089 }) // O_WRONLY|O_CREAT|O_APPEND
     a64.mark(&mut b_swf, lbl_swf_open)
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.add_imm(&mut b_swf, true, false, a64.X0, a64.X0, 8)
         a64.mov(&mut b_swf, a64.X1, a64.X10)
         a64.imm(&mut b_swf, a64.X2, 420) // 0644
@@ -3824,7 +3945,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.add_reg(&mut b_swf, true, false, a64.X1, a64.X1, a64.X10)
     a64.sub_reg(&mut b_swf, true, false, a64.X2, a64.X11, a64.X10)
     emit_syscall(&mut b_swf, target, 33554436, 64) // write
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.b_cond(&mut b_swf, a64.CC_CS, lbl_swf_werr)
     } else {
         a64.cmp_imm(&mut b_swf, true, a64.X0, 0)
@@ -3840,7 +3961,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.imm(&mut b_swf, a64.X0, 0)
     a64.emit_epilogue(&mut b_swf)
     a64.mark(&mut b_swf, lbl_swf_werr)
-    if target != .Arm64Macos {
+    if !obj.is_darwin(target) {
         a64.neg(&mut b_swf, true, false, a64.X0, a64.X0)
         emit_call_sym(&mut b_swf, &mut r_swf, sym_linux_errno)
     }
@@ -3850,7 +3971,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.ldr(&mut b_swf, a64.X0, a64.SP, 32, 8, false)
     a64.emit_epilogue(&mut b_swf)
     a64.mark(&mut b_swf, lbl_swf_oerr)
-    if target != .Arm64Macos {
+    if !obj.is_darwin(target) {
         a64.neg(&mut b_swf, true, false, a64.X0, a64.X0)
         emit_call_sym(&mut b_swf, &mut r_swf, sym_linux_errno)
     }
@@ -3863,7 +3984,7 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     lbl_sst_ls := a64.label(&mut b_sst)
     lbl_sst_chk := a64.label(&mut b_sst)
     lbl_sst_err := a64.label(&mut b_sst)
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         a64.add_imm(&mut b_sst, true, false, a64.X0, a64.X0, 8)
         a64.cbnz(&mut b_sst, true, a64.X2, lbl_sst_ls)
         emit_syscall(&mut b_sst, target, 33554770, 79) // stat64 (338)
@@ -6413,7 +6534,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         return true
     }
     if id == hb.INTRINSIC_SYS_ENVP && tm.dest_val >= 0 {
-        if target == .Arm64Linux && rt.environ_imp_id >= 0 {
+        if rt.environ_imp_id >= 0 {
             env_imp := if m.entry_sym == -2 {
                 obj.add_import(&mut m, &native_imports.data_symbol_spec("c", "environ"))
             } else {
@@ -6465,7 +6586,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         return true
     }
     if id == hb.INTRINSIC_SYS_LINUX_SYSCALL && a_len >= 1 && tm.dest_val >= 0 {
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.imm(&mut fc.buf, a64.X0, -78)
         } else {
             // Spill all up to 7 args (nr, a0..a5) to stack first so loading into X0..X5/X8 never clobbers a later live reg arg!
@@ -6587,7 +6708,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
     if (id == hb.INTRINSIC_SYS_MKDIR || id == hb.INTRINSIC_SYS_REMOVE_FILE ||
         id == hb.INTRINSIC_SYS_REMOVE_DIR || id == hb.INTRINSIC_SYS_MAKE_EXECUTABLE) && a_len >= 1 {
         load_gp_into(&mut fc, f.val_args[a_start], a64.X10)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.add_imm(&mut fc.buf, true, false, a64.X0, a64.X10, 8)
             if id == hb.INTRINSIC_SYS_MKDIR {
                 a64.imm(&mut fc.buf, a64.X1, 493) // 0755
@@ -6640,7 +6761,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
     if id == hb.INTRINSIC_SYS_RENAME && a_len >= 2 {
         load_gp_into(&mut fc, f.val_args[a_start], a64.X10)
         load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X11)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.add_imm(&mut fc.buf, true, false, a64.X0, a64.X10, 8)
             a64.add_imm(&mut fc.buf, true, false, a64.X1, a64.X11, 8)
             emit_syscall(&mut fc.buf, target, 33554560, 38) // rename (128)
@@ -6697,7 +6818,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         er_o := find_struct_field_off(&types, dty, "error")
         a64.imm(&mut fc.buf, a64.X10, 1)
         if ok_o >= 0 { emit_str_off(&mut fc.buf, a64.X10, a64.X6, i64(ok_o), 1) }
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.ldr(&mut fc.buf, a64.X1, a64.SP, 4, 2, false)  // st_mode (u16)
             a64.ldr(&mut fc.buf, a64.X2, a64.SP, 96, 8, false) // st_size
             a64.ldr(&mut fc.buf, a64.X3, a64.SP, 16, 4, false) // st_uid
@@ -6761,7 +6882,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X2, 0)
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.sys_stat)
         a64.cbnz(&mut fc.buf, true, a64.X0, lbl_sf_no)
-        w_dev := if target == .Arm64Macos { 4 } else { 8 }
+        w_dev := if obj.is_darwin(target) { 4 } else { 8 }
         a64.ldr(&mut fc.buf, a64.X1, a64.SP, 0, w_dev, false)
         a64.ldr(&mut fc.buf, a64.X2, a64.SP, 160, w_dev, false)
         a64.cmp_reg(&mut fc.buf, true, a64.X1, a64.X2)
@@ -6931,7 +7052,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.cmp_reg(&mut fc.buf, true, a64.X2, a64.X7)
         a64.b_cond(&mut fc.buf, a64.CC_GT, lbl_fw_bad)
         a64.add_reg(&mut fc.buf, true, false, a64.X1, a64.X4, a64.X6)
-        if id == hb.INTRINSIC_SYS_NET_WRITE && target != .Arm64Macos {
+        if id == hb.INTRINSIC_SYS_NET_WRITE && !obj.is_darwin(target) {
             a64.imm(&mut fc.buf, a64.X3, 16384) // MSG_NOSIGNAL
             a64.imm(&mut fc.buf, a64.X4, 0)
             a64.imm(&mut fc.buf, a64.X5, 0)
@@ -6939,7 +7060,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         } else {
             emit_syscall(&mut fc.buf, target, 33554436, 64) // write
         }
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_fw_done)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
             a64.b(&mut fc.buf, lbl_fw_done)
@@ -6990,7 +7111,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         } else {
             emit_syscall(&mut fc.buf, target, 33554435, 63) // read
         }
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_nr_ok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_nr_ok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7024,7 +7145,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
     if id == hb.INTRINSIC_SYS_NET_CLOSE && a_len >= 1 && tm.dest_val >= 0 {
         load_gp_into(&mut fc, f.val_args[a_start], a64.X0)
         emit_syscall(&mut fc.buf, target, 33554438, 57) // close
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_nc_ok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_nc_ok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7039,7 +7160,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         emit_load_byte_slice_ptr_len(&mut fc, &types, &f, f.val_args[a_start], a64.X0, a64.X4)
         load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X1) // nfds
         load_gp_into(&mut fc, f.val_args[a_start + 2], a64.X2) // timeout_ms
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             emit_syscall(&mut fc.buf, target, 33554662, 73) // poll (230)
             lbl_np_ok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_np_ok)
@@ -7080,7 +7201,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         emit_syscall(&mut fc.buf, target, 33554524, 25) // fcntl
         a64.mov(&mut fc.buf, a64.X2, a64.X0)
         load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X10) // enabled
-        o_nb: i64 = if target == .Arm64Macos { 4 } else { 2048 }
+        o_nb: i64 = if obj.is_darwin(target) { 4 } else { 2048 }
         a64.imm(&mut fc.buf, a64.X11, o_nb)
         lbl_nb_off := a64.label(&mut fc.buf)
         lbl_nb_set := a64.label(&mut fc.buf)
@@ -7119,7 +7240,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X1, 1)
         a64.imm(&mut fc.buf, a64.X2, 0)
         emit_syscall(&mut fc.buf, target, 33554529, 198)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_sok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_sok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7138,12 +7259,12 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X10, 1)
         a64.str(&mut fc.buf, a64.X10, a64.SP, 16, 4)
         a64.ldr(&mut fc.buf, a64.X0, a64.SP, 24, 8, false)
-        a64.imm(&mut fc.buf, a64.X1, if target == .Arm64Macos { 65535 } else { 1 })
-        a64.imm(&mut fc.buf, a64.X2, if target == .Arm64Macos { 4 } else { 2 })
+        a64.imm(&mut fc.buf, a64.X1, if obj.is_darwin(target) { 65535 } else { 1 })
+        a64.imm(&mut fc.buf, a64.X2, if obj.is_darwin(target) { 4 } else { 2 })
         a64.add_imm(&mut fc.buf, true, false, a64.X3, a64.SP, 16)
         a64.imm(&mut fc.buf, a64.X4, 4)
         emit_syscall(&mut fc.buf, target, 33554537, 208)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             // SO_NOSIGPIPE = 4130
             a64.ldr(&mut fc.buf, a64.X0, a64.SP, 24, 8, false)
             a64.imm(&mut fc.buf, a64.X1, 65535)
@@ -7155,7 +7276,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         // Build sockaddr_in at [SP+0..16]
         a64.str(&mut fc.buf, a64.XZR, a64.SP, 0, 8)
         a64.str(&mut fc.buf, a64.XZR, a64.SP, 8, 8)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.imm(&mut fc.buf, a64.X10, 16)
             a64.str(&mut fc.buf, a64.X10, a64.SP, 0, 1)
             a64.imm(&mut fc.buf, a64.X10, 2)
@@ -7181,7 +7302,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.mov(&mut fc.buf, a64.X1, a64.SP)
         a64.imm(&mut fc.buf, a64.X2, 16)
         emit_syscall(&mut fc.buf, target, 33554536, 200)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_bok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_bok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7200,7 +7321,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.mark(&mut fc.buf, lbl_bl_ok)
         a64.ldr(&mut fc.buf, a64.X0, a64.SP, 24, 8, false)
         emit_syscall(&mut fc.buf, target, 33554538, 201)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_lok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_lok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7222,7 +7343,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X0, -22)
         a64.mark(&mut fc.buf, lbl_done)
         a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 48)
-        if target != .Arm64Macos { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
+        if !obj.is_darwin(target) { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
     }
@@ -7236,7 +7357,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X1, 0)
         a64.imm(&mut fc.buf, a64.X2, 0)
         emit_syscall(&mut fc.buf, target, 33554462, 202) // accept
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_aok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_aok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7250,7 +7371,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X1, 2)
         a64.imm(&mut fc.buf, a64.X2, 1)
         emit_syscall(&mut fc.buf, target, 33554524, 25) // fcntl CLOEXEC
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.imm(&mut fc.buf, a64.X10, 1)
             a64.str(&mut fc.buf, a64.X10, a64.SP, 8, 4)
             a64.ldr(&mut fc.buf, a64.X0, a64.SP, 0, 8, false)
@@ -7266,7 +7387,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X0, -9)
         a64.mark(&mut fc.buf, lbl_done)
         a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 16)
-        if target != .Arm64Macos { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
+        if !obj.is_darwin(target) { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
     }
@@ -7288,7 +7409,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X1, 1)
         a64.imm(&mut fc.buf, a64.X2, 0)
         emit_syscall(&mut fc.buf, target, 33554529, 198)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_cok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_cok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7302,7 +7423,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X1, 2)
         a64.imm(&mut fc.buf, a64.X2, 1)
         emit_syscall(&mut fc.buf, target, 33554524, 25)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.imm(&mut fc.buf, a64.X10, 1)
             a64.str(&mut fc.buf, a64.X10, a64.SP, 16, 4)
             a64.ldr(&mut fc.buf, a64.X0, a64.SP, 24, 8, false)
@@ -7314,7 +7435,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         }
         a64.str(&mut fc.buf, a64.XZR, a64.SP, 0, 8)
         a64.str(&mut fc.buf, a64.XZR, a64.SP, 8, 8)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             a64.imm(&mut fc.buf, a64.X10, 16)
             a64.str(&mut fc.buf, a64.X10, a64.SP, 0, 1)
             a64.imm(&mut fc.buf, a64.X10, 2)
@@ -7339,7 +7460,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.mov(&mut fc.buf, a64.X1, a64.SP)
         a64.imm(&mut fc.buf, a64.X2, 16)
         emit_syscall(&mut fc.buf, target, 33554530, 203) // connect
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_cnok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_cnok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7361,7 +7482,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X0, -22)
         a64.mark(&mut fc.buf, lbl_done)
         a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 48)
-        if target != .Arm64Macos { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
+        if !obj.is_darwin(target) { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
     }
@@ -7381,7 +7502,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.mov(&mut fc.buf, a64.X3, a64.SP)
         a64.imm(&mut fc.buf, a64.X4, 4)
         emit_syscall(&mut fc.buf, target, 33554537, 208)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_ok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_ok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7394,7 +7515,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X0, -9)
         a64.mark(&mut fc.buf, lbl_done)
         a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 16)
-        if target != .Arm64Macos { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
+        if !obj.is_darwin(target) { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
     }
@@ -7412,7 +7533,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.mov(&mut fc.buf, a64.X1, a64.SP)
         a64.add_imm(&mut fc.buf, true, false, a64.X2, a64.SP, 16)
         emit_syscall(&mut fc.buf, target, 33554464, 204) // getsockname
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_ok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_ok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7431,7 +7552,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.imm(&mut fc.buf, a64.X0, -9)
         a64.mark(&mut fc.buf, lbl_done)
         a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
-        if target != .Arm64Macos { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
+        if !obj.is_darwin(target) { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
     }
@@ -7443,7 +7564,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.b_cond(&mut fc.buf, a64.CC_LT, lbl_bad)
         a64.imm(&mut fc.buf, a64.X1, 1) // SHUT_WR
         emit_syscall(&mut fc.buf, target, 33554566, 210)
-        if target == .Arm64Macos {
+        if obj.is_darwin(target) {
             lbl_ok := a64.label(&mut fc.buf)
             a64.b_cond(&mut fc.buf, a64.CC_CC, lbl_ok)
             a64.neg(&mut fc.buf, true, false, a64.X0, a64.X0)
@@ -7455,7 +7576,7 @@ fn emit_sys_and_fmt_intrinsic_arm64(m: &mut obj.ObjectModule, hir: &hb.HirProgra
         a64.mark(&mut fc.buf, lbl_bad)
         a64.imm(&mut fc.buf, a64.X0, -9)
         a64.mark(&mut fc.buf, lbl_done)
-        if target != .Arm64Macos { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
+        if !obj.is_darwin(target) { emit_call_sym(&mut fc.buf, &mut fc.relocs, rt.linux_neg_errno) }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
         return true
     }
@@ -8942,16 +9063,7 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
         if a_len > 0 {
             t_str := ssa_const_str_text(&f, f.val_args[a_start])
             p := obj.target_to_platform(target)
-            if (t_str == "macos" && p == 0) || (t_str == "arm64-macos" && p == 0) ||
-                (t_str == "arm64-linux" && p == 1) || (t_str == "x86_64-linux" && p == 2) ||
-                (t_str == "wasm32-wasi" && p == 4) || (t_str == "x86_64-windows" && p == 5) ||
-                (t_str == "linux" && (p == 1 || p == 2)) ||
-                (t_str == "windows" && p == 5) || (t_str == "wasm" && (p == 3 || p == 4)) ||
-                (t_str == "wasi" && p == 4) || (t_str == "arm64" && (p == 0 || p == 1)) ||
-                (t_str == "x86_64" && (p == 2 || p == 5)) || (t_str == "wasm32" && (p == 3 || p == 4)) ||
-                (t_str == "native" && p != 3 && p != 4) {
-                res_t = 1
-            }
+            if targets.matches(p, t_str) { res_t = 1 }
         }
         a64.imm(&mut fc.buf, a64.X0, res_t)
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
@@ -9593,8 +9705,8 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
         }
         // Call pthread_create(&node[0], attr, &__dunder_rt_pthread_trampoline, node)
         // On macOS, default pthread stack is 512 KiB; set 8 MiB to match main thread stack.
-        p_lib := if target == .Arm64Macos { "c" } else { "pthread" }
-        if target == .Arm64Macos {
+        p_lib := if obj.is_darwin(target) { "c" } else { "pthread" }
+        if obj.is_darwin(target) {
             a64.sub_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 64)
             a64.mov(&mut fc.buf, a64.X0, a64.SP)
             imp_ai := obj.add_import(&mut m, &native_imports.symbol_spec("c", "pthread_attr_init"))
@@ -9675,7 +9787,7 @@ fn emit_intrinsic_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ss
         a64.str(&mut fc.buf, a64.X5, a64.X4, 8, 8)
         a64.ldr(&mut fc.buf, a64.X0, a64.X4, 0, 8, false)      // pthread_t
         a64.imm(&mut fc.buf, a64.X1, 0)                        // retval = NULL
-        p_lib := if target == .Arm64Macos { "c" } else { "pthread" }
+        p_lib := if obj.is_darwin(target) { "c" } else { "pthread" }
         imp_pj := obj.add_import(&mut m, &native_imports.symbol_spec(p_lib, "pthread_join"))
         lbl_pj := a64.label(&mut fc.buf)
         a64.mark(&mut fc.buf, lbl_pj)
@@ -9860,13 +9972,13 @@ fn emit_abi_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
     mut stack_off := 0
     mut arg_kind: []i32 = []   // 0=void, 1=gp_reg, 2=fp_reg, 3=fat_reg, 4=agg_reg1, 5=agg_reg2, 6=agg_ptr_reg, 7=stack1, 8=stack2, 9=agg_ptr_stack, 10=hfa_fp_regs, 11=nfn_reg, 12=nfn_stack
     mut arg_slot: []i32 = []   // reg num or stack byte offset
-    darwin_pack := is_ext && target == .Arm64Macos
+    darwin_pack := is_ext && obj.is_darwin(target)
 
     for ai in 0..tm.arg_len {
         av := f.val_args[tm.arg_start + ai]
         aty := f.vals[av].ty
         cls := fc.plan.locs[av].cls
-        force_stack := target == .Arm64Macos && var_fixed >= 0 && ai >= var_fixed
+        force_stack := obj.is_darwin(target) && var_fixed >= 0 && ai >= var_fixed
         pack_here := darwin_pack && !force_stack
         if cls == .Void {
             arg_kind.push(0); arg_slot.push(0)
@@ -9957,7 +10069,7 @@ fn emit_abi_call(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.SsaFunc,
         aty := f.vals[av].ty
         soff := i64(arg_slot[ai])
         cls := fc.plan.locs[av].cls
-        force_stack := target == .Arm64Macos && var_fixed >= 0 && ai >= var_fixed
+        force_stack := obj.is_darwin(target) && var_fixed >= 0 && ai >= var_fixed
         pack_here := darwin_pack && !force_stack
         if k == 7 {
             if cls == .Gp {
@@ -10423,7 +10535,7 @@ fn emit_function_opts(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ssa
     mut in_gp := 0
     mut in_fp := 0
     mut in_stk_off := 0
-    darwin_cb := is_extern_cb && target == .Arm64Macos
+    darwin_cb := is_extern_cb && obj.is_darwin(target)
     mut fp_in_moves: []ScalarMove = []
     mut deferred_agg_offs: []i32 = []
     mut deferred_agg_szs: []i32 = []
@@ -10952,7 +11064,7 @@ fn emit_function_opts(m: &mut obj.ObjectModule, hir: &hb.HirProgram, f: &ssa.Ssa
                 a64.stp_pre(&mut fc.buf, a64.X4, a64.XZR, a64.SP, -16)
                 a64.ldr(&mut fc.buf, a64.X0, a64.X4, 0, 8, false) // pthread_t
                 a64.imm(&mut fc.buf, a64.X1, 0)
-                p_lib := if target == .Arm64Macos { "c" } else { "pthread" }
+                p_lib := if obj.is_darwin(target) { "c" } else { "pthread" }
                 imp_pj := obj.add_import(&mut m, &native_imports.symbol_spec(p_lib, "pthread_join"))
                 lbl_pj := a64.label(&mut fc.buf)
                 a64.mark(&mut fc.buf, lbl_pj)
@@ -12765,7 +12877,7 @@ fn merge_chunk_fn(m: &mut obj.ObjectModule, out: &IselChunkOut, sl: FnChunkSlice
 
 fn emit_program_preamble(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, runtime_profile: bool, hints: &PreambleHints) -> EmitPreamble {
-    assert(target == .Arm64Macos || target == .Arm64Linux)
+    assert(obj.is_arm64(target))
     mut m := obj.new(target)
 
     // Pre-register placeholder symbols for all SSA functions so forward/recursive calls resolve cleanly
@@ -12780,7 +12892,10 @@ fn emit_program_preamble(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     for i in 0..prog.funcs.len {
         sf := &prog.funcs[i]
         if sf.fn_id >= 0 {
-            fn_syms[sf.fn_id] = obj.add_symbol(&mut m, sf.name.clone(), .Function, .Text, 0, 0, sf.fn_id == prog.entry_fn)
+            export_name := if target == .Arm64Android && sf.fn_id < hir.fns.len { hir.fns[sf.fn_id].export_name.clone() } else { "" }
+            symbol_name := if export_name != "" { export_name.clone() } else { sf.name.clone() }
+            exported := if target == .Arm64Android { export_name != "" } else { sf.fn_id == prog.entry_fn }
+            fn_syms[sf.fn_id] = obj.add_symbol(&mut m, symbol_name, .Function, .Text, 0, 0, exported)
         }
     }
 
@@ -12798,60 +12913,62 @@ fn emit_program_preamble(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
         obj.add_symbol(&mut m, "__dunder_rt_profile_report", .Function, .Text, 0, 0, false)
     } else { -1 }
 
-    // 1. Emit `_start` at byte offset 0 of .text (required entry point for Mach-O LC_MAIN and ELF e_entry)
-    mut b_start := a64.new()
-    mut r_start: []PendingReloc = []
-    mut g_start: []PendingGlobal = []
-    empty_imp: []PendingImport = []
-    if bss_args_off >= 0 {
-        if target == .Arm64Macos {
-            // LC_MAIN passes argc in x0, argv in x1, envp in x2
-            emit_global_addr(&mut b_start, &mut g_start, bss_args_off)
-            a64.str(&mut b_start, a64.X0, a64.X16, 0, 8)
-            a64.str(&mut b_start, a64.X1, a64.X16, 8, 8)
-            a64.str(&mut b_start, a64.X2, a64.X16, 16, 8)
-        } else {
-            // Linux ELF e_entry: [sp+0] = argc, sp+8 = argv, sp+16+argc*8 = envp
-            a64.ldr(&mut b_start, a64.X0, a64.SP, 0, 8, false)
-            a64.add_imm(&mut b_start, true, false, a64.X1, a64.SP, 8)
-            a64.add_imm(&mut b_start, true, false, a64.X2, a64.X0, 2)
-            a64.lsl_imm(&mut b_start, true, a64.X2, a64.X2, 3)
-            a64.add_ext_uxtx(&mut b_start, true, false, a64.X2, a64.SP, a64.X2)
-            emit_global_addr(&mut b_start, &mut g_start, bss_args_off)
-            a64.str(&mut b_start, a64.X0, a64.X16, 0, 8)
-            a64.str(&mut b_start, a64.X1, a64.X16, 8, 8)
-            a64.str(&mut b_start, a64.X2, a64.X16, 16, 8)
+    if target != .Arm64Android {
+        // 1. Emit `_start` at byte offset 0 of .text (required entry point for Mach-O LC_MAIN and ELF e_entry)
+        mut b_start := a64.new()
+        mut r_start: []PendingReloc = []
+        mut g_start: []PendingGlobal = []
+        empty_imp: []PendingImport = []
+        if bss_args_off >= 0 {
+            if obj.is_darwin(target) {
+                // LC_MAIN passes argc in x0, argv in x1, envp in x2
+                emit_global_addr(&mut b_start, &mut g_start, bss_args_off)
+                a64.str(&mut b_start, a64.X0, a64.X16, 0, 8)
+                a64.str(&mut b_start, a64.X1, a64.X16, 8, 8)
+                a64.str(&mut b_start, a64.X2, a64.X16, 16, 8)
+            } else {
+                // Linux ELF e_entry: [sp+0] = argc, sp+8 = argv, sp+16+argc*8 = envp
+                a64.ldr(&mut b_start, a64.X0, a64.SP, 0, 8, false)
+                a64.add_imm(&mut b_start, true, false, a64.X1, a64.SP, 8)
+                a64.add_imm(&mut b_start, true, false, a64.X2, a64.X0, 2)
+                a64.lsl_imm(&mut b_start, true, a64.X2, a64.X2, 3)
+                a64.add_ext_uxtx(&mut b_start, true, false, a64.X2, a64.SP, a64.X2)
+                emit_global_addr(&mut b_start, &mut g_start, bss_args_off)
+                a64.str(&mut b_start, a64.X0, a64.X16, 0, 8)
+                a64.str(&mut b_start, a64.X1, a64.X16, 8, 8)
+                a64.str(&mut b_start, a64.X2, a64.X16, 16, 8)
+            }
         }
-    }
-    // Initialize reserved per-thread bump arena registers x19, x20, x21 = 0
-    a64.imm(&mut b_start, a64.X19, 0)
-    a64.imm(&mut b_start, a64.X20, 0)
-    a64.imm(&mut b_start, a64.X21, 0)
+        // Initialize reserved per-thread bump arena registers x19, x20, x21 = 0
+        a64.imm(&mut b_start, a64.X19, 0)
+        a64.imm(&mut b_start, a64.X20, 0)
+        a64.imm(&mut b_start, a64.X21, 0)
 
-    mut entry_returns_int := false
-    if prog.entry_fn >= 0 && prog.entry_fn < fn_syms.len && fn_syms[prog.entry_fn] >= 0 {
-        e_idx := prog.fn_id_to_idx[prog.entry_fn]
-        if e_idx >= 0 && e_idx < prog.funcs.len {
-            entry_returns_int = ssa.is_int_ty(&hir.types, prog.funcs[e_idx].ret_ty)
+        mut entry_returns_int := false
+        if prog.entry_fn >= 0 && prog.entry_fn < fn_syms.len && fn_syms[prog.entry_fn] >= 0 {
+            e_idx := prog.fn_id_to_idx[prog.entry_fn]
+            if e_idx >= 0 && e_idx < prog.funcs.len {
+                entry_returns_int = ssa.is_int_ty(&hir.types, prog.funcs[e_idx].ret_ty)
+            }
+            emit_call_sym(&mut b_start, &mut r_start, fn_syms[prog.entry_fn])
         }
-        emit_call_sym(&mut b_start, &mut r_start, fn_syms[prog.entry_fn])
+        if !entry_returns_int {
+            a64.imm(&mut b_start, a64.X0, 0)
+        }
+        if sym_prof_report >= 0 {
+            a64.stp_pre(&mut b_start, a64.X0, a64.XZR, a64.SP, -16)
+            emit_call_sym(&mut b_start, &mut r_start, sym_prof_report)
+            a64.ldp_post(&mut b_start, a64.X0, a64.X1, a64.SP, 16)
+        }
+        emit_syscall(&mut b_start, target, 33554433, 94) // exit / exit_group
+        a64.brk(&mut b_start, 0)
+        start_sym := flush_buf_to_module_g(&mut m, &mut b_start, &r_start, &empty_imp, &g_start, "_start", true)
+        m.entry_sym = start_sym
     }
-    if !entry_returns_int {
-        a64.imm(&mut b_start, a64.X0, 0)
-    }
-    if sym_prof_report >= 0 {
-        a64.stp_pre(&mut b_start, a64.X0, a64.XZR, a64.SP, -16)
-        emit_call_sym(&mut b_start, &mut r_start, sym_prof_report)
-        a64.ldp_post(&mut b_start, a64.X0, a64.X1, a64.SP, 16)
-    }
-    emit_syscall(&mut b_start, target, 33554433, 94) // exit / exit_group
-    a64.brk(&mut b_start, 0)
-    start_sym := flush_buf_to_module_g(&mut m, &mut b_start, &r_start, &empty_imp, &g_start, "_start", true)
-    m.entry_sym = start_sym
 
     // 2. Emit self-contained native runtime stubs (reclaiming allocator, print, strings, arrays, maps, format, sys, traps)
     mut rt := emit_runtime_stubs(&mut m, target, bss_args_off, bss_alloc_off, bss_prof_off, sym_prof_report)
-    if target == .Arm64Linux && bss_args_off >= 0 && program_imports_libc(&prog, &hir) {
+    if bss_args_off >= 0 && (target == .Arm64Android || (target == .Arm64Linux && program_imports_libc(&prog, &hir))) {
         spec := native_imports.data_symbol_spec("c", "environ")
         rt.environ_imp_id = obj.add_import(&mut m, &spec)
     }
@@ -13043,7 +13160,7 @@ pub fn emit_program_native_jobs_hints(prog: &mut ssa.SsaProgram, hir: &hb.HirPro
 
 pub fn emit_executable(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind) -> []u8 {
     m := emit_program(&prog, &hir, target)
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         cfg := macho.default_config()
         signer := macho.serial_signer()
         return obj.emit_macho(&m, &cfg, &signer, false, "dunder-arm64-isel", ".", "main.ddr")
@@ -13055,7 +13172,7 @@ pub fn emit_executable(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.T
 pub fn emit_executable_debug(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind,
     sources: &[]string, main_file: string) -> []u8 {
     m := emit_program_with_sources(&prog, &hir, target, &sources)
-    if target == .Arm64Macos {
+    if obj.is_darwin(target) {
         cfg := macho.default_config()
         signer := macho.serial_signer()
         return obj.emit_macho(&m, &cfg, &signer, true, "dunder-arm64-isel", ".", main_file)

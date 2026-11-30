@@ -1,6 +1,7 @@
 import std.bytes as bytes
 import imports
 import dwarf
+import ..target as targets
 
 pub struct ElfConfig {
     libc: imports.LibcAbi,
@@ -10,6 +11,7 @@ pub struct ElfConfig {
     relro: bool,
     pie: bool,
     gnu_hash: bool,
+    soname: string,
 }
 
 pub fn default_config() -> ElfConfig {
@@ -21,6 +23,7 @@ pub fn default_config() -> ElfConfig {
         relro: true,
         pie: false,
         gnu_hash: true,
+        soname: "",
     }
 }
 
@@ -33,6 +36,7 @@ pub fn pie_config(libc: imports.LibcAbi) -> ElfConfig {
         relro: true,
         pie: true,
         gnu_hash: true,
+        soname: "",
     }
 }
 
@@ -106,6 +110,216 @@ fn elf_sysv_hash(name: string) -> i64 {
         h = h.bit_and(g.bit_not()).bit_and(4294967295)
     }
     h
+}
+
+pub const ANDROID_LOAD_ALIGN: i32 = 16384
+
+pub struct SharedSymbol { name: string, offset: i32, size: i32 }
+
+pub fn android_shared_object(image: &[]u8, text_size: i32, rodata_offset: i32, data: &[]u8, globals: i32,
+    specs: &[]imports.SymbolSpec, sites: &[]i32, slots: &[]i32, exports: &[]SharedSymbol,
+    relative: &[]i32, config: &ElfConfig, debug: &Option<dwarf.Bundle>) -> []u8 {
+    text := ANDROID_LOAD_ALIGN
+    rodata := text + rodata_offset
+    mut out: []u8 = []
+    out.reserve(text + image.len + ANDROID_LOAD_ALIGN + globals)
+    out.push(127); bytes.append_utf8(&mut out, "ELF")
+    out.push(2); out.push(1); out.push(1); bytes.pad(&mut out, 9)
+    u16le(&mut out, 3); u16le(&mut out, 183) // ET_DYN, EM_AARCH64
+    bytes.append_le(&mut out, 1, 4)
+    bytes.append_le(&mut out, 0, 8); bytes.append_le(&mut out, 64, 8)
+    bytes.append_le(&mut out, 0, 8); bytes.append_le(&mut out, 0, 4)
+    u16le(&mut out, 64); u16le(&mut out, 56); u16le(&mut out, 7)
+    u16le(&mut out, 64); u16le(&mut out, 0); u16le(&mut out, 0)
+    bytes.pad(&mut out, text - out.len)
+    bytes.extend(&mut out, &image)
+    rodata_size := out.len - rodata
+
+    bytes.pad(&mut out, imports.align(out.len, 8) - out.len)
+    got := out.len
+    got_size := specs.len * 8
+    bytes.pad(&mut out, got_size)
+
+    table := imports.resolve_table(&specs, targets.ANDROID, config.libc, &config.overrides)
+    dynstr := out.len
+    out.push(0)
+    mut needed: []i32 = []
+    for i in 0..table.names.len {
+        if table.weak[i] { continue }
+        needed.push(i32(append_shstr(&mut out, table.names[i].clone())) - dynstr)
+    }
+    soname := i32(append_shstr(&mut out, if config.soname == "" { "libdunder.so" } else { config.soname.clone() })) - dynstr
+    runpath := join_rpaths(&config.rpaths)
+    runpath_offset := if runpath != "" { i32(append_shstr(&mut out, move runpath)) - dynstr } else { 0 }
+    mut names: []i32 = []
+    for spec in &specs { names.push(i32(append_shstr(&mut out, spec.name.clone())) - dynstr) }
+    for s in &exports { names.push(i32(append_shstr(&mut out, s.name.clone())) - dynstr) }
+    dynstr_size := out.len - dynstr
+
+    bytes.pad(&mut out, imports.align(out.len, 8) - out.len)
+    dynsym := out.len
+    bytes.pad(&mut out, 24)
+    for i in 0..specs.len {
+        bytes.append_le(&mut out, i64(names[i]), 4)
+        spec := &specs[i]
+        bind := if spec.weak || spec.lib_weak || table.weak[table.ordinals[i] - 1] { 2 } else { 1 }
+        kind := if spec.kind == .DataObject { 1 } else { 2 }
+        out.push(u8(bind * 16 + kind)); bytes.pad(&mut out, 19)
+    }
+    for i in 0..exports.len {
+        s := &exports[i]
+        bytes.append_le(&mut out, i64(names[specs.len + i]), 4)
+        out.push(18); out.push(0); u16le(&mut out, 1) // STB_GLOBAL, STT_FUNC, .text
+        bytes.append_le(&mut out, i64(text + s.offset), 8)
+        bytes.append_le(&mut out, i64(s.size), 8)
+    }
+    dynsym_size := out.len - dynsym
+
+    hash := out.len
+    sym_count := names.len + 1
+    bucket_count := exports.len * 2 + 1
+    mut buckets: []i32 = []
+    mut chains: []i32 = []
+    for _ in 0..bucket_count { buckets.push(0) }
+    for _ in 0..sym_count { chains.push(0) }
+    for i in 0..exports.len {
+        b := i32(elf_sysv_hash(exports[i].name.clone()) % i64(bucket_count))
+        sym := 1 + specs.len + i
+        chains[sym] = buckets[b]
+        buckets[b] = sym
+    }
+    bytes.append_le(&mut out, i64(bucket_count), 4)
+    bytes.append_le(&mut out, i64(sym_count), 4)
+    for b in &buckets { bytes.append_le(&mut out, i64(b), 4) }
+    for c in &chains { bytes.append_le(&mut out, i64(c), 4) }
+    hash_size := out.len - hash
+
+    bytes.pad(&mut out, imports.align(out.len, 8) - out.len)
+    rela := out.len
+    for site in &relative {
+        at := text + site
+        addend := bytes.i64_le(&out, at)
+        bytes.append_le(&mut out, i64(at), 8)
+        bytes.append_le(&mut out, 1027, 8) // R_AARCH64_RELATIVE
+        bytes.append_le(&mut out, addend, 8)
+    }
+    for i in 0..specs.len {
+        bytes.append_le(&mut out, i64(got + i * 8), 8)
+        bytes.append_le(&mut out, i64(i + 1).shl(32) + 1025, 8) // R_AARCH64_GLOB_DAT
+        bytes.append_le(&mut out, 0, 8)
+    }
+    rela_size := out.len - rela
+
+    dynamic := out.len
+    for library in &needed { tag64(&mut out, 1, i64(library)) }
+    tag64(&mut out, 14, i64(soname))
+    if runpath_offset > 0 { tag64(&mut out, 29, i64(runpath_offset)) }
+    tag64(&mut out, 4, i64(hash))
+    tag64(&mut out, 5, i64(dynstr))
+    tag64(&mut out, 6, i64(dynsym))
+    tag64(&mut out, 10, i64(dynstr_size))
+    tag64(&mut out, 11, 24)
+    tag64(&mut out, 7, i64(rela))
+    tag64(&mut out, 8, i64(rela_size))
+    tag64(&mut out, 9, 24)
+    tag64(&mut out, 30, 8) // DF_BIND_NOW
+    tag64(&mut out, 0, 0)
+    dynamic_size := out.len - dynamic
+
+    globals_base := imports.align(out.len, ANDROID_LOAD_ALIGN)
+    bytes.pad(&mut out, globals_base - out.len)
+    bytes.extend(&mut out, &data)
+    bytes.pad(&mut out, ANDROID_LOAD_ALIGN - data.len % ANDROID_LOAD_ALIGN)
+    globals_file_size := out.len - globals_base
+    globals_size := if globals > globals_file_size { globals } else { globals_file_size }
+    imports.relocate_at(&mut out, text, text_size, got, globals_base, specs.len, &sites, &slots)
+
+    phdr_at(&mut out, 0, 0, 6, 4, 64, 7 * 56, 8)
+    phdr_at(&mut out, 0, 1, 1, 5, 0, rodata, ANDROID_LOAD_ALIGN)
+    phdr_at(&mut out, 0, 2, 1, 6, rodata, globals_base - rodata, ANDROID_LOAD_ALIGN)
+    phdr_at(&mut out, 0, 3, 1, 6, globals_base, globals_file_size, ANDROID_LOAD_ALIGN)
+    imports.set_le(&mut out, 64 + 3 * 56 + 40, i64(globals_size), 8)
+    phdr_at(&mut out, 0, 4, 2, 6, dynamic, dynamic_size, 8)
+    phdr_at(&mut out, 0, 5, 1685382482, 4, rodata, globals_base - rodata, 1)
+    phdr_at(&mut out, 0, 6, 1685382481, 6, 0, 0, 16)
+
+    mut shstr: []u8 = [0]
+    mut sections: []u8 = []
+    shdr(&mut sections, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    shdr(&mut sections, append_shstr(&mut shstr, ".text"), 1, 6, i64(text), i64(text), i64(text_size), 0, 0, 16, 0)
+    shdr(&mut sections, append_shstr(&mut shstr, ".data.rel.ro"), 1, 3, i64(rodata), i64(rodata), i64(rodata_size), 0, 0, 16, 0)
+    shdr(&mut sections, append_shstr(&mut shstr, ".got"), 1, 3, i64(got), i64(got), i64(got_size), 0, 0, 8, 8)
+    shdr(&mut sections, append_shstr(&mut shstr, ".dynsym"), 11, 2, i64(dynsym), i64(dynsym), i64(dynsym_size), 5, 1, 8, 24)
+    shdr(&mut sections, append_shstr(&mut shstr, ".dynstr"), 3, 2, i64(dynstr), i64(dynstr), i64(dynstr_size), 0, 0, 1, 0)
+    shdr(&mut sections, append_shstr(&mut shstr, ".hash"), 5, 2, i64(hash), i64(hash), i64(hash_size), 4, 0, 4, 4)
+    shdr(&mut sections, append_shstr(&mut shstr, ".rela.dyn"), 4, 2, i64(rela), i64(rela), i64(rela_size), 4, 0, 8, 24)
+    shdr(&mut sections, append_shstr(&mut shstr, ".dynamic"), 6, 3, i64(dynamic), i64(dynamic), i64(dynamic_size), 5, 0, 8, 16)
+    shdr(&mut sections, append_shstr(&mut shstr, ".data"), 1, 3, i64(globals_base), i64(globals_base), i64(globals_file_size), 0, 0, 16, 0)
+    if globals_size > globals_file_size {
+        bss := i64(globals_base + globals_file_size)
+        shdr(&mut sections, append_shstr(&mut shstr, ".bss"), 8, 3, bss, bss, i64(globals_size - globals_file_size), 0, 0, 16, 0)
+    }
+    match debug {
+        .Some(dbg) => {
+            android_debug_section(&mut out, &mut sections, &mut shstr, ".debug_abbrev", &dbg.abbrev)
+            android_debug_section(&mut out, &mut sections, &mut shstr, ".debug_info", &dbg.info)
+            android_debug_section(&mut out, &mut sections, &mut shstr, ".debug_str", &dbg.str_tab)
+            android_debug_section(&mut out, &mut sections, &mut shstr, ".debug_line", &dbg.line)
+        },
+        .None => {},
+    }
+    shstr_name := append_shstr(&mut shstr, ".shstrtab")
+    shstr_offset := out.len
+    bytes.extend(&mut out, &shstr)
+    shstr_index := sections.len / 64
+    shdr(&mut sections, shstr_name, 3, 0, 0, i64(shstr_offset), i64(shstr.len), 0, 0, 1, 0)
+    bytes.pad(&mut out, imports.align(out.len, 8) - out.len)
+    imports.set_le(&mut out, 40, i64(out.len), 8)
+    imports.set_le(&mut out, 60, i64(sections.len / 64), 2)
+    imports.set_le(&mut out, 62, i64(shstr_index), 2)
+    bytes.extend(&mut out, &sections)
+    out
+}
+
+fn android_debug_section(out: &mut []u8, sections: &mut []u8, names: &mut []u8, name: string, data: &[]u8) {
+    shdr(&mut sections, append_shstr(&mut names, name), 1, 0, 0, i64(out.len), i64(data.len), 0, 0, 1, 0)
+    bytes.extend(&mut out, &data)
+}
+
+@test fn android_library_has_loader_metadata_and_writable_relocations() {
+    mut text: []u8 = [192, 3, 95, 214] // ret
+    bytes.pad(&mut text, ANDROID_LOAD_ALIGN - text.len)
+    bytes.append_le(&mut text, i64(ANDROID_LOAD_ALIGN), 8)
+    imports: []imports.SymbolSpec = [imports.symbol_spec("c", "malloc")]
+    exports: []SharedSymbol = [SharedSymbol { name: "host_entry", offset: 0, size: 4 }]
+    relative: []i32 = [ANDROID_LOAD_ALIGN]
+    data: []u8 = []
+    sites: []i32 = []
+    slots: []i32 = []
+    mut config := default_config()
+    config.libc = .Bionic
+    config.soname = "libtest.so"
+    file := android_shared_object(&text, 4, ANDROID_LOAD_ALIGN, &data, 8, &imports,
+        &sites, &slots, &exports, &relative, &config, &Option<dwarf.Bundle>.None)
+    assert(bytes.u16_le(&file, 16) == 3 && bytes.i64_le(&file, 24) == 0)
+    mut loads := 0
+    for i in 0..i32(bytes.u16_le(&file, 56)) {
+        ph := 64 + i * 56
+        tag := bytes.u32_le(&file, ph)
+        assert(tag != 3)
+        if tag != 1 { continue }
+        loads += 1
+        assert(bytes.i64_le(&file, ph + 48) == i64(ANDROID_LOAD_ALIGN))
+        assert(bytes.u32_le(&file, ph + 4) != 7)
+    }
+    assert(loads == 3)
+    dynsym := i32(dynamic_value(&file, 6)); rela := i32(dynamic_value(&file, 7))
+    assert(bytes.u16_le(&file, dynsym + 48 + 6) == 1)
+    assert(bytes.i64_le(&file, dynsym + 48 + 8) == i64(ANDROID_LOAD_ALIGN))
+    assert(bytes.i64_le(&file, rela) == i64(ANDROID_LOAD_ALIGN * 2))
+    assert(bytes.i64_le(&file, rela + 8) == 1027 && bytes.i64_le(&file, rela + 16) == i64(ANDROID_LOAD_ALIGN))
+    assert(bytes.i64_le(&file, rela + 32) == i64(1).shl(32) + 1025)
+    assert(bytes.i64_le(&file, 40) > 0 && bytes.u16_le(&file, 60) > 9)
 }
 
 fn resolve_interp(machine: i32, config: &ElfConfig) -> string {

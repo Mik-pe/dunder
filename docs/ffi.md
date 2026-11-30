@@ -379,10 +379,11 @@ extern "C" {
 - `@link(macos = "<lib>", linux = "<lib>", windows = "<lib>")` — anger
   plattformsspecifika biblioteksnycklar eller kanoniska biblioteksnamn direkt
   i samma block (t.ex. `@link(macos = "/usr/lib/libsqlite3.dylib", linux = "libsqlite3.so.0")`).
-- `@link(framework = "<Namn>")` — macOS-ramverkskortform (motsvarar nyckeln
-  `framework:<Namn>`, som löses till
-  `/System/Library/Frameworks/<Namn>.framework/Versions/<A|B|C>/<Namn>` ur dyld
-  shared cache om inget annat anges i `dunder.toml`).
+  `darwin` täcker macOS och iOS, `ios` täcker enhet och simulator och `android`
+  väljer Bionic-målet.
+- `@link(framework = "<Namn>")` motsvarar biblioteksnyckeln `framework:<Namn>`.
+  Dunder använder den versionsindelade systemvägen på macOS och
+  `/System/Library/Frameworks/<Namn>.framework/<Namn>` på iOS.
 - Valfria namngivna parametrar i `@link(...)`:
   - `weak = true` — mjuk biblioteks- och symbolbindning (`LC_LOAD_WEAK_DYLIB`
     + `BIND_SYMBOL_FLAGS_WEAK_IMPORT` på Mach-O, `STB_WEAK` på ELF64).
@@ -701,19 +702,19 @@ Sammanfattning av schemafälten:
 | --- | --- | --- |
 | `[dependencies.<namn>].native_libs` | `[]string` (standard `[]`) | Tillåtna logiska biblioteksnycklar eller `["*"]`. |
 | `[native].rpath` / `[target.<t>.native].rpath` | `[]string` | Sökvägar för `LC_RPATH` (Mach-O) eller `DT_RUNPATH` (ELF64). |
-| `[native].libc` / `[target.<t>.native].libc` | `"glibc"` \| `"musl"` | Väljer Linux dynamisk laddare (`PT_INTERP`) och libc-SONAME (standard `"glibc"`). |
+| `[native].libc` / `[target.<t>.native].libc` | `"glibc"` \| `"musl"` \| `"bionic"` | Linux väljer dynamisk laddare och libc-SONAME (standard `"glibc"`). `"bionic"` är Androids standard och kan anges i Androids målsektion. |
 | `[native.libs.<key>]` / `[target.<t>.native.libs.<key>]` | Tabell | Åsidosätter nyckeln `<key>` med fälten `path`, `framework`, `soname`, `dll` (strängar) samt `weak`, `delay` (booleska). |
 | `[app].subsystem` | `"console"` \| `"gui"` | Windows PE32+ subsystem (`CUI = 3` standard, `GUI = 2`). |
 | `[app].dpi_aware` | `bool` | Bäddar in `PerMonitorV2` DPI-medvetenhet i Windows `.rsrc`-manifestet. |
 | `[app].utf8` | `bool` | Bäddar in `<activeCodePage>UTF-8</activeCodePage>` i Windows `.rsrc`-manifestet. |
 | `[app].icon` | `string` | Relativ sökväg till `.ico`-fil (accepteras i `dunder.toml`/byggkvitto; inbäddning i Windows `.rsrc` ännu ej inkopplad). |
-| `[app].bundle_id` | `string` | Eget `CFBundleIdentifier` för macOS `.app`-bundle. |
+| `[app].bundle_id` | `string` | Eget `CFBundleIdentifier` för `.app` på macOS och iOS. |
 | `[app].entitlements` | `string` | Relativ sökväg till XML-entitlements som förseglas i Mach-O `CodeDirectory`. |
-| `[app].frameworks` | `[]string` | Lokala `.framework`/`.dylib`-paket som kopieras till `Contents/Frameworks/` i macOS `.app`. |
+| `[app].frameworks` | `[]string` | Lokala `.framework`/`.dylib`-paket som kopieras till `Contents/Frameworks/` på macOS eller `Frameworks/` på iOS. |
 
 **Prioritetsordning för upplösning av en logisk nyckel**:
 1. `[target.<exakt-mål>.native.libs.<key>]` (t.ex. `x86_64-linux`, `arm64-macos`)
-2. `[target.<familj>.native.libs.<key>]` (`macos`, `linux`, `windows`)
+2. `[target.<familj>.native.libs.<key>]` (t.ex. `macos`, `ios`, `darwin`, `android`, `linux`, `windows`)
 3. `[native.libs.<key>]`
 4. Kompilatorns inbyggda biblioteksregister (avsnitt 4.2)
 

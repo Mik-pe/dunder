@@ -1,11 +1,14 @@
 # Målplattformar och korskompilering
 
 Dunder väljer normalt den aktuella maskinens mål. `--target` väljer uttryckligen
-vilken körbar fil som ska skrivas, oberoende av värddatorns OS och processor.
+formatet och ABI:t för bygget, oberoende av värddatorns OS och processor.
 
 | Mål | Filformat | Körmiljö |
 | --- | --- | --- |
 | `arm64-macos` | Mach-O med ad hoc-signatur | macOS på Apple Silicon |
+| `arm64-ios` | Mach-O med iOS-plattform | iPhone och iPad med iOS 17 eller senare |
+| `arm64-ios-simulator` | Mach-O med simulatorplattform | iOS-simulator på Apple Silicon, iOS 17 eller senare |
+| `arm64-android` | ELF64, AArch64, delat bibliotek | Android med `arm64-v8a` och Bionic |
 | `arm64-linux` | ELF64, AArch64 | Linux på ARM64 |
 | `x86_64-linux` | ELF64, x86-64 | Linux på x86-64 (SSE2-basnivå) |
 | `wasm32` | WebAssembly-modul | Webbläsare eller fristående Wasm-värd med bulkminnesoperationer |
@@ -28,7 +31,8 @@ dunder_bin="$(./tools/bootstrap.sh)"
 Utdata går till `build/<target>/<name>` om `-o` saknas. Wasm-filer får ändelsen `.wasm`, Windowsbinärer `.exe` och ESP32-bilder `.bin`. Samma regler gäller
 projekt med `dunder.toml`. Måltripplarna `aarch64-apple-darwin`,
 `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `wasm32-unknown-unknown`,
-`wasm32-wasip1`/`wasi`, `x86_64-pc-windows-msvc`/`windows` samt `xtensa-esp32`/`xtensa-esp32-none` accepteras också som
+`wasm32-wasip1`/`wasi`, `x86_64-pc-windows-msvc`/`windows`, `xtensa-esp32`/`xtensa-esp32-none`,
+`aarch64-apple-ios`, `aarch64-apple-ios-sim` och `aarch64-linux-android` accepteras också som
 alias. Vanliga Linuxbinärer använder direkta systemanrop. Program med
 nåbara externa anrop använder systemets dynamiska loader och de bibliotek
 som programmet deklarerar.
@@ -44,18 +48,17 @@ kiri run --rm --platform linux/amd64 -v "$PWD/build/x86_64-linux:/out:ro" amd64/
 [Kompilatorns verifiering](../selfhost/README.md#verifiering) använder samma
 uppdelning för att prova den korsbyggda Linuxkompilatorn och dess verktyg.
 
-Alla sju mål ingår i samma kompilator. Dunderbyggen behöver inga installerade
-målpaket, headers, sysroot, C-kompilatorer, LLVM, assemblers, länkare eller
-signeringsverktyg. macOS kan därmed skriva Linux-, Wasm-, WASI-, Windows- och ESP32-bilder och Linux kan skriva
-macOS-, WASI-, Windows- och ESP32-bilder. Kompilering kräver ingen körning av målplattformens kod.
+Alla tio mål ingår i samma kompilator. Den skriver maskinkod och binärformat
+direkt. Kompilering kräver inga målpaket, headers, sysroot, externa kompilatorer,
+assemblatorer eller länkare, och kör ingen kod från målplattformen.
 
 `run` och `test` kör bara program för den egna plattformen. Ett annat mål ger
 ett tydligt fel före publicering eller körning. Använd `build` och flytta
 filen till målplattformen för att köra den där (eller `dunder flash` för ESP32). `check` behöver ingen native
-backend, och `--list-targets` listar alla sju stödda mål. Flaggan `-g` / `--debug` (stöds för `build`, `run` och `install`)
+backend, och `--list-targets` listar de stödda målen. Flaggan `-g` / `--debug` (stöds för `build`, `run` och `install`)
 emitterar DWARF v4-debuginformation och symboltabeller för macOS och Linux.
 För finstyrning av binärer finns även `--subsystem console|gui` (Windows),
-`--rpath <sökväg>` (macOS/Linux) och `--libc gnu|musl` (Linux). `dunder lsp`
+`--rpath <sökväg>` (Darwin/Linux) och `--libc gnu|musl` (Linux). `dunder lsp`
 startar en JSON-RPC-språkserver över standardströmmar. x86-64/macOS är ännu inte ett körmål.
 
 Detaljer för Windows- och WASI-målen verifieras i
@@ -185,6 +188,53 @@ kodsegmentet är inte skrivbart. Linux-retur och runtimefel använder
 `exit_group` så att även grafikdrivrutinens arbetstrådar avslutas.
 Systembiblioteket anpassar anropsnummer, argument, metadata-layout och felkoder
 till målet. Dunders interna funktions-ABI är inte ett publikt C-ABI.
+
+## Mobilmål
+
+`target_is("ios")` väljer både enheten och simulatorn. Använd
+`target_is("ios-simulator")` för simulatorn och `target_is("darwin")` för
+kod som delar Apple-ABI mellan macOS och iOS. `target_is("macos")` väljer
+macOS och `target_is("android")` väljer Android. `target_is("linux")`
+väljer Dunders två Linuxmål. Alla tre mobilmål ingår i `arm64` och `native`.
+Använd motsvarande nycklar i `@link` och i `[target.<mål>.native]`.
+
+`dunder build --app --target arm64-ios-simulator` skapar en installerbar
+simulatorapp. Byt till `arm64-ios` för enhetsbygge. `.app`-katalogen följer
+iOS layout med den körbara filen och `Info.plist` direkt i katalogen.
+`[app].bundle_id` väljer appens identifierare. Körning på en fysisk enhet
+kräver Apples signering och en provisioneringsprofil för appen och enheten.
+
+```sh
+dunder build examples/hello.ddr --app --target arm64-ios-simulator -o build/Hello.app
+xcrun simctl install booted build/Hello.app
+```
+
+### Android
+
+`dunder build --target arm64-android` skriver `build/arm64-android/lib<name>.so`.
+Android laddar biblioteket med Bionic och anropar C-symboler som anges med
+`@export`. Varje namn ska vara unikt och höra till en konkret `extern "C"`-funktion
+i rotmodulen. Argumenten och returvärdet följer C-ABI:t. För en NativeActivity
+kan rotmodulen börja så här.
+
+```dunder
+capability unsafe
+
+@export("ANativeActivity_onCreate")
+extern "C" fn on_create(_activity: ptr, _saved_state: ptr, _saved_size: usize) {}
+```
+
+Lägg biblioteket under `lib/arm64-v8a/` i APK:n och välj dess namn i manifestets
+`android.app.lib_name`. Dunder skriver ELF-segment med 16 KiB-justering.
+Androids byggverktyg paketerar manifest, resurser och bibliotek. För ett
+okomprimerat bibliotek som laddas direkt från APK:n, kör `zipalign -P 16` före
+`apksigner`. Installera sedan APK:n på en enhet eller emulator med `adb install`.
+Välj lägsta API-nivå efter Android-funktionerna som Dunder-programmet importerar.
+[NativeActivity](https://developer.android.com/ndk/reference/group/native-activity) · [APK-justering](https://developer.android.com/tools/zipalign)
+
+`dunder check --target arm64-android` kontrollerar Android-källkoden från
+värddatorn. Kör APK:n på Android för att prova systemets anrop. `dunder run`
+och `dunder test` kör på värdplattformen.
 
 ## Lokal verifiering
 
