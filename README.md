@@ -12,9 +12,13 @@ Kompilatorn länkar nativa program och signerar macOS-binärer. På macOS och Li
 kan bygget bädda in DWARF-debuginformation med `-g`. Verktygskedjan innehåller
 också en formaterare (`dunder fmt`) och en språkserver (`dunder lsp`).
 
-Dunder **1.1.1** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
-som förhandsversion för x86-64/Windows. Kompilatorn kan nu bygga iOS-appar,
-delade Androidbibliotek och firmware för ESP32.
+Dunder **1.2.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
+som förhandsversion för x86-64/Windows. Nytt i 1.2.0 är 128-bitars SIMD-vektorer
+(`std.simd`), virtuellt minne och JIT-exekveringsstöd (`std.vm`),
+OS-trådprimitiv (`std.thread`), `AtomicU32`/`Mutex`/`Condvar` i `std.sync`,
+hårdvarukontroll av FPCR/MXCSR, osignerade bitmetoder på flyttal/heltal,
+kompileringstidsevaluerade `size_of`/`align_of`/`offset_of` samt utökat
+ESP32/Xtensa-stöd.
 [Installation och kompatibilitet](docs/releases.md)
 
 ```dunder

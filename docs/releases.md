@@ -1,5 +1,27 @@
 # Distribuera Dunder
 
+## Dunder 1.2
+
+`1.2.0` introducerar låg-nivå- och systemprimitiv i språk, kompilator och
+standardbibliotek:
+
+- **`std.simd`**: explicita 128-bitars `@repr(C, align(16))`-vektortyper
+  (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) sänkta till
+  ARM64 NEON och x86-64 SSE, med skalära reserver på WebAssembly och Xtensa.
+- **`std.vm`**: korsplattformsallokering och skydd av virtuellt minne
+  (`alloc_rw`, `alloc_jit` med `MAP_JIT` på macOS, `protect_*`,
+  `jit_write_enable`, `icache_invalidate`, `page_size`).
+- **`std.thread` och `std.sync`**: OS-trådar (`spawn_raw`, `join`, `detach`,
+  `sleep_us`, `yield_now`, `available_parallelism`) samt `AtomicU32`, `Mutex`
+  och `Condvar`.
+- **Flyttal, heltal och `const`-evaluering**: `.to_u32_bits()`,
+  `.to_u64_bits()`, `f32.from_u32_bits()`, `f64.from_u64_bits()`, `.mul_add()`,
+  `.cast_unsigned()`, `.cast_signed()`, `sys.fp_*`-kontroll för FPCR/MXCSR
+  (flush-to-zero och avrundningsläge), samt kompileringstidsevaluerade
+  `size_of(T)`, `align_of(T)` och `offset_of(T, fält)` i `const`-uttryck.
+- **ESP32 / Xtensa LX6**: förbättrad IRAM-placering (`@iram`), sänkning av
+  32-bitars atomiker/konverteringar och verifierade firmware-byggen.
+
 ## Dunder 1.1
 
 Med 1.1.0 kan `dunder build` skapa iOS-appar för enhet och simulator på

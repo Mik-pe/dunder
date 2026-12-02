@@ -1,6 +1,7 @@
 capability process, filesystem, stdio
 
 import .harness as harness
+import std.bytes as bytes
 import std.fs as fs
 import std.text as text
 import sys
@@ -12,7 +13,7 @@ fn read_u32_le(data: &[]u8, off: i32) -> u32 {
         .bit_or(u32(data[off + 3]).shl(24))
 }
 
-fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
+fn verify_esp_image_opts(bin_path: string, expect_dram: bool, expect_irom: bool) -> bool {
     raw := sys.read_u8(bin_path.clone())
     if !raw.ok {
         return harness.fail("cannot read built ESP32 binary: " + bin_path)
@@ -20,9 +21,6 @@ fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
     data := &raw.value
     if data.len < 48 {
         return harness.fail(f"ESP32 image too small ({data.len} bytes): {bin_path}")
-    }
-    if (data.len % 16) != 0 {
-        return harness.fail(f"ESP32 image size {data.len} is not a multiple of 16: {bin_path}")
     }
     if data[0] != 0xE9 {
         return harness.fail(f"invalid ESP32 magic {data[0]} (expected 0xE9) in {bin_path}")
@@ -43,6 +41,9 @@ fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
     mut pos := 24
     mut has_iram := false
     mut has_dram := false
+    mut seg0_start := 0
+    mut seg0_len := 0
+    mut seg1_len := 0
     mut chk: u8 = 0xEF
     for _ in 0..seg_count {
         if pos + 8 > data.len {
@@ -54,8 +55,28 @@ fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
         if seg_len < 0 || (seg_len % 4) != 0 || pos + seg_len > data.len {
             return harness.fail(f"invalid segment len {seg_len} at {load_addr} in {bin_path}")
         }
-        if load_addr == 0x40080000 { has_iram = true }
-        if load_addr == 0x3FFB0000 { has_dram = true }
+        if load_addr == 0x40080000 {
+            has_iram = true
+            seg0_start = pos
+            seg0_len = seg_len
+            if seg_len < 8 {
+                return harness.fail(f"IRAM segment too small ({seg_len} bytes) in {bin_path}")
+            }
+            insn0 := u32(data[pos])
+                .bit_or(u32(data[pos + 1]).shl(8))
+                .bit_or(u32(data[pos + 2]).shl(16))
+            if insn0.bit_and(0x3F) != 6 {
+                return harness.fail(f"IRAM+0 does not start with Xtensa j _start in {bin_path}")
+            }
+            code_base := i32(insn0.shr(6).bit_and(0x3FFFF) + 4)
+            if code_base < 4 || code_base > seg_len || (code_base % 4) != 0 {
+                return harness.fail(f"invalid IRAM literal pool boundary {code_base} in {bin_path}")
+            }
+        }
+        if load_addr == 0x3FFB0000 {
+            has_dram = true
+            seg1_len = seg_len
+        }
         for bi in 0..seg_len {
             chk = chk.bit_xor(data[pos + bi])
         }
@@ -67,14 +88,93 @@ fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
     if expect_dram && !has_dram {
         return harness.fail("expected DRAM segment (0x3FFB0000) in " + bin_path)
     }
+    // 0xE9 XOR checksum lands on a 16-byte boundary immediately after segments
+    while (pos + 1) % 16 != 0 { pos += 1 }
     if pos >= data.len {
         return harness.fail("missing XOR checksum footer in " + bin_path)
     }
-    actual_chk := data[data.len - 1]
+    actual_chk := data[pos]
     if actual_chk != chk {
         return harness.fail(f"XOR checksum mismatch in {bin_path}: expected {chk}, got {actual_chk}")
     }
+    e9_end := pos + 1
+    if !expect_irom {
+        if e9_end != data.len {
+            return harness.fail(f"unexpected trailing bytes after pure 0xE9 image ({data.len - e9_end} extra) in {bin_path}")
+        }
+        return true
+    }
+    // Verify "DIRO" Flash IROM trailer + "DREL" relocation footer
+    if e9_end + 16 > data.len {
+        return harness.fail("missing DIRO Flash IROM header in " + bin_path)
+    }
+    diro_magic := read_u32_le(data, e9_end)
+    flash_addr := read_u32_le(data, e9_end + 4)
+    irom_vma := read_u32_le(data, e9_end + 8)
+    irom_len := i32(read_u32_le(data, e9_end + 12))
+    if diro_magic != 0x4F524944 {
+        return harness.fail(f"invalid DIRO magic {diro_magic} in {bin_path}")
+    }
+    if flash_addr != 0x00100000 || irom_vma != 0x400D0000 {
+        return harness.fail(f"unexpected DIRO map flash={flash_addr} vma={irom_vma} in {bin_path}")
+    }
+    if irom_len <= 0 || (irom_len % 4) != 0 || e9_end + 16 + irom_len + 12 > data.len {
+        return harness.fail(f"invalid DIRO irom_len {irom_len} in {bin_path}")
+    }
+    irom_start := e9_end + 16
+    drel_pos := irom_start + irom_len
+    drel_magic := read_u32_le(data, drel_pos)
+    seg0_rc := i32(read_u32_le(data, drel_pos + 4))
+    irom_rc := i32(read_u32_le(data, drel_pos + 8))
+    if drel_magic != 0x4C455244 {
+        return harness.fail(f"invalid DREL magic {drel_magic} in {bin_path}")
+    }
+    if seg0_rc < 0 || irom_rc < 0 || drel_pos + 12 + (seg0_rc + irom_rc) * 4 != data.len {
+        return harness.fail(f"DREL table length mismatch ({seg0_rc}, {irom_rc}) in {bin_path}")
+    }
+    dram_hi := u32(0x3FFB0000) + u32(seg1_len) + 16
+    for i in 0..seg0_rc {
+        off := i32(read_u32_le(data, drel_pos + 12 + i * 4))
+        if off < 4 || off + 4 > seg0_len || (off % 4) != 0 {
+            return harness.fail(f"invalid DREL seg0 offset {off} in {bin_path}")
+        }
+        v := read_u32_le(data, seg0_start + off)
+        if v < 0x3FFB0000 || v > dram_hi {
+            return harness.fail(f"DREL seg0 reloc {v} outside DRAM in {bin_path}")
+        }
+    }
+    for i in 0..irom_rc {
+        off := i32(read_u32_le(data, drel_pos + 12 + (seg0_rc + i) * 4))
+        if off < 0 || off + 4 > irom_len || (off % 4) != 0 {
+            return harness.fail(f"invalid DREL irom offset {off} in {bin_path}")
+        }
+        v := read_u32_le(data, irom_start + off)
+        if v < 0x3FFB0000 || v > dram_hi {
+            return harness.fail(f"DREL irom reloc {v} outside DRAM in {bin_path}")
+        }
+    }
     true
+}
+
+fn verify_esp_image(bin_path: string, expect_dram: bool) -> bool {
+    verify_esp_image_opts(bin_path, expect_dram, true)
+}
+
+fn irom_seg_len(bin_path: string) -> i32 {
+    raw := sys.read_u8(bin_path)
+    if !raw.ok || raw.value.len < 48 { return -1 }
+    data := &raw.value
+    seg_count := i32(data[1])
+    mut pos := 24
+    for _ in 0..seg_count {
+        seg_len := i32(read_u32_le(data, pos + 4))
+        pos += 8 + seg_len
+    }
+    while (pos + 1) % 16 != 0 { pos += 1 }
+    e9_end := pos + 1
+    if e9_end + 16 > data.len { return 0 }
+    if read_u32_le(data, e9_end) != 0x4F524944 { return 0 }
+    i32(read_u32_le(data, e9_end + 12))
 }
 
 fn check_list_targets(compiler: string, work: string) -> bool {
@@ -206,12 +306,163 @@ fn check_compile_esp32_programs(compiler: string, work: string) -> bool {
     true
 }
 
+fn iram_seg_len(bin_path: string) -> i32 {
+    raw := sys.read_u8(bin_path)
+    if !raw.ok || raw.value.len < 32 { return -1 }
+    i32(read_u32_le(&raw.value, 28))
+}
+
 fn check_heap_fixture(compiler: string, root: string, work: string) -> bool {
     src := root + "/tests/fixtures/esp32_heap.ddr"
     image := work + "/esp32_heap.bin"
     mut res := harness.empty_output()
-    harness.run_checked_timeout(compiler, ["build", src, "--target", "esp32", "-o", image.clone()], work, 0, false, 30000, &mut res) &&
-        verify_esp_image(image, true)
+    if !harness.run_checked_timeout(compiler, ["build", src, "--target", "esp32", "-o", image.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(image.clone(), true) { return false }
+    s0 := iram_seg_len(image)
+    if s0 <= 0 || s0 > 7000 {
+        return harness.fail(f"esp32_heap IRAM segment regressed ({s0} bytes > 7000)")
+    }
+    true
+}
+
+fn check_compact_codegen(compiler: string, work: string) -> bool {
+    mut res := harness.empty_output()
+    // Minimal program should stay tiny thanks to lazy runtime helper emission
+    min_src := work + "/minimal_esp.ddr"
+    min_bin := work + "/minimal_esp.bin"
+    if !sys.write_text(min_src, "fn dead_unused(x: i32) -> i32 {\n    mut s := x\n    for i in 0..50 { s += i * 3 }\n    s\n}\nfn main() {\n    mut a := 1\n    for i in 0..10 { a += i }\n}\n").ok {
+        return harness.fail("cannot write minimal_esp.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", min_src, "--target", "esp32", "-o", min_bin.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(min_bin.clone(), false) { return false }
+    min_s0 := iram_seg_len(min_bin)
+    if min_s0 <= 0 || min_s0 > 1024 {
+        return harness.fail(f"minimal ESP32 IRAM segment too large ({min_s0} bytes > 1024)")
+    }
+
+    // Large stack frame (> 1020 B), dense indexing, switch, multi-var loops, arrays, and closures
+    stress_src := work + "/stress_esp.ddr"
+    stress_bin := work + "/stress_esp.bin"
+    stress_code := "struct Packet { tag: u8, len: u16, flags: u32, body: [u8; 64] }\n\n" +
+        "fn fold_packet(p: &mut Packet, mode: i32) -> i32 {\n" +
+        "    mut big: [u8; 1536] = [0; 1536]\n" +
+        "    mut acc: i32 = 0\n" +
+        "    mut alt: i32 = 1\n" +
+        "    for i in 0..64 {\n" +
+        "        v := u8((i * 7 + mode).bit_and(255))\n" +
+        "        p.body[i] = v\n" +
+        "        big[i * 16 + 3] = v\n" +
+        "        acc += i32(big[i * 16 + 3])\n" +
+        "        alt = alt.wrapping_add(acc)\n" +
+        "    }\n" +
+        "    big[1535] = p.tag\n" +
+        "    res := match mode {\n" +
+        "        0 => acc + i32(big[1535]),\n" +
+        "        1 => acc - alt,\n" +
+        "        2 => acc * 3,\n" +
+        "        _ => acc / 3 + acc % 3,\n" +
+        "    }\n" +
+        "    res\n" +
+        "}\n\n" +
+        "fn main() {\n" +
+        "    mut p := Packet { tag: 9, len: 64, flags: 0x1234, body: [0; 64] }\n" +
+        "    mut xs: []u8 = []\n" +
+        "    xs.reserve(32)\n" +
+        "    _ := xs.try_reserve(64)\n" +
+        "    for i in 0..16 { xs.push(u8(i)); _ := xs.try_push(u8(i + 1)) }\n" +
+        "    base := fold_packet(&mut p, 1)\n" +
+        "    f := fn[base: i32](k: i32) -> i32 { base + k }\n" +
+        "    print(f(xs.len))\n" +
+        "}\n"
+    if !sys.write_text(stress_src, stress_code).ok {
+        return harness.fail("cannot write stress_esp.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", stress_src, "--target", "esp32", "-o", stress_bin.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(stress_bin.clone(), true) { return false }
+    stress_s0 := iram_seg_len(stress_bin)
+    if stress_s0 <= 0 || stress_s0 > 8192 {
+        return harness.fail(f"stress ESP32 IRAM segment too large ({stress_s0} bytes > 8192)")
+    }
+    true
+}
+
+fn check_iram_and_large_irom(compiler: string, work: string) -> bool {
+    mut res := harness.empty_output()
+
+    // 1. @iram attribute on free fn + impl + transitive callee; all-@iram program emits pure 0xE9 (no DIRO)
+    iram_src := work + "/all_iram.ddr"
+    iram_bin := work + "/all_iram.bin"
+    iram_code := "struct Counter { v: i32 }\n" +
+        "@iram impl Counter {\n" +
+        "    fn bump(&mut self, d: i32) { self.v += d }\n" +
+        "}\n" +
+        "fn helper_callee(x: i32) -> i32 { x * 2 + 1 }\n" +
+        "@iram fn main() {\n" +
+        "    mut c := Counter { v: helper_callee(5) }\n" +
+        "    c.bump(3)\n" +
+        "}\n"
+    if !sys.write_text(iram_src, iram_code).ok {
+        return harness.fail("cannot write all_iram.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", iram_src, "--target", "esp32", "-o", iram_bin.clone()], work, 0, false, 30000, &mut res) {
+        return false
+    }
+    if !verify_esp_image_opts(iram_bin, false, false) { return false }
+
+    // 2. Reject @iram with arguments
+    bad_iram_src := work + "/bad_iram.ddr"
+    if !sys.write_text(bad_iram_src, "@iram(1)\nfn main() {}\n").ok {
+        return harness.fail("cannot write bad_iram.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", bad_iram_src, "--target", "esp32", "-o", work + "/bad_iram.bin"], work, 1, false, 30000, &mut res) {
+        return false
+    }
+    if !text.contains(res.stderr_text(), "'@iram' takes no arguments") {
+        return harness.fail("expected '@iram' argument error, got:\n" + res.stderr_text())
+    }
+
+    // 3. Large (> 300 KB, multi-chunk!) Flash IROM binary with @iram helper + cross-chunk calls + DRAM relocs
+    big_src := work + "/large_irom.ddr"
+    big_bin := work + "/large_irom.bin"
+    mut src_buf: []u8 = []
+    bytes.append_utf8(&mut src_buf, "fn iram_leaf(x: i32) -> i32 { x * 3 + 7 }\n")
+    bytes.append_utf8(&mut src_buf, "@iram fn iram_entry(x: i32) -> i32 { iram_leaf(x) + 1 }\n")
+    n_fns := 460
+    for i in 0..n_fns {
+        nxt := if i + 1 < n_fns { f"chunk_fn_{i + 1}(acc)" } else { "iram_entry(acc)" }
+        bytes.append_utf8(&mut src_buf, f"fn chunk_fn_{i}(seed: i32) -> i32 {{\n")
+        bytes.append_utf8(&mut src_buf, "    mut acc := seed\n    mut buf: [i32; 16] = [0; 16]\n")
+        for k in 0..16 {
+            c := i * 17 + k * 31 + 10000
+            bytes.append_utf8(&mut src_buf, f"    buf[{k}] = acc.wrapping_add({c})\n")
+            bytes.append_utf8(&mut src_buf, f"    acc = acc.bit_xor(buf[{k}].wrapping_mul({k + 3}))\n")
+        }
+        bytes.append_utf8(&mut src_buf, f"    if acc == {i * 99991} {{ print(\"chunk_{i}\") }}\n")
+        bytes.append_utf8(&mut src_buf, f"    acc.wrapping_add({nxt})\n}}\n")
+    }
+    bytes.append_utf8(&mut src_buf, "fn main() { print(chunk_fn_0(42)) }\n")
+    if !sys.write_u8(big_src, &src_buf).ok {
+        return harness.fail("cannot write large_irom.ddr")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", big_src, "--target", "esp32", "-o", big_bin.clone()], work, 0, false, 60000, &mut res) {
+        return false
+    }
+    if !verify_esp_image(big_bin.clone(), true) { return false }
+    s0 := iram_seg_len(big_bin.clone())
+    irom := irom_seg_len(big_bin)
+    if s0 <= 0 || s0 > 4096 {
+        return harness.fail(f"large IROM program IRAM segment too large ({s0} bytes > 4096)")
+    }
+    if irom < 300000 {
+        return harness.fail(f"expected large multi-chunk IROM >= 300000 bytes, got {irom}")
+    }
+    true
 }
 
 fn main() -> i32 {
@@ -227,6 +478,8 @@ fn main() -> i32 {
     defer { _ := fs.remove_all(work) }
     ok := check_list_targets(cli.compiler, work) &&
         check_compile_esp32_programs(cli.compiler, work) &&
-        check_heap_fixture(cli.compiler, cli.source_root, work)
+        check_heap_fixture(cli.compiler, cli.source_root, work) &&
+        check_compact_codegen(cli.compiler, work) &&
+        check_iram_and_large_irom(cli.compiler, work)
     if ok { 0 } else { 1 }
 }

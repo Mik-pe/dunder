@@ -159,3 +159,14 @@ med överskjutande argument på stacken. Externa C-anrop har ett separat
 [FFI-kontrakt](ffi.md).
 Vanliga struct- och arrayparametrar använder Dunders interna lånekonvention;
 `move`-parametrar och resursägande returer överför ägarskapet.
+
+## Osignerade bitrepresentationer, FMA och FPCR/MXCSR (1.2.0)
+
+- `x.to_u32_bits() -> u32` och `f32.from_u32_bits(u32) -> f32`, samt
+  `x.to_u64_bits() -> u64` och `f64.from_u64_bits(u64) -> f64` ger direkta
+  osignerade bitkonverteringar utan signaturförlängning.
+- `x.mul_add(a, b)` beräknar sammansatt `x * a + b` med hårdvaru-`fmadd` på
+  ARM64 och libm `fma`/`fmaf` på x86-64.
+- `sys.fp_get_flush_to_zero()`, `sys.fp_set_flush_to_zero(bool)`,
+  `sys.fp_get_rounding()` och `sys.fp_set_rounding(FpRounding)` styr hårdvarans
+  FPCR (ARM64) och MXCSR (x86-64).

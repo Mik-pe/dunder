@@ -612,3 +612,21 @@ SHA-256 kontrolleras mot referensvektorer och används av den
 I `for item in &mut values` är `item` ett exklusivt lån av det aktuella
 arrayelementet. Loopen kan skriva genom lånet och använda `break` eller
 `continue`. Arrayens lagring förblir låst till loopens slut.
+
+## Systemnära moduler (1.2.0)
+
+- **`std.simd`**: 16-byte-justerade 128-bitars vektorer (`V128`, `F32x4`,
+  `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) med aritmetik, FMA,
+  kvadratrot, min/max, `round_to_f32()`, bytebyten, mättande byteoperationer
+  och `swizzle`.
+- **`std.vm`**: virtuellt minne och JIT-minneshantering (`alloc_rw`,
+  `alloc_jit`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`,
+  `jit_write_enable`, `icache_invalidate`, `page_size`).
+- **`std.thread`**: trådar ovanpå OS-trådAPI (`spawn_raw`, `ThreadHandle`,
+  `join`, `detach`, `yield_now`, `sleep_ms`, `sleep_us`, `current_id`,
+  `available_parallelism`).
+- **`std.sync`**: `AtomicU32`, `Mutex` och `Condvar` utöver befintliga
+  `AtomicI64`, `AtomicBool`, `Semaphore` och kanaler.
+- **`sys`**: `atomic_*_u32`, `atomic_fence`, `icache_invalidate` samt
+  `fp_get_control`/`fp_set_control`/`fp_set_flush_to_zero`/`fp_set_rounding`
+  (`FpRounding`).
