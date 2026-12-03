@@ -5,7 +5,7 @@
 // capability & unsafe gating (E5001/E5002), closure env lowering (S-11 E3099, PARAM_ENV),
 // and full expression/statement/pattern lowering for mir2.
 
-capability filesystem
+capability filesystem, unsafe
 
 import std.sys as sys
 import std.bytes.utf8 as utf8
@@ -2179,10 +2179,10 @@ fn instantiate_type_def(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[
                 if !mod_has_cap(&ctx, ssi_mod, CAP_UNSAFE) { continue }
                 if ssi_trait == "Sendable" {
                     ctx.prog.types.entries[ty_id].flags = ctx.prog.types.entries[ty_id].flags.bit_or(ht.TF_EXPLICIT_SENDABLE)
-                    ctx.prog.types.sealed = false
+                    ht.mark_dirty(&mut ctx.prog.types, ty_id)
                 } else if ssi_trait == "Sync" {
                     ctx.prog.types.entries[ty_id].flags = ctx.prog.types.entries[ty_id].flags.bit_or(ht.TF_EXPLICIT_SYNC)
-                    ctx.prog.types.sealed = false
+                    ht.mark_dirty(&mut ctx.prog.types, ty_id)
                 }
             } else {
                 // Safe generic `impl Sendable/Sync`: forbid @resource and verify fields structurally!
@@ -2234,7 +2234,7 @@ fn instantiate_type_def(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[
                     } else {
                         ctx.prog.types.entries[ty_id].flags = ctx.prog.types.entries[ty_id].flags.bit_or(ht.TF_EXPLICIT_SENDABLE)
                     }
-                    ctx.prog.types.sealed = false
+                    ht.mark_dirty(&mut ctx.prog.types, ty_id)
                 }
             }
         }
@@ -3309,7 +3309,7 @@ fn validate_send_sync_impls(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput) {
                 } else {
                     ctx.prog.types.entries[ty].flags = ctx.prog.types.entries[ty].flags.bit_or(ht.TF_EXPLICIT_SYNC)
                 }
-                ctx.prog.types.sealed = false
+                ht.mark_dirty(&mut ctx.prog.types, 0)
             }
             continue
         }
@@ -3373,7 +3373,7 @@ fn validate_send_sync_impls(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput) {
         } else {
             ctx.prog.types.entries[ty].flags = ctx.prog.types.entries[ty].flags.bit_or(ht.TF_EXPLICIT_SYNC)
         }
-        ctx.prog.types.sealed = false
+        ht.mark_dirty(&mut ctx.prog.types, 0)
     }
 
     // Re-seal so explicit Sendable/Sync flags propagate transitively into wrapper structs/enums,
@@ -3404,11 +3404,11 @@ fn validate_send_sync_impls(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput) {
                 ssi_trait := ctx.send_sync_impls[si].trait_name.clone()
                 if ssi_trait == "Sendable" && ctx.prog.types.entries[cty].flags.bit_and(ht.TF_EXPLICIT_SENDABLE) == 0 {
                     ctx.prog.types.entries[cty].flags = ctx.prog.types.entries[cty].flags.bit_or(ht.TF_EXPLICIT_SENDABLE)
-                    ctx.prog.types.sealed = false
+                    ht.mark_dirty(&mut ctx.prog.types, 0)
                     any_changed = true
                 } else if ssi_trait == "Sync" && ctx.prog.types.entries[cty].flags.bit_and(ht.TF_EXPLICIT_SYNC) == 0 {
                     ctx.prog.types.entries[cty].flags = ctx.prog.types.entries[cty].flags.bit_or(ht.TF_EXPLICIT_SYNC)
-                    ctx.prog.types.sealed = false
+                    ht.mark_dirty(&mut ctx.prog.types, 0)
                     any_changed = true
                 }
             }
@@ -12812,16 +12812,30 @@ fn enqueue_fn_refs_from_hir(ctx: &LowerCtx, fid: i32,
     }
 }
 
+@thread_safe
+fn next_lower_batch_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
+}
+
 struct LowerShared {
     mods: []hb.ModuleInput,
     imports: []hb.ImportEdge,
     base_ctx: LowerCtx,
     n_tys_init: i32,
     n_fns_init: i32,
+    fn_id_to_def: []i32,
+    initial_queued: []bool,
+    skip_std_body: []bool,
+    has_hooks: bool,
+    cand_fdis: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
 }
 
-struct LowerChunkIn {
-    fdis: []i32,
+struct LowerStealIn {
+    counter_addr: i64,
+    first_batch: i32,
 }
 
 struct DeltaType {
@@ -12840,15 +12854,20 @@ struct DeltaType {
     from_count: i32,
 }
 
-struct LowerChunkOut {
+struct LowerStealOut {
+    fdis: []i32,
     fns: []hb.HirFn,
     valid: []bool,
+    needs_remap: []bool,
     fn_dstart: []i32,
     fn_dend: []i32,
     fn_ts_start: []i32,
     fn_ts_end: []i32,
     fn_ss_start: []i32,
     fn_ss_end: []i32,
+    fn_ref_start: []i32,
+    fn_ref_end: []i32,
+    out_refs: []i32,
     out_ts: []TaskSpawnCheck,
     out_ss: []hb.SafeSendSyncCheck,
     delta_tys: []DeltaType,
@@ -12916,7 +12935,7 @@ fn extract_delta_types(t: &ht.TypeTable, n_tys_init: i32,
 }
 
 fn resolve_delta_ty(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.ImportEdge,
-    n_tys_init: i32, out: &LowerChunkOut, remap: &mut []i32, raw_ty: i32) -> i32 {
+    n_tys_init: i32, out: &LowerStealOut, remap: &mut []i32, raw_ty: i32) -> i32 {
     if raw_ty < n_tys_init { return raw_ty }
     idx := raw_ty - n_tys_init
     if idx < 0 || idx >= remap.len { return -1 }
@@ -13017,7 +13036,7 @@ fn resolve_delta_ty(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.
 }
 
 fn remap_hir_fn_types(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[]hb.ImportEdge,
-    hf: &mut hb.HirFn, n_tys_init: i32, n_fns_init: i32, out: &LowerChunkOut, remap: &mut []i32,
+    hf: &mut hb.HirFn, n_tys_init: i32, n_fns_init: i32, out: &LowerStealOut, remap: &mut []i32,
     dstart: i32, dend: i32) -> bool {
     for di in dstart..dend {
         _ := resolve_delta_ty(&mut ctx, &mods, &imports, n_tys_init, &out, &mut remap, n_tys_init + di)
@@ -13297,67 +13316,182 @@ fn lower_single_fn_body(ctx: &mut LowerCtx, mods: &[]hb.ModuleInput, imports: &[
     hf
 }
 
-fn lower_body_chunk_worker(move chunk: LowerChunkIn, sh: &LowerShared) -> LowerChunkOut {
+fn lower_lpt_cmp_desc(a_pos: i32, b_pos: i32, weights: &[]i32) -> bool {
+    wa := weights[a_pos]
+    wb := weights[b_pos]
+    wa > wb || (wa == wb && a_pos < b_pos)
+}
+
+fn lower_lpt_sift_down(heap: &mut []i32, start: i32, end: i32, weights: &[]i32) {
+    mut root := start
+    while root * 2 + 1 < end {
+        mut child := root * 2 + 1
+        if child + 1 < end && lower_lpt_cmp_desc(heap[child], heap[child + 1], &weights) {
+            child += 1
+        }
+        if lower_lpt_cmp_desc(heap[root], heap[child], &weights) {
+            tmp := heap[root]
+            heap[root] = heap[child]
+            heap[child] = tmp
+            root = child
+        } else {
+            return
+        }
+    }
+}
+
+fn sort_lower_cands_desc(cand: &mut []i32, wts: &[]i32) {
+    n := cand.len
+    if n <= 1 { return }
+    mut order: []i32 = []
+    order.reserve(n)
+    for i in 0..n { order.push(i) }
+    mut start := n / 2 - 1
+    while start >= 0 {
+        lower_lpt_sift_down(&mut order, start, n, &wts)
+        start -= 1
+    }
+    mut end := n - 1
+    while end > 0 {
+        tmp := order[0]
+        order[0] = order[end]
+        order[end] = tmp
+        lower_lpt_sift_down(&mut order, 0, end, &wts)
+        end -= 1
+    }
+    mut sorted_cand: []i32 = []
+    sorted_cand.reserve(n)
+    for i in 0..n { sorted_cand.push(cand[order[i]]) }
+    cand = move sorted_cand
+}
+
+fn hir_fn_needs_remap(hf: &hb.HirFn, n_tys_init: i32, n_fns_init: i32) -> bool {
+    if hf.ret_ty >= n_tys_init || hf.sig_ty >= n_tys_init { return true }
+    for li in 0..hf.locals.len {
+        if hf.locals[li].ty >= n_tys_init { return true }
+    }
+    for pi in 0..hf.pats.len {
+        if hf.pats[pi].ty >= n_tys_init { return true }
+    }
+    for si in 0..hf.stmts.len {
+        if hf.stmts[si].kind == .ForIter && hf.stmts[si].expr_b >= n_fns_init { return true }
+    }
+    for i in 0..hf.fn_ref_type_args.len {
+        if hf.fn_ref_type_args[i] >= n_tys_init { return true }
+    }
+    for ei in 0..hf.exprs.len {
+        if hf.exprs[ei].ty >= n_tys_init { return true }
+        ek := hf.exprs[ei].kind
+        if ek == .Call || ek == .MethodCall || ek == .FnRef {
+            ec := hf.exprs[ei].c
+            if ec != 4 || ek == .FnRef {
+                if hf.exprs[ei].a >= n_fns_init { return true }
+                if ek != .FnRef && hf.exprs[ei].b >= n_tys_init { return true }
+                if hf.exprs[ei].int_val > i64(n_tys_init) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn lower_body_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerStealOut {
     mut wctx := sh.base_ctx.clone()
     n_tys_init := sh.n_tys_init
-    m_cnt := chunk.fdis.len
+    n_fns_init := sh.n_fns_init
+    n_defs := sh.skip_std_body.len
+    mut out_fdis: []i32 = []
     mut out_fns: []hb.HirFn = []
     mut out_ok: []bool = []
+    mut out_need_remap: []bool = []
     mut out_dstart: []i32 = []
     mut out_dend: []i32 = []
     mut out_ts_start: []i32 = []
     mut out_ts_end: []i32 = []
     mut out_ss_start: []i32 = []
     mut out_ss_end: []i32 = []
+    mut out_ref_start: []i32 = []
+    mut out_ref_end: []i32 = []
+    mut out_refs: []i32 = []
     mut out_ts: []TaskSpawnCheck = []
     mut out_ss: []hb.SafeSendSyncCheck = []
-    out_fns.reserve(m_cnt)
-    out_ok.reserve(m_cnt)
-    out_dstart.reserve(m_cnt)
-    out_dend.reserve(m_cnt)
-    out_ts_start.reserve(m_cnt)
-    out_ts_end.reserve(m_cnt)
-    out_ss_start.reserve(m_cnt)
-    out_ss_end.reserve(m_cnt)
     mut used_loc: []bool = []
     mut is_let_loc: []bool = []
-    for k in 0..m_cnt {
-        fdi := chunk.fdis[k]
-        prev_fn := wctx.prog.fns.len
-        prev_ac := wctx.arr_cmp_fns.len()
-        prev_ts := wctx.task_spawn_checks.len
-        prev_ss := wctx.prog.safe_send_sync_checks.len
-        prev_em := wctx.prog.embed_starts.len
-        prev_dg := wctx.prog.diagnostics.len
-        d0 := wctx.prog.types.entries.len - n_tys_init
-        hf := lower_single_fn_body(&mut wctx, &sh.mods, &sh.imports, fdi, &mut used_loc, &mut is_let_loc)
-        d1 := wctx.prog.types.entries.len - n_tys_init
-        ok_body := wctx.prog.fns.len == prev_fn &&
-            wctx.pending_closures.len == 0 &&
-            wctx.arr_cmp_fns.len() == prev_ac &&
-            wctx.prog.embed_starts.len == prev_em &&
-            wctx.prog.diagnostics.len == prev_dg
-        if wctx.pending_closures.len > 0 { wctx.pending_closures.clear() }
-        out_dstart.push(d0)
-        out_dend.push(d1)
-        ts0 := out_ts.len
-        ss0 := out_ss.len
-        if ok_body {
-            for ti in prev_ts..wctx.task_spawn_checks.len {
-                out_ts.push(wctx.task_spawn_checks[ti])
+    mut ref_stamp: []i32 = []
+    ref_stamp.reserve(n_defs)
+    for _ in 0..n_defs { ref_stamp.push(0) }
+    mut cur_stamp := 0
+    n_batches := sh.batch_starts.len
+    mut next_pinned := win.first_batch
+    while true {
+        mut b := next_pinned
+        if b >= 0 { next_pinned = -1 } else { b = next_lower_batch_idx(win.counter_addr) }
+        if b >= n_batches { break }
+        bs := sh.batch_starts[b]
+        be := sh.batch_ends[b]
+        for k in bs..be {
+            fdi := sh.cand_fdis[k]
+            prev_fn := wctx.prog.fns.len
+            prev_ac := wctx.arr_cmp_fns.len()
+            prev_ts := wctx.task_spawn_checks.len
+            prev_ss := wctx.prog.safe_send_sync_checks.len
+            prev_em := wctx.prog.embed_starts.len
+            prev_dg := wctx.prog.diagnostics.len
+            d0 := wctx.prog.types.entries.len - n_tys_init
+            hf := lower_single_fn_body(&mut wctx, &sh.mods, &sh.imports, fdi, &mut used_loc, &mut is_let_loc)
+            d1 := wctx.prog.types.entries.len - n_tys_init
+            ok_body := wctx.prog.fns.len == prev_fn &&
+                wctx.pending_closures.len == 0 &&
+                wctx.arr_cmp_fns.len() == prev_ac &&
+                wctx.prog.embed_starts.len == prev_em &&
+                wctx.prog.diagnostics.len == prev_dg
+            if wctx.pending_closures.len > 0 { wctx.pending_closures.clear() }
+            out_fdis.push(fdi)
+            out_dstart.push(d0)
+            out_dend.push(d1)
+            ts0 := out_ts.len
+            ss0 := out_ss.len
+            ref0 := out_refs.len
+            if ok_body {
+                for ti in prev_ts..wctx.task_spawn_checks.len {
+                    out_ts.push(wctx.task_spawn_checks[ti])
+                }
+                for si in prev_ss..wctx.prog.safe_send_sync_checks.len {
+                    out_ss.push(wctx.prog.safe_send_sync_checks[si])
+                }
+                nr := if wctx.prog.types.entries.len == n_tys_init && wctx.prog.fns.len == n_fns_init {
+                    false
+                } else {
+                    hir_fn_needs_remap(&hf, n_tys_init, n_fns_init)
+                }
+                cur_stamp += 1
+                for ei in 0..hf.exprs.len {
+                    ek := hf.exprs[ei].kind
+                    if ek == .Call || ek == .MethodCall || ek == .FnRef {
+                        tid := hf.exprs[ei].a
+                        if tid >= 0 && tid < sh.fn_id_to_def.len {
+                            tfdi := sh.fn_id_to_def[tid]
+                            if tfdi >= 0 && !sh.initial_queued[tfdi] && !sh.skip_std_body[tfdi] &&
+                                ref_stamp[tfdi] != cur_stamp {
+                                ref_stamp[tfdi] = cur_stamp
+                                out_refs.push(tfdi)
+                            }
+                        }
+                    }
+                }
+                out_ts_start.push(ts0); out_ts_end.push(out_ts.len)
+                out_ss_start.push(ss0); out_ss_end.push(out_ss.len)
+                out_ref_start.push(ref0); out_ref_end.push(out_refs.len)
+                out_need_remap.push(nr)
+                out_fns.push(move hf)
+                out_ok.push(true)
+            } else {
+                out_ts_start.push(ts0); out_ts_end.push(ts0)
+                out_ss_start.push(ss0); out_ss_end.push(ss0)
+                out_ref_start.push(ref0); out_ref_end.push(ref0)
+                out_need_remap.push(false)
+                out_fns.push(hb.new_fn(-1, "", 0, -1, -1, 0))
+                out_ok.push(false)
             }
-            for si in prev_ss..wctx.prog.safe_send_sync_checks.len {
-                out_ss.push(wctx.prog.safe_send_sync_checks[si])
-            }
-            out_ts_start.push(ts0); out_ts_end.push(out_ts.len)
-            out_ss_start.push(ss0); out_ss_end.push(out_ss.len)
-            out_fns.push(move hf)
-            out_ok.push(true)
-        } else {
-            out_ts_start.push(ts0); out_ts_end.push(ts0)
-            out_ss_start.push(ss0); out_ss_end.push(ss0)
-            out_fns.push(hb.new_fn(-1, "", 0, -1, -1, 0))
-            out_ok.push(false)
         }
     }
     mut dtys: []DeltaType = []
@@ -13365,11 +13499,14 @@ fn lower_body_chunk_worker(move chunk: LowerChunkIn, sh: &LowerShared) -> LowerC
     mut dparams: []ht.ParamEntry = []
     mut dfroms: []ht.FromEdge = []
     extract_delta_types(&wctx.prog.types, n_tys_init, &mut dtys, &mut dargs, &mut dparams, &mut dfroms)
-    LowerChunkOut {
-        fns: move out_fns, valid: move out_ok,
+    LowerStealOut {
+        fdis: move out_fdis,
+        fns: move out_fns, valid: move out_ok, needs_remap: move out_need_remap,
         fn_dstart: move out_dstart, fn_dend: move out_dend,
         fn_ts_start: move out_ts_start, fn_ts_end: move out_ts_end,
         fn_ss_start: move out_ss_start, fn_ss_end: move out_ss_end,
+        fn_ref_start: move out_ref_start, fn_ref_end: move out_ref_end,
+        out_refs: move out_refs,
         out_ts: move out_ts, out_ss: move out_ss,
         delta_tys: move dtys, delta_args: move dargs,
         delta_params: move dparams, delta_froms: move dfroms,
@@ -13542,6 +13679,19 @@ fn lower_check_only_reachable_std_bodies(ctx: &mut LowerCtx, mods: &[]hb.ModuleI
 }
 
 fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports: &mut []hb.ImportEdge, jobs: i32, check_only: bool) {
+    if jobs > 1 {
+        for pid in 0..21 {
+            _ := ht.add_ref(&mut ctx.prog.types, pid)
+            _ := ht.add_mut_ref(&mut ctx.prog.types, pid)
+        }
+        for tdi in 0..ctx.type_defs.len {
+            cty := ctx.type_defs[tdi].concrete_ty
+            if cty >= 0 {
+                _ := ht.add_ref(&mut ctx.prog.types, cty)
+                _ := ht.add_mut_ref(&mut ctx.prog.types, cty)
+            }
+        }
+    }
     ht.seal(&mut ctx.prog.types)
     n_defs := ctx.fn_defs.len
     n_tys_init := ctx.prog.types.entries.len
@@ -13647,8 +13797,10 @@ fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports:
         }
     }
 
-    // Speculative parallel body lowering across `jobs` workers with 100% deterministic serial fallback
-    mut pre_outs: []LowerChunkOut = []
+    has_hooks := tot_th > 0 || tot_dh > 0
+
+    // Speculative dynamic guided work-stealing lowering across `jobs` workers with 100% deterministic serial fallback
+    mut pre_outs: []LowerStealOut = []
     mut pre_remaps: [][]i32 = []
     mut pre_chunk: []i32 = []
     mut pre_pos: []i32 = []
@@ -13673,42 +13825,31 @@ fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports:
             wts.push(bw)
         }
         if cand.len >= 32 {
-            // Sort candidates by descending body size (LPT)
+            // Sort candidates by descending body size (LPT) in O(N log N)
             nc := cand.len
-            for i in 1..nc {
-                kf := cand[i]
-                kw := wts[i]
-                mut j := i - 1
-                while j >= 0 && wts[j] < kw {
-                    cand[j + 1] = cand[j]
-                    wts[j + 1] = wts[j]
-                    j -= 1
-                }
-                cand[j + 1] = kf
-                wts[j + 1] = kw
+            sort_lower_cands_desc(&mut cand, &wts)
+            mut total_cand_w := 0
+            for i in 0..wts.len { total_cand_w += wts[i] }
+            mut n_workers := jobs
+            if total_cand_w < 16384 {
+                mut w_cap := (total_cand_w + 4095) / 4096
+                if w_cap < 2 { w_cap = 2 }
+                if n_workers > w_cap { n_workers = w_cap }
             }
-            mut n_chunks := jobs
-            if n_chunks > nc { n_chunks = nc }
-            mut chunks: []LowerChunkIn = []
-            mut loads: []i64 = []
-            for _ in 0..n_chunks {
-                chunks.push(LowerChunkIn { fdis: [] })
-                loads.push(0)
+            if n_workers > nc { n_workers = nc }
+
+            mut batch_starts: []i32 = []
+            mut batch_ends: []i32 = []
+            mut bp := 0
+            while bp < nc {
+                bsz := if bp < 16 { 1 } else if bp < 48 { 2 } else if bp < 144 { 4 } else { 16 }
+                mut bend := bp + bsz
+                if bend > nc { bend = nc }
+                batch_starts.push(bp)
+                batch_ends.push(bend)
+                bp = bend
             }
-            pre_chunk.reserve(n_defs)
-            pre_pos.reserve(n_defs)
-            for _ in 0..n_defs { pre_chunk.push(-1); pre_pos.push(-1) }
-            for i in 0..nc {
-                fdi := cand[i]
-                mut best := 0
-                for ci in 1..n_chunks {
-                    if loads[ci] < loads[best] { best = ci }
-                }
-                pre_chunk[fdi] = best
-                pre_pos[fdi] = chunks[best].fdis.len
-                chunks[best].fdis.push(fdi)
-                loads[best] += i64(wts[i]) + 256
-            }
+
             empty_ctx := LowerCtx {
                 prog: hb.new_program(ctx.platform), platform: ctx.platform,
                 type_defs: [], inst_cache: [], inst_arg_tys: [], fn_defs: [], const_defs: [],
@@ -13735,28 +13876,56 @@ fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports:
             moved_mods := replace(&mut mods, [])
             moved_imps := replace(&mut imports, [])
             moved_ctx := replace(&mut ctx, move empty_ctx)
+            moved_f2d := replace(&mut fn_id_to_def, [])
+            moved_iq := replace(&mut queued, [])
+            moved_ss := replace(&mut skip_std_body, [])
             mut sh := LowerShared {
                 mods: move moved_mods,
                 imports: move moved_imps,
                 base_ctx: move moved_ctx,
                 n_tys_init: n_tys_init,
                 n_fns_init: n_fns_init,
+                fn_id_to_def: move moved_f2d,
+                initial_queued: move moved_iq,
+                skip_std_body: move moved_ss,
+                has_hooks: has_hooks,
+                cand_fdis: move cand,
+                batch_starts: move batch_starts,
+                batch_ends: move batch_ends,
             }
-            pre_outs.reserve(n_chunks)
-            task scope lower_workers(jobs, shared sh) with (filesystem) {
-                mut tasks: []Task<LowerChunkOut> = []
-                tasks.reserve(n_chunks)
-                for ci in 0..n_chunks {
-                    ch := replace(&mut chunks[ci], LowerChunkIn { fdis: [] })
-                    tasks.push(lower_workers.spawn(lower_body_chunk_worker, move ch))
+            mut counter_slot: i64 = 1
+            counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
+            pre_outs.reserve(n_workers)
+            task scope lower_workers(n_workers - 1, shared sh) with (filesystem) {
+                mut tasks: []Task<LowerStealOut> = []
+                tasks.reserve(n_workers - 1)
+                for _ in 1..n_workers {
+                    win := LowerStealIn { counter_addr: counter_addr, first_batch: -1 }
+                    tasks.push(lower_workers.spawn(lower_body_steal_worker, move win))
                 }
-                for _ in 0..n_chunks {
+                main_in := LowerStealIn { counter_addr: counter_addr, first_batch: 0 }
+                pre_outs.push(lower_body_steal_worker(move main_in, &sh))
+                for _ in 1..n_workers {
                     pre_outs.push(tasks.remove(0).join())
                 }
             }
+            _ := counter_slot
             mods = move sh.mods
             imports = move sh.imports
             ctx = move sh.base_ctx
+            fn_id_to_def = move sh.fn_id_to_def
+            queued = move sh.initial_queued
+            skip_std_body = move sh.skip_std_body
+            pre_chunk.reserve(n_defs)
+            pre_pos.reserve(n_defs)
+            for _ in 0..n_defs { pre_chunk.push(-1); pre_pos.push(-1) }
+            for ci in 0..pre_outs.len {
+                for pos in 0..pre_outs[ci].fdis.len {
+                    fdi := pre_outs[ci].fdis[pos]
+                    pre_chunk[fdi] = ci
+                    pre_pos[fdi] = pos
+                }
+            }
             pre_remaps.reserve(pre_outs.len)
             for ci in 0..pre_outs.len {
                 dn := pre_outs[ci].delta_tys.len
@@ -13789,12 +13958,19 @@ fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports:
         if body_expr < 0 { continue }
 
         mut used_pre := false
+        mut pre_ci := -1
+        mut pre_p := -1
         if fdi < pre_chunk.len && pre_chunk[fdi] >= 0 {
             ci := pre_chunk[fdi]
             pos := pre_pos[fdi]
             if pre_outs[ci].valid[pos] {
                 mut pre_hf := replace(&mut pre_outs[ci].fns[pos], hb.new_fn(-1, "", 0, -1, -1, 0))
-                if remap_hir_fn_types(&mut ctx, &mods, &imports, &mut pre_hf, n_tys_init, n_fns_init, &pre_outs[ci], &mut pre_remaps[ci], pre_outs[ci].fn_dstart[pos], pre_outs[ci].fn_dend[pos]) {
+                remap_ok := if !pre_outs[ci].needs_remap[pos] {
+                    true
+                } else {
+                    remap_hir_fn_types(&mut ctx, &mods, &imports, &mut pre_hf, n_tys_init, n_fns_init, &pre_outs[ci], &mut pre_remaps[ci], pre_outs[ci].fn_dstart[pos], pre_outs[ci].fn_dend[pos])
+                }
+                if remap_ok {
                     mut ts_ss_ok := true
                     ts_s := pre_outs[ci].fn_ts_start[pos]
                     ts_e := pre_outs[ci].fn_ts_end[pos]
@@ -13817,6 +13993,8 @@ fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports:
                         for si in 0..mapped_ss.len { ctx.prog.safe_send_sync_checks.push(mapped_ss[si]) }
                         ctx.prog.fns[fid] = move pre_hf
                         used_pre = true
+                        pre_ci = ci
+                        pre_p = pos
                     }
                 }
             }
@@ -13830,12 +14008,24 @@ fn lower_all_fn_bodies(ctx: &mut LowerCtx, mods: &mut []hb.ModuleInput, imports:
         }
 
         // Enqueue any embedded stdlib callees and type hooks referenced by this function or its nested closures
-        while ty_seen.len < ctx.prog.types.entries.len { ty_seen.push(false) }
-        enqueue_fn_refs_from_hir(&ctx, fid, &fn_id_to_def, &ty_to_def, &ty_hook_start, &ty_hook_end, &ty_hook_fdis,
-            &def_hook_start, &def_hook_end, &def_hook_fdis, &skip_std_body, &mut ty_seen, &mut def_seen, &mut queued, &mut work)
-        for cfid in prev_fn_len..ctx.prog.fns.len {
-            enqueue_fn_refs_from_hir(&ctx, cfid, &fn_id_to_def, &ty_to_def, &ty_hook_start, &ty_hook_end, &ty_hook_fdis,
+        if used_pre && !has_hooks {
+            rs := pre_outs[pre_ci].fn_ref_start[pre_p]
+            re := pre_outs[pre_ci].fn_ref_end[pre_p]
+            for ri in rs..re {
+                tfdi := pre_outs[pre_ci].out_refs[ri]
+                if !queued[tfdi] {
+                    queued[tfdi] = true
+                    work.push(tfdi)
+                }
+            }
+        } else {
+            while ty_seen.len < ctx.prog.types.entries.len { ty_seen.push(false) }
+            enqueue_fn_refs_from_hir(&ctx, fid, &fn_id_to_def, &ty_to_def, &ty_hook_start, &ty_hook_end, &ty_hook_fdis,
                 &def_hook_start, &def_hook_end, &def_hook_fdis, &skip_std_body, &mut ty_seen, &mut def_seen, &mut queued, &mut work)
+            for cfid in prev_fn_len..ctx.prog.fns.len {
+                enqueue_fn_refs_from_hir(&ctx, cfid, &fn_id_to_def, &ty_to_def, &ty_hook_start, &ty_hook_end, &ty_hook_fdis,
+                    &def_hook_start, &def_hook_end, &def_hook_fdis, &skip_std_body, &mut ty_seen, &mut def_seen, &mut queued, &mut work)
+            }
         }
     }
     if check_only {
