@@ -22,17 +22,21 @@ UTF-8-byteoffset i den angivna filen. Slutpositionen är exklusiv.
 `--target wasm32` eller `wasm32-wasi` väljer Wasms pekarbredd även vid
 typkontrollen.
 
-## Bygg om ett projekt
+## Bygg om ett projekt och återanvänd check/run
 
-Vanlig `dunder build` från ett projekt återanvänder den publicerade binären när
-kompilatorn, byggargumenten, de upplösta källorna och inbäddade resurser är
-identiska. Kompilatorn läser projektet på nytt och kontrollerar binärens
-SHA-256. En ändrad eller borttagen binär byggs om. Lyckade byggen sparar
-ett kvitto i användarens cachekatalog under `dunder/builds`. Vid en träff
-skrivs byggets varningar ut igen.
+Vanlig `dunder build` från ett projekt, `dunder run` (oavsett argument efter
+`--`) samt `dunder check` återanvänder tidigare resultat när kompilatorn,
+byggargumenten, de upplösta källorna och inbäddade resurser är identiska.
+Kompilatorn läser projektet på nytt och kontrollerar inmatningarnas (samt för
+`build`/`run` den publicerade binärens) SHA-256. En ändrad eller borttagen
+binär byggs om. Lyckade byggen och körningar sparar ett kvitto i användarens
+cachekatalog under `dunder/builds`, och lyckade `check`-körningar sparar ett
+kvitto under `dunder/checks`. Vid en träff skrivs eventuella varningar ut igen.
 
-Byggen med explicit källfil, `--timings`, `--agent`, `--debug`, `--app` eller
-`--incremental` kör hela byggkedjan.
+Byggen med `--timings`, `--agent`, `--debug`, `--app`, `--runtime-profile` eller
+`--incremental` (och för `build` med explicit källfil) kör hela kedjan.
+`dunder check` hoppar över kvittot vid `--timings`, `--agent` och
+`--profile-compiler`.
 
 ## Återanvänd maskinkod
 
@@ -54,8 +58,8 @@ v2-bygge i stället för att aktivera per-funktionscachen.
 ## Mät byggkedjans faser
 
 `--timings` skriver en sammanfattningsrad i textformat på stdout för `check`
-(`check-v2 timings: parse=... lower=... mono=... mir2=...`) och för `build`
-eller `install` (`build-v2 timings: parse=... lower=... mono=... mir2=... emit=... image=... total=...`),
+(`check-v2 timings: load=... parse=... lower=... mono=... mir2=... total=...`) och för `build`
+eller `install` (`build-v2 timings: load=... parse=... lower=... mono=... mir2=... emit=... image=... total=...`),
 inklusive antal typer, funktioner och sänkta kroppar. Flaggan ger ingen
 tidsutskrift för `run` eller `test` och redovisar inga återanvändningsantal.
 

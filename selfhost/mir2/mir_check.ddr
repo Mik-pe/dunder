@@ -28,6 +28,7 @@ struct CheckStealIn {
     batch_starts: []i32,
     batch_ends: []i32,
     check_only: bool,
+    keep_bodies: bool,
 }
 
 struct CheckStealOut {
@@ -118,8 +119,10 @@ fn check_steal_worker(move win: CheckStealIn, prog: &hb.HirProgram) -> CheckStea
             for _ in d_start..diags.len {
                 diag_orig_idx.push(orig_idx)
             }
-            orig_indices.push(orig_idx)
-            bodies.push(move body)
+            if win.keep_bodies {
+                orig_indices.push(orig_idx)
+                bodies.push(move body)
+            }
         }
     }
     CheckStealOut {
@@ -242,6 +245,16 @@ fn sort_indices_desc_by_weight(order: &mut []i32, weights: &[]i32) {
     }
 }
 
+fn hir_has_addr_of(prog: &hb.HirProgram, concrete_ids: &[]i32) -> bool {
+    for idx in 0..concrete_ids.len {
+        hf := &prog.fns[concrete_ids[idx]]
+        for ei in 0..hf.exprs.len {
+            if hf.exprs[ei].kind == .AddrOf { return true }
+        }
+    }
+    false
+}
+
 fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_only: bool) -> CheckResult {
     mut bodies: []mb.MirBody = []
     mut diags: []diag.Diagnostic = []
@@ -256,16 +269,20 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
 
     mut concrete_ids: []i32 = []
     concrete_ids.reserve(prog.fns.len)
+    mut total_weight := 0
     for fn_id in 0..prog.fns.len {
         f := &prog.fns[fn_id]
         if f.is_extern || f.is_generic_template || f.body_stmt < 0 { continue }
         if check_only && is_frozen_std_fn(&prog, fn_id) { continue }
         if reach_only && fn_id < needed.len && !needed[fn_id] { continue }
         concrete_ids.push(fn_id)
+        total_weight += f.stmts.len + f.exprs.len
     }
 
-    if jobs <= 1 || concrete_ids.len < 64 {
-        bodies.reserve(concrete_ids.len)
+    keep_bodies := !check_only || hir_has_addr_of(&prog, &concrete_ids)
+
+    if jobs <= 1 || concrete_ids.len <= 1 || (concrete_ids.len < 16 && total_weight < 2048) {
+        if keep_bodies { bodies.reserve(concrete_ids.len) }
         for idx in 0..concrete_ids.len {
             fn_id := concrete_ids[idx]
             d_start := diags.len
@@ -285,15 +302,20 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
             if !check_only {
                 mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
             }
-            bodies.push(move body)
+            if keep_bodies { bodies.push(move body) }
         }
-        if !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) { ok = false }
+        if keep_bodies && !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) { ok = false }
         return CheckResult { ok: ok, bodies: move bodies, diagnostics: move diags }
     } else {
-        // Dynamic guided work-stealing in descending HIR-weight order across `jobs` threads
-        // (jobs-1 workers + main thread): zero oversubscription and optimal balance on heterogeneous P+E cores!
+        // Dynamic guided work-stealing in descending HIR-weight order across `n_workers` threads
+        // (n_workers-1 workers + main thread): zero oversubscription and optimal balance on heterogeneous P+E cores!
         n_conc := concrete_ids.len
         mut n_workers := jobs
+        if total_weight < 4096 {
+            mut w_cap := (total_weight + 1023) / 1024
+            if w_cap < 2 { w_cap = 2 }
+            if n_workers > w_cap { n_workers = w_cap }
+        }
         if n_workers > n_conc { n_workers = n_conc }
 
         mut weights: []i32 = []
@@ -341,6 +363,7 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
                     batch_starts: batch_starts.clone(),
                     batch_ends: batch_ends.clone(),
                     check_only: check_only,
+                    keep_bodies: keep_bodies,
                 }
                 tasks.push(mir_workers.spawn(check_steal_worker, move win))
             }
@@ -352,6 +375,7 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
                 batch_starts: move batch_starts,
                 batch_ends: move batch_ends,
                 check_only: check_only,
+                keep_bodies: keep_bodies,
             }
             outs.push(check_steal_worker(move main_in, &prog))
             for _ in 1..n_workers {
@@ -363,17 +387,21 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
         // Reassemble bodies and diagnostics in EXACT deterministic 0..n_conc fn_id order!
         mut owner_w: []i32 = []
         mut owner_pos: []i32 = []
-        owner_w.reserve(n_conc)
-        owner_pos.reserve(n_conc)
-        for _ in 0..n_conc { owner_w.push(-1); owner_pos.push(-1) }
+        if keep_bodies {
+            owner_w.reserve(n_conc)
+            owner_pos.reserve(n_conc)
+            for _ in 0..n_conc { owner_w.push(-1); owner_pos.push(-1) }
+        }
         mut total_worker_diags := 0
         for wi in 0..outs.len {
             if !outs[wi].ok { ok = false }
             total_worker_diags += outs[wi].diagnostics.len
-            for pos in 0..outs[wi].orig_indices.len {
-                oi := outs[wi].orig_indices[pos]
-                owner_w[oi] = wi
-                owner_pos[oi] = pos
+            if keep_bodies {
+                for pos in 0..outs[wi].orig_indices.len {
+                    oi := outs[wi].orig_indices[pos]
+                    owner_w[oi] = wi
+                    owner_pos[oi] = pos
+                }
             }
         }
         if total_worker_diags > 0 {
@@ -410,15 +438,17 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
                 diags.push(diag.clone_diag(&outs[dw[s]].diagnostics[dp[s]]))
             }
         }
-        bodies.reserve(n_conc)
-        for idx in 0..n_conc {
-            wi := owner_w[idx]
-            pos := owner_pos[idx]
-            b := replace(&mut outs[wi].bodies[pos], mb.new_body(-1, -1, "", "", -1, 0, 0, false))
-            bodies.push(move b)
-        }
-        if !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) {
-            ok = false
+        if keep_bodies {
+            bodies.reserve(n_conc)
+            for idx in 0..n_conc {
+                wi := owner_w[idx]
+                pos := owner_pos[idx]
+                b := replace(&mut outs[wi].bodies[pos], mb.new_body(-1, -1, "", "", -1, 0, 0, false))
+                bodies.push(move b)
+            }
+            if !mir_escape.check_program_escapes(&prog, &bodies, &mut diags) {
+                ok = false
+            }
         }
         return CheckResult { ok: ok, bodies: move bodies, diagnostics: move diags }
     }

@@ -1,6 +1,7 @@
 capability filesystem, unsafe
 
 import agent
+import budget
 import cli
 import dependencies
 import fmt
@@ -554,29 +555,30 @@ fn resolve_dep_graph(state: &State, directory: string, inputs: &mut []ConfigInpu
     }
 }
 
-fn binding_module(raw_type: string, loaded: &modules.Loaded) -> i32 {
-    name := base_type_name(raw_type)
-    prefix := "__dunder_module_"
-    if !text.starts_with(name, prefix) { return -1 }
-    id := parse.integer(name[prefix.len..name.len])
-    if !id.ok || id.value < 0 || id.value >= i64(loaded.symbol_owners.len) { return -1 }
-    loaded.symbol_owners[i32(id.value)]
-}
-
-fn lsp_parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge) {
+fn lsp_parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge) {
     n := loaded.paths.len
     mut json_mod := -1
     for i in 0..n {
         if loaded.paths[i] == "<stdlib/json.ddr>" { json_mod = i; break }
     }
     has_json := json_mod >= 0
+    mut ser_used: []i32 = []
+    mut ser_diags: []diag.Diagnostic = []
+    mods.reserve(n + 2)
     for i in 0..n {
         path := loaded.paths[i].clone()
         source := if i < loaded.sources.len { loaded.sources[i].clone() } else { "" }
         caps := if i < loaded.module_caps.len { loaded.module_caps[i] } else { 0 }
         mut toks := lexer.scan(source.clone(), false)
+        if v2_ctx.active {
+            modules.check_v2_module_tokens(&v2_ctx, i, &toks, &mut ser_used, &mut ser_diags)
+        }
         derive.expand_v2(&mut toks, has_json)
-        tree := parser.parse_tokens(path.clone(), &toks)
+        tree := if i == 0 {
+            parser.parse_tokens(path.clone(), &toks)
+        } else {
+            parser.parse_tokens_no_source(path.clone(), &toks)
+        }
         if has_json {
             edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
         }
@@ -599,6 +601,16 @@ fn lsp_parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInp
         }
         mods.push(hir_body.ModuleInput { mod_id: i, path: move path, source: move source, caps_mask: caps, ast: move tree })
     }
+    if v2_ctx.active {
+        mut used_flags: []bool = []
+        used_flags.reserve(v2_ctx.tracked_import_owners.len)
+        for _ in 0..v2_ctx.tracked_import_owners.len { used_flags.push(false) }
+        for ui in 0..ser_used.len {
+            idx := ser_used[ui]
+            if idx >= 0 && idx < used_flags.len { used_flags[idx] = true }
+        }
+        modules.finalize_v2_body_checks(&v2_ctx, &used_flags, &ser_diags, &mut loaded)
+    }
     for ik in 0..loaded.imports.len() {
         k := loaded.imports.key_at(ik)
         if k.len > 6 && k[0..6] == "__sym:" {
@@ -615,44 +627,49 @@ fn lsp_parse_v2_modules(loaded: &modules.Loaded, mods: &mut []hir_body.ModuleInp
                 for di in 0..c1 { own = own * 10 + i32(rest[di] - 48) }
                 al_sym := "__sym:" + rest[(c1 + 1)..rest.len]
                 tmod := i32(loaded.imports.get_or(k.clone(), -1))
-                if tmod >= 0 {
+                if tmod >= 0 || tmod == -2 {
                     edges.push(hir_body.ImportEdge { owner_mod: own, alias: move al_sym, target_mod: tmod })
                 }
             }
         }
     }
     pre_src := bundled.core_prelude()
-    pre_tree := parser.parse_source("<core_prelude>", pre_src.clone())
+    mut pre_tree := parser.parse_source("<core_prelude>", pre_src.clone())
+    pre_tree.source = ""
     mods.push(hir_body.ModuleInput { mod_id: n, path: "<core_prelude>", source: move pre_src, caps_mask: 0, ast: move pre_tree })
-    ff_src := bundled.float_formatter()
-    ff_tree := parser.parse_source("<float_formatter>", ff_src.clone())
-    mods.push(hir_body.ModuleInput { mod_id: n + 1, path: "<float_formatter>", source: move ff_src, caps_mask: 0, ast: move ff_tree })
+    mods.push(hir_body.ModuleInput { mod_id: n + 1, path: "<float_formatter>", source: "", caps_mask: 0, ast: ast.new_module("<float_formatter>", "") })
 }
 
 fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysis {
     mut inputs: []ConfigInput = []
     dep_graph := resolve_dep_graph(&state, directory, &mut inputs)
-    mut lexing := modules.serial_lexing()
-    lexing.symbol_owners = true
-    mut empty_toks := lexer.empty(false)
-    mut loaded := modules.load_group_with_overlays(doc_path, false, false, -1, false, &mut empty_toks,
-        &dep_graph, &lexing, &state.doc_paths, &state.doc_texts)
+    lexing := modules.serial_lexing()
+    mut v2_ctx := modules.empty_v2_body_check_ctx()
+    mut loaded := modules.load_group_v2_with_overlays(doc_path, &dep_graph, &lexing,
+        &state.doc_paths, &state.doc_texts, &mut v2_ctx)
     source := source_for(&state, &loaded, doc_path)
-    root := parser.parse_source(doc_path, source)
     lines := positions.index(source)
+    mut root := ast.new_module(doc_path, source.clone())
     mut bindings: []Binding = []
     mut items: []diag.Diagnostic = []
     if loaded.ok {
         mut mods: []hir_body.ModuleInput = []
         mut edges: []hir_body.ImportEdge = []
-        lsp_parse_v2_modules(&loaded, &mut mods, &mut edges)
-        mut prog := hir_lower.lower_modules(&mods, &edges, state.default_target)
+        lsp_parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges)
+        lsp_jobs := if loaded.paths.len >= 12 { budget.host_cpus(state.default_target) } else { 1 }
+        mut prog := hir_lower.lower_modules_parallel_check(&mut mods, &mut edges, state.default_target, lsp_jobs)
+        if mods.len > 0 {
+            root = replace(&mut mods[0].ast, ast.new_module("", ""))
+        } else {
+            root = parser.parse_source(doc_path, source)
+        }
         for i in 0..loaded.diagnostics.len { items.push(diag.clone_diag(&loaded.diagnostics[i])) }
-        for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
         if prog.ok {
             hir_mono.monomorphize(&mut prog)
-            res := mir_check.check_program_parallel(&prog, 1)
+            res := mir_check.check_program_only_parallel(&prog, lsp_jobs)
             for i in 0..res.diagnostics.len { items.push(diag.clone_diag(&res.diagnostics[i])) }
+        } else {
+            for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
         }
         diag.sort_resolved(&mut items)
         for fi in 0..prog.fns.len {
@@ -681,6 +698,7 @@ fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysi
             }
         }
     } else {
+        root = parser.parse_source(doc_path, source)
         items = agent.resolve_loader_diagnostics(&loaded)
     }
     // Only the source-level data survives the compiler session.

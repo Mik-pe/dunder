@@ -202,20 +202,20 @@ fn lex_header_chunk_worker(move chunk: LexWaveIn) -> LexWaveOut {
 fn lex_wave_headers_v2(loader: &mut modules.Loader, first: i32, last: i32, workers: i32) {
     n := last - first
     if n <= 1 || workers <= 1 {
-        modules.scan_wave_serial(&mut loader, first, last, 1)
+        modules.scan_wave_headers_serial(&mut loader, first, last, 1)
         return
     }
     mut total: i64 = 0
     for owner in first..last {
         size := modules.module_bytes(&loader, owner)
         if size > 2097152 {
-            modules.scan_wave_serial(&mut loader, first, last, 1)
+            modules.scan_wave_headers_serial(&mut loader, first, last, 1)
             return
         }
         total += i64(size)
     }
     if total < 16384 {
-        modules.scan_wave_serial(&mut loader, first, last, 1)
+        modules.scan_wave_headers_serial(&mut loader, first, last, 1)
         return
     }
     mut n_chunks := workers
@@ -288,7 +288,9 @@ struct ParseChunkIn {
     paths: []string,
     sources: []string,
     caps: []i32,
+    root_pkg_user: []bool,
     has_json: bool,
+    unused_functions: bool,
 }
 
 struct ParseChunkOut {
@@ -299,14 +301,59 @@ struct ParseChunkOut {
     diag_counts: []i32,
 }
 
+fn collect_unused_functions(path: string, tree: &ast.Module, toks: &lexer.Tokens, diags: &mut []diag.Diagnostic) {
+    if !tree.ok { return }
+    mut candidates := Map<string, i64>::new()
+    for i in 0..tree.items.len {
+        item := &tree.items[i]
+        if item.kind == .Fn && !item.is_pub && !item.is_test && item.attr_count == 0 && item.name != "main" {
+            candidates.put(item.name.clone(), i64(i))
+        }
+    }
+    if candidates.len() == 0 { return }
+    n_toks := toks.kinds.len
+    for t in 0..n_toks {
+        if toks.kinds[t] != .Name { continue }
+        name := &toks.texts[t]
+        id := i32(candidates.get_or(name.clone(), -1))
+        if id < 0 { continue }
+        if t > 0 && toks.kinds[t - 1] == .Symbol && (toks.texts[t - 1] == "." || toks.texts[t - 1] == "::") { continue }
+        at := toks.starts[t]
+        item := &tree.items[id]
+        if at == item.name_span.start || (at >= item.body_span.start && at < item.body_span.end) { continue }
+        _ := candidates.remove(name.clone())
+    }
+    for i in 0..tree.items.len {
+        item := &tree.items[i]
+        if !candidates.contains(item.name) { continue }
+        diags.push(diag.Diagnostic {
+            severity: .Warning,
+            code: "W1003",
+            path: path.clone(),
+            start: item.name_span.start,
+            end: item.name_span.end,
+            message: "private function '" + item.name + "' has no references outside its own definition",
+            note_path: "",
+            note_start: -1,
+            note_end: -1,
+            note_message: "",
+            help: "",
+        })
+    }
+}
+
 fn parse_one_v2(v2_ctx: &modules.V2BodyCheckCtx, mod_id: i32, path: string, source: string, has_json: bool,
-    used_imports: &mut []i32, diags: &mut []diag.Diagnostic) -> ast.Module {
+    check_unused_fns: bool, used_imports: &mut []i32, diags: &mut []diag.Diagnostic) -> ast.Module {
     mut toks := lexer.scan(source, false)
     if mod_id >= 0 && v2_ctx.active {
         modules.check_v2_module_tokens(&v2_ctx, mod_id, &toks, &mut used_imports, &mut diags)
     }
     derive.expand_v2(&mut toks, has_json)
-    parser.parse_tokens_no_source(path, &toks)
+    tree := parser.parse_tokens_no_source(path, &toks)
+    if check_unused_fns {
+        collect_unused_functions(path, &tree, &toks, &mut diags)
+    }
+    tree
 }
 
 fn parse_chunk_worker(move chunk: ParseChunkIn, v2_ctx: &modules.V2BodyCheckCtx) -> ParseChunkOut {
@@ -327,7 +374,8 @@ fn parse_chunk_worker(move chunk: ParseChunkIn, v2_ctx: &modules.V2BodyCheckCtx)
             toks_pre := lexer.scan(s, false)
             parser.parse_tokens_no_source(p, &toks_pre)
         } else {
-            parse_one_v2(&v2_ctx, mod_id, p, s, chunk.has_json, &mut used_imports, &mut diags)
+            check_unused := chunk.unused_functions && k < chunk.root_pkg_user.len && chunk.root_pkg_user[k]
+            parse_one_v2(&v2_ctx, mod_id, p, s, chunk.has_json, check_unused, &mut used_imports, &mut diags)
         }
         diag_starts.push(d0)
         diag_counts.push(diags.len - d0)
@@ -354,14 +402,18 @@ fn find_json_mod_id(loaded: &modules.Loaded) -> i32 {
     -1
 }
 
-fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge, jobs: i32) {
+fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge, jobs: i32, check_only: bool, unused_functions: bool) {
     n := loaded.paths.len
     json_mod := find_json_mod_id(&loaded)
     has_json := json_mod >= 0
     pre_src := bundled.core_prelude()
-    ff_src := bundled.float_formatter()
-    if jobs > 1 && n >= 8 {
-        total_n := n + 2
+    ff_src := if check_only { "" } else { bundled.float_formatter() }
+    mut total_src_bytes: i64 = i64(pre_src.len) + i64(ff_src.len)
+    for i in 0..n {
+        if i < loaded.sources.len { total_src_bytes += i64(loaded.sources[i].len) }
+    }
+    if jobs > 1 && n >= 4 && total_src_bytes >= 16384 {
+        total_n := if check_only { n + 1 } else { n + 2 }
         mut n_chunks := jobs
         if n_chunks > total_n { n_chunks = total_n }
         // Sort module indices by descending source length for LPT load balancing
@@ -374,7 +426,9 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
             lens.push(if i < loaded.sources.len { loaded.sources[i].len } else { 0 })
         }
         order.push(n); lens.push(pre_src.len)
-        order.push(n + 1); lens.push(ff_src.len)
+        if !check_only {
+            order.push(n + 1); lens.push(ff_src.len)
+        }
         m_todo := order.len
         for i in 1..m_todo {
             key_ord := order[i]
@@ -391,7 +445,7 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
         mut chunks: []ParseChunkIn = []
         mut loads: []i64 = []
         for _ in 0..n_chunks {
-            chunks.push(ParseChunkIn { indices: [], paths: [], sources: [], caps: [], has_json: has_json })
+            chunks.push(ParseChunkIn { indices: [], paths: [], sources: [], caps: [], root_pkg_user: [], has_json: has_json, unused_functions: unused_functions })
             loads.push(0)
         }
         mut mod_chunk: []i32 = []
@@ -412,16 +466,19 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
                 chunks[best].paths.push(loaded.paths[idx].clone())
                 chunks[best].sources.push(if idx < loaded.sources.len { loaded.sources[idx].clone() } else { "" })
                 chunks[best].caps.push(if idx < loaded.module_caps.len { loaded.module_caps[idx] } else { 0 })
+                chunks[best].root_pkg_user.push(if idx < loaded.root_pkg_user.len { loaded.root_pkg_user[idx] } else { false })
             } else if idx == n {
                 chunks[best].indices.push(-1)
                 chunks[best].paths.push("<core_prelude>")
                 chunks[best].sources.push(pre_src.clone())
                 chunks[best].caps.push(0)
+                chunks[best].root_pkg_user.push(false)
             } else {
                 chunks[best].indices.push(-2)
                 chunks[best].paths.push("<float_formatter>")
                 chunks[best].sources.push(ff_src.clone())
                 chunks[best].caps.push(0)
+                chunks[best].root_pkg_user.push(false)
             }
             loads[best] += i64(lens[oi]) + 512
         }
@@ -431,11 +488,21 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
             mut tasks: []Task<ParseChunkOut> = []
             tasks.reserve(n_chunks)
             for ci in 0..n_chunks {
-                ch := replace(&mut chunks[ci], ParseChunkIn { indices: [], paths: [], sources: [], caps: [], has_json: has_json })
+                ch := replace(&mut chunks[ci], ParseChunkIn { indices: [], paths: [], sources: [], caps: [], root_pkg_user: [], has_json: has_json, unused_functions: unused_functions })
                 tasks.push(parse_workers.spawn(parse_chunk_worker, move ch))
             }
             for _ in 0..n_chunks {
                 outs.push(tasks.remove(0).join())
+            }
+        }
+        mut all_diags: []diag.Diagnostic = []
+        for i in 0..n {
+            ci := mod_chunk[i]
+            pos := mod_pos[i]
+            ds := outs[ci].diag_starts[pos]
+            dc := outs[ci].diag_counts[pos]
+            for dk in 0..dc {
+                all_diags.push(diag.clone_diag(&outs[ci].diags[ds + dk]))
             }
         }
         if v2_ctx.active {
@@ -448,19 +515,13 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
                     if idx >= 0 && idx < used_flags.len { used_flags[idx] = true }
                 }
             }
-            mut all_diags: []diag.Diagnostic = []
-            for i in 0..n {
-                ci := mod_chunk[i]
-                pos := mod_pos[i]
-                ds := outs[ci].diag_starts[pos]
-                dc := outs[ci].diag_counts[pos]
-                for dk in 0..dc {
-                    all_diags.push(diag.clone_diag(&outs[ci].diags[ds + dk]))
-                }
-            }
             modules.finalize_v2_body_checks(&v2_ctx, &used_flags, &all_diags, &mut loaded)
+        } else {
+            for di in 0..all_diags.len {
+                loaded.diagnostics.push(diag.clone_diag(&all_diags[di]))
+            }
         }
-        mods.reserve(total_n)
+        mods.reserve(n + 2)
         for i in 0..n {
             ci := mod_chunk[i]
             pos := mod_pos[i]
@@ -525,11 +586,21 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
         })
         pre_in.mod_id = n
         mods.push(move pre_in)
-        mut ff_in := replace(&mut outs[mod_chunk[n + 1]].mods[mod_pos[n + 1]], hir_body.ModuleInput {
-            mod_id: 0, path: "", source: "", caps_mask: 0, ast: ast.new_module("", ""),
-        })
-        ff_in.mod_id = n + 1
-        mods.push(move ff_in)
+        if check_only {
+            mods.push(hir_body.ModuleInput {
+                mod_id: n + 1,
+                path: "<float_formatter>",
+                source: "",
+                caps_mask: 0,
+                ast: ast.new_module("<float_formatter>", ""),
+            })
+        } else {
+            mut ff_in := replace(&mut outs[mod_chunk[n + 1]].mods[mod_pos[n + 1]], hir_body.ModuleInput {
+                mod_id: 0, path: "", source: "", caps_mask: 0, ast: ast.new_module("", ""),
+            })
+            ff_in.mod_id = n + 1
+            mods.push(move ff_in)
+        }
         return
     }
     mods.reserve(n + 2)
@@ -539,7 +610,8 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
         path := loaded.paths[i].clone()
         source := if i < loaded.sources.len { loaded.sources[i].clone() } else { "" }
         caps := if i < loaded.module_caps.len { loaded.module_caps[i] } else { 0 }
-        tree := parse_one_v2(&v2_ctx, i, path, source, has_json, &mut ser_used, &mut ser_diags)
+        check_unused := unused_functions && i < loaded.root_pkg_user.len && loaded.root_pkg_user[i]
+        tree := parse_one_v2(&v2_ctx, i, path, source, has_json, check_unused, &mut ser_used, &mut ser_diags)
         if has_json {
             edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
         }
@@ -581,6 +653,10 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
             if idx >= 0 && idx < used_flags.len { used_flags[idx] = true }
         }
         modules.finalize_v2_body_checks(&v2_ctx, &used_flags, &ser_diags, &mut loaded)
+    } else {
+        for di in 0..ser_diags.len {
+            loaded.diagnostics.push(diag.clone_diag(&ser_diags[di]))
+        }
     }
     imp_keys := loaded.imports.keys()
     for ki in 0..imp_keys.len {
@@ -617,15 +693,25 @@ fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx
         caps_mask: 0,
         ast: move pre_tree,
     })
-    mut ff_tree := parser.parse_source("<float_formatter>", ff_src)
-    ff_tree.source = ""
-    mods.push(hir_body.ModuleInput {
-        mod_id: loaded.paths.len + 1,
-        path: "<float_formatter>",
-        source: move ff_src,
-        caps_mask: 0,
-        ast: move ff_tree,
-    })
+    if check_only {
+        mods.push(hir_body.ModuleInput {
+            mod_id: loaded.paths.len + 1,
+            path: "<float_formatter>",
+            source: "",
+            caps_mask: 0,
+            ast: ast.new_module("<float_formatter>", ""),
+        })
+    } else {
+        mut ff_tree := parser.parse_source("<float_formatter>", ff_src)
+        ff_tree.source = ""
+        mods.push(hir_body.ModuleInput {
+            mod_id: loaded.paths.len + 1,
+            path: "<float_formatter>",
+            source: move ff_src,
+            caps_mask: 0,
+            ast: move ff_tree,
+        })
+    }
 }
 
 fn append_loader_diagnostics_v2(loaded: &modules.Loaded, prog: &hir_body.HirProgram, items: &mut []diag.Diagnostic) {
@@ -652,11 +738,11 @@ fn append_loader_diagnostics_v2(loaded: &modules.Loaded, prog: &hir_body.HirProg
     }
 }
 
-fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, options: &cli.Options, platform: i32, compile_jobs: i32) -> i32 {
+fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, options: &cli.Options, platform: i32, compile_jobs: i32, load_ns: i64, receipt: &build_receipt.Receipt, default_target: i32) -> i32 {
     t0 := if options.timings { time.monotonic_ns() } else { 0 }
     mut mods: []hir_body.ModuleInput = []
     mut edges: []hir_body.ImportEdge = []
-    parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges, compile_jobs)
+    parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges, compile_jobs, true, options.unused_functions)
     if !loaded.ok {
         loader_items := agent.resolve_loader_diagnostics(&loaded)
         if options.agent {
@@ -669,11 +755,10 @@ fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
     }
 
     t1 := if options.timings { time.monotonic_ns() } else { 0 }
-    mut prog := hir_lower.lower_modules_parallel(&mut mods, &mut edges, platform, compile_jobs)
+    mut prog := hir_lower.lower_modules_parallel_check(&mut mods, &mut edges, platform, compile_jobs)
     t2 := if options.timings { time.monotonic_ns() } else { 0 }
     mut items: []diag.Diagnostic = []
     append_loader_diagnostics_v2(&loaded, &prog, &mut items)
-    for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
     mut ok := prog.ok
     mut t3: i64 = t2
     mut t4: i64 = t2
@@ -684,13 +769,17 @@ fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         t4 = if options.timings { time.monotonic_ns() } else { 0 }
         ok = res.ok
         for i in 0..res.diagnostics.len { items.push(diag.clone_diag(&res.diagnostics[i])) }
+    } else {
+        for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
     }
     if options.timings && !options.timings_json && !options.run && !options.run_tests {
+        load_ms := load_ns / 1000000
         p_ms := (t1 - t0) / 1000000
         l_ms := (t2 - t1) / 1000000
         m_ms := (t3 - t2) / 1000000
         c_ms := (t4 - t3) / 1000000
-        print(f"check-v2 timings: parse={p_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms (types={prog.types.entries.len} fns={prog.fns.len})")
+        tot_ms := (load_ns + (t4 - t0)) / 1000000
+        print(f"check-v2 timings: load={load_ms}ms parse={p_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms total={tot_ms}ms (types={prog.types.entries.len} fns={prog.fns.len})")
     }
 
     if options.agent {
@@ -718,7 +807,9 @@ fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         _ := emit_human_diagnostics(&loaded, &items, false)
         return 1
     }
-    if !options.timings_json { _ := emit_human_diagnostics(&loaded, &items, false) }
+    mut warnings := ""
+    if !options.timings_json { warnings = emit_human_diagnostics(&loaded, &items, receipt.path != "") }
+    build_receipt.record_check(&receipt, &loaded.build_inputs, loaded.paths.len, warnings, default_target)
     print(f"checked (v2) {options.input} ({loaded.paths.len} modules)")
     0
 }
@@ -728,7 +819,7 @@ fn executable_output(platform: i32) -> bool {
 }
 
 fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, options: &cli.Options, platform: i32,
-    default_target: i32, output_in: string, compile_jobs: i32,
+    default_target: i32, output_in: string, compile_jobs: i32, load_ns: i64,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8, receipt: &build_receipt.Receipt) -> i32 {
     mut output := output_in.clone()
     is_wasm := platform == 3 || platform == 4
@@ -736,7 +827,7 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
     t0 := if options.timings { time.monotonic_ns() } else { 0 }
     mut mods: []hir_body.ModuleInput = []
     mut edges: []hir_body.ImportEdge = []
-    parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges, compile_jobs)
+    parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges, compile_jobs, false, false)
     if !loaded.ok {
         loader_items := agent.resolve_loader_diagnostics(&loaded)
         if options.agent {
@@ -753,7 +844,6 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
     t2 := if options.timings { time.monotonic_ns() } else { 0 }
     mut items: []diag.Diagnostic = []
     append_loader_diagnostics_v2(&loaded, &prog, &mut items)
-    for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
     mut parse_err := false
     for mi in 0..mods.len {
         if mods[mi].ast.diagnostics.len > 0 { parse_err = true; break }
@@ -792,6 +882,7 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         return 1
     }
     if !prog.ok {
+        for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
         if options.agent {
             empty_records := agent.empty_bindings()
             agent.report_result(&loaded, &empty_records, &items, false)
@@ -891,14 +982,15 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
 
     if options.timings && !options.timings_json && !options.run && !options.run_tests {
         t6 := time.monotonic_ns()
+        load_ms := load_ns / 1000000
         p_ms := (t1 - t0) / 1000000
         l_ms := (t2 - t1) / 1000000
         m_ms := (t3 - t2) / 1000000
         c_ms := (t4 - t3) / 1000000
         e_ms := (t5 - t4) / 1000000
         i_ms := (t6 - t5) / 1000000
-        ms := (t6 - t0) / 1000000
-        print(f"build-v2 timings: parse={p_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={chk.bodies.len}; ssa)")
+        ms := (load_ns + (t6 - t0)) / 1000000
+        print(f"build-v2 timings: load={load_ms}ms parse={p_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={chk.bodies.len}; ssa)")
     }
     if options.run {
         if options.app { output = bundle.executable_path(output, platform) }
@@ -1329,11 +1421,24 @@ pub fn build_configured(default_target: i32, default_workers: i32, supports_work
     }
     if options.run_tests { output = f"{output}/suite-{sys.pid()}" }
     mut receipt := build_receipt.empty()
-    if options.project_build && !options.incremental && !options.timings && !options.agent &&
-        !options.debug_info && !options.app {
+    if options.checking && !options.timings && !options.agent && !options.profile_compiler {
+        receipt = build_receipt.prepare_check(&options, default_target)
+        match build_receipt.lookup_check(&receipt, &options, default_target) {
+            .Some(hit) => {
+                if hit.warnings != "" { _ := stderr.eprint(hit.warnings) }
+                print(f"checked (v2) {options.input} ({hit.modules} modules)")
+                return 0
+            },
+            .None => {},
+        }
+    } else if (options.project_build || options.run) && !options.incremental && !options.timings && !options.agent &&
+        !options.debug_info && !options.app && !options.runtime_profile {
         receipt = build_receipt.prepare(&options, default_target)
         match build_receipt.lookup(&receipt, &options, output, executable_output(platform), default_target) {
             .Some(warnings) => {
+                if options.run {
+                    return process.run(output, &options.args, 0, default_target)
+                }
                 if warnings != "" { _ := stderr.eprint(warnings) }
                 print("built " + output)
                 return 0
@@ -1343,21 +1448,23 @@ pub fn build_configured(default_target: i32, default_workers: i32, supports_work
     }
     compile_jobs := if options.profile_compiler || options.debug_info { 1 } else { options.workers }
     need_flat_source := options.run_tests && (options.affected || sys.metadata(options.output + "/.affected").is_dir)
-    defer_body_checks := !need_flat_source && !options.tests && !options.unused_functions && compile_jobs > 1
-    scan_fn := if defer_body_checks { lex_wave_headers_v2 } else { lex }
-    lexing := modules.Lexing { track_inputs: receipt.path != "", unused_functions: options.unused_functions, symbol_owners: false, references: false, jobs: compile_jobs, scan: scan_fn }
+    defer_body_checks := !need_flat_source && !options.tests
+    scan_fn := if defer_body_checks && compile_jobs > 1 { lex_wave_headers_v2 } else if defer_body_checks { modules.scan_wave_headers_serial } else { lex }
+    lexing := modules.Lexing { track_inputs: receipt.path != "", unused_functions: need_flat_source && options.unused_functions, symbol_owners: false, references: false, jobs: compile_jobs, scan: scan_fn }
     dep_graph := modules.DepGraph {
         pkg_dirs: options.deps.pkg_dirs.clone(), pkg_entries: options.deps.pkg_entries.clone(),
         pkg_caps: options.deps.pkg_caps.clone(), pkg_labels: options.deps.pkg_labels.clone(),
         edge_owners: options.deps.edge_owners.clone(), edge_names: options.deps.edge_names.clone(), edge_targets: options.deps.edge_targets.clone(),
     }
     mut v2_ctx := modules.empty_v2_body_check_ctx()
+    t_load_start := if options.timings { time.monotonic_ns() } else { 0 }
     mut loaded := if need_flat_source {
         mut empty_toks := lexer.empty(false)
         modules.load_group_with_dep_graph(options.input, options.tests, false, options.group, is_wasm, &mut empty_toks, &dep_graph, &lexing)
     } else {
         modules.load_group_v2(options.input, options.tests, options.group, is_wasm, &dep_graph, &lexing, defer_body_checks, &mut v2_ctx)
     }
+    load_ns := if options.timings { time.monotonic_ns() - t_load_start } else { 0 }
     if !loaded.ok {
         items := agent.resolve_loader_diagnostics(&loaded)
         if options.agent {
@@ -1374,7 +1481,7 @@ pub fn build_configured(default_target: i32, default_workers: i32, supports_work
     }
     if options.debug_info && (is_wasm || is_bare_metal || platform == 5) { return failure("-g/--debug is not supported for wasm32, esp32 or windows targets") }
     if options.checking {
-        return run_check_v2(&mut loaded, &v2_ctx, &options, platform, compile_jobs)
+        return run_check_v2(&mut loaded, &v2_ctx, &options, platform, compile_jobs, load_ns, &receipt, default_target)
     }
     out_exists := sys.metadata(output).ok
     for path in &loaded.paths {
@@ -1382,5 +1489,5 @@ pub fn build_configured(default_target: i32, default_workers: i32, supports_work
             if path == output || (out_exists && sys.same_file(path, output)) { return failure("output must not overwrite source") }
         }
     }
-    run_build_v2(&mut loaded, &v2_ctx, &options, platform, default_target, output, compile_jobs, digest_pages, &receipt)
+    run_build_v2(&mut loaded, &v2_ctx, &options, platform, default_target, output, compile_jobs, load_ns, digest_pages, &receipt)
 }
