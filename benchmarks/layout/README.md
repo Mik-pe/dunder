@@ -44,6 +44,6 @@ build/layout-ref 101 1729
 
 Kolumnprogrammet returnerar en lånad vy över x-positionerna. Testet i
 `columns.ddr` lägger till en punkt efter vyns sista läsning.
-`tools/test_local_borrows.ddr` kontrollerar att tillväxt före sista
+`tests/suites/test_local_borrows.ddr` kontrollerar att tillväxt före sista
 läsningen ger kompileringsfel. Samma två fall gäller om radtypens
 kolumnrepresentation senare härleds automatiskt.

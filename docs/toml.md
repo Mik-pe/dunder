@@ -110,7 +110,7 @@ nyckelidentitet, tabellernas definitionstillstånd, syskonlänkar och JSON-
 skrivning. Fält indexeras per förälder och avkodad nyckel; rendering följer
 syskonlänkar och behöver inte söka igenom hela arenan för varje nod.
 
-`dunder run tools/test_toml.ddr -- KOMPILATOR` kontrollerar publika resultat mot
+`dunder run tests/suites/test_toml.ddr -- KOMPILATOR` kontrollerar publika resultat mot
 oberoende dataorakel. `--runner TARGET=COMMAND` kan lägga till lokala
 Linuxkörningar, och `--toml-test DIR` använder ett separat uppackat
 `toml-test`-korpus.

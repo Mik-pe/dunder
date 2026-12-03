@@ -62,7 +62,7 @@ För finstyrning av binärer finns även `--subsystem console|gui` (Windows),
 startar en JSON-RPC-språkserver över standardströmmar. x86-64/macOS är ännu inte ett körmål.
 
 Detaljer för Windows- och WASI-målen verifieras i
-[WASI- och Windowsproven](../tools/test_wasi_and_windows.ddr). På nativa mål
+[WASI- och Windowsproven](../tests/suites/test_wasi_and_windows.ddr). På nativa mål
 växer programheapen dynamiskt med extra allokeringssidor (slabs) utöver den
 initiala mappningen (med upp till `1 GiB` per enskild allokering), och
 `sys.read_u8`/`read_u8_limit`/`read_text_limit` stöder upp till `1 GiB` (`1 073 741 823` byte).
@@ -107,7 +107,7 @@ linjärt minne.
 I `tools/verify-selfhost.sh` kör Node bland annat program för sammansatta
 arrayer och byteoperationer. Proven kontrollerar både korrekta resultat och
 Wasm-fällor för ogiltiga index eller intervall.
-[Arrayprov](../tools/test_aggregate_arrays.ddr) · [Byte- och minnesprov](../tools/test_memory_bytes.ddr)
+[Arrayprov](../tests/suites/test_aggregate_arrays.ddr) · [Byte- och minnesprov](../tests/suites/test_memory_bytes.ddr)
 
 ## Bootstrap och kodgenerering
 

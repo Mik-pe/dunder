@@ -35,6 +35,6 @@ På Apple M5 tog ett självbygge med den nya kompilatorn 458,91 ms. Kontrollseri
 
 På Apple M5 gick självbygget från 677,5 till 625,8 ms efter ändringarna i lexern, parsern och MIR. [Mätserie för tre rena byggen, 2026-11-15](compiler/2026-11-15-build-latency/README.md)
 
-Mätserierna från 10–12 november finns med sina rådata i [arkivet](archive/).
+Mätserierna från 10–12 november samt tidigare mätverktyg finns bevarade i Git-historiken.
 För att reproducera ett äldre resultat, använd verktygen och källkopiorna som
 hör till mätningen. [Historiskt resultatregister med körunderlag](https://github.com/Mik-pe/dunder/blob/e67fa3d887be84a99707c20d5266105c43edb93a/benchmarks/results.md)

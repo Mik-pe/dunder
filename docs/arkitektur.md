@@ -121,8 +121,8 @@ och användarstructar med vyer returneras fritt med `from`.
 
 Verifierade byggkvitton hoppar inte över kontroller när indata ändras: varje
 ändring kör fullständig typ- och lånekontroll över hela källträdet.
-[Körbara låneprov](../tools/test_local_borrows.ddr) ·
-[Fas 0-regressioner](../tools/test_phase0_soundness.ddr).
+[Körbara låneprov](../tests/suites/test_local_borrows.ddr) ·
+[Fas 0-regressioner](../tests/suites/test_phase0_soundness.ddr).
 
 På macOS och Linux kan isolerade uppgifter köras på flera OS-trådar med
 `Sendable` + `Sync`, per-tråd-arenor och OS-sidallokerade

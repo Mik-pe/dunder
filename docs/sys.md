@@ -266,7 +266,7 @@ dunder test tests/net_loopback.ddr
 
 Testsviten `tests/net_loopback.ddr` provar klocka (`sys.now_ms`), begränsade
 byte-läsningar (`ReadFile.read_bytes_limit`, `fs.ReadDir` + `.resolve_read`),
-filflöde, felkoder och icke-blockerande TCP-sockets. [Filhandtagsprov](../tools/test_files.ddr).
+filflöde, felkoder och icke-blockerande TCP-sockets. [Filhandtagsprov](../tests/suites/test_files.ddr).
 
 Implementationens syscallnummer och stat-layout är verifierade mot
 [Apples XNU-anrop](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master)

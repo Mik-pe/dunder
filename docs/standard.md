@@ -596,9 +596,9 @@ Allokatorn återanvänder block per storleksklass. Läs [kostnader och gränser]
 
 ```sh
 dunder test tests/suite.ddr
-dunder run tools/test_runtime_contracts.ddr -- "$(command -v dunder)"
-dunder run tools/test_io.ddr -- "$(command -v dunder)"
-dunder run tools/test_alloc.ddr -- "$(command -v dunder)"
+dunder run tests/suites/test_runtime_contracts.ddr -- "$(command -v dunder)"
+dunder run tests/suites/test_io.ddr -- "$(command -v dunder)"
+dunder run tests/suites/test_alloc.ddr -- "$(command -v dunder)"
 ```
 
 Testerna jämför map, set och sortering mot förväntade värden i en

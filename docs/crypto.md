@@ -59,9 +59,9 @@ system/Homebrew library names (`libcrypto.3.dylib`/`libcrypto.so.3`/`libcrypto-3
 with unversioned fallbacks, and `libargon2.1.dylib`/`libargon2.so.1`/`libargon2.dll`/`argon2.dll`).
 No compiler, subprocess, or application shim implements the cryptographic operations.
 
-Run `/absolute/path/to/dunder run tools/test_crypto.ddr -- /absolute/path/to/dunder`. Its native
+Run `/absolute/path/to/dunder run tests/suites/test_crypto.ddr -- /absolute/path/to/dunder`. Its native
 fixture checks published NIST AES-256-GCM, RFC HMAC/HKDF, and RFC 8032 Ed25519 vectors,
 authentication failures, zero-length inputs, bounds, password verification,
 missing providers, and random generation; `zeroize` and `SecretBytes` are
-verified in `tools/test_service_foundations.ddr`. Additional runtimes can be selected with
+verified in `tests/suites/test_service_foundations.ddr`. Additional runtimes can be selected with
 `--runner TARGET=COMMAND`.

@@ -25,26 +25,7 @@ Lås en korpus med importer, externa och interna anrop, heltalskod, slices, post
 
 Kör minst 30 försök för vanliga arbetsfall. Publicera råvärden, median och p95 samt arbetsordningen. Återställ ändringar, cache och utdata utifrån arbetsfallet inför varje försök. Använd innehållsändringar som påverkar resultatet. Byggtider med enbart varm Dunder-cache underkänner ett anspråk om ren byggprestanda.
 
-```sh
-dunder run tools/performance_incremental.ddr -- /sökväg/till/baseline \
-  /sökväg/till/kandidat build/incremental-report --rounds 30
-```
-
-Verktyget jämför varma inkrementella byggen med separata cacher.
-Rapporten sparar råvärden, median, p95, binärernas SHA-256 och cacheutfall
-från en separat körning. Byggresultaten kontrolleras mot rena byggen. *(Notera:
-`tools/performance_incremental.ddr` läser fortfarande det äldre `--timings=json`-
-och `.fn`-cacheformatet och behöver uppdateras när `--incremental` och
-`--timings=json` kopplas in i 1.0-drivrutinen.)*
-
-Det blandade genererade korpuset har 22 moduler med interna och importerade anrop, lånade arrayer, delad postlayout, heltalskod, grenar och loopar. Dess 1 042 funktioner ger summan 474 148. Följande prov kör ett jobb och autoläge från nya processer med varm OS-filcache. Varje omgång börjar med tom kompileringscache och tom utdatakatalog. Först ändras returvärdet i en privat funktion med en anropare. Sedan ändras en liten privat funktion som kan inlinas hos 50 anropare. Varje omgång använder nya returvärden. En ändrad postlayout jämförs byte för byte med ett rent bygge av samma källor. Låsta beroendens källor får ligga kvar i Dunders Git-katalog. *(I Dunder 1.0.0 återanvänder `unchanged`-fallet projektkvittot i `build_receipt.ddr`, medan `private-edit` och `private-inline-edit` gör fullständiga v2-ombyggen tills per-funktionscachen är inkopplad i CLI:t.)*
-
-```sh
-dunder run tools/performance_mixed.ddr -- build/mixed-input
-dunder run tools/performance_project.ddr -- /sökväg/till/dunder build/mixed-input 30 mixed
-dunder run tools/performance_project.ddr -- /sökväg/till/dunder ../dunder-hundmat/tabell 30
-dunder run tools/performance_project.ddr -- /sökväg/till/dunder . 30 selfhost
-```
+Det blandade genererade korpuset i äldre mätserier har 22 moduler med interna och importerade anrop, lånade arrayer, delad postlayout, heltalskod, grenar och loopar. Dess 1 042 funktioner ger summan 474 148. Följande prov kör ett jobb och autoläge från nya processer med varm OS-filcache. Varje omgång börjar med tom kompileringscache och tom utdatakatalog. Först ändras returvärdet i en privat funktion med en anropare. Sedan ändras en liten privat funktion som kan inlinas hos 50 anropare. Varje omgång använder nya returvärden. En ändrad postlayout jämförs byte för byte med ett rent bygge av samma källor. Låsta beroendens källor får ligga kvar i Dunders Git-katalog. *(I Dunder 1.0.0 återanvänder `unchanged`-fallet projektkvittot i `build_receipt.ddr`, medan `private-edit` och `private-inline-edit` gör fullständiga ombyggen tills per-funktionscachen är inkopplad i CLI:t.)*
 
 ## Vad det innebär att mäta sig med C och C++
 

@@ -67,7 +67,7 @@ En callbackparameter som `&Fn(&T, &T) -> Ordering` deltar i typhärledningen
 även när argumentet lånar lokala värden. För en `[]i32` kan både
 `array.sort_by(&mut xs, cmp)` och `array.sort_by<i32>(&mut xs, cmp)` använda
 samma lånade jämförelsefunktion.
-[Samlingarnas kontrakt](standard.md#generiska-samlingar) · [Traits](../tools/test_traits.ddr) · [Körbart exempel](../tests/fixtures/generics/main.ddr)
+[Samlingarnas kontrakt](standard.md#generiska-samlingar) · [Traits](../tests/suites/test_traits.ddr) · [Körbart exempel](../tests/fixtures/generics/main.ddr)
 
 Standardbibliotekets generiska deklarationer och förladdade traits (`Ordering`,
 `Eq`, `Ord`, `Hash`, `Display`, `Default`) samt deras implementationer för
@@ -98,4 +98,4 @@ Generics-sviten bygger för fyra av målen (`arm64-macos`, `arm64-linux`,
 tre nativa målen jämför den bilder från seriella och parallella byggen byte
 för byte, och på värdmålet jämför den dessutom kalla och varma `--incremental`-byggen
 samt ändrade mallkroppar.
-[Genericsproven](../tools/test_generics.ddr) · [Funktionscachen](incremental.md)
+[Genericsproven](../tests/suites/test_generics.ddr) · [Funktionscachen](incremental.md)

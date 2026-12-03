@@ -114,7 +114,7 @@ samma flyttal. `0.1` skrivs som `0.1` för båda typerna. Fast notation får
 skrivs `nan`, `inf`, `-inf`, `0.0` och `-0.0`.
 
 Kontraktsprovet läser tillbaka decimaltexten med `strtod` och jämför
-bitmönstret vid den ursprungliga typens precision. [Formateringsprovet](../tools/test_runtime_contracts.ddr)
+bitmönstret vid den ursprungliga typens precision. [Formateringsprovet](../tests/suites/test_runtime_contracts.ddr)
 
 Utskriftssträngar använder den delade heapen.
 Direkt utskrift frigör sin formatteringssträng efter skrivningen;

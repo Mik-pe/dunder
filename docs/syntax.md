@@ -591,7 +591,7 @@ skickas till en synkron callback. Lånen gäller så länge closuren används.
 Kompilatorn avvisar försök att returnera eller lagra dessa closures i en
 container. Parametern `&Fn(...)` tillåter läsanrop. `&mut FnMut(...)`
 tillåter även callbacks som skriver till sin miljö.
-[Körbara exempel](../tools/test_closures.ddr)
+[Körbara exempel](../tests/suites/test_closures.ddr)
 
 ### Flervärdesreturer
 

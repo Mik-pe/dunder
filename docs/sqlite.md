@@ -88,6 +88,6 @@ both success and error.
 Native dependencies are `/usr/lib/libsqlite3.dylib` on macOS and
 `libsqlite3.so.0` on Linux. The compiler links those shared libraries
 directly; SQLite queries do not spawn a command-line process. Test with
-`/absolute/path/to/dunder run tools/test_sqlite.ddr -- /absolute/path/to/dunder`. It builds all three
+`/absolute/path/to/dunder run tests/suites/test_sqlite.ddr -- /absolute/path/to/dunder`. It builds all three
 native targets and executes the host; use `--runner TARGET=COMMAND` for
 additional available runtimes.

@@ -459,7 +459,7 @@ Every phase MUST maintain `tools/bootstrap.sh` (seed -> stage1 -> stage2 == stag
 
 #### Phase 0 (`0.13.2`) — Immediate P0/P1 Stopgap Patch Release `[DONE — 07c7c6e]`
 - Landed all Phase 0 stopgaps from the Traceability Matrix (**S-1..S-13, C-1, R-1, R-2, R-4**) and Wave 2B FFI cleanup (`cb8fa9d`).
-- Added permanent regression suite `tools/test_phase0_soundness.ddr` (expanded to 44 checks in Phase 5, Tier 0).
+- Added permanent regression suite `tests/suites/test_phase0_soundness.ddr` (expanded to 44 checks in Phase 5, Tier 0).
 - Verified via 3-stage `tools/bootstrap.sh` + `tools/verify-selfhost.sh` across `arm64-macos` (88/88), `arm64-linux` (84/84), `x86_64-linux` (84/84), and adversarial red-team verification (0/58 exploits).
 
 #### Phase 1 (`0.14`) — Dual-Check V2 Frontend (`AST -> Typed HIR -> HL-MIR`, Zero Throwaway Codegen) `[DONE]`

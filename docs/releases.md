@@ -234,10 +234,10 @@ gh release edit v1.1.1 --repo Mik-pe/dunder --notes-file build/release/v1.1.1/no
 `--check` kontrollerar om en nyare version finns utan att skriva till disk och
 `--force` installerar även när versionen redan är installerad.
 
-`dunder run tools/test_release.ddr` (eller `./tools/verify-selfhost.sh --release`) provar paketering, avbruten uppladdning och
+`dunder run tests/suites/test_release.ddr` (eller `./tools/verify-selfhost.sh --release`) provar paketering, avbruten uppladdning och
 omkörning i en lokal Git-kopia med simulerad GitHub CLI.
 
-`dunder run tools/test_upgrade.ddr -- KOMPILATOR` provar den nativa uppgraderaren
+`dunder run tests/suites/test_upgrade.ddr -- KOMPILATOR` provar den nativa uppgraderaren
 mot lokala releasefiler. Både namngivna och senaste releaser måste ersätta
 filen atomiskt, bevara symlänken och lämna den tidigare filens innehåll
 orört för en redan öppen läsare. Även fixturens återställning använder en

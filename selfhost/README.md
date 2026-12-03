@@ -127,8 +127,8 @@ Enskilda testgrupper kan listas, byggas och köras från projektets rot.
 ./build/group0
 ```
 
-[Låneproven](../tools/test_local_borrows.ddr) och [fältflyttarna](../tools/test_partial_moves.ddr)
+[Låneproven](../tests/suites/test_local_borrows.ddr)
 korsbygger de tre nativa målen och kör värdens bilder. Med
-`--runner TARGET=COMMAND` kan de även köra en korsbyggd bild i en lokal
+`--runner TARGET=COMMAND` kan testerna även köra en korsbyggd bild i en lokal
 målmiljö. Kommandot får bildens absoluta sökväg som sista argument.
 [Målplattformar och körmiljöer](../docs/targets.md)

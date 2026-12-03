@@ -458,15 +458,15 @@ körningen med en trap. För uttrycklig blockallokering utan dolda fällor erbju
 
 ```sh
 dunder_bin="$(./tools/bootstrap.sh)"
-"$dunder_bin" run tools/test_runtime_contracts.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_array_moves.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_resource_moves.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_resource_ownership.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_stdlib_ownership.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_local_borrows.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_returned_borrows.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_io.ddr -- "$dunder_bin"
-"$dunder_bin" run tools/test_alloc.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_runtime_contracts.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_array_moves.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_resource_moves.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_resource_ownership.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_stdlib_ownership.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_local_borrows.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_returned_borrows.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_io.ddr -- "$dunder_bin"
+"$dunder_bin" run tests/suites/test_alloc.ddr -- "$dunder_bin"
 ```
 
 Lånesviten korsbygger de tre nativa målen och kör värdmålets program.
@@ -477,7 +477,7 @@ allokerings- och retainräknare, livstidsfel, intervall och UTF-8; den gör inga
 prestandamätningar.
 
 Kontrakts- och ägarskapssviterna är skrivna i Dunder
-(`tools/test_runtime_contracts.ddr`, m.fl.) med Node för Wasm-proven. Minnesproven håller
+(`tests/suites/test_runtime_contracts.ddr`, m.fl.) med Node för Wasm-proven. Minnesproven håller
 bland annat arraykopior, nästlade enumvärden och strängreturer levande medan
 andra värden ersätts eller frigörs. På värdmålet kontrolleras resultat och
 maximal RSS för de minnesbegränsade fallen. [Dunder-programmen](../tests/contracts/). För Wasm kör Node separata prov för

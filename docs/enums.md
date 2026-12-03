@@ -253,12 +253,12 @@ med statiskt kontrollerad `match` behöver ingen dynamisk metodtabell.
 ## Verifiering och nuvarande gränser
 
 ```sh
-dunder run tools/test_results.ddr -- "$(command -v dunder)"
-dunder run tools/test_aggregate_arrays.ddr -- "$(command -v dunder)"
-dunder run tools/test_diagnostics.ddr -- "$(command -v dunder)"
+dunder run tests/suites/test_results.ddr -- "$(command -v dunder)"
+dunder run tests/suites/test_aggregate_arrays.ddr -- "$(command -v dunder)"
+dunder run tests/suites/test_diagnostics.ddr -- "$(command -v dunder)"
 ```
 
-`tools/test_results.ddr` provar båda enumformerna, nästlade `Ok`/`Err`-resultat,
+`tests/suites/test_results.ddr` provar båda enumformerna, nästlade `Ok`/`Err`-resultat,
 `?`-operatorn och feldiagnostik. Native-integrationstester täcker typfel,
 modulidentitet, privata typer, egna taggvärden, arrayer/structfält, blandade
 payloads, funktionsvärden, callbacks, rekursiva returer, stackargument och

@@ -100,6 +100,5 @@ Läs mer i [snabba återbyggen och agentutdata](incremental.md) och
 
 Hela SSA-kedjan verifieras via [SSA-enhetstesterna](../tests/ssa_all_units.ddr)
 (och [`tests/ssa_units.ddr`](../tests/ssa_units.ddr)),
-[paritetssviten](../tools/test_build_v2.ddr),
-[FFI-/task-paritetssviten](../tools/test_build_v2_ffi_tasks.ddr) och
+[FFI-/task-paritetssviten](../tests/suites/test_build_v2_ffi_tasks.ddr) och
 `./tools/verify-selfhost.sh`.

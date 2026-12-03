@@ -74,7 +74,7 @@ traiten `http.Handler`. Dessutom finns webbprimitiv utan inbyggd router:
 `Cookie` / `parse_cookies` / `cookie` / `SetCookie` / `SameSite`,
 `BasicCredentials` / `parse_bearer` / `parse_basic` / `format_bearer` / `format_basic`
 samt `escape_html`. Modulen innehåller fortsatt ingen router eller behörighetspolicy.
-[HTTP- och webbprov](../tools/test_http_web.ddr)
+[HTTP- och webbprov](../tests/suites/test_http_web.ddr)
 
 `http_client.request(method, url, &names, &values, &body, timeout_ms, max_bytes)`
 returnerar `Response { ok, status, transport_code, body, error }`. `ok` gäller transporten;
@@ -109,9 +109,9 @@ och väntar högst 100 ms per pollning innan monitorn anropas igen.
 Klientsviten använder OpenSSL för lokala TLS-fixturer.
 
 ```sh
-/absolute/path/to/dunder run tools/test_http.ddr -- --compiler /absolute/path/to/dunder
-/absolute/path/to/dunder run tools/test_http_web.ddr -- --compiler /absolute/path/to/dunder
-/absolute/path/to/dunder run tools/test_http_client.ddr -- /absolute/path/to/dunder
+/absolute/path/to/dunder run tests/suites/test_http.ddr -- --compiler /absolute/path/to/dunder
+/absolute/path/to/dunder run tests/suites/test_http_web.ddr -- --compiler /absolute/path/to/dunder
+/absolute/path/to/dunder run tests/suites/test_http_client.ddr -- /absolute/path/to/dunder
 ```
 
 Sviterna testar riktiga sockets, fragmentering, gränser, deadlines och
