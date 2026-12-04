@@ -689,3 +689,230 @@ fn ssa_opt_preserves_addr_taken_and_inlines_generics_result_fatstr_drop() {
     // `use_addr_taken` still preserves its addr_taken slot (verified by ssa_verify after every pass!)
     assert(count_live_slots(&res.ssa_prog.funcs[ui]) >= 1)
 }
+
+// =========================================================================
+// 9. @inline / @inline(always) / @inline(never), Cross-Module & Mutual Recursion
+// =========================================================================
+
+@test
+fn ssa_opt_inline_attrs_cross_module_and_mutual_recursion() {
+    // 1. Multi-module test: cross-module @inline, @inline(always), @inline(never), impl methods & mutual recursion
+    helper_src := "pub struct Counter { val: i32 }\n" +
+        "impl Counter {\n" +
+        "    @inline\n" +
+        "    pub fn get(&self) -> i32 { self.val }\n" +
+        "}\n" +
+        "@inline(always)\n" +
+        "pub fn heavy_mix(x: i32) -> i32 {\n" +
+        "    mut a := x + 1\n" +
+        "    if a > 10 { a = a * 3 } else { a = a + 7 }\n" +
+        "    if a > 30 { a = a - 5 } else { a = a * 2 }\n" +
+        "    if a > 50 { a = a + 11 } else { a = a - 3 }\n" +
+        "    if a > 70 { a = a * 2 } else { a = a + 19 }\n" +
+        "    if a > 90 { a = a - 13 } else { a = a + 23 }\n" +
+        "    if a > 110 { a = a + 17 } else { a = a - 7 }\n" +
+        "    if a > 130 { a = a * 2 } else { a = a + 29 }\n" +
+        "    a\n" +
+        "}\n" +
+        "@inline(never)\n" +
+        "pub fn keep_outlined(x: i32) -> i32 { x + 1 }\n" +
+        "pub fn tiny_cross(x: i32) -> i32 { x * 2 + 1 }\n"
+
+    main_src := "import helper\n" +
+        "@inline(always)\n" +
+        "fn ping(n: i32) -> i32 {\n" +
+        "    if n <= 0 { return 0 }\n" +
+        "    pong(n - 1) + 1\n" +
+        "}\n" +
+        "@inline(always)\n" +
+        "fn pong(n: i32) -> i32 {\n" +
+        "    if n <= 0 { return 0 }\n" +
+        "    ping(n - 1) + 1\n" +
+        "}\n" +
+        "fn call_inlined(c: &helper.Counter, x: i32) -> i32 {\n" +
+        "    helper.heavy_mix(x) + c.get() + helper.tiny_cross(x)\n" +
+        "}\n" +
+        "fn call_never(x: i32) -> i32 {\n" +
+        "    helper.keep_outlined(x)\n" +
+        "}\n" +
+        "fn call_mutual(n: i32) -> i32 {\n" +
+        "    ping(n)\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    c := helper.Counter { val: 5 }\n" +
+        "    _ := call_inlined(&c, 7)\n" +
+        "    _ := call_never(3)\n" +
+        "    _ := call_mutual(4)\n" +
+        "}\n"
+
+    t_main := parser.parse_source("main.ddr", main_src)
+    t_helper := parser.parse_source("helper.ddr", helper_src)
+    mods: []hb.ModuleInput = [
+        hb.ModuleInput { mod_id: 0, path: "main.ddr", source: main_src.clone(), caps_mask: 0, ast: move t_main },
+        hb.ModuleInput { mod_id: 1, path: "helper.ddr", source: helper_src.clone(), caps_mask: 0, ast: move t_helper },
+    ]
+    edges: []hb.ImportEdge = [
+        hb.ImportEdge { owner_mod: 0, alias: "helper", target_mod: 1 },
+    ]
+    mut prog := hir_lower.lower_modules(&mods, &edges, 0)
+    assert(prog.ok)
+    hir_mono.monomorphize(&mut prog)
+    chk := mir_check.check_program(&prog)
+    assert(chk.ok)
+    mut diags: []diag.Diagnostic = []
+    mut sp := ssa_lower.lower_program(&prog, &chk.bodies, &mut diags)
+    assert(diags.len == 0)
+
+    ci := find_fn_idx(&sp, "call_inlined")
+    cn := find_fn_idx(&sp, "call_never")
+    cm := find_fn_idx(&sp, "call_mutual")
+    assert(ci >= 0 && cn >= 0 && cm >= 0)
+    assert(count_term_kind(&sp.funcs[ci], .Call) == 3)
+    assert(count_term_kind(&sp.funcs[cn], .Call) == 1)
+
+    assert(ssa_opt.optimize_program(&prog.types, &mut sp, true, &mut diags))
+    assert(diags.len == 0)
+
+    // Cross-module @inline(always), @inline method, and tiny helper ALL inlined -> 0 calls!
+    assert(count_term_kind(&sp.funcs[ci], .Call) == 0)
+    // @inline(never) MUST stay outlined -> 1 call!
+    assert(count_term_kind(&sp.funcs[cn], .Call) == 1)
+    // Mutual recursion terminates cleanly with bounded block count and valid SSA!
+    assert(sp.funcs[cm].blocks.len > 0 && sp.funcs[cm].blocks.len < 128)
+
+    // 2. Invalid @inline arguments produce E1002 diagnostic
+    bad_src := "@inline(bogus)\nfn f() -> i32 { 1 }\nfn main() { _ := f() }\n"
+    t_bad := parser.parse_source("bad_inline.ddr", bad_src)
+    bad_mods: []hb.ModuleInput = [hb.ModuleInput { mod_id: 0, path: "bad_inline.ddr", source: bad_src.clone(), caps_mask: 0, ast: move t_bad }]
+    empty_edges: []hb.ImportEdge = []
+    bad_prog := hir_lower.lower_modules(&bad_mods, &empty_edges, 0)
+    assert(!bad_prog.ok)
+    mut saw_e1002 := false
+    for d in &bad_prog.diagnostics {
+        if d.code == "E1002" { saw_e1002 = true }
+    }
+    assert(saw_e1002)
+}
+
+// =========================================================================
+// 10. BCE for Counted `for`/`while` Loops (Mutable Elements, Struct Fields) + Strict Safety
+// =========================================================================
+
+@test
+fn ssa_opt_bce_counted_for_while_loops_and_safety() {
+    src := "struct Holder { data: []i32, count: i32 }\n" +
+        "@inline(never)\n" +
+        "fn maybe_shrink(a: &mut []i32) { if a.len > 0 { _ := a.pop() } }\n" +
+        // --- SAFE CASES (all BoundsChecks MUST be eliminated -> 0 remaining) ---
+        "fn safe_for_mut_elem(arr: &mut []i32) {\n" +
+        "    for i in 0..arr.len { arr[i] = i * 2 }\n" +
+        "}\n" +
+        "fn safe_while_slice(arr: &[]i32) -> i32 {\n" +
+        "    mut i := 0\n" +
+        "    mut s := 0\n" +
+        "    while i < arr.len { s += arr[i]; i += 1 }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn safe_while_mut_elem(arr: &mut []i32) {\n" +
+        "    mut i := 0\n" +
+        "    while i < arr.len { arr[i] = arr[i] + 1; i += 1 }\n" +
+        "}\n" +
+        "fn safe_local_mut_after_push() -> i32 {\n" +
+        "    mut arr: []i32 = []\n" +
+        "    arr.push(10); arr.push(20); arr.push(30)\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len { s += arr[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn safe_struct_field_loop(h: &mut Holder) {\n" +
+        "    for i in 0..h.data.len {\n" +
+        "        h.data[i] = i\n" +
+        "        h.count += 1\n" +
+        "    }\n" +
+        "}\n" +
+        "fn safe_sub_bound(arr: &[]i32) -> i32 {\n" +
+        "    if arr.len == 0 { return 0 }\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len - 1 { s += arr[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn safe_fixed_const_range(arr: &[i32; 8]) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..5 { s += arr[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        // --- UNSAFE CASES (BoundsChecks MUST be preserved >= 1!) ---
+        "fn unsafe_clear_before(arr: &mut []i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len { arr.clear(); s += arr[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn unsafe_pop_after(arr: &mut []i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len { s += arr[i]; _ := arr.pop() }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn unsafe_reassign_arr(arr: &mut []i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len { arr = []; s += arr[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn unsafe_call_in_loop(arr: &mut []i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len { maybe_shrink(&mut arr); s += arr[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn unsafe_neg_start(arr: &[]i32) -> i32 {\n" +
+        "    mut i := -1\n" +
+        "    mut s := 0\n" +
+        "    while i < arr.len { s += arr[i]; i += 1 }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn unsafe_plus_one(arr: &[]i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..arr.len { s += arr[i + 1] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn unsafe_other_arr(a: &[]i32, b: &[]i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..a.len { s += b[i] }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn main() {}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    safe_fns: []string = [
+        "safe_for_mut_elem",
+        "safe_while_slice",
+        "safe_while_mut_elem",
+        "safe_local_mut_after_push",
+        "safe_struct_field_loop",
+        "safe_sub_bound",
+        "safe_fixed_const_range",
+    ]
+    for name in &safe_fns {
+        fi := find_fn_idx(&res.ssa_prog, name.clone())
+        assert(fi >= 0)
+        assert(count_inst_kind(&res.ssa_prog.funcs[fi], .BoundsCheck) == 0)
+    }
+
+    unsafe_fns: []string = [
+        "unsafe_clear_before",
+        "unsafe_pop_after",
+        "unsafe_reassign_arr",
+        "unsafe_call_in_loop",
+        "unsafe_neg_start",
+        "unsafe_plus_one",
+        "unsafe_other_arr",
+    ]
+    for name in &unsafe_fns {
+        fi := find_fn_idx(&res.ssa_prog, name.clone())
+        assert(fi >= 0)
+        assert(count_inst_kind(&res.ssa_prog.funcs[fi], .BoundsCheck) >= 1)
+    }
+}

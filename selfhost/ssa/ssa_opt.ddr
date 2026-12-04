@@ -804,6 +804,15 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
     if tid < 0 || caller.terms[tid].kind != .Call { return false }
     ctm := caller.terms[tid]
     if ctm.arg_len != callee.param_vals.len { return false }
+    for pi in 0..callee.param_vals.len {
+        av := caller.val_args[ctm.arg_start + pi]
+        pv := callee.param_vals[pi]
+        if av < 0 || av >= caller.vals.len || pv < 0 || pv >= callee.vals.len { return false }
+        if caller.vals[av].ty != callee.vals[pv].ty { return false }
+    }
+    if ctm.dest_val >= 0 && callee.ret_ty != ht.TY_UNIT {
+        if caller.vals[ctm.dest_val].ty != callee.ret_ty { return false }
+    }
 
     // 1. Clone non-dead StackSlots from callee into caller
     mut slot_map: []i32 = []
@@ -997,12 +1006,16 @@ fn pass_inline_tracked(types: &ht.TypeTable, prog: &mut ssa.SsaProgram, fn_inlin
             has_scope: false, self_recursive: false,
         })
     }
-    // Single combined pass: measure small candidate callees AND count callers across all functions!
+    // Single combined pass: measure candidate callees AND count callers across all functions!
     for i in 0..nf {
         f := &prog.funcs[i]
         nb := f.blocks.len
         metrics[i].block_count = nb
-        need_measure := !f.is_extern && !f.is_closure_body && nb > 0 && nb <= 14
+        hint := f.inline_hint
+        max_measure_bb := if hint == hb.INLINE_ALWAYS { 64 }
+            else if hint == hb.INLINE_HINT { 24 }
+            else { 16 }
+        need_measure := !f.is_extern && !f.is_closure_body && hint != hb.INLINE_NEVER && nb > 0 && nb <= max_measure_bb
         mut ic := 0
         mut cc := 0
         mut has_sc := false
@@ -1048,8 +1061,15 @@ fn pass_inline_tracked(types: &ht.TypeTable, prog: &mut ssa.SsaProgram, fn_inlin
     for i in 0..nf {
         mut inlines_here := 0
         mut scan_bb := 0
-        // Keep inliner tight to avoid code-size blowup on large multi-module programs
-        while scan_bb < prog.funcs[i].blocks.len && inlines_here < 8 && prog.funcs[i].insts.len < 400 && prog.funcs[i].blocks.len < 64 {
+        // Track per-block inline nesting depth and per-callee transitive inline count
+        // to allow multi-level inlining while strictly preventing mutual-recursion loops.
+        mut block_depth: []i32 = []
+        block_depth.reserve(prog.funcs[i].blocks.len + 16)
+        for _ in 0..prog.funcs[i].blocks.len { block_depth.push(0) }
+        mut trans_cids: []i32 = []
+        mut trans_cnts: []i32 = []
+
+        while scan_bb < prog.funcs[i].blocks.len && inlines_here < 96 && prog.funcs[i].insts.len < 4000 && prog.funcs[i].blocks.len < 512 {
             tid := prog.funcs[i].blocks[scan_bb].term_id
             if tid >= 0 && prog.funcs[i].terms[tid].kind == .Call {
                 cfid := prog.funcs[i].terms[tid].callee
@@ -1057,17 +1077,79 @@ fn pass_inline_tracked(types: &ht.TypeTable, prog: &mut ssa.SsaProgram, fn_inlin
                     cidx := prog.fn_id_to_idx[cfid]
                     if cidx >= 0 && cidx < nf && cidx != i {
                         m := metrics[cidx]
+                        hint := prog.funcs[cidx].inline_hint
                         live_ic := prog.funcs[cidx].insts.len
                         live_bc := prog.funcs[cidx].blocks.len
-                        eligible := !prog.funcs[cidx].is_extern && !prog.funcs[cidx].is_closure_body &&
-                            live_bc > 0 && !m.self_recursive && !m.has_scope &&
-                            ((m.inst_count <= 24 && m.block_count <= 6 && live_ic <= 28 && live_bc <= 7) ||
-                             (m.call_count == 0 && m.inst_count <= 64 && m.block_count <= 14 && live_ic <= 72 && live_bc <= 16) ||
-                             (m.caller_count == 1 && m.inst_count <= 64 && m.block_count <= 14 && live_ic <= 72 && live_bc <= 16))
+                        caller_ic := prog.funcs[i].insts.len
+                        caller_bc := prog.funcs[i].blocks.len
+                        cur_depth := if scan_bb < block_depth.len { block_depth[scan_bb] } else { 0 }
+
+                        // Cap transitive expansions of the same callee to stop mutual recursion / exponential blowup
+                        mut trans_ok := true
+                        if cur_depth > 0 {
+                            for ti in 0..trans_cids.len {
+                                if trans_cids[ti] == cidx && trans_cnts[ti] >= 4 {
+                                    trans_ok = false
+                                    break
+                                }
+                            }
+                        }
+
+                        base_ok := trans_ok && hint != hb.INLINE_NEVER &&
+                            !prog.funcs[cidx].is_extern && !prog.funcs[cidx].is_closure_body &&
+                            live_bc > 0 && !m.self_recursive && !m.has_scope
+
+                        mut eligible := false
+                        if base_ok {
+                            if hint == hb.INLINE_ALWAYS {
+                                eligible = m.inst_count <= 250 && m.block_count <= 48 &&
+                                    live_ic <= 280 && live_bc <= 56 && cur_depth < 6
+                            } else if hint == hb.INLINE_HINT {
+                                eligible = m.inst_count <= 96 && m.block_count <= 20 &&
+                                    live_ic <= 112 && live_bc <= 24 &&
+                                    caller_ic < 2000 && caller_bc < 256 && inlines_here < 48 && cur_depth < 4
+                            } else {
+                                is_tiny := m.inst_count <= 14 && m.block_count <= 2 && live_ic <= 18 && live_bc <= 3
+                                is_small := m.inst_count <= 28 && m.block_count <= 6 && live_ic <= 36 && live_bc <= 8
+                                is_med := (m.call_count == 0 || m.caller_count == 1) &&
+                                    m.inst_count <= 64 && m.block_count <= 14 && live_ic <= 72 && live_bc <= 16
+                                if is_tiny {
+                                    eligible = caller_ic < 2000 && caller_bc < 256 && inlines_here < 48 && cur_depth < 3
+                                } else if is_small {
+                                    eligible = caller_ic < 900 && caller_bc < 128 && inlines_here < 24 && cur_depth < 3
+                                } else if is_med {
+                                    eligible = caller_ic < 600 && caller_bc < 96 && inlines_here < 16 && cur_depth < 2
+                                }
+                            }
+                        }
                         if eligible {
+                            prev_nbb := prog.funcs[i].blocks.len
                             // Clone callee snapshot by value (safe borrow separation)
                             callee_copy := clone_func(&prog.funcs[cidx])
                             if inline_call_site(&mut prog.funcs[i], &callee_copy, scan_bb) {
+                                new_nbb := prog.funcs[i].blocks.len
+                                // Cloned callee blocks get depth+1; trailing merge_bb stays at cur_depth
+                                for nb_i in prev_nbb..new_nbb {
+                                    if nb_i + 1 == new_nbb {
+                                        block_depth.push(cur_depth)
+                                    } else {
+                                        block_depth.push(cur_depth + 1)
+                                    }
+                                }
+                                if cur_depth > 0 {
+                                    mut found_tc := false
+                                    for ti in 0..trans_cids.len {
+                                        if trans_cids[ti] == cidx {
+                                            trans_cnts[ti] += 1
+                                            found_tc = true
+                                            break
+                                        }
+                                    }
+                                    if !found_tc {
+                                        trans_cids.push(cidx)
+                                        trans_cnts.push(1)
+                                    }
+                                }
                                 changed = true
                                 fn_inlined[i] = true
                                 inlines_here += 1
@@ -1110,6 +1192,7 @@ fn clone_func(src: &ssa.SsaFunc) -> ssa.SsaFunc {
         src.sig_ty, src.ret_ty, src.param_count, src.is_unsafe)
     dst.is_extern = src.is_extern
     dst.is_closure_body = src.is_closure_body
+    dst.inline_hint = src.inline_hint
     dst.slots.reserve(src.slots.len)
     for i in 0..src.slots.len {
         s := &src.slots[i]
@@ -1670,6 +1753,360 @@ fn is_non_neg(ctx: &ElideCtx, v: i32) -> bool {
     has_fact(&ctx, 3, v, -1)
 }
 
+fn is_safe_bce_idx_cast(types: &ht.TypeTable, src_ty: i32, dst_ty: i32) -> bool {
+    if !ssa.is_int_ty(&types, src_ty) || !ssa.is_int_ty(&types, dst_ty) { return false }
+    src_sz := types.entries[src_ty].size
+    dst_sz := types.entries[dst_ty].size
+    if dst_sz > src_sz { return true }
+    dst_sz == src_sz && (!ssa.is_unsigned_int_ty(&types, src_ty) || ssa.is_unsigned_int_ty(&types, dst_ty))
+}
+
+fn is_pure_intrinsic_for_bce(id: i32) -> bool {
+    (id <= hb.INTRINSIC_INT_BIT_OR && id >= hb.INTRINSIC_INT_CAST_SIGN) ||
+    (id <= hb.INTRINSIC_FLOAT_TO_BITS && id >= hb.INTRINSIC_FLOAT_TRUNC) ||
+    id == hb.INTRINSIC_MATH_ABS
+}
+
+fn is_scalar_non_container_ty(types: &ht.TypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    k == .Bool || k == .Rune ||
+        k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize ||
+        k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize ||
+        k == .F32 || k == .F64 || k == .Unit
+}
+
+// Resolve whether two SSA address values definitely name the same container storage location.
+fn bce_same_addr(f: &ssa.SsaFunc, a1: i32, off1: i64, a2: i32, off2: i64) -> bool {
+    if off1 != off2 { return false }
+    if a1 < 0 || a2 < 0 { return false }
+    if a1 == a2 { return true }
+    d1 := f.vals[a1].def_inst
+    d2 := f.vals[a2].def_inst
+    if d1 < 0 || d2 < 0 { return false }
+    i1 := &f.insts[d1]
+    i2 := &f.insts[d2]
+    if i1.kind == .SlotAddr && i2.kind == .SlotAddr {
+        return i1.aux == i2.aux && i1.imm_i64 == i2.imm_i64
+    }
+    if i1.kind == .FieldAddr && i2.kind == .FieldAddr {
+        return i1.aux == i2.aux && i1.imm_i64 == i2.imm_i64 &&
+            bce_same_addr(&f, i1.op_a, 0, i2.op_a, 0)
+    }
+    false
+}
+
+// Check if `addr_v` is rooted at a local StackSlot; returns slot id or -1.
+fn bce_root_slot(f: &ssa.SsaFunc, addr_v: i32) -> i32 {
+    mut cur := addr_v
+    mut steps := 0
+    while cur >= 0 && cur < f.vals.len && steps < 8 {
+        di := f.vals[cur].def_inst
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        if ins.kind == .SlotAddr { return ins.aux }
+        if ins.kind == .FieldAddr { cur = ins.op_a; steps += 1; continue }
+        return -1
+    }
+    -1
+}
+
+// Check if `addr_v` is rooted at a function parameter (or FieldAddr chain on one); returns param val id or -1.
+fn bce_root_param(f: &ssa.SsaFunc, addr_v: i32) -> i32 {
+    mut cur := addr_v
+    mut steps := 0
+    while cur >= 0 && cur < f.vals.len && steps < 8 {
+        di := f.vals[cur].def_inst
+        if di == ssa.DEF_FN_PARAM { return cur }
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        if ins.kind == .FieldAddr { cur = ins.op_a; steps += 1; continue }
+        return -1
+    }
+    -1
+}
+
+// Check if `addr_v` is an IndexAddr (or FieldAddr chain rooted at an IndexAddr).
+fn bce_is_index_addr_chain(f: &ssa.SsaFunc, addr_v: i32) -> i32 {
+    mut cur := addr_v
+    mut steps := 0
+    while cur >= 0 && cur < f.vals.len && steps < 8 {
+        di := f.vals[cur].def_inst
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        if ins.kind == .IndexAddr { return di }
+        if ins.kind == .FieldAddr { cur = ins.op_a; steps += 1; continue }
+        return -1
+    }
+    -1
+}
+
+// Conservative alias check: returns true if `st_ins` (a Store) COULD overwrite the container
+// handle loaded at `(c_addr, c_off, c_slot)` or its heap length metadata.
+fn bce_store_may_alias(f: &ssa.SsaFunc, types: &ht.TypeTable, st_ins: &ssa.SsaInst,
+    c_addr: i32, c_off: i64, c_slot: i32, c_size: i64) -> bool {
+    dst := st_ins.op_a
+    if dst < 0 || dst >= f.vals.len { return true }
+
+    // 1. Store into an array/slice element via IndexAddr:
+    //    - Safe if storing a scalar value (cannot overwrite a []T/slice handle or heap header [ptr-16]).
+    //    - Also safe if storing into an element of THIS exact container itself!
+    idx_di := bce_is_index_addr_chain(&f, dst)
+    if idx_di >= 0 {
+        if is_scalar_non_container_ty(&types, st_ins.ty) { return false }
+        // Check if IndexAddr base is Cast(Load(c_addr, c_off)) — writing own element cannot overwrite own handle/len!
+        if c_addr >= 0 {
+            mut base_p := f.insts[idx_di].op_a
+            if base_p >= 0 && f.vals[base_p].def_inst >= 0 && f.insts[f.vals[base_p].def_inst].kind == .Cast {
+                base_p = f.insts[f.vals[base_p].def_inst].op_a
+            }
+            if base_p >= 0 && f.vals[base_p].def_inst >= 0 && f.insts[f.vals[base_p].def_inst].kind == .Load {
+                li := &f.insts[f.vals[base_p].def_inst]
+                if bce_same_addr(&f, li.op_a, li.imm_i64, c_addr, c_off) { return false }
+            }
+        }
+        return true
+    }
+
+    // 2. Store into a local StackSlot that is provably disjoint from the container location:
+    dst_slot := if st_ins.aux >= 0 { st_ins.aux } else { bce_root_slot(&f, dst) }
+    if dst_slot >= 0 {
+        // Container is in a different local slot
+        if c_slot >= 0 && dst_slot != c_slot { return false }
+        // Container is reached from a caller parameter (cannot point into callee's local slot)
+        if c_addr >= 0 && bce_root_param(&f, c_addr) >= 0 { return false }
+        // Container is a pure SSA value (not loaded from memory, e.g. parameter Array handle)
+        if c_addr < 0 { return false }
+    }
+
+    // 3. Disjoint struct fields on the same base pointer (handles both unfolded FieldAddr and folded Load/Store offsets):
+    if c_addr >= 0 {
+        mut st_base := dst
+        mut st_off := st_ins.imm_i64
+        mut st_steps := 0
+        while st_base >= 0 && st_base < f.vals.len && st_steps < 8 {
+            di := f.vals[st_base].def_inst
+            if di >= 0 && f.insts[di].kind == .FieldAddr {
+                st_off += f.insts[di].imm_i64
+                st_base = f.insts[di].op_a
+                st_steps += 1
+            } else { break }
+        }
+        mut c_base := c_addr
+        mut c_tot_off := c_off
+        mut c_steps := 0
+        while c_base >= 0 && c_base < f.vals.len && c_steps < 8 {
+            di := f.vals[c_base].def_inst
+            if di >= 0 && f.insts[di].kind == .FieldAddr {
+                c_tot_off += f.insts[di].imm_i64
+                c_base = f.insts[di].op_a
+                c_steps += 1
+            } else { break }
+        }
+        st_sz := if st_ins.ty >= 0 && st_ins.ty < types.entries.len { i64(types.entries[st_ins.ty].size) } else { i64(8) }
+        if st_sz > 0 && c_size > 0 && bce_same_addr(&f, st_base, 0, c_base, 0) {
+            if st_off + st_sz <= c_tot_off || c_tot_off + c_size <= st_off {
+                return false
+            }
+        }
+    }
+
+    true
+}
+
+fn bce_block_slice_invariant(f: &ssa.SsaFunc, types: &ht.TypeTable, bb: i32,
+    start_pos: i32, end_pos: i32, check_term: bool,
+    c_addr: i32, c_off: i64, c_slot: i32, c_size: i64) -> bool {
+    is0 := f.blocks[bb].inst_start
+    in0 := f.blocks[bb].inst_len
+    mut lo := start_pos
+    if lo < 0 { lo = 0 }
+    mut hi := end_pos
+    if hi > in0 { hi = in0 }
+    mut p := lo
+    while p < hi {
+        ins := &f.insts[f.block_insts[is0 + p]]
+        k := ins.kind
+        if k == .MemCopy || k == .MemZero { return false }
+        if k == .Store {
+            if bce_store_may_alias(&f, &types, ins, c_addr, c_off, c_slot, c_size) { return false }
+        }
+        p += 1
+    }
+    if check_term {
+        tid := f.blocks[bb].term_id
+        if tid >= 0 {
+            tk := f.terms[tid].kind
+            if tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+                tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
+                tk == .RegionEnter || tk == .RegionExit {
+                return false
+            }
+            if tk == .IntrinsicCall && !is_pure_intrinsic_for_bce(f.terms[tid].callee) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Verify that NO path from `(dom_bb, dom_pos)` to `(cur_bb, cur_pos)` (without re-executing `dom_bb`)
+// can resize the array or overwrite its handle at `(c_addr, c_off, c_slot)`.
+fn bce_container_invariant_between(f: &ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree,
+    dom_bb: i32, dom_pos: i32, cur_bb: i32, cur_pos: i32,
+    c_addr: i32, c_off: i64, c_slot: i32, c_size: i64) -> bool {
+    if dom_bb < 0 || cur_bb < 0 || !ssa.dominates(&dom, dom_bb, cur_bb) { return false }
+    if dom_bb == cur_bb {
+        if dom_pos > cur_pos { return false }
+        return bce_block_slice_invariant(&f, &types, cur_bb, dom_pos + 1, cur_pos, false, c_addr, c_off, c_slot, c_size)
+    }
+
+    // Backward walk from preds(cur_bb), stopping at dom_bb.
+    // If cur_bb itself is reached again, cur_bb sits inside a loop below dom_bb so the entire
+    // cur_bb (including instructions after cur_pos and its terminator) can execute before cur_pos on the next iteration!
+    nb := f.blocks.len
+    mut in_reg: []bool = []
+    in_reg.reserve(nb)
+    for _ in 0..nb { in_reg.push(false) }
+    mut q: []i32 = []
+    mut cur_in_loop := false
+
+    ps0 := f.blocks[cur_bb].pred_start
+    pn0 := f.blocks[cur_bb].pred_len
+    for k in 0..pn0 {
+        pr := f.preds[ps0 + k]
+        if pr == dom_bb || dom.idom[pr] < 0 { continue }
+        if pr == cur_bb { cur_in_loop = true }
+        if !in_reg[pr] {
+            in_reg[pr] = true
+            q.push(pr)
+        }
+    }
+    mut qh := 0
+    while qh < q.len {
+        u := q[qh]
+        qh += 1
+        ps := f.blocks[u].pred_start
+        pn := f.blocks[u].pred_len
+        for k in 0..pn {
+            pr := f.preds[ps + k]
+            if pr == dom_bb || dom.idom[pr] < 0 { continue }
+            if pr == cur_bb { cur_in_loop = true }
+            if !in_reg[pr] {
+                in_reg[pr] = true
+                q.push(pr)
+            }
+        }
+    }
+
+    // 1. Remainder of dom_bb after dom_pos + dom_bb's terminator
+    if !bce_block_slice_invariant(&f, &types, dom_bb, dom_pos + 1, f.blocks[dom_bb].inst_len, true, c_addr, c_off, c_slot, c_size) {
+        return false
+    }
+    // 2. cur_bb: full block if inside a loop below dom_bb, otherwise only prefix before cur_pos
+    if cur_in_loop {
+        if !bce_block_slice_invariant(&f, &types, cur_bb, 0, f.blocks[cur_bb].inst_len, true, c_addr, c_off, c_slot, c_size) {
+            return false
+        }
+    } else {
+        if !bce_block_slice_invariant(&f, &types, cur_bb, 0, cur_pos, false, c_addr, c_off, c_slot, c_size) {
+            return false
+        }
+    }
+    // 3. All intermediate blocks strictly between dom_bb and cur_bb
+    for qi in 0..q.len {
+        mid := q[qi]
+        if mid == cur_bb { continue }
+        if !bce_block_slice_invariant(&f, &types, mid, 0, f.blocks[mid].inst_len, true, c_addr, c_off, c_slot, c_size) {
+            return false
+        }
+    }
+    true
+}
+
+// Check if dominating bound `dom_b` is guaranteed <= `cur_b` at `(cur_bb, cur_pos)`.
+fn bce_bound_implies(f: &ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree, ctx: &ElideCtx,
+    dom_b: i32, cur_b: i32, cur_bb: i32, cur_pos: i32, depth: i32) -> bool {
+    if dom_b < 0 || cur_b < 0 || depth > 3 { return false }
+    if dom_b == cur_b { return true }
+
+    // 1. Constant bound: dom_b <= cur_b (e.g. `for i in 0..5 { fixed_arr_10[i] }`)
+    if ctx.has_const[dom_b] && ctx.has_const[cur_b] && ctx.const_val[dom_b] <= ctx.const_val[cur_b] {
+        return true
+    }
+
+    // 2. Unwrap widening Cast on dom_b or cur_b
+    d_dom := f.vals[dom_b].def_inst
+    if d_dom >= 0 && f.insts[d_dom].kind == .Cast {
+        src := f.insts[d_dom].op_a
+        if src >= 0 && is_safe_bce_idx_cast(&types, f.vals[src].ty, f.vals[dom_b].ty) &&
+            bce_bound_implies(&f, &types, &dom, &ctx, src, cur_b, cur_bb, cur_pos, depth + 1) {
+            return true
+        }
+    }
+    d_cur := f.vals[cur_b].def_inst
+    if d_cur >= 0 && f.insts[d_cur].kind == .Cast {
+        src := f.insts[d_cur].op_a
+        if src >= 0 && is_safe_bce_idx_cast(&types, f.vals[src].ty, f.vals[cur_b].ty) &&
+            bce_bound_implies(&f, &types, &dom, &ctx, dom_b, src, cur_bb, cur_pos, depth + 1) {
+            return true
+        }
+    }
+
+    // 3. Subtracted non-negative constant: `dom_b = base - k` (k >= 0) => `dom_b <= base`
+    //    (checked subtraction traps on underflow, so when `0 <= i < base - k`, `base - k <= base` holds!)
+    if d_dom >= 0 && f.insts[d_dom].kind == .Binary && f.insts[d_dom].aux == hb.BINOP_SUB {
+        rhs := f.insts[d_dom].op_b
+        if rhs >= 0 && ctx.has_const[rhs] && ctx.const_val[rhs] >= 0 {
+            if bce_bound_implies(&f, &types, &dom, &ctx, f.insts[d_dom].op_a, cur_b, cur_bb, cur_pos, depth + 1) {
+                return true
+            }
+        }
+    }
+
+    // 4. Same container Len / FatLen with sound path-invariance verification!
+    if d_dom >= 0 && d_cur >= 0 {
+        i_dom := &f.insts[d_dom]
+        i_cur := &f.insts[d_cur]
+        if (i_dom.kind == .Len || i_dom.kind == .FatLen) && (i_cur.kind == .Len || i_cur.kind == .FatLen) {
+            op_dom := i_dom.op_a
+            op_cur := i_cur.op_a
+            is_imm_val := i_cur.kind == .FatLen ||
+                (i_cur.aux_ty >= 0 && i_cur.aux_ty < types.entries.len && types.entries[i_cur.aux_ty].kind == .String)
+            dom_bb := f.vals[dom_b].def_bb
+            dom_pos := ssa.find_inst_pos_in_bb(&f, dom_bb, d_dom)
+            if dom_pos < 0 { return false }
+
+            // Case 4a: Same SSA container value (`Len(v)` vs `Len(v)` or `FatLen(v)` vs `FatLen(v)`)
+            if op_dom == op_cur {
+                if is_imm_val { return true }
+                // For mutable Array handle `v`, ensure no resize/call occurred between dom_b and cur_b!
+                return bce_container_invariant_between(&f, &types, &dom, dom_bb, dom_pos, cur_bb, cur_pos, -1, 0, -1, 8)
+            }
+
+            // Case 4b: Both loaded from the SAME container address (e.g., `&mut []T`, local `mut arr: []T`, `self.data`)!
+            if op_dom >= 0 && op_cur >= 0 && f.vals[op_dom].def_inst >= 0 && f.vals[op_cur].def_inst >= 0 {
+                ld1 := &f.insts[f.vals[op_dom].def_inst]
+                ld2 := &f.insts[f.vals[op_cur].def_inst]
+                if ld1.kind == .Load && ld2.kind == .Load &&
+                    bce_same_addr(&f, ld1.op_a, ld1.imm_i64, ld2.op_a, ld2.imm_i64) {
+                    c_slot := if ld1.aux >= 0 { ld1.aux } else { bce_root_slot(&f, ld1.op_a) }
+                    c_sz := if ld1.ty >= 0 && ld1.ty < types.entries.len { i64(types.entries[ld1.ty].size) } else { i64(8) }
+                    // Check from the Load of op_dom (which dominates dom_b) through cur_pos!
+                    ld1_bb := f.vals[op_dom].def_bb
+                    ld1_pos := ssa.find_inst_pos_in_bb(&f, ld1_bb, f.vals[op_dom].def_inst)
+                    if ld1_pos >= 0 &&
+                        bce_container_invariant_between(&f, &types, &dom, ld1_bb, ld1_pos, cur_bb, cur_pos, ld1.op_a, ld1.imm_i64, c_slot, c_sz) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn check_int_const_no_overflow(types: &ht.TypeTable, ty: i32, op: i32, a: i64, b: i64) -> bool {
     // Safe range check for common small constants in i32/i64/u32/u64
     if op == hb.BINOP_DIV || op == hb.BINOP_MOD {
@@ -1776,49 +2213,38 @@ fn elide_walk(f: &mut ssa.SsaFunc, types: &ht.TypeTable, dom: &ssa.DomTree, ctx:
             if !elide && has_fact(&ctx, 0, a, b) { elide = true }
             if !elide && mode == ssa.BOUNDS_LE && has_fact(&ctx, 1, a, b) { elide = true }
 
-            // 3. Dominating `a < b` (or Cast(a) < b) AND `a >= 0` (e.g. `for i in 0..arr.len`)!
+            // 3. Dominating `a < b` (or safe widening Cast(a0) < b, or equivalent invariant container Len/FatLen)
+            //    AND provably non-negative index `a >= 0` (e.g. `for i in 0..arr.len`, `while i < arr.len`)!
             if !elide {
-                // Check exact match or widening Cast(a0)
-                mut a_cand := a
+                // Unwrap Cast on index ONLY when source is itself non-negative and cast is value-preserving!
+                mut a_cand := -1
                 if a >= 0 && f.vals[a].def_inst >= 0 && f.insts[f.vals[a].def_inst].kind == .Cast {
-                    a_cand = f.insts[f.vals[a].def_inst].op_a
+                    src := f.insts[f.vals[a].def_inst].op_a
+                    if src >= 0 && is_non_neg(&ctx, src) && is_safe_bce_idx_cast(&types, f.vals[src].ty, f.vals[a].ty) {
+                        a_cand = src
+                    }
                 }
-                mut b_cand := b
-                if b >= 0 && f.vals[b].def_inst >= 0 && f.insts[f.vals[b].def_inst].kind == .Cast {
-                    b_cand = f.insts[f.vals[b].def_inst].op_a
-                }
-                lt_ok := has_fact(&ctx, 2, a, b) || has_fact(&ctx, 2, a_cand, b) ||
-                    has_fact(&ctx, 2, a, b_cand) || has_fact(&ctx, 2, a_cand, b_cand)
-                if !lt_ok && b >= 0 && f.vals[b].def_inst >= 0 && f.insts[f.vals[b].def_inst].kind == .Len {
-                    // Also check if loop limit was another Len/FatLen of the same container or Cast of it
-                    len_op := f.insts[f.vals[b].def_inst].op_a
-                    mut fi := if a >= 0 && a < ctx.fact_head.len { ctx.fact_head[a] } else { -1 }
+                if is_non_neg(&ctx, a) && a >= 0 && a < ctx.fact_head.len {
+                    mut fi := ctx.fact_head[a]
                     while fi >= 0 {
                         ft := ctx.facts[fi]
-                        if ft.kind == 2 && ft.b >= 0 && f.vals[ft.b].def_inst >= 0 {
-                            bins := &f.insts[f.vals[ft.b].def_inst]
-                            if (bins.kind == .Len || bins.kind == .FatLen) && bins.op_a == len_op {
-                                if is_non_neg(&ctx, a) || is_non_neg(&ctx, a_cand) { elide = true; break }
-                            }
+                        if ft.kind == 2 && bce_bound_implies(&f, &types, &dom, &ctx, ft.b, b, bb, idx, 0) {
+                            elide = true
+                            break
                         }
                         fi = ctx.fact_prev[fi]
                     }
-                    if !elide && a_cand != a && a_cand >= 0 && a_cand < ctx.fact_head.len {
-                        mut fi2 := ctx.fact_head[a_cand]
-                        while fi2 >= 0 {
-                            ft := ctx.facts[fi2]
-                            if ft.kind == 2 && ft.b >= 0 && f.vals[ft.b].def_inst >= 0 {
-                                bins := &f.insts[f.vals[ft.b].def_inst]
-                                if (bins.kind == .Len || bins.kind == .FatLen) && bins.op_a == len_op {
-                                    if is_non_neg(&ctx, a) || is_non_neg(&ctx, a_cand) { elide = true; break }
-                                }
-                            }
-                            fi2 = ctx.fact_prev[fi2]
-                        }
-                    }
                 }
-                if !elide && lt_ok && (is_non_neg(&ctx, a) || is_non_neg(&ctx, a_cand)) {
-                    elide = true
+                if !elide && a_cand >= 0 && a_cand != a && a_cand < ctx.fact_head.len {
+                    mut fi2 := ctx.fact_head[a_cand]
+                    while fi2 >= 0 {
+                        ft := ctx.facts[fi2]
+                        if ft.kind == 2 && bce_bound_implies(&f, &types, &dom, &ctx, ft.b, b, bb, idx, 0) {
+                            elide = true
+                            break
+                        }
+                        fi2 = ctx.fact_prev[fi2]
+                    }
                 }
             }
 
@@ -1950,12 +2376,14 @@ fn pass_check_elision_with_dom(types: &ht.TypeTable, f: &mut ssa.SsaFunc, dom: &
                     }
                     if edge_v < 0 { all_ok = false; break }
                     if non_neg[edge_v] { continue }
-                    // Check if edge_v == Binary(pv, ConstInt(>= 0), ADD)
+                    // Check if edge_v == Binary(pv, non_neg, ADD) or Binary(non_neg, pv, ADD)
+                    // (checked Binary ADD traps on signed overflow, so non-neg + non-neg stays non-neg!)
                     di := f.vals[edge_v].def_inst
-                    if di >= 0 && f.insts[di].kind == .Binary && f.insts[di].aux == hb.BINOP_ADD &&
-                        f.insts[di].op_a == pv && f.insts[di].op_b >= 0 &&
-                        has_c[f.insts[di].op_b] && c_val[f.insts[di].op_b] >= 0 {
-                        continue
+                    if di >= 0 && f.insts[di].kind == .Binary && f.insts[di].aux == hb.BINOP_ADD {
+                        if (f.insts[di].op_a == pv && f.insts[di].op_b >= 0 && non_neg[f.insts[di].op_b]) ||
+                            (f.insts[di].op_b == pv && f.insts[di].op_a >= 0 && non_neg[f.insts[di].op_a]) {
+                            continue
+                        }
                     }
                     all_ok = false
                     break
