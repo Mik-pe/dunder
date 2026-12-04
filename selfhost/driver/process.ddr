@@ -1,5 +1,6 @@
 capability unsafe
 import std.bytes as buffer
+import std.text as text
 import budget
 import receipts
 import ...stdlib.time as time
@@ -354,31 +355,87 @@ unsafe fn drain_pipe_ready(fd: i32, group: i32, output: &mut GroupOutput) {
     }
 }
 
+fn write_stdout_bytes(data: &[]u8, start: i32, end: i32) {
+    mut offset := start
+    unsafe {
+        while offset < end {
+            mut count := i64(0)
+            if target_is("windows") { count = win.write(1, addr(&data[offset]), usize(end - offset)) }
+            else { count = write_fd(1, addr(&data[offset]), usize(end - offset)) }
+            if count <= 0 { break }
+            offset += i32(count)
+        }
+    }
+}
+
 fn flush_group_output(output: &GroupOutput, group: i32) {
     mut chunk := output.head[group]
     while chunk >= 0 {
-        mut offset := output.offsets[chunk]
+        offset := output.offsets[chunk]
         end := offset + output.lengths[chunk]
-        unsafe {
-            while offset < end {
-                mut count := i64(0)
-                if target_is("windows") { count = win.write(1, addr(&output.data[offset]), usize(end - offset)) }
-                else { count = write_fd(1, addr(&output.data[offset]), usize(end - offset)) }
-                if count <= 0 { break }
-                offset += i32(count)
-            }
-        }
+        write_stdout_bytes(&output.data, offset, end)
         chunk = output.next[chunk]
     }
 }
 
-pub fn tests_parallel(path: string, groups: &[]string, keys: &[]string, affected: bool, timeout_ms: i64, platform: i32, max_jobs: i32) -> i32 {
-    if target_is("windows") { return tests_windows(path, &groups, &keys, affected, timeout_ms, platform, max_jobs) }
-    else { return tests_posix(path, &groups, &keys, affected, timeout_ms, platform, max_jobs) }
+fn flush_group_failure_output(output: &GroupOutput, group: i32) {
+    max_bytes := 8192
+    mut flat: []u8 = []
+    mut truncated := false
+    mut chunk := output.head[group]
+    while chunk >= 0 {
+        start := output.offsets[chunk]
+        len := output.lengths[chunk]
+        if flat.len + len <= max_bytes {
+            buffer.extend(&mut flat, &output.data[start..(start + len)])
+        } else {
+            rem := max_bytes - flat.len
+            if rem > 0 { buffer.extend(&mut flat, &output.data[start..(start + rem)]) }
+            truncated = true
+            break
+        }
+        chunk = output.next[chunk]
+    }
+    if flat.len == 0 { return }
+    mut formatted: []u8 = []
+    formatted.reserve(flat.len + 64)
+    mut line_start := 0
+    for i in 0..flat.len {
+        if flat[i] == 10 {
+            formatted.push(32); formatted.push(32)
+            buffer.extend(&mut formatted, &flat[line_start..(i + 1)])
+            line_start = i + 1
+        }
+    }
+    if line_start < flat.len {
+        formatted.push(32); formatted.push(32)
+        buffer.extend(&mut formatted, &flat[line_start..flat.len])
+        formatted.push(10)
+    }
+    if truncated {
+        buffer.append_utf8(&mut formatted, "  ... (output truncated)\n")
+    }
+    write_stdout_bytes(&formatted, 0, formatted.len)
 }
 
-fn tests_posix(path: string, groups: &[]string, keys: &[]string, affected: bool, timeout_ms: i64, platform: i32, max_jobs: i32) -> i32 {
+fn print_test_summary(passed: i32, failed: i32, matched: i32, filtered: i32, total: i32, skipped: i32, affected: bool, filter: string) {
+    if affected { print(f"{skipped} unaffected") }
+    if filter != "" {
+        print(f"{passed} passed, {failed} failed ({matched} matched, {filtered} filtered out of {total})")
+    } else {
+        print(f"{passed} passed, {failed} failed")
+    }
+}
+
+pub fn tests_parallel(path: string, groups: &[]string, keys: &[]string, affected: bool, filter: string, timeout_ms: i64, platform: i32, max_jobs: i32) -> i32 {
+    if target_is("windows") { return tests_windows(path, &groups, &keys, affected, filter, timeout_ms, platform, max_jobs) }
+    else { return tests_posix(path, &groups, &keys, affected, filter, timeout_ms, platform, max_jobs) }
+}
+
+fn tests_posix(path: string, groups: &[]string, keys: &[]string, affected: bool, filter: string, timeout_ms: i64, platform: i32, max_jobs: i32) -> i32 {
     total := groups.len
+    mut filtered := 0
+    mut matched := 0
     mut skipped := 0
     mut passed := 0
     mut failed := 0
@@ -391,19 +448,25 @@ fn tests_posix(path: string, groups: &[]string, keys: &[]string, affected: bool,
         codes.push(0)
         output.head.push(-1)
         output.tail.push(-1)
-        if affected && i < keys.len && receipts.seen(keys[i]) {
-            skipped += 1
+        if filter != "" && !text.contains(groups[i], filter) {
+            filtered += 1
             done.push(true)
             skipped_flag.push(true)
         } else {
-            done.push(false)
-            skipped_flag.push(false)
-            queue.push(i)
+            matched += 1
+            if affected && i < keys.len && receipts.seen(keys[i]) {
+                skipped += 1
+                done.push(true)
+                skipped_flag.push(true)
+            } else {
+                done.push(false)
+                skipped_flag.push(false)
+                queue.push(i)
+            }
         }
     }
     if queue.len == 0 {
-        if affected { print(f"{skipped} unaffected") }
-        print("0 passed, 0 failed")
+        print_test_summary(0, 0, matched, filtered, total, skipped, affected, filter)
         return 0
     }
     resolved_jobs := if max_jobs > 0 { max_jobs } else { budget.resolve_jobs(platform, 0, false, 0, true).jobs }
@@ -509,8 +572,14 @@ fn tests_posix(path: string, groups: &[]string, keys: &[]string, affected: bool,
                         duped = duplicate_fd(pipe_fds[1], 1)
                         dup_tries += 1
                     }
+                    mut duped_err := duplicate_fd(pipe_fds[1], 2)
+                    mut dup_err_tries := 0
+                    while duped_err < 0 && dup_err_tries < 5 {
+                        duped_err = duplicate_fd(pipe_fds[1], 2)
+                        dup_err_tries += 1
+                    }
                     if pipe_fds[1] > 2 { _ := close_fd(pipe_fds[1]) }
-                    if duped < 0 { exit_child(126) }
+                    if duped < 0 || duped_err < 0 { exit_child(126) }
                     _ := execute_env(executable, arguments, addr(&env_ptrs[0]))
                     exit_child(127)
                 }
@@ -527,13 +596,14 @@ fn tests_posix(path: string, groups: &[]string, keys: &[]string, affected: bool,
             if !skipped_flag[cursor] {
                 code := codes[cursor]
                 if cursor < keys.len { receipts.update(keys[cursor], code == 0) }
-                flush_group_output(&output, cursor)
                 if code == 0 {
+                    flush_group_output(&output, cursor)
                     passed += 1
                     print(f"PASS {groups[cursor]}")
                 } else {
                     failed += 1
                     print(f"FAIL {groups[cursor]} (exit {code})")
+                    flush_group_failure_output(&output, cursor)
                 }
             }
             cursor += 1
@@ -636,19 +706,31 @@ fn tests_posix(path: string, groups: &[]string, keys: &[]string, affected: bool,
         }
     }
 
-    if affected { print(f"{skipped} unaffected") }
-    print(f"{passed} passed, {failed} failed")
+    print_test_summary(passed, failed, matched, filtered, total, skipped, affected, filter)
     if failed > 0 { return 1 }
     0
 }
 
-fn tests_windows(path: string, groups: &[]string, keys: &[]string, affected: bool, timeout_ms: i64, platform: i32, requested: i32) -> i32 {
+fn tests_windows(path: string, groups: &[]string, keys: &[]string, affected: bool, filter: string, timeout_ms: i64, platform: i32, requested: i32) -> i32 {
     mut queue: []i32 = []; mut result: []i32 = []
     mut output := GroupOutput {data: [], offsets: [], lengths: [], next: [], head: [], tail: []}
+    mut filtered := 0
+    mut matched := 0
+    mut skipped := 0
     for i in 0..groups.len {
         output.head.push(-1); output.tail.push(-1)
-        if affected && i < keys.len && receipts.seen(keys[i]) { result.push(-1) }
-        else { queue.push(i); result.push(126) }
+        if filter != "" && !text.contains(groups[i], filter) {
+            filtered += 1
+            result.push(-1)
+        } else {
+            matched += 1
+            if affected && i < keys.len && receipts.seen(keys[i]) {
+                skipped += 1
+                result.push(-1)
+            } else {
+                queue.push(i); result.push(126)
+            }
+        }
     }
     total := if requested > 0 { requested } else { budget.resolve_jobs(platform, 0, false, 0, true).jobs }
     slots := budget.test_process_slots(total, queue.len)
@@ -660,7 +742,7 @@ fn tests_windows(path: string, groups: &[]string, keys: &[]string, affected: boo
         names: []string = [budget.child_jobs_env()]
         values: []string = [budget.nested_child_jobs(total, slots).str()]
         unset: []bool = [false]
-        streams := win.Streams { input: 0, output: 1, error_output: 0, output_path: "" }
+        streams := win.Streams { input: 0, output: 1, error_output: 4, output_path: "" }
         unsafe {
             mut processes: [ptr; 64] = [ptr(0); 64]; mut jobs: [ptr; 64] = [ptr(0); 64]
             env := win.environment(&names, &values, &unset, true, wide.terminated)
@@ -704,11 +786,16 @@ fn tests_windows(path: string, groups: &[]string, keys: &[]string, affected: boo
     for g in 0..groups.len {
         if result[g] == -1 { continue }
         if g < keys.len { receipts.update(keys[g], result[g] == 0) }
-        flush_group_output(&output, g)
-        if result[g] == 0 { passed += 1; print(f"PASS {groups[g]}") }
-        else { failed += 1; print(f"FAIL {groups[g]} (exit {result[g]})") }
+        if result[g] == 0 {
+            flush_group_output(&output, g)
+            passed += 1
+            print(f"PASS {groups[g]}")
+        } else {
+            failed += 1
+            print(f"FAIL {groups[g]} (exit {result[g]})")
+            flush_group_failure_output(&output, g)
+        }
     }
-    if affected { print(f"{groups.len - queue.len} unaffected") }
-    print(f"{passed} passed, {failed} failed")
+    print_test_summary(passed, failed, matched, filtered, groups.len, skipped, affected, filter)
     if failed > 0 { 1 } else { 0 }
 }
