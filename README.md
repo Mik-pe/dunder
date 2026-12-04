@@ -12,8 +12,13 @@ Kompilatorn länkar nativa program och signerar macOS-binärer. På macOS och Li
 kan bygget bädda in DWARF-debuginformation med `-g`. Verktygskedjan innehåller
 också en formaterare (`dunder fmt`) och en språkserver (`dunder lsp`).
 
-Dunder **1.3.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
-som förhandsversion för x86-64/Windows. Nytt i 1.3.0 är snabba säkra block-,
+Dunder **1.3.1** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
+som förhandsversion för x86-64/Windows. `1.3.1` lyfter x86-64-prestandan
+kraftigt (bättre registerallokering utan onödigt spill runt bit-/SIMD-intrinsiker,
+immediate-folding, konstantskift, grenfritt `cmov`, out-of-line traps,
+snabb `Map<u32/u64>`-uppslagning och SSE2 `mem_copy`/`mem_zero`) och rättar
+djupkloning vid `Map::get()` på `[]T` samt `u8`/`u16`-rotation på ARM64.
+Utöver detta ger 1.3-serien snabba säkra block-,
 sök- och endian-operationer i `std.bytes`, trådsäkra `Once`-primitiv i
 `std.sync` (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, `StaticOnce*`),
 automatisk `&mut`-återlåning, disjunkta fältlån, `type`-alias för

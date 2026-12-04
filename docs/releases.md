@@ -2,6 +2,28 @@
 
 ## Dunder 1.3
 
+`1.3.1` optimerar x86-64-kodgenereringen och körmiljön samt rättar ägarskaps-
+och bitrotationsbuggar:
+
+- **x86-64-registerallokering och kodgenerering**: rena inline-intrinsiker
+  (bitoperationer, skift, wrapping-aritmetik, endian-byten, flyttalsbitar,
+  atomiker och 1/2-op SIMD) markeras inte längre som anrop, vilket frigör
+  7 GP- och 14 XMM-register i heta loopar; direktregisterläsning utan
+  onödiga `mov`, immediate-folding (`cmp`/`add`/`sub`/`and`/`or`/`imul`),
+  enkelinstruktions `shl`/`shr` för konstantskift, grenfritt `cmov` för
+  `Select`, out-of-line trap-stubs för gräns-/overflowkontroller, inline
+  fast-path för `arr.push()`, nativ `rol`/`ror` och grenfritt SWAR
+  `reverse_bits()`.
+- **x86-64-körmiljö och `std.bytes`**: registerbaserad, anropsfri fast-path i
+  `__dunder_map_find` och snabb heltalshash/jämförelse för 4/8-bytes nycklar,
+  16-bytes SSE2 `movdqu`-loopar i `mem_copy`/`mem_zero`, 8-bytes
+  `mem_equal`, samt `.swap_bytes()` + `@inline` i `std.bytes`
+  `read_u*_be`/`write_u*_be`.
+- **Rättelser**: `Map::get()` djupklonar nu ägda värdetyper som `[]T` via
+  `clone_syms` på både ARM64 och x86-64 (förhindrar use-after-free när
+  returvärdet droppas), och `u8`/`u16` `.rotate_left()`/`.rotate_right()`
+  roterar inom exakt bitbredd på ARM64.
+
 `1.3.0` breddar standardbiblioteket, lånekontrollen, optimeraren och
 utvecklarverktygen:
 
