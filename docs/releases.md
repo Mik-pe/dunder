@@ -1,5 +1,31 @@
 # Distribuera Dunder
 
+## Dunder 1.3
+
+`1.3.0` breddar standardbiblioteket, lånekontrollen, optimeraren och
+utvecklarverktygen:
+
+- **`std.bytes`**: snabba och gränskontrollerade block-, sök- och
+  endian-operationer (`copy_range`, `copy_within`, `fill_range`, `fill`,
+  `truncate`, `find_byte`, `find_byte_from`, `read_u{16,32,64}_{le,be}`,
+  `write_u{16,32,64}_{le,be}`).
+- **`std.sync`**: trådsäkra engångsprimitiv (`Once`, `OnceU64`, `OncePtr`,
+  `OnceCell<T>`) samt nollinitierade statiska varianter (`StaticOnce`,
+  `StaticOnceU64`, `StaticOncePtr`).
+- **Lånekontroll och språkergonomi**: automatisk `&mut`-återlåning vid
+  funktionsanrop, samtidiga disjunkta structfältlån, `type`-alias inklusive
+  `extern "C" fn(...)`-funktionspekare samt modulglobala `static` och
+  `static mut` placerade i `.bss`.
+- **Optimerare och hårdvaruintrinsiker**: nativa ARM64- och x86-64-sänkningar
+  för `.swap_bytes()`, `.trailing_zeros()`, `.leading_zeros()`,
+  `.count_ones()`, `.count_zeros()` och `.reverse_bits()`, `@inline` /
+  `@inline(always)` / `@inline(never)` med nivåindelad inlining över moduler
+  samt sund gränskontrollseliminering (BCE) i räknade loopar.
+- **CLI och verktyg**: `dunder test --filter <mönster>` / `-f`, tydligare
+  `assert`-feldiagnostik med fil/rad och fångad `stderr`, samt
+  `dunder build`/`run`/`install --symbols` för att behålla symboler i
+  Mach-O- och ELF-binärer.
+
 ## Dunder 1.2
 
 `1.2.0` introducerar låg-nivå- och systemprimitiv i språk, kompilator och

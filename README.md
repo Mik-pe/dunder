@@ -12,13 +12,15 @@ Kompilatorn länkar nativa program och signerar macOS-binärer. På macOS och Li
 kan bygget bädda in DWARF-debuginformation med `-g`. Verktygskedjan innehåller
 också en formaterare (`dunder fmt`) och en språkserver (`dunder lsp`).
 
-Dunder **1.2.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
-som förhandsversion för x86-64/Windows. Nytt i 1.2.0 är 128-bitars SIMD-vektorer
-(`std.simd`), virtuellt minne och JIT-exekveringsstöd (`std.vm`),
-OS-trådprimitiv (`std.thread`), `AtomicU32`/`Mutex`/`Condvar` i `std.sync`,
-hårdvarukontroll av FPCR/MXCSR, osignerade bitmetoder på flyttal/heltal,
-kompileringstidsevaluerade `size_of`/`align_of`/`offset_of` samt utökat
-ESP32/Xtensa-stöd.
+Dunder **1.3.0** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
+som förhandsversion för x86-64/Windows. Nytt i 1.3.0 är snabba säkra block-,
+sök- och endian-operationer i `std.bytes`, trådsäkra `Once`-primitiv i
+`std.sync` (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, `StaticOnce*`),
+automatisk `&mut`-återlåning, disjunkta fältlån, `type`-alias för
+`extern "C" fn`-funktionspekare, `static`/`static mut`-globaler i `.bss`,
+nativa bit- och endian-intrinsiker med `@inline`-stöd och säker
+loop-gränskontrollseliminering (BCE), samt `dunder test --filter`,
+tydligare `assert`-diagnostik och `dunder build --symbols`.
 [Installation och kompatibilitet](docs/releases.md)
 
 ```dunder
