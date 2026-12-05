@@ -273,7 +273,7 @@ impl SignalWatcher {
         fd := self.fd
         mask := self.mask
         self.fd = -1
-        close_raw_watcher(fd, mask)
+        unsafe { close_raw_watcher(fd, mask) }
     }
 
     fn dispose(&mut self) {
@@ -282,7 +282,7 @@ impl SignalWatcher {
 }
 
 @thread_safe
-pub fn close_raw_watcher(fd: i32, mask: u32) {
+pub unsafe fn close_raw_watcher(fd: i32, mask: u32) {
     if fd < 0 { return }
     if target_is("darwin") {
         unsafe {
@@ -306,11 +306,11 @@ pub fn close_raw_watcher(fd: i32, mask: u32) {
 }
 
 // Global state layout (32 bytes):
-// [0..4]   installed (i32)
-// [4..8]   fd (i32)
+// [0..4]   installed (u32: 0 = uninit, 1 = busy, 2 = ready)
+// [4..8]   fd (u32, 0xffffffff = -1)
 // [8..12]  mask (u32)
-// [12..16] triggered (i32)
-// [16..20] last_signal (i32)
+// [12..16] triggered (u32)
+// [16..20] last_signal (u32)
 unsafe fn signal_state_ptr() -> ptr {
     static_bytes("native", 32)
 }
@@ -319,18 +319,28 @@ pub fn install_shutdown_handler() -> Result<(), sys.IoError> {
     if !target_is("native") { return .Ok }
     unsafe {
         st := signal_state_ptr()
-        if load_i32(ptr(usize(st))) != 0 { return .Ok }
+        while true {
+            prev := sys.atomic_cas_u32(st, u32(0), u32(1))
+            if prev == u32(2) { return .Ok }
+            if prev == u32(0) { break }
+            sys.sleep_ms(0)
+        }
         match SignalWatcher::shutdown() {
             .Ok(mut w) => {
-                store_i32(ptr(usize(st) + usize(4)), w.fd)
-                store_i32(ptr(usize(st) + usize(8)), i32(w.mask))
-                store_i32(ptr(usize(st) + usize(12)), 0)
-                store_i32(ptr(usize(st) + usize(16)), 0)
-                store_i32(ptr(usize(st)), 1)
+                fd_word := if w.fd < 0 { u32(0xffffffff) } else { u32(w.fd) }
+                sys.atomic_store_u32(ptr(usize(st) + usize(4)), fd_word)
+                sys.atomic_store_u32(ptr(usize(st) + usize(8)), w.mask)
+                sys.atomic_store_u32(ptr(usize(st) + usize(12)), u32(0))
+                sys.atomic_store_u32(ptr(usize(st) + usize(16)), u32(0))
+                sys.atomic_fence()
+                sys.atomic_store_u32(st, u32(2))
                 w.fd = -1
                 return .Ok
             },
-            .Err(e) => { return .Err(e) },
+            .Err(e) => {
+                sys.atomic_store_u32(st, u32(0))
+                return .Err(e)
+            },
         }
     }
     .Ok
@@ -340,8 +350,9 @@ pub fn shutdown_fd() -> i32 {
     if !target_is("native") { return -1 }
     unsafe {
         st := signal_state_ptr()
-        if load_i32(ptr(usize(st))) == 0 { return -1 }
-        return load_i32(ptr(usize(st) + usize(4)))
+        if sys.atomic_load_u32(st) != u32(2) { return -1 }
+        raw_fd := sys.atomic_load_u32(ptr(usize(st) + usize(4)))
+        return if raw_fd == u32(0xffffffff) { -1 } else { i32(raw_fd) }
     }
     -1
 }
@@ -350,15 +361,17 @@ pub fn shutdown_requested() -> bool {
     if !target_is("native") { return false }
     unsafe {
         st := signal_state_ptr()
-        if load_i32(ptr(usize(st))) == 0 { return false }
-        if load_i32(ptr(usize(st) + usize(12))) != 0 { return true }
-        fd := load_i32(ptr(usize(st) + usize(4)))
-        mask := u32(load_i32(ptr(usize(st) + usize(8))))
+        if sys.atomic_load_u32(st) != u32(2) { return false }
+        if sys.atomic_load_u32(ptr(usize(st) + usize(12))) != u32(0) { return true }
+        raw_fd := sys.atomic_load_u32(ptr(usize(st) + usize(4)))
+        fd := if raw_fd == u32(0xffffffff) { -1 } else { i32(raw_fd) }
+        mask := sys.atomic_load_u32(ptr(usize(st) + usize(8)))
         mut w := SignalWatcher { fd: fd, mask: mask, triggered: false, last_signal: 0 }
         hit := w.triggered()
         if hit {
-            store_i32(ptr(usize(st) + usize(12)), 1)
-            store_i32(ptr(usize(st) + usize(16)), w.last_signal)
+            sys.atomic_store_u32(ptr(usize(st) + usize(16)), u32(w.last_signal))
+            sys.atomic_fence()
+            sys.atomic_store_u32(ptr(usize(st) + usize(12)), u32(1))
         }
         w.fd = -1
         return hit
@@ -371,7 +384,7 @@ pub fn take_shutdown_signal() -> Option<Signal> {
     if !shutdown_requested() { return .None }
     unsafe {
         st := signal_state_ptr()
-        sig_num := load_i32(ptr(usize(st) + usize(16)))
+        sig_num := i32(sys.atomic_load_u32(ptr(usize(st) + usize(16))))
         return Signal::from_number(sig_num)
     }
     .None
@@ -381,15 +394,17 @@ pub fn reset_shutdown_handler() {
     if !target_is("native") { return }
     unsafe {
         st := signal_state_ptr()
-        if load_i32(ptr(usize(st))) == 0 { return }
-        fd := load_i32(ptr(usize(st) + usize(4)))
-        mask := u32(load_i32(ptr(usize(st) + usize(8))))
+        if sys.atomic_cas_u32(st, u32(2), u32(1)) != u32(2) { return }
+        raw_fd := sys.atomic_load_u32(ptr(usize(st) + usize(4)))
+        fd := if raw_fd == u32(0xffffffff) { -1 } else { i32(raw_fd) }
+        mask := sys.atomic_load_u32(ptr(usize(st) + usize(8)))
         mut w := SignalWatcher { fd: fd, mask: mask, triggered: false, last_signal: 0 }
         w.close()
-        store_i32(ptr(usize(st)), 0)
-        store_i32(ptr(usize(st) + usize(4)), -1)
-        store_i32(ptr(usize(st) + usize(8)), 0)
-        store_i32(ptr(usize(st) + usize(12)), 0)
-        store_i32(ptr(usize(st) + usize(16)), 0)
+        sys.atomic_store_u32(ptr(usize(st) + usize(4)), u32(0xffffffff))
+        sys.atomic_store_u32(ptr(usize(st) + usize(8)), u32(0))
+        sys.atomic_store_u32(ptr(usize(st) + usize(12)), u32(0))
+        sys.atomic_store_u32(ptr(usize(st) + usize(16)), u32(0))
+        sys.atomic_fence()
+        sys.atomic_store_u32(st, u32(0))
     }
 }

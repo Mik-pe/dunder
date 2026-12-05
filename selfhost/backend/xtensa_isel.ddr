@@ -10,6 +10,7 @@ import ..hir.hir_body as hb
 import ..ssa.ssa_ir as ssa
 import xtensa_enc as xe
 import esp_image as ei
+import regalloc as ra
 
 // =========================================================================
 // Memory Map Constants (ESP32-D0WD)
@@ -76,14 +77,6 @@ struct CallFixup {
     lit_idx: i32,
 }
 
-struct HelperFixup {
-    code_off: i32,
-    is_clone: bool,
-    ty: i32,
-    is_lit: bool,
-    lit_idx: i32,
-}
-
 struct ChunkFnEntry {
     fn_id: i32,
     local_off: i32,
@@ -91,9 +84,7 @@ struct ChunkFnEntry {
 
 struct IromTargetFixup {
     irom_lit_off: i32,
-    is_helper: bool,
-    is_clone: bool,
-    target_id: i32, // user fn_id (>=0), RT helper (<0), or helper ty when is_helper==true
+    target_id: i32, // user fn_id (>=0) or RT helper (<0)
 }
 
 struct BranchFixup {
@@ -153,7 +144,6 @@ struct EspCtx {
     lit_kind: []i8,        // 0=const, 1=dram_reloc, 2=target_placeholder, 3=heap_base_reloc
     lit_fixups: []LitFixup,
     call_fixups: []CallFixup,
-    helper_fixups: []HelperFixup,
     chunk_fns: []ChunkFnEntry,
     irom: []u8,
     irom_relocs: []u32,
@@ -163,10 +153,8 @@ struct EspCtx {
     fn_offsets: []i32,     // IRAM code offset, indexed by fn_id
     fn_vma: []u32,         // final VMA (IRAM or IROM), indexed by fn_id
     rt_offsets: []i32,     // IRAM code offset, indexed by -target_id
-    drop_needed: []bool,
-    clone_needed: []bool,
-    drop_offsets: []i32,
-    clone_offsets: []i32,
+    exp_drop_fns: []i32,
+    exp_clone_fns: []i32,
     start_off: i32,
     heap_base_lit_idx: i32,
     last_fp_store_end: i32,
@@ -203,7 +191,6 @@ fn new_ctx() -> EspCtx {
         lit_kind: [],
         lit_fixups: [],
         call_fixups: [],
-        helper_fixups: [],
         chunk_fns: [],
         irom: [],
         irom_relocs: [],
@@ -213,10 +200,8 @@ fn new_ctx() -> EspCtx {
         fn_offsets: [],
         fn_vma: [],
         rt_offsets: move rt_offs,
-        drop_needed: [],
-        clone_needed: [],
-        drop_offsets: [],
-        clone_offsets: [],
+        exp_drop_fns: [],
+        exp_clone_fns: [],
         start_off: 0,
         heap_base_lit_idx: -1,
         last_fp_store_end: -1,
@@ -302,19 +287,6 @@ fn intern_call_lit(ctx: &mut EspCtx, target_id: i32) -> i32 {
     lit_idx
 }
 
-fn intern_helper_lit(ctx: &mut EspCtx, is_clone: bool, ty: i32) -> i32 {
-    for i in 0..ctx.helper_fixups.len {
-        if ctx.helper_fixups[i].is_lit && ctx.helper_fixups[i].is_clone == is_clone && ctx.helper_fixups[i].ty == ty {
-            return ctx.helper_fixups[i].lit_idx
-        }
-    }
-    lit_idx := ctx.literals.len
-    ctx.literals.push(0)
-    ctx.lit_kind.push(2)
-    ctx.helper_fixups.push(HelperFixup { code_off: -1, is_clone: is_clone, ty: ty, is_lit: true, lit_idx: lit_idx })
-    lit_idx
-}
-
 fn emit_long_call_lit(ctx: &mut EspCtx, lit_idx: i32) {
     off := ctx.code.len
     xe.nop(&mut ctx.code)
@@ -343,17 +315,6 @@ fn emit_call_fn(ctx: &mut EspCtx, fn_id: i32) {
     off := ctx.code.len
     xe.nop(&mut ctx.code)
     ctx.call_fixups.push(CallFixup { code_off: off, target_id: fn_id, is_lit: false, lit_idx: -1 })
-}
-
-fn emit_call_helper(ctx: &mut EspCtx, is_clone: bool, ty: i32) {
-    if ctx.in_irom {
-        lit_idx := intern_helper_lit(&mut ctx, is_clone, ty)
-        emit_long_call_lit(&mut ctx, lit_idx)
-        return
-    }
-    off := ctx.code.len
-    xe.nop(&mut ctx.code)
-    ctx.helper_fixups.push(HelperFixup { code_off: off, is_clone: is_clone, ty: ty, is_lit: false, lit_idx: -1 })
 }
 
 fn emit_load_fn_addr(ctx: &mut EspCtx, reg: i32, fn_id: i32) {
@@ -392,19 +353,7 @@ fn flush_irom_chunk(ctx: &mut EspCtx) {
         assert(cf.is_lit)
         ctx.irom_target_fixups.push(IromTargetFixup {
             irom_lit_off: pool_off + cf.lit_idx * 4,
-            is_helper: false,
-            is_clone: false,
             target_id: cf.target_id,
-        })
-    }
-    for hi in 0..ctx.helper_fixups.len {
-        hf := ctx.helper_fixups[hi]
-        assert(hf.is_lit)
-        ctx.irom_target_fixups.push(IromTargetFixup {
-            irom_lit_off: pool_off + hf.lit_idx * 4,
-            is_helper: true,
-            is_clone: hf.is_clone,
-            target_id: hf.ty,
         })
     }
     bytes.extend(&mut ctx.irom, &ctx.code)
@@ -415,7 +364,6 @@ fn flush_irom_chunk(ctx: &mut EspCtx) {
     ctx.lit_kind.clear()
     ctx.lit_fixups.clear()
     ctx.call_fixups.clear()
-    ctx.helper_fixups.clear()
     ctx.chunk_fns.clear()
     ctx.last_fp_store_end = -1
 }
@@ -483,7 +431,7 @@ fn intern_embed_blob(ctx: &mut EspCtx, hir: &hb.HirProgram, blob_id: i32) -> u32
 // Type Layout & Representation Helpers (32-bit ESP32)
 // =========================================================================
 
-fn val_rep(types: &ht.TypeTable, ty: i32) -> ValRep {
+fn val_rep(types: &ht.SealedTypeTable, ty: i32) -> ValRep {
     if ty < 0 || ty >= types.entries.len { return .RepVoid }
     te := &types.entries[ty]
     k := te.kind
@@ -503,7 +451,7 @@ fn val_rep(types: &ht.TypeTable, ty: i32) -> ValRep {
     .RepI32
 }
 
-fn type_size(types: &ht.TypeTable, ty: i32) -> i32 {
+fn type_size(types: &ht.SealedTypeTable, ty: i32) -> i32 {
     if ty < 0 || ty >= types.entries.len { return 0 }
     te := &types.entries[ty]
     if te.kind == .Enum && te.size <= 4 { return 4 }
@@ -513,7 +461,7 @@ fn type_size(types: &ht.TypeTable, ty: i32) -> i32 {
     4
 }
 
-fn type_align(types: &ht.TypeTable, ty: i32) -> i32 {
+fn type_align(types: &ht.SealedTypeTable, ty: i32) -> i32 {
     if ty < 0 || ty >= types.entries.len { return 4 }
     al := types.entries[ty].align
     if al > 0 { al } else { 4 }
@@ -2096,7 +2044,7 @@ fn emit_needed_runtime_helpers(ctx: &mut EspCtx) {
         progress = false
         for ii in 0..ctx.irom_target_fixups.len {
             fx := ctx.irom_target_fixups[ii]
-            if fx.is_helper || fx.target_id >= 0 { continue }
+            if fx.target_id >= 0 { continue }
             idx := -fx.target_id
             if idx <= 0 || idx >= RT_COUNT || ctx.rt_offsets[idx] >= 0 { continue }
             progress = true
@@ -2119,7 +2067,7 @@ fn emit_needed_runtime_helpers(ctx: &mut EspCtx) {
 // Function Frame Layout Planner
 // =========================================================================
 
-fn call_out_words(types: &ht.TypeTable, f: &ssa.SsaFunc, tm: &ssa.SsaTerm) -> i32 {
+fn call_out_words(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, tm: &ssa.SsaTerm) -> i32 {
     mut w := 0
     if tm.kind == .IndirectCall { w += 1 } // env_ptr
     if tm.dest_val >= 0 && val_rep(&types, f.vals[tm.dest_val].ty) == .RepAgg { w += 1 }
@@ -2155,7 +2103,7 @@ fn mark_bb_def(bb_def: &mut []u32, need_slot: &[]bool,
     bb_def[wi] = bb_def[wi].bit_or(bit)
 }
 
-fn plan_func_frame(types: &ht.TypeTable, f: &ssa.SsaFunc) -> FnFrame {
+fn plan_func_frame(types: &ht.SealedTypeTable, f: &ssa.SsaFunc) -> FnFrame {
     mut max_stack_args := 0
     mut max_edge_words := 0
     for bb in 0..f.blocks.len {
@@ -2240,12 +2188,12 @@ fn plan_func_frame(types: &ht.TypeTable, f: &ssa.SsaFunc) -> FnFrame {
                 val_kind[vi] = 2
                 fa_changed = true
             } else if ins.kind == .IndexAddr && ins.op_a >= 0 && ins.op_a < nv && val_kind[ins.op_a] == 2 {
-                stride := ins.imm_i64
+                stride := ssa.inst_imm(ins)
                 if stride == 0 {
                     val_kind[vi] = 2
                     fa_changed = true
                 } else if stride > 0 && stride <= 1048576 && ins.op_b >= 0 && ins.op_b < nv && val_kind[ins.op_b] == 1 {
-                    idx := f.insts[f.vals[ins.op_b].def_inst].imm_i64
+                    idx := ssa.inst_imm(&f.insts[f.vals[ins.op_b].def_inst])
                     if idx >= 0 && idx <= 1048576 && idx * stride <= 1048576 {
                         val_kind[vi] = 2
                         fa_changed = true
@@ -2315,9 +2263,11 @@ fn plan_func_frame(types: &ht.TypeTable, f: &ssa.SsaFunc) -> FnFrame {
                 if ins.kind == .Nop { continue }
                 mark_bb_use(&mut bb_use, &bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, ins.op_a, pt)
                 mark_bb_use(&mut bb_use, &bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, ins.op_b, pt)
-                mark_bb_use(&mut bb_use, &bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, ins.op_c, pt)
-                for ai in 0..ins.arg_len {
-                    mark_bb_use(&mut bb_use, &bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, f.val_args[ins.arg_start + ai], pt)
+                mark_bb_use(&mut bb_use, &bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, ssa.inst_op_c(&f, ins), pt)
+                as0 := ssa.inst_arg_start(ins)
+                al0 := ssa.inst_arg_len(ins)
+                for ai in 0..al0 {
+                    mark_bb_use(&mut bb_use, &bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, f.val_args[as0 + ai], pt)
                 }
                 mark_bb_def(&mut bb_def, &need_slot, &mut v_start, &mut v_end, bb, nw, ins.res, pt)
             }
@@ -2518,7 +2468,7 @@ fn plan_func_frame(types: &ht.TypeTable, f: &ssa.SsaFunc) -> FnFrame {
         if val_kind[vi] != 2 { continue }
         ins := &f.insts[f.vals[vi].def_inst]
         if ins.kind == .SlotAddr {
-            val_fp_off[vi] = slot_off[ins.aux] + i32(ins.imm_i64)
+            val_fp_off[vi] = slot_off[ins.aux] + i32(ssa.inst_imm(ins))
         }
     }
     mut fp_changed := true
@@ -2528,11 +2478,11 @@ fn plan_func_frame(types: &ht.TypeTable, f: &ssa.SsaFunc) -> FnFrame {
             if val_kind[vi] != 2 || val_fp_off[vi] >= 0 { continue }
             ins := &f.insts[f.vals[vi].def_inst]
             if ins.kind == .FieldAddr && val_fp_off[ins.op_a] >= 0 {
-                val_fp_off[vi] = val_fp_off[ins.op_a] + i32(ins.imm_i64)
+                val_fp_off[vi] = val_fp_off[ins.op_a] + i32(ssa.inst_imm(ins))
                 fp_changed = true
             } else if ins.kind == .IndexAddr && val_fp_off[ins.op_a] >= 0 {
-                stride := i32(ins.imm_i64)
-                idx := if stride > 0 { i32(f.insts[f.vals[ins.op_b].def_inst].imm_i64) } else { 0 }
+                stride := i32(ssa.inst_imm(ins))
+                idx := if stride > 0 { i32(ssa.inst_imm(&f.insts[f.vals[ins.op_b].def_inst])) } else { 0 }
                 val_fp_off[vi] = val_fp_off[ins.op_a] + idx * stride
                 fp_changed = true
             }
@@ -2605,7 +2555,7 @@ fn emit_load_val32(ctx: &mut EspCtx, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, reg:
     }
     vk := fr.val_kind[v]
     if vk == 1 {
-        imm := f.insts[f.vals[v].def_inst].imm_i64
+        imm := ssa.inst_imm(&f.insts[f.vals[v].def_inst])
         emit_load_u32(&mut ctx, reg, u32(imm.bit_and(4294967295)))
         return
     }
@@ -2615,7 +2565,8 @@ fn emit_load_val32(ctx: &mut EspCtx, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, reg:
     }
     if vk == 3 {
         ins := &f.insts[f.vals[v].def_inst]
-        txt := if ins.str_idx >= 0 && ins.str_idx < f.const_strs.len { f.const_strs[ins.str_idx].clone() } else { "" }
+        sidx := ssa.inst_str_idx(ins)
+        txt := if sidx >= 0 && sidx < f.const_strs.len { f.const_strs[sidx].clone() } else { "" }
         addr_v := if ins.kind == .ConstStr { intern_const_str(&mut ctx, txt) } else { intern_const_cstr(&mut ctx, txt) }
         emit_load_dram_u32(&mut ctx, reg, addr_v)
         return
@@ -2627,7 +2578,7 @@ fn emit_load_val32(ctx: &mut EspCtx, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, reg:
     emit_load_fp32(&mut ctx, reg, fr.val_off[v])
 }
 
-fn emit_load_val64(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, lo_reg: i32, hi_reg: i32) {
+fn emit_load_val64(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, v: i32, lo_reg: i32, hi_reg: i32) {
     if v < 0 || v >= fr.val_kind.len {
         xe.movi(&mut ctx.code, lo_reg, 0)
         xe.movi(&mut ctx.code, hi_reg, 0)
@@ -2635,7 +2586,7 @@ fn emit_load_val64(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: 
     }
     rep := val_rep(&types, f.vals[v].ty)
     if fr.val_kind[v] == 1 {
-        imm := f.insts[f.vals[v].def_inst].imm_i64
+        imm := ssa.inst_imm(&f.insts[f.vals[v].def_inst])
         lo := u32(imm.bit_and(4294967295))
         emit_load_u32(&mut ctx, lo_reg, lo)
         if rep == .RepI64 {
@@ -2691,7 +2642,7 @@ fn emit_narrow_norm_clean(ctx: &mut EspCtx, reg: i32, k: ht.TypeKind) {
     else if k == .I16 { xe.sext(&mut ctx.code, reg, reg, 15) }
 }
 
-fn emit_mem_load_scalar(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32, dst: i32, base: i32, off: i32) {
+fn emit_mem_load_scalar(ctx: &mut EspCtx, types: &ht.SealedTypeTable, ty: i32, dst: i32, base: i32, off: i32) {
     k := types.entries[ty].kind
     if k == .I8 || k == .U8 || k == .Bool {
         if off < 0 || off > 255 {
@@ -2715,7 +2666,7 @@ fn emit_mem_load_scalar(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32, dst: i3
     emit_load_base_32(&mut ctx, dst, base, off)
 }
 
-fn emit_mem_store_scalar(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32, src: i32, base: i32, off: i32) {
+fn emit_mem_store_scalar(ctx: &mut EspCtx, types: &ht.SealedTypeTable, ty: i32, src: i32, base: i32, off: i32) {
     k := types.entries[ty].kind
     if k == .I8 || k == .U8 || k == .Bool {
         if off < 0 || off > 255 {
@@ -2788,7 +2739,7 @@ fn emit_cmp_to_bool(ctx: &mut EspCtx, br_kind: i32, r_lhs: i32, r_rhs: i32, dst:
     xe.mov(&mut ctx.code, dst, tmp)
 }
 
-fn emit_binary_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+fn emit_binary_inst(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
     opty := f.vals[ins.op_a].ty
     ok := types.entries[opty].kind
     rep := val_rep(&types, opty)
@@ -2965,7 +2916,7 @@ fn emit_binary_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr:
     }
 }
 
-fn emit_unary_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+fn emit_unary_inst(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
     opty := f.vals[ins.op_a].ty
     ok := types.entries[opty].kind
     rep := val_rep(&types, opty)
@@ -3009,7 +2960,7 @@ fn emit_unary_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: 
     }
 }
 
-fn emit_cast_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+fn emit_cast_inst(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
     src_ty := f.vals[ins.op_a].ty
     dst_ty := ins.ty
     srep := val_rep(&types, src_ty)
@@ -3055,7 +3006,7 @@ fn emit_cast_inst(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &
     emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
 }
 
-fn emit_bounds_check(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+fn emit_bounds_check(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
     idx_ty := f.vals[ins.op_a].ty
     len_ty := f.vals[ins.op_b].ty
     idx_rep := val_rep(&types, idx_ty)
@@ -3066,8 +3017,8 @@ fn emit_bounds_check(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr
     len_di := f.vals[ins.op_b].def_inst
     if idx_di >= 0 && len_di >= 0 &&
         f.insts[idx_di].kind == .ConstInt && f.insts[len_di].kind == .ConstInt {
-        iv := f.insts[idx_di].imm_i64
-        lv := f.insts[len_di].imm_i64
+        iv := ssa.inst_imm(&f.insts[idx_di])
+        lv := ssa.inst_imm(&f.insts[len_di])
         if lv >= 0 && iv >= 0 && iv <= 2147483647 && lv <= 2147483647 {
             if (ins.aux == ssa.BOUNDS_LT && iv < lv) || (ins.aux != ssa.BOUNDS_LT && iv <= lv) {
                 return
@@ -3085,8 +3036,9 @@ fn emit_bounds_check(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr
     emit_call_rt(&mut ctx, if ins.aux == ssa.BOUNDS_LT { RT_BOUNDS_LT64 } else { RT_BOUNDS_LE64 })
 }
 
-fn emit_overflow_check(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
-    ty := if ins.aux_ty >= 0 && ins.aux_ty < types.entries.len { ins.aux_ty } else { f.vals[ins.op_a].ty }
+fn emit_overflow_check(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, ins: ssa.SsaInst) {
+    aux_ty := ssa.inst_aux_ty(&ins)
+    ty := if aux_ty >= 0 && aux_ty < types.entries.len { aux_ty } else { f.vals[ins.op_a].ty }
     k := types.entries[ty].kind
     op := ins.aux
     uns := is_unsigned_kind(k)
@@ -3156,28 +3108,30 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         if ins.res >= 0 && ins.res < fr.val_kind.len && fr.val_kind[ins.res] == 1 { return }
         rep := val_rep(&types, ins.ty)
         if rep == .RepVoid { return }
+        imm := ssa.inst_imm(&ins)
         if rep == .RepI64 {
-            lo := u32(ins.imm_i64.bit_and(4294967295))
-            hi := u32(ins.imm_i64.shr(32).bit_and(4294967295))
+            lo := u32(imm.bit_and(4294967295))
+            hi := u32(imm.shr(32).bit_and(4294967295))
             emit_load_u32(&mut ctx, xe.A2, lo)
             emit_load_u32(&mut ctx, xe.A3, hi)
             emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
         } else {
-            emit_load_u32(&mut ctx, xe.A2, u32(ins.imm_i64.bit_and(4294967295)))
+            emit_load_u32(&mut ctx, xe.A2, u32(imm.bit_and(4294967295)))
             emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
         }
         return
     }
 
     if k == .ConstFloat {
+        imm := ssa.inst_imm(&ins)
         if val_rep(&types, ins.ty) == .RepI64 {
-            lo := u32(ins.imm_i64.bit_and(4294967295))
-            hi := u32(ins.imm_i64.shr(32).bit_and(4294967295))
+            lo := u32(imm.bit_and(4294967295))
+            hi := u32(imm.shr(32).bit_and(4294967295))
             emit_load_u32(&mut ctx, xe.A2, lo)
             emit_load_u32(&mut ctx, xe.A3, hi)
             emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
         } else {
-            emit_load_u32(&mut ctx, xe.A2, u32(ins.imm_i64.bit_and(4294967295)))
+            emit_load_u32(&mut ctx, xe.A2, u32(imm.bit_and(4294967295)))
             emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
         }
         return
@@ -3185,7 +3139,8 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
 
     if k == .ConstStr {
         if ins.res >= 0 && ins.res < fr.val_kind.len && fr.val_kind[ins.res] == 3 { return }
-        txt := if ins.str_idx >= 0 && ins.str_idx < f.const_strs.len { f.const_strs[ins.str_idx].clone() } else { "" }
+        sidx := ssa.inst_str_idx(&ins)
+        txt := if sidx >= 0 && sidx < f.const_strs.len { f.const_strs[sidx].clone() } else { "" }
         addr_v := intern_const_str(&mut ctx, txt)
         emit_load_dram_u32(&mut ctx, xe.A2, addr_v)
         emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
@@ -3194,7 +3149,8 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
 
     if k == .ConstCStr || k == .ConstWStr {
         if ins.res >= 0 && ins.res < fr.val_kind.len && fr.val_kind[ins.res] == 3 { return }
-        txt := if ins.str_idx >= 0 && ins.str_idx < f.const_strs.len { f.const_strs[ins.str_idx].clone() } else { "" }
+        sidx := ssa.inst_str_idx(&ins)
+        txt := if sidx >= 0 && sidx < f.const_strs.len { f.const_strs[sidx].clone() } else { "" }
         addr_v := intern_const_cstr(&mut ctx, txt)
         emit_load_dram_u32(&mut ctx, xe.A2, addr_v)
         emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
@@ -3202,7 +3158,7 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
     }
 
     if k == .ConstBlob {
-        addr_v := intern_embed_blob(&mut ctx, &hir, i32(ins.imm_i64))
+        addr_v := intern_embed_blob(&mut ctx, &hir, i32(ssa.inst_imm(&ins)))
         emit_load_dram_u32(&mut ctx, xe.A2, addr_v)
         emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
         return
@@ -3240,7 +3196,7 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         if ins.res >= 0 && ins.res < fr.val_kind.len && fr.val_kind[ins.res] == 2 { return }
         slot_id := ins.aux
         off := if slot_id >= 0 && slot_id < fr.slot_off.len && fr.slot_off[slot_id] >= 0 {
-            fr.slot_off[slot_id] + i32(ins.imm_i64)
+            fr.slot_off[slot_id] + i32(ssa.inst_imm(&ins))
         } else { 0 }
         emit_add_imm(&mut ctx, xe.A2, xe.FP, off)
         emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
@@ -3251,7 +3207,8 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         rep := val_rep(&types, ins.ty)
         if rep == .RepVoid { return }
         is_fp_ptr := ins.op_a >= 0 && ins.op_a < fr.val_kind.len && fr.val_kind[ins.op_a] == 2
-        off := if is_fp_ptr { fr.val_fp_off[ins.op_a] + i32(ins.imm_i64) } else { i32(ins.imm_i64) }
+        imm := ssa.inst_imm(&ins)
+        off := if is_fp_ptr { fr.val_fp_off[ins.op_a] + i32(imm) } else { i32(imm) }
         base_reg := if is_fp_ptr { xe.FP } else { xe.A3 }
         if !is_fp_ptr {
             emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A3)
@@ -3277,9 +3234,10 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
     }
 
     if k == .Store {
+        imm := ssa.inst_imm(&ins)
         if bb == 0 && f.is_closure_body && fr.cap_init_skipped < fr.cap_count {
             ci := ins.aux - (1 + f.param_count)
-            if ins.aux >= 0 && ci >= 0 && ci < fr.cap_count && ins.imm_i64 == 0 {
+            if ins.aux >= 0 && ci >= 0 && ci < fr.cap_count && imm == 0 {
                 fr.cap_init_skipped += 1
                 return
             }
@@ -3287,7 +3245,7 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         rep := val_rep(&types, ins.ty)
         if rep == .RepVoid { return }
         is_fp_ptr := ins.op_a >= 0 && ins.op_a < fr.val_kind.len && fr.val_kind[ins.op_a] == 2
-        off := if is_fp_ptr { fr.val_fp_off[ins.op_a] + i32(ins.imm_i64) } else { i32(ins.imm_i64) }
+        off := if is_fp_ptr { fr.val_fp_off[ins.op_a] + i32(imm) } else { i32(imm) }
         base_reg := if is_fp_ptr { xe.FP } else { xe.A2 }
         if !is_fp_ptr {
             emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
@@ -3313,23 +3271,26 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
     if k == .FieldAddr {
         if ins.res >= 0 && ins.res < fr.val_kind.len && fr.val_kind[ins.res] == 2 { return }
         emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
-        emit_add_imm(&mut ctx, xe.A2, xe.A2, i32(ins.imm_i64))
+        emit_add_imm(&mut ctx, xe.A2, xe.A2, i32(ssa.inst_imm(&ins)))
         emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
         return
     }
 
     if k == .IndexAddr {
         if ins.res >= 0 && ins.res < fr.val_kind.len && fr.val_kind[ins.res] == 2 { return }
-        stride := i32(ins.imm_i64)
+        stride := i32(ssa.inst_imm(&ins))
         emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
         if stride > 0 {
-            if ins.op_b >= 0 && ins.op_b < fr.val_kind.len && fr.val_kind[ins.op_b] == 1 &&
-                stride <= 1048576 && f.insts[f.vals[ins.op_b].def_inst].imm_i64 >= 0 &&
-                f.insts[f.vals[ins.op_b].def_inst].imm_i64 <= 1048576 &&
-                f.insts[f.vals[ins.op_b].def_inst].imm_i64 * i64(stride) <= 1048576 {
-                idx := i32(f.insts[f.vals[ins.op_b].def_inst].imm_i64)
-                emit_add_imm(&mut ctx, xe.A2, xe.A2, idx * stride)
-            } else {
+            if ins.op_b >= 0 && ins.op_b < fr.val_kind.len && fr.val_kind[ins.op_b] == 1 {
+                idx_imm := ssa.inst_imm(&f.insts[f.vals[ins.op_b].def_inst])
+                if stride <= 1048576 && idx_imm >= 0 && idx_imm <= 1048576 && idx_imm * i64(stride) <= 1048576 {
+                    idx := i32(idx_imm)
+                    emit_add_imm(&mut ctx, xe.A2, xe.A2, idx * stride)
+                    emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
+                    return
+                }
+            }
+            if true {
                 emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
                 if stride == 2 {
                     xe.slli(&mut ctx.code, xe.A3, xe.A3, 1)
@@ -3375,11 +3336,12 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
     }
 
     if k == .AllocHeap {
-        stride := if ins.imm_i64 > 0 { i32(ins.imm_i64) } else { 1 }
+        imm := ssa.inst_imm(&ins)
+        stride := if imm > 0 { i32(imm) } else { 1 }
         res_k := types.entries[ins.ty].kind
         if res_k == .Array {
             count_def := if ins.op_a >= 0 { f.vals[ins.op_a].def_inst } else { -1 }
-            if ins.op_a < 0 || (count_def >= 0 && f.insts[count_def].kind == .ConstInt && f.insts[count_def].imm_i64 == 0) {
+            if ins.op_a < 0 || (count_def >= 0 && f.insts[count_def].kind == .ConstInt && ssa.inst_imm(&f.insts[count_def]) == 0) {
                 emit_load_dram_u32(&mut ctx, xe.A2, DRAM_EMPTY_PTR)
                 emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
                 return
@@ -3423,13 +3385,13 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
     if k == .MemCopy {
         emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
         emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A3)
-        emit_memcpy_call(&mut ctx, xe.A2, xe.A3, i32(ins.imm_i64))
+        emit_memcpy_call(&mut ctx, xe.A2, xe.A3, i32(ssa.inst_imm(&ins)))
         return
     }
 
     if k == .MemZero {
         emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
-        emit_memzero_call(&mut ctx, xe.A2, i32(ins.imm_i64))
+        emit_memzero_call(&mut ctx, xe.A2, i32(ssa.inst_imm(&ins)))
         return
     }
 
@@ -3445,8 +3407,9 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
 
     if k == .SetDiscriminant {
         mut tag_v := ins.aux
-        if ins.aux_ty >= 0 && ins.aux_ty < types.entries.len && types.entries[ins.aux_ty].kind == .Enum {
-            ete := &types.entries[ins.aux_ty]
+        aux_ty := ssa.inst_aux_ty(&ins)
+        if aux_ty >= 0 && aux_ty < types.entries.len && types.entries[aux_ty].kind == .Enum {
+            ete := &types.entries[aux_ty]
             if ins.aux >= 0 && ins.aux < ete.count { tag_v = i32(types.variants[ete.inner_a + ins.aux].tag_value) }
         }
         emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A2)
@@ -3476,10 +3439,11 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
     }
 
     if k == .ClosureMake {
-        te := &types.entries[ins.ty]
-        cl_fid := if ins.aux >= 0 { ins.aux } else { te.closure_fn_id }
+        cl_fid := if ins.aux >= 0 { ins.aux } else { ht.closure_fn_id(&types, ins.ty) }
         mut env_bytes := 8
-        for ci in 0..ins.arg_len {
+        as0 := ssa.inst_arg_start(&ins)
+        al0 := ssa.inst_arg_len(&ins)
+        for ci in 0..al0 {
             cty := ht.field_type(&types, ins.ty, ci)
             al := type_align(&types, cty)
             env_bytes = align_up_i32(env_bytes, al)
@@ -3498,8 +3462,8 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         xe.movi(&mut ctx.code, xe.A3, 0)
         xe.s32i(&mut ctx.code, xe.A3, xe.A12, 4)
         mut cap_off := 8
-        for ci in 0..ins.arg_len {
-            cv := f.val_args[ins.arg_start + ci]
+        for ci in 0..al0 {
+            cv := f.val_args[as0 + ci]
             cty := ht.field_type(&types, ins.ty, ci)
             al := type_align(&types, cty)
             cap_off = align_up_i32(cap_off, al)
@@ -3528,15 +3492,16 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
         rep := val_rep(&types, ins.ty)
         if rep == .RepVoid { return }
         emit_load_val32(&mut ctx, &f, &fr, ins.op_a, xe.A8) // cond
+        oc := ssa.inst_op_c(&f, &ins)
         if rep == .RepI64 || rep == .RepFat {
             emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_b, xe.A2, xe.A3)
-            emit_load_val64(&mut ctx, &types, &f, &fr, ins.op_c, xe.A4, xe.A5)
+            emit_load_val64(&mut ctx, &types, &f, &fr, oc, xe.A4, xe.A5)
             xe.moveqz(&mut ctx.code, xe.A2, xe.A4, xe.A8)
             xe.moveqz(&mut ctx.code, xe.A3, xe.A5, xe.A8)
             emit_store_val64(&mut ctx, &fr, ins.res, xe.A2, xe.A3)
         } else {
             emit_load_val32(&mut ctx, &f, &fr, ins.op_b, xe.A2)
-            emit_load_val32(&mut ctx, &f, &fr, ins.op_c, xe.A3)
+            emit_load_val32(&mut ctx, &f, &fr, oc, xe.A3)
             xe.moveqz(&mut ctx.code, xe.A2, xe.A3, xe.A8)
             emit_store_val32(&mut ctx, &fr, ins.res, xe.A2)
         }
@@ -3558,7 +3523,7 @@ fn emit_ssa_inst(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, fr: &mu
 // Intrinsic Call Lowering
 // =========================================================================
 
-fn enum_payload_offset(types: &ht.TypeTable, ety: i32, variant_idx: i32, field_idx: i32) -> i32 {
+fn enum_payload_offset(types: &ht.SealedTypeTable, ety: i32, variant_idx: i32, field_idx: i32) -> i32 {
     te := &types.entries[ety]
     al := if te.align > 0 { te.align } else { 4 }
     tag_al := align_up_i32(4, al)
@@ -3668,7 +3633,7 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         return
     }
 
-    if (id == hb.INTRINSIC_PTR_ADDR || id == hb.INTRINSIC_AS_PTR || id == hb.INTRINSIC_AS_MUT_PTR || id == hb.INTRINSIC_PTR_AS_REF) &&
+    if (id == hb.INTRINSIC_AS_PTR || id == hb.INTRINSIC_AS_MUT_PTR || id == hb.INTRINSIC_PTR_AS_REF) &&
         tm.arg_len >= 1 && tm.dest_val >= 0 {
         emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
         if val_rep(&types, f.vals[tm.dest_val].ty) == .RepI64 {
@@ -3677,22 +3642,6 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         } else {
             emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
         }
-        return
-    }
-    if id == hb.INTRINSIC_PTR_IS_NULL && tm.arg_len >= 1 && tm.dest_val >= 0 {
-        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
-        xe.movi(&mut ctx.code, xe.A3, 0)
-        emit_cmp_to_bool(&mut ctx, 1, xe.A2, xe.A3, xe.A2)
-        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
-        return
-    }
-    if (id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_OFFSET || id == hb.INTRINSIC_PTR_BYTE_SUB) &&
-        tm.arg_len >= 2 && tm.dest_val >= 0 {
-        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start], xe.A2)
-        emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A3)
-        if id == hb.INTRINSIC_PTR_BYTE_SUB { xe.sub(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
-        else { xe.add(&mut ctx.code, xe.A2, xe.A2, xe.A3) }
-        emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
         return
     }
     if (id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_OFFSET || id == hb.INTRINSIC_PTR_SUB) &&
@@ -3829,8 +3778,9 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         sv := f.val_args[tm.arg_start + 1]
         if sv >= 0 && sv < f.vals.len && f.vals[sv].def_inst >= 0 {
             di := f.insts[f.vals[sv].def_inst]
-            if (di.kind == .ConstStr || di.kind == .ConstCStr) && di.str_idx >= 0 && di.str_idx < f.const_strs.len {
-                spec_txt = f.const_strs[di.str_idx].clone()
+            sidx := ssa.inst_str_idx(&di)
+            if (di.kind == .ConstStr || di.kind == .ConstCStr) && sidx >= 0 && sidx < f.const_strs.len {
+                spec_txt = f.const_strs[sidx].clone()
             }
         }
         spec := lexer.integer_format(spec_txt)
@@ -3912,8 +3862,8 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         return
     }
 
-    if (id == hb.INTRINSIC_STR_BYTES || id == hb.INTRINSIC_BYTES_VIEW) && tm.arg_len >= 1 && tm.dest_val >= 0 {
-        if id == hb.INTRINSIC_BYTES_VIEW && tm.arg_len >= 3 {
+    if id == hb.INTRINSIC_BYTES_VIEW && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        if tm.arg_len >= 3 {
             emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 1], xe.A2)
             emit_load_val32(&mut ctx, &f, &fr, f.val_args[tm.arg_start + 2], xe.A3)
             emit_store_val64(&mut ctx, &fr, tm.dest_val, xe.A2, xe.A3)
@@ -3955,24 +3905,25 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
                     emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
                     if is_ref { xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0) }
                     emit_call_rt(&mut ctx, RT_STR_DROP)
-                } else if ik == .Array && types.entries[inner].inner_a >= 0 &&
-                    types.entries[inner].inner_a < ctx.drop_needed.len &&
-                    !ctx.drop_needed[types.entries[inner].inner_a] {
+                } else if ik == .Array {
                     emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
                     if is_ref { xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0) }
                     emit_call_rt(&mut ctx, RT_FREE_BUF)
-                } else if inner < ctx.drop_needed.len && ctx.drop_needed[inner] {
-                    irep := val_rep(&types, inner)
-                    if is_ref || irep == .RepAgg {
-                        emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
-                        emit_call_helper(&mut ctx, false, inner)
-                    } else if irep == .RepI32 {
-                        emit_load_val32(&mut ctx, &f, &fr, av, xe.A3)
-                        xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
-                        xe.s32i(&mut ctx.code, xe.A3, xe.SP, 0)
-                        xe.mov(&mut ctx.code, xe.A2, xe.SP)
-                        emit_call_helper(&mut ctx, false, inner)
-                        xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+                } else {
+                    disp_fn := ht.dispose_fn(&types, inner)
+                    if disp_fn >= 0 {
+                        irep := val_rep(&types, inner)
+                        if is_ref || irep == .RepAgg {
+                            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
+                            emit_call_fn(&mut ctx, disp_fn)
+                        } else if irep == .RepI32 {
+                            emit_load_val32(&mut ctx, &f, &fr, av, xe.A3)
+                            xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
+                            xe.s32i(&mut ctx.code, xe.A3, xe.SP, 0)
+                            xe.mov(&mut ctx.code, xe.A2, xe.SP)
+                            emit_call_fn(&mut ctx, disp_fn)
+                            xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
+                        }
                     }
                 }
             }
@@ -3991,7 +3942,10 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         } else { -1 }
         emit_load_val32(&mut ctx, &f, &fr, arr_ref, xe.A2)
         xe.l32i(&mut ctx.code, xe.A12, xe.A2, 0) // arr_ptr
-        if elem_ty >= 0 && elem_ty < ctx.drop_needed.len && ctx.drop_needed[elem_ty] {
+        exp_df := if elem_ty >= 0 && elem_ty < ctx.exp_drop_fns.len { ctx.exp_drop_fns[elem_ty] } else { -1 }
+        ek := if elem_ty >= 0 && elem_ty < types.entries.len { types.entries[elem_ty].kind } else { .Error }
+        disp_fn := if elem_ty >= 0 { ht.dispose_fn(&types, elem_ty) } else { -1 }
+        if elem_ty >= 0 && (exp_df >= 0 || ek == .String || ek == .Array || disp_fn >= 0) {
             elem_al := type_align(&types, elem_ty)
             elem_sz := type_size(&types, elem_ty)
             stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
@@ -4002,7 +3956,17 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
             emit_load_i32(&mut ctx, xe.A2, stride)
             xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
             xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
-            emit_esp_drop_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
+            if exp_df >= 0 {
+                emit_call_fn(&mut ctx, exp_df)
+            } else if ek == .String {
+                xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+                emit_call_rt(&mut ctx, RT_STR_DROP)
+            } else if ek == .Array {
+                xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
+                emit_call_rt(&mut ctx, RT_FREE_BUF)
+            } else if disp_fn >= 0 {
+                emit_call_fn(&mut ctx, disp_fn)
+            }
             xe.addi(&mut ctx.code, xe.A14, xe.A14, 1)
             xe.j_rel(&mut ctx.code, clr_lp - ctx.code.len)
             xe.patch24(&mut ctx.code, br_clr_dn, xe.encode_br(10, xe.A14, xe.A13, ctx.code.len - br_clr_dn))
@@ -4133,24 +4097,6 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         return
     }
 
-    if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_OPT_IS_NONE ||
-        id == hb.INTRINSIC_RES_IS_OK || id == hb.INTRINSIC_RES_IS_ERR {
-        if tm.arg_len >= 1 && tm.dest_val >= 0 {
-            av := f.val_args[tm.arg_start]
-            aty := f.vals[av].ty
-            ak := types.entries[aty].kind
-            emit_load_val32(&mut ctx, &f, &fr, av, xe.A2)
-            if ak == .Ref || ak == .MutRef || val_rep(&types, aty) != .RepI32 {
-                xe.l32i(&mut ctx.code, xe.A2, xe.A2, 0)
-            }
-            want := if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_RES_IS_OK { 0 } else { 1 }
-            xe.movi(&mut ctx.code, xe.A3, want)
-            emit_cmp_to_bool(&mut ctx, 1, xe.A2, xe.A3, xe.A2)
-            emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
-        }
-        return
-    }
-
     if (id == hb.INTRINSIC_UNWRAP || id == hb.INTRINSIC_UNWRAP_ERR) && tm.arg_len >= 1 {
         av := f.val_args[tm.arg_start]
         mut ety := f.vals[av].ty
@@ -4250,7 +4196,7 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
         return
     }
 
-    if (id == hb.INTRINSIC_CLONE || id == hb.INTRINSIC_REPLACE) && tm.arg_len >= 1 && tm.dest_val >= 0 {
+    if id == hb.INTRINSIC_CLONE && tm.arg_len >= 1 && tm.dest_val >= 0 {
         av := f.val_args[tm.arg_start]
         dty := f.vals[tm.dest_val].ty
         drep := val_rep(&types, dty)
@@ -4268,19 +4214,6 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
                 emit_mem_load_scalar(&mut ctx, &types, dty, xe.A2, xe.A12, 0)
                 emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
             }
-            if id == hb.INTRINSIC_REPLACE && tm.arg_len >= 2 {
-                nv := f.val_args[tm.arg_start + 1]
-                if drep == .RepAgg {
-                    emit_load_val32(&mut ctx, &f, &fr, nv, xe.A3)
-                    emit_memcpy_call(&mut ctx, xe.A12, xe.A3, type_size(&types, dty))
-                } else if drep == .RepFat || drep == .RepI64 {
-                    emit_load_val64(&mut ctx, &types, &f, &fr, nv, xe.A4, xe.A5)
-                    xe.s32i(&mut ctx.code, xe.A4, xe.A12, 0); xe.s32i(&mut ctx.code, xe.A5, xe.A12, 4)
-                } else if drep != .RepVoid {
-                    emit_load_val32(&mut ctx, &f, &fr, nv, xe.A3)
-                    emit_mem_store_scalar(&mut ctx, &types, dty, xe.A3, xe.A12, 0)
-                }
-            }
         } else {
             if drep == .RepAgg {
                 emit_add_imm(&mut ctx, xe.A2, xe.FP, fr.term_agg_off[tid])
@@ -4293,21 +4226,22 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
                 emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A12)
             }
         }
-        if id == hb.INTRINSIC_CLONE && dty >= 0 && dty < types.entries.len {
+        if dty >= 0 && dty < types.entries.len {
             if types.entries[dty].kind == .String {
                 emit_load_val32(&mut ctx, &f, &fr, tm.dest_val, xe.A2)
                 emit_call_rt(&mut ctx, RT_STR_RETAIN)
                 emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
-            } else if dty < ctx.clone_needed.len && ctx.clone_needed[dty] {
+            } else if dty < ctx.exp_clone_fns.len && ctx.exp_clone_fns[dty] >= 0 {
+                exp_cf := ctx.exp_clone_fns[dty]
                 if drep == .RepAgg {
                     emit_load_val32(&mut ctx, &f, &fr, tm.dest_val, xe.A2)
-                    emit_call_helper(&mut ctx, true, dty)
+                    emit_call_fn(&mut ctx, exp_cf)
                 } else if drep == .RepI32 {
                     emit_load_val32(&mut ctx, &f, &fr, tm.dest_val, xe.A3)
                     xe.addi(&mut ctx.code, xe.SP, xe.SP, -16)
                     xe.s32i(&mut ctx.code, xe.A3, xe.SP, 0)
                     xe.mov(&mut ctx.code, xe.A2, xe.SP)
-                    emit_call_helper(&mut ctx, true, dty)
+                    emit_call_fn(&mut ctx, exp_cf)
                     xe.l32i(&mut ctx.code, xe.A2, xe.SP, 0)
                     xe.addi(&mut ctx.code, xe.SP, xe.SP, 16)
                     emit_store_val32(&mut ctx, &fr, tm.dest_val, xe.A2)
@@ -4472,7 +4406,7 @@ fn emit_intrinsic_call(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc, f
 // Terminator & Call Lowering
 // =========================================================================
 
-fn emit_edge_copies(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame,
+fn emit_edge_copies(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame,
     target_bb: i32, arg_start: i32, arg_len: i32) {
     if arg_len <= 0 || target_bb < 0 || target_bb >= f.blocks.len { return }
     ps := f.blocks[target_bb].params_start
@@ -4534,7 +4468,7 @@ fn emit_jump_to_bb(ctx: &mut EspCtx, fixups: &mut []BranchFixup, target_bb: i32)
     fixups.push(BranchFixup { code_off: off, target_bb: target_bb })
 }
 
-fn emit_call_term(ctx: &mut EspCtx, types: &ht.TypeTable, f: &ssa.SsaFunc, fr: &FnFrame, tid: i32) {
+fn emit_call_term(ctx: &mut EspCtx, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, fr: &FnFrame, tid: i32) {
     tm := f.terms[tid]
     mut words_reg: []i32 = []
     mut words_is_hi: []bool = []
@@ -4831,418 +4765,15 @@ fn emit_func(ctx: &mut EspCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc) {
     }
 }
 
-fn esp_type_needs_drop_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) -> bool {
-    if ty < 0 || ty >= types.entries.len { return false }
-    if state[ty] == 2 { return true }
-    if state[ty] == 1 || state[ty] == 3 { return false }
-    state[ty] = 1
-    te := &types.entries[ty]
-    k := te.kind
-    mut res := false
-    if te.dispose_fn >= 0 || k == .String || k == .Array {
-        res = true
-    } else if k == .FixedArr {
-        res = esp_type_needs_drop_rec(&types, te.inner_a, &mut state)
-    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
-        res = false
-    } else if k == .Struct || k == .Tuple {
-        for fi in 0..te.count {
-            if esp_type_needs_drop_rec(&types, types.fields[te.inner_a + fi].ty, &mut state) {
-                res = true
-                break
-            }
-        }
-    } else if k == .Enum && te.size > 4 {
-        for vi in 0..te.count {
-            v := &types.variants[te.inner_a + vi]
-            for fi in 0..v.payload_count {
-                if esp_type_needs_drop_rec(&types, types.fields[v.payload_start + fi].ty, &mut state) {
-                    res = true
-                    break
-                }
-            }
-            if res { break }
-        }
-    }
-    state[ty] = if res { 2 } else { 3 }
-    res
-}
 
-fn esp_mark_reachable_drop_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed: &mut []bool) {
-    if ty < 0 || ty >= types.entries.len || !needs[ty] || needed[ty] { return }
-    needed[ty] = true
-    te := &types.entries[ty]
-    k := te.kind
-    if k == .Array || k == .FixedArr {
-        esp_mark_reachable_drop_ty(&types, te.inner_a, &needs, &mut needed)
-    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
-        return
-    } else if k == .Struct || k == .Tuple {
-        for fi in 0..te.count {
-            esp_mark_reachable_drop_ty(&types, types.fields[te.inner_a + fi].ty, &needs, &mut needed)
-        }
-    } else if k == .Enum && te.size > 4 {
-        for vi in 0..te.count {
-            v := &types.variants[te.inner_a + vi]
-            for fi in 0..v.payload_count {
-                esp_mark_reachable_drop_ty(&types, types.fields[v.payload_start + fi].ty, &needs, &mut needed)
-            }
-        }
-    }
-}
-
-fn esp_type_needs_clone_rec(types: &ht.TypeTable, ty: i32, state: &mut []i8) -> bool {
-    if ty < 0 || ty >= types.entries.len { return false }
-    if state[ty] == 2 { return true }
-    if state[ty] == 1 || state[ty] == 3 { return false }
-    state[ty] = 1
-    te := &types.entries[ty]
-    k := te.kind
-    mut res := false
-    if k == .String || k == .Array {
-        res = true
-    } else if k == .FixedArr {
-        res = esp_type_needs_clone_rec(&types, te.inner_a, &mut state)
-    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
-        res = false
-    } else if k == .Struct || k == .Tuple {
-        for fi in 0..te.count {
-            if esp_type_needs_clone_rec(&types, types.fields[te.inner_a + fi].ty, &mut state) {
-                res = true
-                break
-            }
-        }
-    } else if k == .Enum && te.size > 4 {
-        for vi in 0..te.count {
-            v := &types.variants[te.inner_a + vi]
-            for fi in 0..v.payload_count {
-                if esp_type_needs_clone_rec(&types, types.fields[v.payload_start + fi].ty, &mut state) {
-                    res = true
-                    break
-                }
-            }
-            if res { break }
-        }
-    }
-    state[ty] = if res { 2 } else { 3 }
-    res
-}
-
-fn esp_mark_reachable_clone_ty(types: &ht.TypeTable, ty: i32, needs: &[]bool, needed: &mut []bool) {
-    if ty < 0 || ty >= types.entries.len || !needs[ty] || needed[ty] { return }
-    needed[ty] = true
-    te := &types.entries[ty]
-    k := te.kind
-    if k == .Array || k == .FixedArr {
-        esp_mark_reachable_clone_ty(&types, te.inner_a, &needs, &mut needed)
-    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
-        return
-    } else if k == .Struct || k == .Tuple {
-        for fi in 0..te.count {
-            esp_mark_reachable_clone_ty(&types, types.fields[te.inner_a + fi].ty, &needs, &mut needed)
-        }
-    } else if k == .Enum && te.size > 4 {
-        for vi in 0..te.count {
-            v := &types.variants[te.inner_a + vi]
-            for fi in 0..v.payload_count {
-                esp_mark_reachable_clone_ty(&types, types.fields[v.payload_start + fi].ty, &needs, &mut needed)
-            }
-        }
-    }
-}
-
-fn emit_esp_drop_slot(ctx: &mut EspCtx, types: &ht.TypeTable, fty: i32, base_reg: i32, off: i32) {
-    if fty < 0 || fty >= ctx.drop_needed.len || !ctx.drop_needed[fty] { return }
-    fk := types.entries[fty].kind
-    if fk == .String {
-        emit_load_base_32(&mut ctx, xe.A2, base_reg, off)
-        emit_call_rt(&mut ctx, RT_STR_DROP)
-    } else if fk == .Array && types.entries[fty].inner_a >= 0 &&
-        types.entries[fty].inner_a < ctx.drop_needed.len &&
-        !ctx.drop_needed[types.entries[fty].inner_a] {
-        emit_load_base_32(&mut ctx, xe.A2, base_reg, off)
-        emit_call_rt(&mut ctx, RT_FREE_BUF)
-    } else {
-        emit_add_imm(&mut ctx, xe.A2, base_reg, off)
-        emit_call_helper(&mut ctx, false, fty)
-    }
-}
-
-fn emit_esp_clone_slot(ctx: &mut EspCtx, types: &ht.TypeTable, fty: i32, base_reg: i32, off: i32) {
-    if fty < 0 || fty >= ctx.clone_needed.len || !ctx.clone_needed[fty] { return }
-    fk := types.entries[fty].kind
-    if fk == .String {
-        emit_load_base_32(&mut ctx, xe.A2, base_reg, off)
-        emit_call_rt(&mut ctx, RT_STR_RETAIN)
-        emit_store_base_32(&mut ctx, xe.A2, base_reg, off)
-    } else {
-        emit_add_imm(&mut ctx, xe.A2, base_reg, off)
-        emit_call_helper(&mut ctx, true, fty)
-    }
-}
-
-fn emit_esp_drop_helper(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32) {
-    align_code4(&mut ctx)
-    ctx.drop_offsets[ty] = ctx.code.len
-    xe.addi(&mut ctx.code, xe.SP, xe.SP, -32)
-    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 28)
-    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 24)
-    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 20)
-    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 16)
-    xe.mov(&mut ctx.code, xe.A12, xe.A2)
-
-    te := &types.entries[ty]
-    k := te.kind
-    mut j_done_list: []i32 = []
-
-    if k == .String {
-        xe.l32i(&mut ctx.code, xe.A2, xe.A12, 0)
-        emit_call_rt(&mut ctx, RT_STR_DROP)
-    } else if k == .Array {
-        xe.l32i(&mut ctx.code, xe.A12, xe.A12, 0) // arr_ptr
-        emit_load_dram_u32(&mut ctx, xe.A8, DRAM_GLOB_HEAP_BASE)
-        xe.l32i(&mut ctx.code, xe.A8, xe.A8, 0)
-        xe.addi(&mut ctx.code, xe.A8, xe.A8, 24)
-        xe.bgeu(&mut ctx.code, xe.A12, xe.A8, 6)
-        j_lo := ctx.code.len; xe.nop(&mut ctx.code)
-        j_done_list.push(j_lo)
-        emit_load_dram_u32(&mut ctx, xe.A9, DRAM_GLOB_HP)
-        xe.l32i(&mut ctx.code, xe.A9, xe.A9, 0)
-        xe.bltu(&mut ctx.code, xe.A12, xe.A9, 6)
-        j_hi := ctx.code.len; xe.nop(&mut ctx.code)
-        j_done_list.push(j_hi)
-        xe.addi(&mut ctx.code, xe.A8, xe.A12, -16)
-        xe.l32i(&mut ctx.code, xe.A9, xe.A8, 0)
-        xe.movi(&mut ctx.code, xe.A10, 1)
-        xe.beq(&mut ctx.code, xe.A9, xe.A10, 6)
-        j_ow := ctx.code.len; xe.nop(&mut ctx.code)
-        j_done_list.push(j_ow)
-        xe.movi(&mut ctx.code, xe.A10, 0)
-        xe.s32i(&mut ctx.code, xe.A10, xe.A8, 0)
-
-        elem_ty := te.inner_a
-        if elem_ty >= 0 && elem_ty < ctx.drop_needed.len && ctx.drop_needed[elem_ty] {
-            elem_al := type_align(&types, elem_ty)
-            elem_sz := type_size(&types, elem_ty)
-            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
-            emit_load_base_32(&mut ctx, xe.A13, xe.A12, -8) // len
-            xe.movi(&mut ctx.code, xe.A14, 0)
-            lp := ctx.code.len
-            xe.blt(&mut ctx.code, xe.A14, xe.A13, 6)
-            j_free_arr := ctx.code.len; xe.nop(&mut ctx.code)
-            emit_load_i32(&mut ctx, xe.A2, stride)
-            xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
-            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
-            emit_esp_drop_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
-            xe.addi(&mut ctx.code, xe.A14, xe.A14, 1)
-            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
-            xe.patch24(&mut ctx.code, j_free_arr, xe.encode_j(ctx.code.len - j_free_arr))
-        }
-        xe.addi(&mut ctx.code, xe.A2, xe.A12, -16)
-        emit_call_rt(&mut ctx, RT_FREE)
-    } else if k == .FixedArr {
-        elem_ty := te.inner_a
-        flen := te.count
-        if flen > 0 && elem_ty >= 0 && elem_ty < ctx.drop_needed.len && ctx.drop_needed[elem_ty] {
-            elem_al := type_align(&types, elem_ty)
-            elem_sz := type_size(&types, elem_ty)
-            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
-            emit_load_i32(&mut ctx, xe.A13, flen)
-            xe.movi(&mut ctx.code, xe.A14, 0)
-            lp := ctx.code.len
-            xe.blt(&mut ctx.code, xe.A14, xe.A13, 6)
-            j_fd := ctx.code.len; xe.nop(&mut ctx.code)
-            j_done_list.push(j_fd)
-            emit_load_i32(&mut ctx, xe.A2, stride)
-            xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
-            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
-            emit_esp_drop_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
-            xe.addi(&mut ctx.code, xe.A14, xe.A14, 1)
-            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
-        }
-    } else if (k == .Struct && ht.find_map_inst(&types, ty) < 0) || k == .Tuple {
-        if te.dispose_fn >= 0 && te.dispose_fn < ctx.fn_offsets.len &&
-            (ctx.fn_offsets[te.dispose_fn] >= 0 || ctx.fn_vma[te.dispose_fn] != 0) {
-            xe.mov(&mut ctx.code, xe.A2, xe.A12)
-            emit_call_fn(&mut ctx, te.dispose_fn)
-        }
-        for fi in 0..te.count {
-            fld := &types.fields[te.inner_a + fi]
-            emit_esp_drop_slot(&mut ctx, &types, fld.ty, xe.A12, fld.offset)
-        }
-    } else if k == .Enum {
-        if te.dispose_fn >= 0 && te.dispose_fn < ctx.fn_offsets.len &&
-            (ctx.fn_offsets[te.dispose_fn] >= 0 || ctx.fn_vma[te.dispose_fn] != 0) {
-            xe.mov(&mut ctx.code, xe.A2, xe.A12)
-            emit_call_fn(&mut ctx, te.dispose_fn)
-        }
-        if te.size > 4 {
-            xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0) // discriminant tag
-            for vi in 0..te.count {
-                v := &types.variants[te.inner_a + vi]
-                mut has_d := false
-                for fi in 0..v.payload_count {
-                    fty := types.fields[v.payload_start + fi].ty
-                    if fty >= 0 && fty < ctx.drop_needed.len && ctx.drop_needed[fty] { has_d = true; break }
-                }
-                if !has_d { continue }
-                emit_load_i32(&mut ctx, xe.A8, i32(v.tag_value))
-                xe.beq(&mut ctx.code, xe.A13, xe.A8, 6)
-                j_nx := ctx.code.len; xe.nop(&mut ctx.code)
-                for fi in 0..v.payload_count {
-                    fty := types.fields[v.payload_start + fi].ty
-                    off := enum_payload_offset(&types, ty, vi, fi)
-                    emit_esp_drop_slot(&mut ctx, &types, fty, xe.A12, off)
-                }
-                j_ed := ctx.code.len; xe.nop(&mut ctx.code)
-                j_done_list.push(j_ed)
-                xe.patch24(&mut ctx.code, j_nx, xe.encode_j(ctx.code.len - j_nx))
-            }
-        }
-    }
-
-    done_off := ctx.code.len
-    for jdi in 0..j_done_list.len {
-        xe.patch24(&mut ctx.code, j_done_list[jdi], xe.encode_j(done_off - j_done_list[jdi]))
-    }
-    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 16)
-    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 20)
-    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 24)
-    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 28)
-    xe.addi(&mut ctx.code, xe.SP, xe.SP, 32)
-    xe.ret(&mut ctx.code)
-}
-
-fn emit_esp_clone_helper(ctx: &mut EspCtx, types: &ht.TypeTable, ty: i32) {
-    align_code4(&mut ctx)
-    ctx.clone_offsets[ty] = ctx.code.len
-    xe.addi(&mut ctx.code, xe.SP, xe.SP, -32)
-    xe.s32i(&mut ctx.code, xe.A0, xe.SP, 28)
-    xe.s32i(&mut ctx.code, xe.A12, xe.SP, 24)
-    xe.s32i(&mut ctx.code, xe.A13, xe.SP, 20)
-    xe.s32i(&mut ctx.code, xe.A14, xe.SP, 16)
-    xe.mov(&mut ctx.code, xe.A12, xe.A2) // ptr_to_val
-
-    te := &types.entries[ty]
-    k := te.kind
-    mut j_done_list: []i32 = []
-
-    if k == .String {
-        xe.l32i(&mut ctx.code, xe.A2, xe.A12, 0)
-        emit_call_rt(&mut ctx, RT_STR_RETAIN)
-        xe.s32i(&mut ctx.code, xe.A2, xe.A12, 0)
-    } else if k == .Array {
-        elem_ty := te.inner_a
-        elem_al := type_align(&types, elem_ty)
-        elem_sz := type_size(&types, elem_ty)
-        stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
-        xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0) // old_ptr
-        emit_load_base_32(&mut ctx, xe.A14, xe.A13, -8) // len
-        br_non_empty := ctx.code.len; xe.nop(&mut ctx.code)
-        emit_load_dram_u32(&mut ctx, xe.A8, DRAM_EMPTY_PTR)
-        xe.s32i(&mut ctx.code, xe.A8, xe.A12, 0)
-        j_emp := ctx.code.len; xe.nop(&mut ctx.code)
-        j_done_list.push(j_emp)
-        xe.patch24(&mut ctx.code, br_non_empty, xe.encode_bz(1, xe.A14, ctx.code.len - br_non_empty))
-        emit_load_i32(&mut ctx, xe.A2, stride)
-        xe.mull(&mut ctx.code, xe.A2, xe.A14, xe.A2)
-        xe.addi(&mut ctx.code, xe.A2, xe.A2, 16)
-        emit_call_rt(&mut ctx, RT_ALLOC)
-        xe.movi(&mut ctx.code, xe.A8, 1)
-        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 0)
-        xe.movi(&mut ctx.code, xe.A8, 0)
-        xe.s32i(&mut ctx.code, xe.A8, xe.A2, 4)
-        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 8)
-        xe.s32i(&mut ctx.code, xe.A14, xe.A2, 12)
-        xe.addi(&mut ctx.code, xe.A8, xe.A2, 16) // new_ptr
-        xe.s32i(&mut ctx.code, xe.A8, xe.A12, 0)  // *ptr_to_val = new_ptr
-        xe.mov(&mut ctx.code, xe.A12, xe.A8)     // a12 = new_ptr
-        emit_load_i32(&mut ctx, xe.A4, stride)
-        xe.mull(&mut ctx.code, xe.A4, xe.A14, xe.A4)
-        xe.mov(&mut ctx.code, xe.A2, xe.A12)
-        xe.mov(&mut ctx.code, xe.A3, xe.A13)
-        emit_call_rt(&mut ctx, RT_MEMCPY)
-        if elem_ty >= 0 && elem_ty < ctx.clone_needed.len && ctx.clone_needed[elem_ty] {
-            xe.movi(&mut ctx.code, xe.A13, 0) // i = 0
-            lp := ctx.code.len
-            xe.blt(&mut ctx.code, xe.A13, xe.A14, 6)
-            j_cd := ctx.code.len; xe.nop(&mut ctx.code)
-            j_done_list.push(j_cd)
-            emit_load_i32(&mut ctx, xe.A2, stride)
-            xe.mull(&mut ctx.code, xe.A2, xe.A13, xe.A2)
-            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
-            emit_esp_clone_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
-            xe.addi(&mut ctx.code, xe.A13, xe.A13, 1)
-            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
-        }
-    } else if k == .FixedArr {
-        elem_ty := te.inner_a
-        flen := te.count
-        if flen > 0 && elem_ty >= 0 && elem_ty < ctx.clone_needed.len && ctx.clone_needed[elem_ty] {
-            elem_al := type_align(&types, elem_ty)
-            elem_sz := type_size(&types, elem_ty)
-            stride := align_up_i32(if elem_sz > 0 { elem_sz } else { 1 }, elem_al)
-            emit_load_i32(&mut ctx, xe.A14, flen)
-            xe.movi(&mut ctx.code, xe.A13, 0)
-            lp := ctx.code.len
-            xe.blt(&mut ctx.code, xe.A13, xe.A14, 6)
-            j_cd := ctx.code.len; xe.nop(&mut ctx.code)
-            j_done_list.push(j_cd)
-            emit_load_i32(&mut ctx, xe.A2, stride)
-            xe.mull(&mut ctx.code, xe.A2, xe.A13, xe.A2)
-            xe.add(&mut ctx.code, xe.A2, xe.A12, xe.A2)
-            emit_esp_clone_slot(&mut ctx, &types, elem_ty, xe.A2, 0)
-            xe.addi(&mut ctx.code, xe.A13, xe.A13, 1)
-            xe.j_rel(&mut ctx.code, lp - ctx.code.len)
-        }
-    } else if (k == .Struct && ht.find_map_inst(&types, ty) < 0) || k == .Tuple {
-        for fi in 0..te.count {
-            fld := &types.fields[te.inner_a + fi]
-            emit_esp_clone_slot(&mut ctx, &types, fld.ty, xe.A12, fld.offset)
-        }
-    } else if k == .Enum && te.size > 4 {
-        xe.l32i(&mut ctx.code, xe.A13, xe.A12, 0)
-        for vi in 0..te.count {
-            v := &types.variants[te.inner_a + vi]
-            mut has_c := false
-            for fi in 0..v.payload_count {
-                fty := types.fields[v.payload_start + fi].ty
-                if fty >= 0 && fty < ctx.clone_needed.len && ctx.clone_needed[fty] { has_c = true; break }
-            }
-            if !has_c { continue }
-            emit_load_i32(&mut ctx, xe.A8, i32(v.tag_value))
-            xe.beq(&mut ctx.code, xe.A13, xe.A8, 6)
-            j_nx := ctx.code.len; xe.nop(&mut ctx.code)
-            for fi in 0..v.payload_count {
-                fty := types.fields[v.payload_start + fi].ty
-                off := enum_payload_offset(&types, ty, vi, fi)
-                emit_esp_clone_slot(&mut ctx, &types, fty, xe.A12, off)
-            }
-            j_ed := ctx.code.len; xe.nop(&mut ctx.code)
-            j_done_list.push(j_ed)
-            xe.patch24(&mut ctx.code, j_nx, xe.encode_j(ctx.code.len - j_nx))
-        }
-    }
-
-    done_off := ctx.code.len
-    for jdi in 0..j_done_list.len {
-        xe.patch24(&mut ctx.code, j_done_list[jdi], xe.encode_j(done_off - j_done_list[jdi]))
-    }
-    xe.l32i(&mut ctx.code, xe.A14, xe.SP, 16)
-    xe.l32i(&mut ctx.code, xe.A13, xe.SP, 20)
-    xe.l32i(&mut ctx.code, xe.A12, xe.SP, 24)
-    xe.l32i(&mut ctx.code, xe.A0, xe.SP, 28)
-    xe.addi(&mut ctx.code, xe.SP, xe.SP, 32)
-    xe.ret(&mut ctx.code)
-}
-
-fn mark_type_dispose_iram(types: &ht.TypeTable, ty: i32, fn_in_iram: &mut []bool,
+fn mark_type_dispose_iram(types: &ht.SealedTypeTable, ty: i32, fn_in_iram: &mut []bool,
     seen_tys: &mut []bool, changed: &mut bool) {
     if ty < 0 || ty >= types.entries.len || seen_tys[ty] { return }
     seen_tys[ty] = true
     te := &types.entries[ty]
-    if te.dispose_fn >= 0 && te.dispose_fn < fn_in_iram.len && !fn_in_iram[te.dispose_fn] {
-        fn_in_iram[te.dispose_fn] = true
+    disp_fn := ht.dispose_fn(&types, ty)
+    if disp_fn >= 0 && disp_fn < fn_in_iram.len && !fn_in_iram[disp_fn] {
+        fn_in_iram[disp_fn] = true
         changed = true
     }
     k := te.kind
@@ -5272,10 +4803,12 @@ fn patch_le32(buf: &mut []u8, off: i32, val: u32) {
     buf[off + 3] = u8(val.shr(24).bit_and(255))
 }
 
-pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
+fn emit_esp32_expanded(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
     types := &hir.types
     nt := types.entries.len
     mut ctx := new_ctx()
+    ctx.exp_drop_fns = prog.exp_drop_fns.clone()
+    ctx.exp_clone_fns = prog.exp_clone_fns.clone()
     mut max_fid := hir.fns.len
     for i in 0..prog.funcs.len {
         if prog.funcs[i].fn_id + 1 > max_fid { max_fid = prog.funcs[i].fn_id + 1 }
@@ -5306,8 +4839,7 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
                     ctx.fn_in_iram[ins.aux] = true
                     iram_changed = true
                 } else if ins.kind == .ClosureMake {
-                    te := &types.entries[ins.ty]
-                    cfid := if ins.aux >= 0 { ins.aux } else { te.closure_fn_id }
+                    cfid := if ins.aux >= 0 { ins.aux } else { ht.closure_fn_id(&types, ins.ty) }
                     if cfid >= 0 && cfid < ctx.fn_in_iram.len && !ctx.fn_in_iram[cfid] {
                         ctx.fn_in_iram[cfid] = true
                         iram_changed = true
@@ -5324,50 +4856,26 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
                     if av >= 0 && av < sf.vals.len {
                         mark_type_dispose_iram(&types, sf.vals[av].ty, &mut ctx.fn_in_iram, &mut seen_disp_tys, &mut iram_changed)
                     }
-                }
-            }
-        }
-    }
-
-    // Pre-compute reachable drop & deep-clone type helpers before lowering functions
-    mut drop_state: []i8 = []
-    mut drop_needs: []bool = []
-    mut clone_state: []i8 = []
-    mut clone_needs: []bool = []
-    for _ in 0..nt {
-        drop_state.push(0); drop_needs.push(false); ctx.drop_needed.push(false); ctx.drop_offsets.push(-1)
-        clone_state.push(0); clone_needs.push(false); ctx.clone_needed.push(false); ctx.clone_offsets.push(-1)
-    }
-    for ty in 0..nt {
-        drop_needs[ty] = esp_type_needs_drop_rec(&types, ty, &mut drop_state)
-        clone_needs[ty] = esp_type_needs_clone_rec(&types, ty, &mut clone_state)
-    }
-    for i in 0..prog.funcs.len {
-        sf := &prog.funcs[i]
-        if sf.is_extern { continue }
-        for ti in 0..sf.terms.len {
-            tm := &sf.terms[ti]
-            if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_DROP && tm.arg_len > 0 {
-                av := sf.val_args[tm.arg_start]
-                if av >= 0 && av < sf.vals.len {
-                    ty := sf.vals[av].ty
-                    is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
-                    inner := if is_ref { types.entries[ty].inner_a } else { ty }
-                    esp_mark_reachable_drop_ty(&types, inner, &drop_needs, &mut ctx.drop_needed)
-                }
-            } else if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_ARR_CLEAR && tm.arg_len > 0 {
-                av := sf.val_args[tm.arg_start]
-                if av >= 0 && av < sf.vals.len {
-                    ty := sf.vals[av].ty
-                    is_ref := ty >= 0 && ty < nt && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
-                    a_ty := if is_ref { types.entries[ty].inner_a } else { ty }
-                    if a_ty >= 0 && a_ty < nt && types.entries[a_ty].kind == .Array {
-                        esp_mark_reachable_drop_ty(&types, types.entries[a_ty].inner_a, &drop_needs, &mut ctx.drop_needed)
+                } else if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_ARR_CLEAR && tm.arg_len > 0 {
+                    av := sf.val_args[tm.arg_start]
+                    if av >= 0 && av < sf.vals.len {
+                        mut aty := sf.vals[av].ty
+                        if aty >= 0 && aty < nt && (types.entries[aty].kind == .Ref || types.entries[aty].kind == .MutRef) {
+                            aty = types.entries[aty].inner_a
+                        }
+                        if aty >= 0 && aty < nt && types.entries[aty].kind == .Array {
+                            ety := types.entries[aty].inner_a
+                            if ety >= 0 && ety < ctx.exp_drop_fns.len && ctx.exp_drop_fns[ety] >= 0 {
+                                dfid := ctx.exp_drop_fns[ety]
+                                if dfid < ctx.fn_in_iram.len && !ctx.fn_in_iram[dfid] {
+                                    ctx.fn_in_iram[dfid] = true
+                                    iram_changed = true
+                                }
+                            }
+                            mark_type_dispose_iram(&types, ety, &mut ctx.fn_in_iram, &mut seen_disp_tys, &mut iram_changed)
+                        }
                     }
                 }
-            } else if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_CLONE &&
-                tm.dest_val >= 0 && tm.dest_val < sf.vals.len {
-                esp_mark_reachable_clone_ty(&types, sf.vals[tm.dest_val].ty, &clone_needs, &mut ctx.clone_needed)
             }
         }
     }
@@ -5397,21 +4905,6 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
         emit_func(&mut ctx, &hir, &sf)
     }
 
-    // Emit lazily-needed drop & deep-clone helpers in IRAM0
-    for ty in 0..nt {
-        if ctx.drop_needed[ty] {
-            tk := types.entries[ty].kind
-            if tk != .String && !(tk == .Array && types.entries[ty].inner_a >= 0 && !ctx.drop_needed[types.entries[ty].inner_a]) {
-                emit_esp_drop_helper(&mut ctx, &types, ty)
-            }
-        }
-    }
-    for ty in 0..nt {
-        if ctx.clone_needed[ty] && types.entries[ty].kind != .String {
-            emit_esp_clone_helper(&mut ctx, &types, ty)
-        }
-    }
-
     // Emit only runtime helpers transitively called by IROM or IRAM code (kept in IRAM0 for cache-off safety)
     emit_needed_runtime_helpers(&mut ctx)
 
@@ -5430,7 +4923,7 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
         }
     }
 
-    // Patch IRAM call_fixups, helper_fixups, lit_fixups
+    // Patch IRAM call_fixups and lit_fixups
     for ci in 0..ctx.call_fixups.len {
         cf := ctx.call_fixups[ci]
         target_va := if cf.target_id < 0 {
@@ -5449,19 +4942,6 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
         }
     }
 
-    for hi in 0..ctx.helper_fixups.len {
-        hf := ctx.helper_fixups[hi]
-        target_off := if hf.is_clone { ctx.clone_offsets[hf.ty] } else { ctx.drop_offsets[hf.ty] }
-        assert(target_off >= 0)
-        target_va := ei.IRAM_BASE + u32(code_base + target_off)
-        if hf.is_lit {
-            ctx.literals[hf.lit_idx] = target_va
-        } else {
-            pc_va := ei.IRAM_BASE + u32(code_base + hf.code_off)
-            xe.patch24(&mut ctx.code, hf.code_off, xe.encode_call0(pc_va, target_va))
-        }
-    }
-
     for li in 0..ctx.lit_fixups.len {
         lf := ctx.lit_fixups[li]
         pc_va := ei.IRAM_BASE + u32(code_base + lf.code_off)
@@ -5472,11 +4952,7 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
     // Patch all IROM target literal slots directly inside ctx.irom
     for ii in 0..ctx.irom_target_fixups.len {
         fx := ctx.irom_target_fixups[ii]
-        target_va := if fx.is_helper {
-            hoff := if fx.is_clone { ctx.clone_offsets[fx.target_id] } else { ctx.drop_offsets[fx.target_id] }
-            assert(hoff >= 0)
-            ei.IRAM_BASE + u32(code_base + hoff)
-        } else if fx.target_id < 0 {
+        target_va := if fx.target_id < 0 {
             rt_off := ctx.rt_offsets[-fx.target_id]
             assert(rt_off >= 0)
             ei.IRAM_BASE + u32(code_base + rt_off)
@@ -5513,4 +4989,12 @@ pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
         ei.append_irom_and_relocs(&mut img, ei.IROM_FLASH_ADDR, ei.IROM_BASE, &ctx.irom, &seg0_relocs, &ctx.irom_relocs)
     }
     img
+}
+
+pub fn emit_esp32(prog: &ssa.SsaProgram, hir: &hb.HirProgram) -> []u8 {
+    if ra.program_needs_expand(&hir.types, &prog) {
+        exp := ra.clone_and_expand_program(&hir, &prog)
+        return emit_esp32_expanded(&exp, &hir)
+    }
+    emit_esp32_expanded(&prog, &hir)
 }

@@ -1,0 +1,986 @@
+// Phase 4A: Target-Independent SSA Intrinsic & High-Level Runtime Expansion (`selfhost/ssa/ssa_expand.ddr`).
+// Lowers high-level `hb.INTRINSIC_*` operations and Map/Set equality in SSA MIR into regular `Call`s
+// to synthesized `ssa_runtime` helpers and inline SSA CFG blocks, leaving only target primitives
+// (`SYS_*`, `SIMD_*`, bit ops, float math, raw ptr loads/stores, tasks, sync, and leaf string/arr ops) for ISel.
+
+import ..hir.hir_types as ht
+import ..hir.hir_body as hb
+import ssa_ir as ssa
+import ssa_runtime as rt
+
+// =========================================================================
+// Small Target-Independent SSA Construction Helpers
+// =========================================================================
+
+fn strip_ref_ty(types: &ht.SealedTypeTable, ty: i32) -> i32 {
+    if ty >= 0 && ty < types.entries.len {
+        k := types.entries[ty].kind
+        if k == .Ref || k == .MutRef { return types.entries[ty].inner_a }
+    }
+    ty
+}
+
+fn is_ref_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    ty >= 0 && ty < types.entries.len && (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef)
+}
+
+fn infer_map_ty(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, tm: ssa.SsaTerm) -> i32 {
+    if tm.sig_ty >= 0 && ht.find_map_inst(&types, tm.sig_ty) >= 0 { return tm.sig_ty }
+    if tm.dest_val >= 0 && tm.dest_val < f.vals.len {
+        dty := strip_ref_ty(&types, f.vals[tm.dest_val].ty)
+        if ht.find_map_inst(&types, dty) >= 0 { return dty }
+    }
+    if tm.arg_len > 0 {
+        av := f.val_args[tm.arg_start]
+        if av >= 0 && av < f.vals.len {
+            aty := strip_ref_ty(&types, f.vals[av].ty)
+            if ht.find_map_inst(&types, aty) >= 0 { return aty }
+        }
+    }
+    -1
+}
+
+fn is_map_intrinsic(id: i32) -> bool {
+    (id >= hb.INTRINSIC_MAP_FIND_INDEX && id <= hb.INTRINSIC_MAP_NEW) ||
+    (id >= hb.INTRINSIC_MAP_TAKE_AT && id <= hb.INTRINSIC_MAP_TAKE) ||
+    id == hb.INTRINSIC_MAP_ENTRY_OR_INSERT ||
+    id == hb.INTRINSIC_MAP_PROBE_SLOT ||
+    id == hb.INTRINSIC_MAP_INSERT_SLOT
+}
+
+fn emit_call(f: &mut ssa.SsaFunc, bb: i32, callee: i32, args: &[]i32, ret_ty: i32, next_bb: i32,
+    s: i32, e: i32) -> i32 {
+    a_start := ssa.push_val_args(&mut f, &args)
+    mut dest := -1
+    if ret_ty != ht.TY_UNIT {
+        dest = ssa.add_val(&mut f, ret_ty, bb, ssa.DEF_TERM_RESULT)
+    }
+    mut tm := ssa.make_term(.Call)
+    tm.callee = callee
+    tm.dest_val = dest
+    tm.arg_start = a_start
+    tm.arg_len = args.len
+    tm.target_a = next_bb
+    tm.span_start = s
+    tm.span_end = e
+    _ := ssa.set_term(&mut f, bb, tm)
+    dest
+}
+
+fn emit_intrin(f: &mut ssa.SsaFunc, bb: i32, callee: i32, args: &[]i32, ret_ty: i32, next_bb: i32,
+    s: i32, e: i32) -> i32 {
+    a_start := ssa.push_val_args(&mut f, &args)
+    mut dest := -1
+    if ret_ty != ht.TY_UNIT {
+        dest = ssa.add_val(&mut f, ret_ty, bb, ssa.DEF_TERM_RESULT)
+    }
+    mut tm := ssa.make_term(.IntrinsicCall)
+    tm.callee = callee
+    tm.dest_val = dest
+    tm.arg_start = a_start
+    tm.arg_len = args.len
+    tm.target_a = next_bb
+    tm.span_start = s
+    tm.span_end = e
+    _ := ssa.set_term(&mut f, bb, tm)
+    dest
+}
+
+fn emit_null_ptr(f: &mut ssa.SsaFunc, bb: i32, s: i32, e: i32) -> i32 {
+    z := ssa.emit_const_int(&mut f, bb, ht.TY_I64, 0, s, e)
+    ssa.emit_cast(&mut f, bb, ht.TY_PTR, z, s, e)
+}
+
+// Materialize `val` of expected storage type `ty` into a StackSlot and return its `ptr`.
+// If `val` is already a `Ref(ty)` or `MutRef(ty)`, casts directly to `TY_PTR` with zero copy!
+fn materialize_val_ptr(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, bb: i32,
+    val: i32, ty: i32, s: i32, e: i32) -> i32 {
+    vty := f.vals[val].ty
+    if is_ref_ty(&types, vty) && strip_ref_ty(&types, vty) == ty {
+        return ssa.emit_cast(&mut f, bb, ht.TY_PTR, val, s, e)
+    }
+    sz_raw := types.entries[ty].size
+    al_raw := types.entries[ty].align
+    sz := if sz_raw > 0 { sz_raw } else { 8 }
+    al := if al_raw > 0 { al_raw } else { 8 }
+    sl := ssa.add_slot(&mut f, ty, sz, al, true, false, false, "")
+    sp := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+    if vty == ty {
+        ssa.emit_store(&mut f, bb, ty, sp, val, 0, sl, s, e)
+    } else if is_ref_ty(&types, vty) {
+        v_in := strip_ref_ty(&types, vty)
+        raw := ssa.emit_load(&mut f, bb, v_in, val, 0, -1, s, e)
+        rv := if v_in == ty { raw } else { ssa.emit_cast(&mut f, bb, ty, raw, s, e) }
+        ssa.emit_store(&mut f, bb, ty, sp, rv, 0, sl, s, e)
+    } else {
+        cv := ssa.emit_cast(&mut f, bb, ty, val, s, e)
+        ssa.emit_store(&mut f, bb, ty, sp, cv, 0, sl, s, e)
+    }
+    sp
+}
+
+// Returns raw `ptr` to `MapHdr` given either `Map<K, V>` or `&Map<K, V>` / `&mut Map<K, V>`.
+fn load_map_hdr(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, bb: i32, mv: i32, s: i32, e: i32) -> i32 {
+    if is_ref_ty(&types, f.vals[mv].ty) {
+        inner := strip_ref_ty(&types, f.vals[mv].ty)
+        mval := ssa.emit_load(&mut f, bb, inner, mv, 0, -1, s, e)
+        return ssa.emit_cast(&mut f, bb, ht.TY_PTR, mval, s, e)
+    }
+    ssa.emit_cast(&mut f, bb, ht.TY_PTR, mv, s, e)
+}
+
+// Extracts `(bytes_ptr: ptr, byte_len: i64)` from either `&str` (`FatStr`), `string`, `&&str`, or `&string`.
+// Performs ZERO string heap allocation.
+fn extract_str_ptr_len(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, bb: i32, kv: i32, s: i32, e: i32) -> (i32, i32) {
+    mut cur_v := kv
+    mut cur_ty := f.vals[cur_v].ty
+    if is_ref_ty(&types, cur_ty) {
+        inner := strip_ref_ty(&types, cur_ty)
+        cur_v = ssa.emit_load(&mut f, bb, inner, cur_v, 0, -1, s, e)
+        cur_ty = inner
+    }
+    if cur_ty >= 0 && cur_ty < types.entries.len && types.entries[cur_ty].kind == .FatStr {
+        pv := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.FatPtr, ht.TY_PTR, cur_v, -1, -1, 0, cur_ty, 0, -1, 0, 0), s, e)
+        lv := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.FatLen, ht.TY_I64, cur_v, -1, -1, 0, cur_ty, 0, -1, 0, 0), s, e)
+        return (pv, lv)
+    }
+    pv := ssa.emit_cast(&mut f, bb, ht.TY_PTR, cur_v, s, e)
+    lv := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.Len, ht.TY_I64, cur_v, -1, -1, 0, ht.TY_STRING, 0, -1, 0, 0), s, e)
+    (pv, lv)
+}
+
+fn emit_idx_elem(f: &mut ssa.SsaFunc, bb: i32, base_ptr: i32, idx_val: i32, stride: i32,
+    ptr_int_ty: i32, s: i32, e: i32) -> i32 {
+    iw := if f.vals[idx_val].ty == ptr_int_ty { idx_val } else { ssa.emit_cast(&mut f, bb, ptr_int_ty, idx_val, s, e) }
+    cstr := ssa.emit_const_int(&mut f, bb, ptr_int_ty, i64(stride), s, e)
+    off := ssa.emit_binary(&mut f, bb, ptr_int_ty, hb.BINOP_MUL, iw, cstr, s, e)
+    ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.IndexAddr, ht.TY_PTR, base_ptr, off, -1, 0, ht.TY_U8, 1, -1, 0, 0), s, e)
+}
+
+fn finish_dest_copy(f: &mut ssa.SsaFunc, bb: i32, dest_val: i32, src_val: i32, s: i32, e: i32) {
+    if dest_val < 0 { return }
+    dty := f.vals[dest_val].ty
+    rv := if f.vals[src_val].ty == dty { src_val } else { ssa.emit_cast(&mut f, bb, dty, src_val, s, e) }
+    mut ci := ssa.make_inst(.Copy, dty, rv, -1, -1, 0, -1, 0, -1, 0, 0)
+    ci.res = dest_val
+    iid := f.insts.len
+    f.insts.push(ci)
+    if s != 0 || e != 0 || f.inst_spans.len > 0 { ssa.set_inst_span(&mut f, iid, s, e) }
+    f.vals[dest_val].def_bb = bb
+    f.vals[dest_val].def_inst = iid
+    ssa.append_block_inst_id(&mut f, bb, iid)
+}
+
+fn emit_store_ptr_constfn(f: &mut ssa.SsaFunc, bb: i32, hdr: i32, fn_id: i32, off: i64, s: i32, e: i32) {
+    if fn_id < 0 { return }
+    fnv := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.ConstFn, ht.TY_PTR, -1, -1, -1, fn_id, -1, 0, -1, 0, 0), s, e)
+    ssa.emit_store(&mut f, bb, ht.TY_PTR, hdr, fnv, off, -1, s, e)
+}
+
+// Allocate `Option<T>` slot, set tag = 0 (`Some`) or 1 (`None`), optionally store payload via pointer or value, return loaded `Option<T>`.
+fn build_option_none(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, bb: i32, opt_ty: i32, s: i32, e: i32) -> i32 {
+    sz := if types.entries[opt_ty].size > 0 { types.entries[opt_ty].size } else { 8 }
+    al := if types.entries[opt_ty].align > 0 { types.entries[opt_ty].align } else { 4 }
+    sl := ssa.add_slot(&mut f, opt_ty, sz, al, true, false, false, "")
+    sp := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+    _ := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.MemZero, ht.TY_UNIT, sp, -1, -1, 0, -1, i64(sz), -1, 0, 0), s, e)
+    _ := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.SetDiscriminant, ht.TY_UNIT, sp, -1, -1, 1, opt_ty, 0, -1, 0, 0), s, e)
+    ssa.emit_load(&mut f, bb, opt_ty, sp, 0, sl, s, e)
+}
+
+fn option_some_payload_addr(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, bb: i32, opt_ty: i32, s: i32, e: i32) -> (i32, i32, i32) {
+    sz := if types.entries[opt_ty].size > 0 { types.entries[opt_ty].size } else { 8 }
+    al := if types.entries[opt_ty].align > 0 { types.entries[opt_ty].align } else { 4 }
+    sl := ssa.add_slot(&mut f, opt_ty, sz, al, true, false, false, "")
+    sp := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+    _ := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.MemZero, ht.TY_UNIT, sp, -1, -1, 0, -1, i64(sz), -1, 0, 0), s, e)
+    _ := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.SetDiscriminant, ht.TY_UNIT, sp, -1, -1, 0, opt_ty, 0, -1, 0, 0), s, e)
+    te := &types.entries[opt_ty]
+    mut pp := sp
+    if te.kind == .Enum && te.count > 0 && types.variants[te.inner_a].payload_count > 0 {
+        pbase := if al > 4 { ((4 + al - 1) / al) * al } else { 4 }
+        pf := &types.fields[types.variants[te.inner_a].payload_start]
+        poff := pbase + pf.offset
+        pp = ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.FieldAddr, ht.TY_PTR, sp, -1, -1, 0, opt_ty, i64(poff), -1, 0, 0), s, e)
+    }
+    (sl, sp, pp)
+}
+
+// =========================================================================
+// Map / Set Intrinsic Expansion
+// =========================================================================
+
+fn expand_map_intrinsic(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout,
+    f: &mut ssa.SsaFunc, bb: i32, tm: ssa.SsaTerm) -> bool {
+    id := tm.callee
+    if !is_map_intrinsic(id) { return false }
+    s := tm.span_start
+    e := tm.span_end
+    no_args: []i32 = []
+    mty := infer_map_ty(&types, &f, tm)
+    if mty < 0 { return false }
+    mi := ht.find_map_inst(&types, mty)
+    if mi < 0 { return false }
+    kty := types.map_insts[mi].key_ty
+    vty := types.map_insts[mi].val_ty
+    iset := types.map_insts[mi].is_set
+    kk := rt.map_key_kind_for_ty(&types, kty)
+    ks := if rt.aligned_stride(&types, kty) > 0 { rt.aligned_stride(&types, kty) } else { 8 }
+    vs := if iset { 0 } else { rt.aligned_stride(&types, vty) }
+
+    if id == hb.INTRINSIC_MAP_NEW || id == hb.INTRINSIC_SET_NEW {
+        ckk := ssa.emit_const_int(&mut f, bb, ht.TY_I32, i64(kk), s, e)
+        cks := ssa.emit_const_int(&mut f, bb, ht.TY_I32, i64(ks), s, e)
+        cvs := ssa.emit_const_int(&mut f, bb, ht.TY_I32, i64(vs), s, e)
+        cis := ssa.emit_const_int(&mut f, bb, ht.TY_I32, if iset { 1 } else { 0 }, s, e)
+        bb_init := ssa.add_block(&mut f)
+        hdr := emit_call(&mut f, bb, reg.fn_map_new, &[ckk, cks, cvs, cis], ht.TY_PTR, bb_init, s, e)
+        if kk == rt.KEY_KIND_CUSTOM {
+            if kty >= 0 && kty < reg.hash_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.hash_fns[kty], ml.off_hash_fn, s, e) }
+            if kty >= 0 && kty < reg.eq_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.eq_fns[kty], ml.off_eq_fn, s, e) }
+        }
+        if kty >= 0 && kty < reg.exp_drop_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.exp_drop_fns[kty], ml.off_k_drop, s, e) }
+        if !iset && vty >= 0 && vty < reg.exp_drop_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.exp_drop_fns[vty], ml.off_v_drop, s, e) }
+        if kty >= 0 && kty < reg.exp_clone_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.exp_clone_fns[kty], ml.off_k_clone, s, e) }
+        if !iset && vty >= 0 && vty < reg.exp_clone_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.exp_clone_fns[vty], ml.off_v_clone, s, e) }
+        if !iset && vty >= 0 && vty < reg.eq_fns.len { emit_store_ptr_constfn(&mut f, bb_init, hdr, reg.eq_fns[vty], ml.off_v_eq, s, e) }
+        if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb_init, tm.dest_val, hdr, s, e) }
+        _ := ssa.set_goto(&mut f, bb_init, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if tm.arg_len < 1 { return false }
+    mv := f.val_args[tm.arg_start]
+    hdr := load_map_hdr(&types, &mut f, bb, mv, s, e)
+
+    if id == hb.INTRINSIC_MAP_LEN || id == hb.INTRINSIC_MAP_IS_EMPTY {
+        if tm.dest_val >= 0 {
+            mlen := ssa.emit_load(&mut f, bb, ht.TY_I32, hdr, ml.off_len, -1, s, e)
+            res := if id == hb.INTRINSIC_MAP_IS_EMPTY {
+                z := ssa.emit_const_int(&mut f, bb, ht.TY_I32, 0, s, e)
+                ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_EQ, mlen, z, s, e)
+            } else { mlen }
+            finish_dest_copy(&mut f, bb, tm.dest_val, res, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if id == hb.INTRINSIC_MAP_CLEAR {
+        _ := emit_call(&mut f, bb, reg.fn_map_clear, &[hdr], ht.TY_UNIT, tm.target_a, s, e)
+        return true
+    }
+
+    if id == hb.INTRINSIC_MAP_RESERVE && tm.arg_len >= 2 {
+        add_v := f.val_args[tm.arg_start + 1]
+        add_32 := if f.vals[add_v].ty == ht.TY_I32 { add_v } else { ssa.emit_cast(&mut f, bb, ht.TY_I32, add_v, s, e) }
+        _ := emit_call(&mut f, bb, reg.fn_map_reserve, &[hdr, add_32], ht.TY_UNIT, tm.target_a, s, e)
+        return true
+    }
+
+    if (id == hb.INTRINSIC_MAP_PUT || id == hb.INTRINSIC_MAP_PUT_NEW || id == hb.INTRINSIC_SET_INSERT) && tm.arg_len >= 2 {
+        kp := materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 1], kty, s, e)
+        vp := if !iset && tm.arg_len >= 3 && vs > 0 {
+            materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 2], vty, s, e)
+        } else { emit_null_ptr(&mut f, bb, s, e) }
+        ow := ssa.emit_const_int(&mut f, bb, ht.TY_I32, if id == hb.INTRINSIC_MAP_PUT { 1 } else { 0 }, s, e)
+        if tm.dest_val >= 0 {
+            bb_ret := ssa.add_block(&mut f)
+            res := emit_call(&mut f, bb, reg.fn_map_put, &[hdr, kp, vp, ow], ht.TY_BOOL, bb_ret, s, e)
+            finish_dest_copy(&mut f, bb_ret, tm.dest_val, res, s, e)
+            _ := ssa.set_goto(&mut f, bb_ret, tm.target_a, &no_args, s, e)
+        } else {
+            _ := emit_call(&mut f, bb, reg.fn_map_put, &[hdr, kp, vp, ow], ht.TY_BOOL, tm.target_a, s, e)
+        }
+        return true
+    }
+
+    if id == hb.INTRINSIC_MAP_ENTRY_OR_INSERT && tm.arg_len >= 3 {
+        kp := materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 1], kty, s, e)
+        vp := if vs > 0 {
+            materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 2], vty, s, e)
+        } else { emit_null_ptr(&mut f, bb, s, e) }
+        bb_ret := ssa.add_block(&mut f)
+        res := emit_call(&mut f, bb, reg.fn_map_entry_or_insert, &[hdr, kp, vp], ht.TY_I32, bb_ret, s, e)
+        if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb_ret, tm.dest_val, res, s, e) }
+        _ := ssa.set_goto(&mut f, bb_ret, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if id == hb.INTRINSIC_MAP_PROBE_SLOT && tm.arg_len >= 2 {
+        kp := materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 1], kty, s, e)
+        bb_ret := ssa.add_block(&mut f)
+        res := emit_call(&mut f, bb, reg.fn_map_probe_slot, &[hdr, kp], ht.TY_I64, bb_ret, s, e)
+        if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb_ret, tm.dest_val, res, s, e) }
+        _ := ssa.set_goto(&mut f, bb_ret, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if id == hb.INTRINSIC_MAP_INSERT_SLOT && tm.arg_len >= 4 {
+        hint := f.val_args[tm.arg_start + 1]
+        hint64 := if f.vals[hint].ty == ht.TY_I64 { hint } else { ssa.emit_cast(&mut f, bb, ht.TY_I64, hint, s, e) }
+        kp := materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 2], kty, s, e)
+        vp := if vs > 0 {
+            materialize_val_ptr(&types, &mut f, bb, f.val_args[tm.arg_start + 3], vty, s, e)
+        } else { emit_null_ptr(&mut f, bb, s, e) }
+        bb_ret := ssa.add_block(&mut f)
+        res := emit_call(&mut f, bb, reg.fn_map_insert_slot, &[hdr, hint64, kp, vp], ht.TY_I32, bb_ret, s, e)
+        if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb_ret, tm.dest_val, res, s, e) }
+        _ := ssa.set_goto(&mut f, bb_ret, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if id == hb.INTRINSIC_MAP_REMOVE && tm.arg_len >= 2 {
+        kv := f.val_args[tm.arg_start + 1]
+        bb_ret := ssa.add_block(&mut f)
+        res := if kty == ht.TY_STRING {
+            (sp, slen) := extract_str_ptr_len(&types, &mut f, bb, kv, s, e)
+            emit_call(&mut f, bb, reg.fn_map_remove_str, &[hdr, sp, slen], ht.TY_BOOL, bb_ret, s, e)
+        } else {
+            kp := materialize_val_ptr(&types, &mut f, bb, kv, kty, s, e)
+            emit_call(&mut f, bb, reg.fn_map_remove, &[hdr, kp], ht.TY_BOOL, bb_ret, s, e)
+        }
+        if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb_ret, tm.dest_val, res, s, e) }
+        _ := ssa.set_goto(&mut f, bb_ret, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if (id == hb.INTRINSIC_MAP_CONTAINS || id == hb.INTRINSIC_MAP_INDEX_OF || id == hb.INTRINSIC_MAP_FIND_INDEX) && tm.arg_len >= 2 {
+        kv := f.val_args[tm.arg_start + 1]
+        bb_chk := ssa.add_block(&mut f)
+        idx := if kty == ht.TY_STRING {
+            (sp, slen) := extract_str_ptr_len(&types, &mut f, bb, kv, s, e)
+            emit_call(&mut f, bb, reg.fn_map_find_str, &[hdr, sp, slen], ht.TY_I32, bb_chk, s, e)
+        } else {
+            kp := materialize_val_ptr(&types, &mut f, bb, kv, kty, s, e)
+            emit_call(&mut f, bb, reg.fn_map_find, &[hdr, kp], ht.TY_I32, bb_chk, s, e)
+        }
+        if tm.dest_val < 0 {
+            _ := ssa.set_goto(&mut f, bb_chk, tm.target_a, &no_args, s, e)
+            return true
+        }
+        if id == hb.INTRINSIC_MAP_CONTAINS {
+            z := ssa.emit_const_int(&mut f, bb_chk, ht.TY_I32, 0, s, e)
+            res := ssa.emit_binary(&mut f, bb_chk, ht.TY_BOOL, hb.BINOP_GE, idx, z, s, e)
+            finish_dest_copy(&mut f, bb_chk, tm.dest_val, res, s, e)
+            _ := ssa.set_goto(&mut f, bb_chk, tm.target_a, &no_args, s, e)
+        } else if id == hb.INTRINSIC_MAP_INDEX_OF {
+            finish_dest_copy(&mut f, bb_chk, tm.dest_val, idx, s, e)
+            _ := ssa.set_goto(&mut f, bb_chk, tm.target_a, &no_args, s, e)
+        } else {
+            opt_ty := f.vals[tm.dest_val].ty
+            z := ssa.emit_const_int(&mut f, bb_chk, ht.TY_I32, 0, s, e)
+            bb_hit := ssa.add_block(&mut f)
+            bb_miss := ssa.add_block(&mut f)
+            bb_join := ssa.add_block(&mut f)
+            cond_ge := ssa.emit_binary(&mut f, bb_chk, ht.TY_BOOL, hb.BINOP_GE, idx, z, s, e)
+            _ := ssa.set_branch(&mut f, bb_chk, cond_ge, bb_hit, &no_args, bb_miss, &no_args, s, e)
+            (sl_h, sp_h, pp_h) := option_some_payload_addr(&types, &mut f, bb_hit, opt_ty, s, e)
+            ssa.emit_store(&mut f, bb_hit, ht.TY_I32, pp_h, idx, 0, -1, s, e)
+            val_hit := ssa.emit_load(&mut f, bb_hit, opt_ty, sp_h, 0, sl_h, s, e)
+            _ := ssa.set_goto(&mut f, bb_hit, bb_join, &[val_hit], s, e)
+            val_miss := build_option_none(&types, &mut f, bb_miss, opt_ty, s, e)
+            _ := ssa.set_goto(&mut f, bb_miss, bb_join, &[val_miss], s, e)
+            jp := ssa.add_block_param(&mut f, bb_join, opt_ty)
+            finish_dest_copy(&mut f, bb_join, tm.dest_val, jp, s, e)
+            _ := ssa.set_goto(&mut f, bb_join, tm.target_a, &no_args, s, e)
+        }
+        return true
+    }
+
+    if (id == hb.INTRINSIC_MAP_GET || id == hb.INTRINSIC_MAP_GET_REF || id == hb.INTRINSIC_MAP_TAKE ||
+        id == hb.INTRINSIC_MAP_GET_OR || id == hb.INTRINSIC_MAP_GET_OR_DEFAULT ||
+        id == hb.INTRINSIC_MAP_AT || id == hb.INTRINSIC_MAP_AT_MUT) && tm.arg_len >= 2 {
+        kv := f.val_args[tm.arg_start + 1]
+        bb_chk := ssa.add_block(&mut f)
+        idx := if kty == ht.TY_STRING {
+            (sp, slen) := extract_str_ptr_len(&types, &mut f, bb, kv, s, e)
+            emit_call(&mut f, bb, reg.fn_map_find_str, &[hdr, sp, slen], ht.TY_I32, bb_chk, s, e)
+        } else {
+            kp := materialize_val_ptr(&types, &mut f, bb, kv, kty, s, e)
+            emit_call(&mut f, bb, reg.fn_map_find, &[hdr, kp], ht.TY_I32, bb_chk, s, e)
+        }
+        ety := if id == hb.INTRINSIC_MAP_TAKE && iset { kty } else { vty }
+        arr_off := if id == hb.INTRINSIC_MAP_TAKE && iset { ml.off_keys } else { ml.off_vals }
+        estride := if id == hb.INTRINSIC_MAP_TAKE && iset { ks } else if vs > 0 { vs } else { 8 }
+        esz_raw := types.entries[ety].size
+        esz := if esz_raw > 0 { esz_raw } else { 1 }
+        eal_raw := types.entries[ety].align
+        eal := if eal_raw > 0 { eal_raw } else { 1 }
+
+        z := ssa.emit_const_int(&mut f, bb_chk, ht.TY_I32, 0, s, e)
+        bb_hit := ssa.add_block(&mut f)
+        bb_miss := ssa.add_block(&mut f)
+        cond_ge := ssa.emit_binary(&mut f, bb_chk, ht.TY_BOOL, hb.BINOP_GE, idx, z, s, e)
+        _ := ssa.set_branch(&mut f, bb_chk, cond_ge, bb_hit, &no_args, bb_miss, &no_args, s, e)
+
+        if id == hb.INTRINSIC_MAP_AT || id == hb.INTRINSIC_MAP_AT_MUT {
+            _ := ssa.set_trap(&mut f, bb_miss, hb.TRAP_BOUNDS, s, e)
+            arrp := ssa.emit_load(&mut f, bb_hit, ht.TY_PTR, hdr, arr_off, -1, s, e)
+            ep := emit_idx_elem(&mut f, bb_hit, arrp, idx, estride, ml.ptr_int_ty, s, e)
+            if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb_hit, tm.dest_val, ep, s, e) }
+            _ := ssa.set_goto(&mut f, bb_hit, tm.target_a, &no_args, s, e)
+            return true
+        }
+
+        if tm.dest_val < 0 {
+            _ := ssa.set_goto(&mut f, bb_hit, tm.target_a, &no_args, s, e)
+            _ := ssa.set_goto(&mut f, bb_miss, tm.target_a, &no_args, s, e)
+            return true
+        }
+        dty := f.vals[tm.dest_val].ty
+        bb_join := ssa.add_block(&mut f)
+
+        if id == hb.INTRINSIC_MAP_GET_REF {
+            arrp := ssa.emit_load(&mut f, bb_hit, ht.TY_PTR, hdr, arr_off, -1, s, e)
+            ep := emit_idx_elem(&mut f, bb_hit, arrp, idx, estride, ml.ptr_int_ty, s, e)
+            (sl_h, sp_h, pp_h) := option_some_payload_addr(&types, &mut f, bb_hit, dty, s, e)
+            ssa.emit_store(&mut f, bb_hit, ht.TY_PTR, pp_h, ep, 0, -1, s, e)
+            vh := ssa.emit_load(&mut f, bb_hit, dty, sp_h, 0, sl_h, s, e)
+            _ := ssa.set_goto(&mut f, bb_hit, bb_join, &[vh], s, e)
+            vm := build_option_none(&types, &mut f, bb_miss, dty, s, e)
+            _ := ssa.set_goto(&mut f, bb_miss, bb_join, &[vm], s, e)
+        } else if id == hb.INTRINSIC_MAP_TAKE {
+            (sl_h, sp_h, pp_h) := option_some_payload_addr(&types, &mut f, bb_hit, dty, s, e)
+            np := emit_null_ptr(&mut f, bb_hit, s, e)
+            kout := if iset { pp_h } else { np }
+            vout := if iset { np } else { pp_h }
+            bb_after_tk := ssa.add_block(&mut f)
+            _ := emit_call(&mut f, bb_hit, reg.fn_map_take_at, &[hdr, idx, kout, vout], ht.TY_UNIT, bb_after_tk, s, e)
+            vh := ssa.emit_load(&mut f, bb_after_tk, dty, sp_h, 0, sl_h, s, e)
+            _ := ssa.set_goto(&mut f, bb_after_tk, bb_join, &[vh], s, e)
+            vm := build_option_none(&types, &mut f, bb_miss, dty, s, e)
+            _ := ssa.set_goto(&mut f, bb_miss, bb_join, &[vm], s, e)
+        } else if id == hb.INTRINSIC_MAP_GET {
+            arrp := ssa.emit_load(&mut f, bb_hit, ht.TY_PTR, hdr, arr_off, -1, s, e)
+            ep := emit_idx_elem(&mut f, bb_hit, arrp, idx, estride, ml.ptr_int_ty, s, e)
+            (sl_h, sp_h, pp_h) := option_some_payload_addr(&types, &mut f, bb_hit, dty, s, e)
+            csz := ssa.emit_const_int(&mut f, bb_hit, ml.ptr_int_ty, i64(esz), s, e)
+            bb_h2 := ssa.add_block(&mut f)
+            _ := emit_intrin(&mut f, bb_hit, hb.INTRINSIC_SYS_MEM_COPY, &[pp_h, ep, csz], ht.TY_UNIT, bb_h2, s, e)
+            mut bb_h3 := bb_h2
+            if ety >= 0 && ety < reg.exp_clone_fns.len && reg.exp_clone_fns[ety] >= 0 {
+                bb_h3 = ssa.add_block(&mut f)
+                _ := emit_call(&mut f, bb_h2, reg.exp_clone_fns[ety], &[pp_h], ht.TY_UNIT, bb_h3, s, e)
+            }
+            vh := ssa.emit_load(&mut f, bb_h3, dty, sp_h, 0, sl_h, s, e)
+            _ := ssa.set_goto(&mut f, bb_h3, bb_join, &[vh], s, e)
+            vm := build_option_none(&types, &mut f, bb_miss, dty, s, e)
+            _ := ssa.set_goto(&mut f, bb_miss, bb_join, &[vm], s, e)
+        } else {
+            // GET_OR / GET_OR_DEFAULT
+            arrp := ssa.emit_load(&mut f, bb_hit, ht.TY_PTR, hdr, arr_off, -1, s, e)
+            ep := emit_idx_elem(&mut f, bb_hit, arrp, idx, estride, ml.ptr_int_ty, s, e)
+            sl_h := ssa.add_slot(&mut f, ety, esz, eal, true, false, false, "")
+            sp_h := ssa.emit_slot_addr(&mut f, bb_hit, ht.TY_PTR, sl_h, 0, s, e)
+            csz := ssa.emit_const_int(&mut f, bb_hit, ml.ptr_int_ty, i64(esz), s, e)
+            bb_h2 := ssa.add_block(&mut f)
+            _ := emit_intrin(&mut f, bb_hit, hb.INTRINSIC_SYS_MEM_COPY, &[sp_h, ep, csz], ht.TY_UNIT, bb_h2, s, e)
+            mut bb_h3 := bb_h2
+            if ety >= 0 && ety < reg.exp_clone_fns.len && reg.exp_clone_fns[ety] >= 0 {
+                bb_h3 = ssa.add_block(&mut f)
+                _ := emit_call(&mut f, bb_h2, reg.exp_clone_fns[ety], &[sp_h], ht.TY_UNIT, bb_h3, s, e)
+            }
+            vh := ssa.emit_load(&mut f, bb_h3, ety, sp_h, 0, sl_h, s, e)
+            _ := ssa.set_goto(&mut f, bb_h3, bb_join, &[vh], s, e)
+
+            mut vm := -1
+            mut bb_m_end := bb_miss
+            if id == hb.INTRINSIC_MAP_GET_OR && tm.arg_len >= 3 {
+                dv := f.val_args[tm.arg_start + 2]
+                if ety == ht.TY_STRING {
+                    bb_m_end = ssa.add_block(&mut f)
+                    vm = emit_intrin(&mut f, bb_miss, hb.INTRINSIC_CLONE, &[dv], ht.TY_STRING, bb_m_end, s, e)
+                } else {
+                    vm = dv
+                }
+            } else if ety == ht.TY_STRING {
+                sidx := f.const_strs.len
+                f.const_strs.push("")
+                vm = ssa.emit_inst_span(&mut f, bb_miss, ssa.make_inst(.ConstStr, ht.TY_STRING, -1, -1, -1, 0, -1, 0, sidx, 0, 0), s, e)
+            } else if types.entries[ety].kind == .Array {
+                z0 := ssa.emit_const_int(&mut f, bb_miss, ht.TY_I64, 0, s, e)
+                vm = ssa.emit_inst_span(&mut f, bb_miss, ssa.make_inst(.AllocHeap, ety, z0, -1, -1, 0, -1, i64(estride), -1, 0, 0), s, e)
+            } else {
+                sl_m := ssa.add_slot(&mut f, ety, esz, eal, true, false, false, "")
+                sp_m := ssa.emit_slot_addr(&mut f, bb_miss, ht.TY_PTR, sl_m, 0, s, e)
+                _ := ssa.emit_inst_span(&mut f, bb_miss, ssa.make_inst(.MemZero, ht.TY_UNIT, sp_m, -1, -1, 0, -1, i64(esz), -1, 0, 0), s, e)
+                vm = ssa.emit_load(&mut f, bb_miss, ety, sp_m, 0, sl_m, s, e)
+            }
+            _ := ssa.set_goto(&mut f, bb_m_end, bb_join, &[vm], s, e)
+        }
+        jp := ssa.add_block_param(&mut f, bb_join, dty)
+        finish_dest_copy(&mut f, bb_join, tm.dest_val, jp, s, e)
+        _ := ssa.set_goto(&mut f, bb_join, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if (id == hb.INTRINSIC_MAP_KEY_AT || id == hb.INTRINSIC_MAP_VAL_AT ||
+        id == hb.INTRINSIC_MAP_VAL_AT_MUT || id == hb.INTRINSIC_MAP_VAL_AT_REF ||
+        id == hb.INTRINSIC_MAP_TAKE_AT) && tm.arg_len >= 2 {
+        iv_in := f.val_args[tm.arg_start + 1]
+        idx := if f.vals[iv_in].ty == ht.TY_I32 { iv_in } else { ssa.emit_cast(&mut f, bb, ht.TY_I32, iv_in, s, e) }
+        is_key := id == hb.INTRINSIC_MAP_KEY_AT || (id == hb.INTRINSIC_MAP_TAKE_AT && iset)
+        arr_off := if is_key { ml.off_keys } else { ml.off_vals }
+        ety := if is_key { kty } else { vty }
+        estride := if is_key { ks } else if vs > 0 { vs } else { 8 }
+        take_opt := id == hb.INTRINSIC_MAP_TAKE_AT && tm.dest_val >= 0 && types.entries[f.vals[tm.dest_val].ty].kind == .Enum
+
+        c0 := ssa.emit_const_int(&mut f, bb, ht.TY_I32, 0, s, e)
+        mlen := ssa.emit_load(&mut f, bb, ht.TY_I32, hdr, ml.off_len, -1, s, e)
+        cond_ge := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_GE, idx, c0, s, e)
+        cond_lt := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_LT, idx, mlen, s, e)
+        in_b := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_AND, cond_ge, cond_lt, s, e)
+        bb_ok := ssa.add_block(&mut f)
+        bb_oob := ssa.add_block(&mut f)
+        _ := ssa.set_branch(&mut f, bb, in_b, bb_ok, &no_args, bb_oob, &no_args, s, e)
+
+        if id == hb.INTRINSIC_MAP_TAKE_AT {
+            if !take_opt {
+                _ := ssa.set_trap(&mut f, bb_oob, hb.TRAP_BOUNDS, s, e)
+                if tm.dest_val < 0 {
+                    np := emit_null_ptr(&mut f, bb_ok, s, e)
+                    _ := emit_call(&mut f, bb_ok, reg.fn_map_take_at, &[hdr, idx, np, np], ht.TY_UNIT, tm.target_a, s, e)
+                    return true
+                }
+                esz := if types.entries[ety].size > 0 { types.entries[ety].size } else { 1 }
+                eal := if types.entries[ety].align > 0 { types.entries[ety].align } else { 1 }
+                sl := ssa.add_slot(&mut f, ety, esz, eal, true, false, false, "")
+                sp := ssa.emit_slot_addr(&mut f, bb_ok, ht.TY_PTR, sl, 0, s, e)
+                np := emit_null_ptr(&mut f, bb_ok, s, e)
+                kout := if iset { sp } else { np }
+                vout := if iset { np } else { sp }
+                bb_done := ssa.add_block(&mut f)
+                _ := emit_call(&mut f, bb_ok, reg.fn_map_take_at, &[hdr, idx, kout, vout], ht.TY_UNIT, bb_done, s, e)
+                lv := ssa.emit_load(&mut f, bb_done, ety, sp, 0, sl, s, e)
+                finish_dest_copy(&mut f, bb_done, tm.dest_val, lv, s, e)
+                _ := ssa.set_goto(&mut f, bb_done, tm.target_a, &no_args, s, e)
+                return true
+            }
+            dty := f.vals[tm.dest_val].ty
+            bb_join := ssa.add_block(&mut f)
+            (sl_h, sp_h, pp_h) := option_some_payload_addr(&types, &mut f, bb_ok, dty, s, e)
+            np := emit_null_ptr(&mut f, bb_ok, s, e)
+            kout := if iset { pp_h } else { np }
+            vout := if iset { np } else { pp_h }
+            bb_after := ssa.add_block(&mut f)
+            _ := emit_call(&mut f, bb_ok, reg.fn_map_take_at, &[hdr, idx, kout, vout], ht.TY_UNIT, bb_after, s, e)
+            vh := ssa.emit_load(&mut f, bb_after, dty, sp_h, 0, sl_h, s, e)
+            _ := ssa.set_goto(&mut f, bb_after, bb_join, &[vh], s, e)
+            vm := build_option_none(&types, &mut f, bb_oob, dty, s, e)
+            _ := ssa.set_goto(&mut f, bb_oob, bb_join, &[vm], s, e)
+            jp := ssa.add_block_param(&mut f, bb_join, dty)
+            finish_dest_copy(&mut f, bb_join, tm.dest_val, jp, s, e)
+            _ := ssa.set_goto(&mut f, bb_join, tm.target_a, &no_args, s, e)
+            return true
+        }
+
+        _ := ssa.set_trap(&mut f, bb_oob, hb.TRAP_BOUNDS, s, e)
+        if tm.dest_val < 0 {
+            _ := ssa.set_goto(&mut f, bb_ok, tm.target_a, &no_args, s, e)
+            return true
+        }
+        arrp := ssa.emit_load(&mut f, bb_ok, ht.TY_PTR, hdr, arr_off, -1, s, e)
+        ep := emit_idx_elem(&mut f, bb_ok, arrp, idx, estride, ml.ptr_int_ty, s, e)
+        if id == hb.INTRINSIC_MAP_VAL_AT_MUT || id == hb.INTRINSIC_MAP_VAL_AT_REF {
+            finish_dest_copy(&mut f, bb_ok, tm.dest_val, ep, s, e)
+            _ := ssa.set_goto(&mut f, bb_ok, tm.target_a, &no_args, s, e)
+            return true
+        }
+        is_res := ht.has_flag(&types, ety, ht.TF_RESOURCE.bit_or(ht.TF_DISPOSE))
+        if !is_res && ety >= 0 && ety < reg.exp_clone_fns.len && reg.exp_clone_fns[ety] >= 0 {
+            esz := if types.entries[ety].size > 0 { types.entries[ety].size } else { 1 }
+            eal := if types.entries[ety].align > 0 { types.entries[ety].align } else { 1 }
+            sl_h := ssa.add_slot(&mut f, ety, esz, eal, true, false, false, "")
+            sp_h := ssa.emit_slot_addr(&mut f, bb_ok, ht.TY_PTR, sl_h, 0, s, e)
+            csz := ssa.emit_const_int(&mut f, bb_ok, ml.ptr_int_ty, i64(esz), s, e)
+            bb_c1 := ssa.add_block(&mut f)
+            bb_c2 := ssa.add_block(&mut f)
+            _ := emit_intrin(&mut f, bb_ok, hb.INTRINSIC_SYS_MEM_COPY, &[sp_h, ep, csz], ht.TY_UNIT, bb_c1, s, e)
+            _ := emit_call(&mut f, bb_c1, reg.exp_clone_fns[ety], &[sp_h], ht.TY_UNIT, bb_c2, s, e)
+            lv := ssa.emit_load(&mut f, bb_c2, ety, sp_h, 0, sl_h, s, e)
+            finish_dest_copy(&mut f, bb_c2, tm.dest_val, lv, s, e)
+            _ := ssa.set_goto(&mut f, bb_c2, tm.target_a, &no_args, s, e)
+            return true
+        }
+        lv := ssa.emit_load(&mut f, bb_ok, ety, ep, 0, -1, s, e)
+        finish_dest_copy(&mut f, bb_ok, tm.dest_val, lv, s, e)
+        _ := ssa.set_goto(&mut f, bb_ok, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    if (id == hb.INTRINSIC_MAP_KEYS || id == hb.INTRINSIC_MAP_VALUES) && tm.dest_val >= 0 {
+        is_keys := id == hb.INTRINSIC_MAP_KEYS || iset
+        arr_ty := f.vals[tm.dest_val].ty
+        ety := if is_keys { kty } else { vty }
+        estride := if is_keys { ks } else if vs > 0 { vs } else { 8 }
+        arr_off := if is_keys { ml.off_keys } else { ml.off_vals }
+        mlen := ssa.emit_load(&mut f, bb, ht.TY_I32, hdr, ml.off_len, -1, s, e)
+        len64 := ssa.emit_cast(&mut f, bb, ht.TY_I64, mlen, s, e)
+        new_arr := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.AllocHeap, arr_ty, len64, -1, -1, 0, -1, i64(estride), -1, 0, 0), s, e)
+        dst_p := ssa.emit_cast(&mut f, bb, ht.TY_PTR, new_arr, s, e)
+        src_p := ssa.emit_load(&mut f, bb, ht.TY_PTR, hdr, arr_off, -1, s, e)
+        cstr := ssa.emit_const_int(&mut f, bb, ml.ptr_int_ty, i64(estride), s, e)
+        len_w := if ml.ptr_int_ty == ht.TY_I32 { mlen } else { len64 }
+        tot_b := ssa.emit_binary(&mut f, bb, ml.ptr_int_ty, hb.BINOP_MUL, len_w, cstr, s, e)
+        c0_w := ssa.emit_const_int(&mut f, bb, ml.ptr_int_ty, 0, s, e)
+        bb_cpy := ssa.add_block(&mut f)
+        bb_after_cpy := ssa.add_block(&mut f)
+        cond_gt := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_GT, tot_b, c0_w, s, e)
+        _ := ssa.set_branch(&mut f, bb, cond_gt, bb_cpy, &no_args, bb_after_cpy, &no_args, s, e)
+        _ := emit_intrin(&mut f, bb_cpy, hb.INTRINSIC_SYS_MEM_COPY, &[dst_p, src_p, tot_b], ht.TY_UNIT, bb_after_cpy, s, e)
+
+        if ety >= 0 && ety < reg.exp_clone_fns.len && reg.exp_clone_fns[ety] >= 0 {
+            c0 := ssa.emit_const_int(&mut f, bb_after_cpy, ht.TY_I32, 0, s, e)
+            c1 := ssa.emit_const_int(&mut f, bb_after_cpy, ht.TY_I32, 1, s, e)
+            bb_loop := ssa.add_block(&mut f)
+            bb_body := ssa.add_block(&mut f)
+            bb_done := ssa.add_block(&mut f)
+            _ := ssa.set_goto(&mut f, bb_after_cpy, bb_loop, &[c0], s, e)
+            iv := ssa.add_block_param(&mut f, bb_loop, ht.TY_I32)
+            cond_lt := ssa.emit_binary(&mut f, bb_loop, ht.TY_BOOL, hb.BINOP_LT, iv, mlen, s, e)
+            _ := ssa.set_branch(&mut f, bb_loop, cond_lt, bb_body, &no_args, bb_done, &no_args, s, e)
+            ep := emit_idx_elem(&mut f, bb_body, dst_p, iv, estride, ml.ptr_int_ty, s, e)
+            bb_nx := ssa.add_block(&mut f)
+            _ := emit_call(&mut f, bb_body, reg.exp_clone_fns[ety], &[ep], ht.TY_UNIT, bb_nx, s, e)
+            next_iv := ssa.emit_binary(&mut f, bb_nx, ht.TY_I32, hb.BINOP_ADD, iv, c1, s, e)
+            _ := ssa.set_goto(&mut f, bb_nx, bb_loop, &[next_iv], s, e)
+            finish_dest_copy(&mut f, bb_done, tm.dest_val, new_arr, s, e)
+            _ := ssa.set_goto(&mut f, bb_done, tm.target_a, &no_args, s, e)
+        } else {
+            finish_dest_copy(&mut f, bb_after_cpy, tm.dest_val, new_arr, s, e)
+            _ := ssa.set_goto(&mut f, bb_after_cpy, tm.target_a, &no_args, s, e)
+        }
+        return true
+    }
+
+    false
+}
+
+// =========================================================================
+// General High-Level Intrinsic Expansion (Drop, Clone, Hash, Option/Result, Ptr, etc.)
+// =========================================================================
+
+fn expand_other_intrinsic(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout,
+    f: &mut ssa.SsaFunc, bb: i32, tm: ssa.SsaTerm) -> bool {
+    id := tm.callee
+    s := tm.span_start
+    e := tm.span_end
+    no_args: []i32 = []
+
+    // 1. INTRINSIC_HASH(x) -> Call __dunder_rt_hash_ty_<inner>(&x)
+    if id == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
+        av := f.val_args[tm.arg_start]
+        aty := f.vals[av].ty
+        inner := strip_ref_ty(&types, aty)
+        if inner >= 0 && inner < reg.hash_fns.len && reg.hash_fns[inner] >= 0 {
+            kp := materialize_val_ptr(&types, &mut f, bb, av, inner, s, e)
+            if tm.dest_val >= 0 {
+                bb_ret := ssa.add_block(&mut f)
+                res := emit_call(&mut f, bb, reg.hash_fns[inner], &[kp], ht.TY_U64, bb_ret, s, e)
+                finish_dest_copy(&mut f, bb_ret, tm.dest_val, res, s, e)
+                _ := ssa.set_goto(&mut f, bb_ret, tm.target_a, &no_args, s, e)
+            } else {
+                _ := emit_call(&mut f, bb, reg.hash_fns[inner], &[kp], ht.TY_U64, tm.target_a, s, e)
+            }
+            return true
+        }
+    }
+
+    // 2. INTRINSIC_DROP(x)
+    if id == hb.INTRINSIC_DROP && tm.arg_len >= 1 {
+        av := f.val_args[tm.arg_start]
+        inner := strip_ref_ty(&types, f.vals[av].ty)
+        if inner >= 0 && inner < reg.exp_drop_fns.len && reg.exp_drop_fns[inner] >= 0 {
+            // Keep leaf String / ClosureEnv / scalar-elem Array on ISel when `exp_drop_fns` only delegates them directly;
+            // structs/enums/tuples/arrays-of-drop/Maps go through `exp_drop_fns[inner]`.
+            ik := types.entries[inner].kind
+            if ik == .Struct || ik == .Tuple || ik == .Enum || ik == .FixedArr ||
+               (ik == .Array && types.entries[inner].inner_a >= 0 && types.entries[inner].inner_a < reg.exp_drop_fns.len && reg.exp_drop_fns[types.entries[inner].inner_a] >= 0) {
+                vp := materialize_val_ptr(&types, &mut f, bb, av, inner, s, e)
+                _ := emit_call(&mut f, bb, reg.exp_drop_fns[inner], &[vp], ht.TY_UNIT, tm.target_a, s, e)
+                return true
+            }
+        } else if inner >= 0 && !rt.type_needs_exp_drop(&types, inner, 0) {
+            _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+            return true
+        }
+        return false
+    }
+
+    // 3. INTRINSIC_CLONE(x)
+    if id == hb.INTRINSIC_CLONE && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        av := f.val_args[tm.arg_start]
+        src_inner := strip_ref_ty(&types, f.vals[av].ty)
+        dty := f.vals[tm.dest_val].ty
+        dk := types.entries[dty].kind
+        if src_inner == dty && dty >= 0 && dty < reg.exp_clone_fns.len && reg.exp_clone_fns[dty] >= 0 && dk != .String {
+            elem_deep := dk == .Array && types.entries[dty].inner_a >= 0 &&
+                types.entries[dty].inner_a < reg.exp_clone_fns.len && reg.exp_clone_fns[types.entries[dty].inner_a] >= 0
+            if dk != .Array || elem_deep {
+                sp := materialize_val_ptr(&types, &mut f, bb, av, dty, s, e)
+                sz := if types.entries[dty].size > 0 { types.entries[dty].size } else { 8 }
+                al := if types.entries[dty].align > 0 { types.entries[dty].align } else { 8 }
+                sl := ssa.add_slot(&mut f, dty, sz, al, true, false, false, "")
+                dp := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+                csz := ssa.emit_const_int(&mut f, bb, ml.ptr_int_ty, i64(sz), s, e)
+                bb_c := ssa.add_block(&mut f)
+                bb_r := ssa.add_block(&mut f)
+                _ := emit_intrin(&mut f, bb, hb.INTRINSIC_SYS_MEM_COPY, &[dp, sp, csz], ht.TY_UNIT, bb_c, s, e)
+                _ := emit_call(&mut f, bb_c, reg.exp_clone_fns[dty], &[dp], ht.TY_UNIT, bb_r, s, e)
+                cloned := ssa.emit_load(&mut f, bb_r, dty, dp, 0, sl, s, e)
+                finish_dest_copy(&mut f, bb_r, tm.dest_val, cloned, s, e)
+                _ := ssa.set_goto(&mut f, bb_r, tm.target_a, &no_args, s, e)
+                return true
+            }
+        }
+        if dk != .String && dk != .Array && dk != .Struct && dk != .Tuple && dk != .Enum &&
+            dk != .FixedArr && dk != .ClosureEnv && dk != .FnPtr {
+            // Plain Copy primitive / scalar / ptr
+            v := if is_ref_ty(&types, f.vals[av].ty) {
+                ssa.emit_load(&mut f, bb, dty, av, 0, -1, s, e)
+            } else { av }
+            finish_dest_copy(&mut f, bb, tm.dest_val, v, s, e)
+            _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+            return true
+        }
+        return false
+    }
+
+    // 4. Option / Result predicate checks (`IS_SOME`, `IS_NONE`, `IS_OK`, `IS_ERR`)
+    if (id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_OPT_IS_NONE ||
+        id == hb.INTRINSIC_RES_IS_OK || id == hb.INTRINSIC_RES_IS_ERR) && tm.arg_len >= 1 {
+        if tm.dest_val >= 0 {
+            av := f.val_args[tm.arg_start]
+            aty := f.vals[av].ty
+            ety := strip_ref_ty(&types, aty)
+            ev := if is_ref_ty(&types, aty) { ssa.emit_load(&mut f, bb, ety, av, 0, -1, s, e) } else { av }
+            disc := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.Discriminant, ht.TY_I32, ev, -1, -1, 0, ety, 0, -1, 0, 0), s, e)
+            want_tag := if id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_RES_IS_OK { 0 } else { 1 }
+            tv := ssa.emit_const_int(&mut f, bb, ht.TY_I32, i64(want_tag), s, e)
+            res := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_EQ, disc, tv, s, e)
+            finish_dest_copy(&mut f, bb, tm.dest_val, res, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    // 5. Pointer utility intrinsics (`PTR_IS_NULL`, `PTR_ADDR`, `PTR_NULL`, `PTR_NULL_MUT`, `PTR_BYTE_ADD/SUB/OFFSET`)
+    if id == hb.INTRINSIC_PTR_IS_NULL && tm.arg_len >= 1 {
+        if tm.dest_val >= 0 {
+            p := f.val_args[tm.arg_start]
+            pi := ssa.emit_cast(&mut f, bb, ml.ptr_int_ty, p, s, e)
+            z := ssa.emit_const_int(&mut f, bb, ml.ptr_int_ty, 0, s, e)
+            res := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_EQ, pi, z, s, e)
+            finish_dest_copy(&mut f, bb, tm.dest_val, res, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+    if id == hb.INTRINSIC_PTR_ADDR && tm.arg_len >= 1 {
+        if tm.dest_val >= 0 {
+            dty := f.vals[tm.dest_val].ty
+            addr := ssa.emit_cast(&mut f, bb, dty, f.val_args[tm.arg_start], s, e)
+            finish_dest_copy(&mut f, bb, tm.dest_val, addr, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+    if id == hb.INTRINSIC_PTR_NULL || id == hb.INTRINSIC_PTR_NULL_MUT {
+        if tm.dest_val >= 0 {
+            dty := f.vals[tm.dest_val].ty
+            z0 := ssa.emit_const_int(&mut f, bb, ml.ptr_int_ty, 0, s, e)
+            np := ssa.emit_cast(&mut f, bb, dty, z0, s, e)
+            finish_dest_copy(&mut f, bb, tm.dest_val, np, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+    if (id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_SUB || id == hb.INTRINSIC_PTR_BYTE_OFFSET) && tm.arg_len >= 2 {
+        if tm.dest_val >= 0 {
+            dty := f.vals[tm.dest_val].ty
+            p := f.val_args[tm.arg_start]
+            off := f.val_args[tm.arg_start + 1]
+            pi := ssa.emit_cast(&mut f, bb, ml.ptr_int_ty, p, s, e)
+            oi := if f.vals[off].ty == ml.ptr_int_ty { off } else { ssa.emit_cast(&mut f, bb, ml.ptr_int_ty, off, s, e) }
+            bop := if id == hb.INTRINSIC_PTR_BYTE_SUB { hb.BINOP_SUB } else { hb.BINOP_ADD }
+            ri := ssa.emit_binary(&mut f, bb, ml.ptr_int_ty, bop, pi, oi, s, e)
+            rp := ssa.emit_cast(&mut f, bb, dty, ri, s, e)
+            finish_dest_copy(&mut f, bb, tm.dest_val, rp, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    // 6. INTRINSIC_ZEROED()
+    if id == hb.INTRINSIC_ZEROED {
+        if tm.dest_val >= 0 {
+            dty := f.vals[tm.dest_val].ty
+            dk := types.entries[dty].kind
+            mut zv := -1
+            if dty == ht.TY_F32 || dty == ht.TY_F64 {
+                zv = ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.ConstFloat, dty, -1, -1, -1, 0, -1, 0, -1, 0, 0), s, e)
+            } else if dk == .Struct || dk == .Tuple || dk == .Enum || dk == .FixedArr || dk == .FatStr || dk == .FatSlice {
+                sz := if types.entries[dty].size > 0 { types.entries[dty].size } else { 8 }
+                al := if types.entries[dty].align > 0 { types.entries[dty].align } else { 4 }
+                sl := ssa.add_slot(&mut f, dty, sz, al, true, false, false, "")
+                sp := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+                _ := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.MemZero, ht.TY_UNIT, sp, -1, -1, 0, -1, i64(sz), -1, 0, 0), s, e)
+                zv = ssa.emit_load(&mut f, bb, dty, sp, 0, sl, s, e)
+            } else {
+                zv = ssa.emit_const_int(&mut f, bb, dty, 0, s, e)
+            }
+            finish_dest_copy(&mut f, bb, tm.dest_val, zv, s, e)
+        }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    // 7. INTRINSIC_REPLACE(mut_ref, new_val) -> old_val & INTRINSIC_SWAP(a_ref, b_ref)
+    if id == hb.INTRINSIC_REPLACE && tm.arg_len >= 2 {
+        rp := f.val_args[tm.arg_start]
+        nv := f.val_args[tm.arg_start + 1]
+        vty := strip_ref_ty(&types, f.vals[rp].ty)
+        old_v := ssa.emit_load(&mut f, bb, vty, rp, 0, -1, s, e)
+        ssa.emit_store(&mut f, bb, vty, rp, nv, 0, -1, s, e)
+        if tm.dest_val >= 0 { finish_dest_copy(&mut f, bb, tm.dest_val, old_v, s, e) }
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+    if id == hb.INTRINSIC_SWAP && tm.arg_len >= 2 {
+        pa := f.val_args[tm.arg_start]
+        pb := f.val_args[tm.arg_start + 1]
+        vty := strip_ref_ty(&types, f.vals[pa].ty)
+        va := ssa.emit_load(&mut f, bb, vty, pa, 0, -1, s, e)
+        vb := ssa.emit_load(&mut f, bb, vty, pb, 0, -1, s, e)
+        ssa.emit_store(&mut f, bb, vty, pa, vb, 0, -1, s, e)
+        ssa.emit_store(&mut f, bb, vty, pb, va, 0, -1, s, e)
+        _ := ssa.set_goto(&mut f, bb, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    // 8. INTRINSIC_STR_BYTES(s: string | &str) -> []u8
+    if id == hb.INTRINSIC_STR_BYTES && tm.arg_len >= 1 && tm.dest_val >= 0 {
+        (sp, slen) := extract_str_ptr_len(&types, &mut f, bb, f.val_args[tm.arg_start], s, e)
+        arr_ty := f.vals[tm.dest_val].ty
+        new_arr := ssa.emit_inst_span(&mut f, bb, ssa.make_inst(.AllocHeap, arr_ty, slen, -1, -1, 0, -1, 1, -1, 0, 0), s, e)
+        dst_p := ssa.emit_cast(&mut f, bb, ht.TY_PTR, new_arr, s, e)
+        len_w := if ml.ptr_int_ty == ht.TY_I32 { ssa.emit_cast(&mut f, bb, ht.TY_I32, slen, s, e) } else { slen }
+        c0_w := ssa.emit_const_int(&mut f, bb, ml.ptr_int_ty, 0, s, e)
+        bb_cpy := ssa.add_block(&mut f)
+        bb_done := ssa.add_block(&mut f)
+        cond_gt := ssa.emit_binary(&mut f, bb, ht.TY_BOOL, hb.BINOP_GT, len_w, c0_w, s, e)
+        _ := ssa.set_branch(&mut f, bb, cond_gt, bb_cpy, &no_args, bb_done, &no_args, s, e)
+        _ := emit_intrin(&mut f, bb_cpy, hb.INTRINSIC_SYS_MEM_COPY, &[dst_p, sp, len_w], ht.TY_UNIT, bb_done, s, e)
+        finish_dest_copy(&mut f, bb_done, tm.dest_val, new_arr, s, e)
+        _ := ssa.set_goto(&mut f, bb_done, tm.target_a, &no_args, s, e)
+        return true
+    }
+
+    false
+}
+
+// =========================================================================
+// Function-Level Expansion Driver (Map ==/!= Inst Splitting + Terminators)
+// =========================================================================
+
+fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry,
+    f: &mut ssa.SsaFunc, bb: i32) -> bool {
+    bs := f.blocks[bb].inst_start
+    bn := f.blocks[bb].inst_len
+    for k in 0..bn {
+        iid := f.block_insts[bs + k]
+        ins := f.insts[iid]
+        if ins.kind != .Binary || (ins.aux != hb.BINOP_EQ && ins.aux != hb.BINOP_NE) { continue }
+        if ins.op_a < 0 || ins.op_a >= f.vals.len { continue }
+        aty := strip_ref_ty(&types, f.vals[ins.op_a].ty)
+        if ht.find_map_inst(&types, aty) < 0 { continue }
+
+        s := if iid < f.inst_spans.len { f.inst_spans[iid].start } else { 0 }
+        e := if iid < f.inst_spans.len { f.inst_spans[iid].end } else { 0 }
+
+        // Save remaining instructions [k+1 .. bn) + original terminator before truncating `bb`
+        mut tail_ids: []i32 = []
+        for t in (k + 1)..bn {
+            tail_ids.push(f.block_insts[bs + t])
+        }
+        orig_tid := f.blocks[bb].term_id
+        f.blocks[bb].inst_len = k
+
+        ha := load_map_hdr(&types, &mut f, bb, ins.op_a, s, e)
+        hb_v := load_map_hdr(&types, &mut f, bb, ins.op_b, s, e)
+
+        bb_after := ssa.add_block(&mut f)
+        bb_cont := ssa.add_block(&mut f)
+        if tail_ids.len > 0 {
+            new_s := f.block_insts.len
+            for t in 0..tail_ids.len {
+                ti := tail_ids[t]
+                f.block_insts.push(ti)
+                rv := f.insts[ti].res
+                if rv >= 0 && rv < f.vals.len { f.vals[rv].def_bb = bb_cont }
+            }
+            f.blocks[bb_cont].inst_start = new_s
+            f.blocks[bb_cont].inst_len = tail_ids.len
+        }
+        f.blocks[bb_cont].term_id = orig_tid
+        if orig_tid >= 0 && orig_tid < f.terms.len {
+            otm := f.terms[orig_tid]
+            if otm.dest_val >= 0 && otm.dest_val < f.vals.len {
+                f.vals[otm.dest_val].def_bb = bb_cont
+            }
+        }
+
+        // Replace `bb`'s terminator with Call(__dunder_rt_map_eq, [ha, hb_v]) -> bb_after
+        eq_res := emit_call(&mut f, bb, reg.fn_map_eq, &[ha, hb_v], ht.TY_BOOL, bb_after, s, e)
+        mut final_eq := eq_res
+        if ins.aux == hb.BINOP_NE {
+            fconst := ssa.emit_const_int(&mut f, bb_after, ht.TY_BOOL, 0, s, e)
+            final_eq = ssa.emit_binary(&mut f, bb_after, ht.TY_BOOL, hb.BINOP_EQ, eq_res, fconst, s, e)
+        }
+        if ins.res >= 0 { finish_dest_copy(&mut f, bb_after, ins.res, final_eq, s, e) }
+        no_args: []i32 = []
+        _ := ssa.set_goto(&mut f, bb_after, bb_cont, &no_args, s, e)
+        return true
+    }
+    false
+}
+
+fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout, f: &mut ssa.SsaFunc) {
+    mut changed := false
+    mut bb := 0
+    while bb < f.blocks.len {
+        if split_and_expand_map_eq_in_block(&types, &reg, &mut f, bb) {
+            changed = true
+            // Re-scan newly split tail block when the loop reaches `bb_cont`
+            continue
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 && tid < f.terms.len {
+            tm := f.terms[tid]
+            if tm.kind == .IntrinsicCall {
+                if expand_map_intrinsic(&types, &reg, &ml, &mut f, bb, tm) {
+                    changed = true
+                } else if expand_other_intrinsic(&types, &reg, &ml, &mut f, bb, tm) {
+                    changed = true
+                }
+            }
+        }
+        bb += 1
+    }
+    if changed {
+        ssa.compute_preds(&mut f)
+    }
+}
+
+pub fn expand_program(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, start_fn_id: i32) -> rt.RuntimeRegistry {
+    n_orig := prog.funcs.len
+    reg := rt.synthesize_runtime_for_expand(&types, &mut prog, start_fn_id)
+    ml := rt.map_layout_for_platform(types.platform)
+
+    for i in 0..n_orig {
+        expand_func(&types, &reg, &ml, &mut prog.funcs[i])
+    }
+
+    reg
+}

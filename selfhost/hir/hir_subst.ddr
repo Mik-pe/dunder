@@ -1,0 +1,1171 @@
+// Shared HIR type unification, substitution, coercion, Sendable/Sync & @link validation
+// Used by both HIR lowering (hir_resolve / hir_expr / hir_builtins) and monomorphization (hir_mono).
+
+import ..target as targets
+import ..frontend.sources as sources
+import ..frontend.diagnostics as diag
+import ..frontend.ast as ast
+import ..frontend.scalar_rules as rules
+import hir_types as ht
+import hir_body as hb
+
+pub fn is_int_ty(ty: i32) -> bool {
+    ty >= ht.TY_I8 && ty <= ht.TY_USIZE
+}
+
+pub fn is_float_ty(ty: i32) -> bool {
+    ty == ht.TY_F32 || ty == ht.TY_F64
+}
+
+pub fn is_primitive_type_name(name: &str) -> i32 {
+    n := name.len
+    if n == 2 {
+        if name == "u8" { return ht.TY_U8 }
+        if name == "i8" { return ht.TY_I8 }
+        if name == "()" { return ht.TY_UNIT }
+        return -1
+    }
+    if n == 3 {
+        if name == "i32" { return ht.TY_I32 }
+        if name == "i64" { return ht.TY_I64 }
+        if name == "u32" { return ht.TY_U32 }
+        if name == "u64" { return ht.TY_U64 }
+        if name == "i16" { return ht.TY_I16 }
+        if name == "u16" { return ht.TY_U16 }
+        if name == "f64" { return ht.TY_F64 }
+        if name == "f32" { return ht.TY_F32 }
+        if name == "ptr" { return ht.TY_PTR }
+        return -1
+    }
+    if n == 4 {
+        if name == "bool" { return ht.TY_BOOL }
+        if name == "rune" { return ht.TY_RUNE }
+        if name == "void" { return ht.TY_UNIT }
+        if name == "CStr" { return ht.TY_CSTR }
+        if name == "WStr" { return ht.TY_WSTR }
+        return -1
+    }
+    if n == 5 {
+        if name == "usize" { return ht.TY_USIZE }
+        if name == "isize" { return ht.TY_ISIZE }
+        if name == "range" { return ht.TY_RANGE }
+        return -1
+    }
+    if n == 6 && name == "string" { return ht.TY_STRING }
+    -1
+}
+
+pub fn is_scalar_or_ptr_ty(t: &ht.TypeTableBuilder, ty: i32) -> bool {
+    if ty < 0 || ty >= t.entries.len { return false }
+    k := t.entries[ty].kind
+    is_int_ty(ty) || is_float_ty(ty) || ty == ht.TY_BOOL || ty == ht.TY_RUNE ||
+        ty == ht.TY_PTR || k == .RawConst || k == .RawMut || k == .FnPtr || k == .ExternFn
+}
+
+pub fn peel_ref_builder(t: &ht.TypeTableBuilder, ty: i32) -> i32 {
+    mut cur := ty
+    mut depth := 0
+    while cur >= 0 && cur < t.entries.len && depth < 16 {
+        k := t.entries[cur].kind
+        if k == .Ref || k == .MutRef {
+            cur = t.entries[cur].inner_a
+            depth += 1
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+pub fn exp_k_inner(t: &ht.TypeTableBuilder, ty: i32) -> i32 {
+    if ty >= 0 && ty < t.entries.len && t.entries[ty].inner_a >= 0 { return t.entries[ty].inner_a }
+    0
+}
+
+pub fn contains_type_param(t: &ht.TypeTableBuilder, ty: i32, depth: i32) -> bool {
+    if depth > 8 || ty < 0 || ty >= t.entries.len { return false }
+    k := t.entries[ty].kind
+    if k == .TypeParam { return true }
+    if k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut ||
+        k == .Array || k == .FixedArr || k == .FatSlice || k == .RegionSlice || k == .Task {
+        return contains_type_param(&t, t.entries[ty].inner_a, depth + 1)
+    }
+    if k == .Tuple {
+        for i in 0..t.entries[ty].count {
+            if contains_type_param(&t, t.fields[t.entries[ty].inner_a + i].ty, depth + 1) { return true }
+        }
+    } else if k == .Struct {
+        mi := ht.builder_find_map_inst(&t, ty)
+        if mi >= 0 {
+            if contains_type_param(&t, t.map_insts[mi].key_ty, depth + 1) { return true }
+            if !t.map_insts[mi].is_set && contains_type_param(&t, t.map_insts[mi].val_ty, depth + 1) { return true }
+        }
+        gi := ht.builder_find_gen_inst(&t, ty)
+        if gi >= 0 {
+            for ai in 0..t.gen_insts[gi].arg_count {
+                if contains_type_param(&t, t.gen_inst_args[t.gen_insts[gi].arg_start + ai], depth + 1) { return true }
+            }
+        }
+    } else if k == .FnPtr || k == .ExternFn {
+        if contains_type_param(&t, t.entries[ty].inner_a, depth + 1) { return true }
+        for i in 0..t.entries[ty].count {
+            if contains_type_param(&t, t.params[t.entries[ty].inner_b + i].ty, depth + 1) { return true }
+        }
+    } else if k == .ClosureEnv {
+        if t.entries[ty].inner_b >= 0 && contains_type_param(&t, t.entries[ty].inner_b, depth + 1) { return true }
+    } else if k == .Enum {
+        for vi in 0..t.entries[ty].count {
+            v := &t.variants[t.entries[ty].inner_a + vi]
+            for pi in 0..v.payload_count {
+                if contains_type_param(&t, t.fields[v.payload_start + pi].ty, depth + 1) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn type_nesting_depth(t: &ht.TypeTableBuilder, ty: i32, depth: i32) -> i32 {
+    if depth > 40 || ty < 0 || ty >= t.entries.len { return depth }
+    k := t.entries[ty].kind
+    if k == .Array || k == .FixedArr || k == .FatSlice || k == .RegionSlice ||
+        k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut || k == .Task {
+        return type_nesting_depth(&t, t.entries[ty].inner_a, depth + 1)
+    }
+    if k == .Struct || k == .Enum {
+        gi := ht.builder_find_gen_inst(&t, ty)
+        if gi >= 0 {
+            mut mx := depth + 1
+            for ai in 0..t.gen_insts[gi].arg_count {
+                d := type_nesting_depth(&t, t.gen_inst_args[t.gen_insts[gi].arg_start + ai], depth + 1)
+                if d > mx { mx = d }
+            }
+            return mx
+        }
+    }
+    depth
+}
+
+pub fn subst_find(from_tys: &[]i32, to_tys: &[]i32, ty: i32) -> i32 {
+    for i in 0..from_tys.len {
+        if from_tys[i] == ty { return to_tys[i] }
+    }
+    -1
+}
+
+pub fn unify_types(t: &ht.TypeTableBuilder, pat_ty: i32, act_ty: i32, from_tys: &mut []i32, to_tys: &mut []i32) {
+    unify_types_ex(&t, pat_ty, act_ty, &mut from_tys, &mut to_tys, false)
+}
+
+pub fn unify_types_ex(t: &ht.TypeTableBuilder, pat_ty: i32, act_ty: i32, from_tys: &mut []i32, to_tys: &mut []i32, allow_tp: bool) {
+    if pat_ty < 0 || pat_ty >= t.entries.len || act_ty < 0 || act_ty >= t.entries.len { return }
+    pe := &t.entries[pat_ty]
+    ae := &t.entries[act_ty]
+    if pe.kind == .TypeParam {
+        if ae.kind != .Error && (allow_tp || ae.kind != .TypeParam) && pat_ty != act_ty && subst_find(&from_tys, &to_tys, pat_ty) < 0 {
+            from_tys.push(pat_ty)
+            to_tys.push(act_ty)
+        }
+        return
+    }
+    if pe.kind == .Ref && ae.kind == .MutRef {
+        unify_types_ex(&t, pe.inner_a, ae.inner_a, &mut from_tys, &mut to_tys, allow_tp)
+        return
+    }
+    if (pe.kind == .Ref || pe.kind == .MutRef) && ae.kind != pe.kind {
+        unify_types_ex(&t, pe.inner_a, act_ty, &mut from_tys, &mut to_tys, allow_tp)
+        return
+    }
+    if pe.kind == .FatSlice && (ae.kind == .Array || ae.kind == .FixedArr) {
+        unify_types_ex(&t, pe.inner_a, ae.inner_a, &mut from_tys, &mut to_tys, allow_tp)
+        return
+    }
+    if pe.kind == .FatSlice && (ae.kind == .Ref || ae.kind == .MutRef) {
+        unwrapped := peel_ref_builder(&t, act_ty)
+        uk := t.entries[unwrapped].kind
+        if uk == .Array || uk == .FixedArr || uk == .FatSlice || uk == .RegionSlice {
+            unify_types_ex(&t, pe.inner_a, t.entries[unwrapped].inner_a, &mut from_tys, &mut to_tys, allow_tp)
+        }
+        return
+    }
+    if pe.kind == .ClosureEnv && (ae.kind == .Ref || ae.kind == .MutRef) {
+        unify_types_ex(&t, pat_ty, ae.inner_a, &mut from_tys, &mut to_tys, allow_tp)
+        return
+    }
+    if (pe.kind == .ClosureEnv || pe.kind == .FnPtr) && (ae.kind == .ClosureEnv || ae.kind == .FnPtr) &&
+        ht.builder_callable_param_count(&t, pat_ty) == ht.builder_callable_param_count(&t, act_ty) {
+        unify_types_ex(&t, ht.builder_callable_ret(&t, pat_ty), ht.builder_callable_ret(&t, act_ty), &mut from_tys, &mut to_tys, allow_tp)
+        p_st := ht.builder_callable_param_start(&t, pat_ty)
+        a_st := ht.builder_callable_param_start(&t, act_ty)
+        pc := ht.builder_callable_param_count(&t, pat_ty)
+        for i in 0..pc {
+            unify_types_ex(&t, t.params[p_st + i].ty, t.params[a_st + i].ty, &mut from_tys, &mut to_tys, allow_tp)
+        }
+        return
+    }
+    if pe.kind == ae.kind {
+        if pe.kind == .Ref || pe.kind == .MutRef || pe.kind == .RawConst || pe.kind == .RawMut ||
+            pe.kind == .Array || pe.kind == .FixedArr || pe.kind == .FatSlice || pe.kind == .RegionSlice || pe.kind == .Task {
+            unify_types_ex(&t, pe.inner_a, ae.inner_a, &mut from_tys, &mut to_tys, allow_tp)
+            if pe.kind == .FixedArr && pe.count == 0 && subst_find(&from_tys, &to_tys, -100) < 0 {
+                from_tys.push(-100)
+                to_tys.push(ae.count)
+            }
+        } else if (pe.kind == .FnPtr || pe.kind == .ExternFn || pe.kind == .ClosureEnv) &&
+            ht.builder_callable_param_count(&t, pat_ty) == ht.builder_callable_param_count(&t, act_ty) {
+            unify_types_ex(&t, ht.builder_callable_ret(&t, pat_ty), ht.builder_callable_ret(&t, act_ty), &mut from_tys, &mut to_tys, allow_tp)
+            p_st := ht.builder_callable_param_start(&t, pat_ty)
+            a_st := ht.builder_callable_param_start(&t, act_ty)
+            pc := ht.builder_callable_param_count(&t, pat_ty)
+            for i in 0..pc {
+                unify_types_ex(&t, t.params[p_st + i].ty, t.params[a_st + i].ty, &mut from_tys, &mut to_tys, allow_tp)
+            }
+        } else if pe.kind == .Tuple && pe.count == ae.count {
+            for i in 0..pe.count {
+                unify_types_ex(&t, t.fields[pe.inner_a + i].ty, t.fields[ae.inner_a + i].ty, &mut from_tys, &mut to_tys, allow_tp)
+            }
+        } else if pe.kind == .Struct {
+            pm := ht.builder_find_map_inst(&t, pat_ty)
+            am := ht.builder_find_map_inst(&t, act_ty)
+            if pm >= 0 && am >= 0 && t.map_insts[pm].is_set == t.map_insts[am].is_set {
+                unify_types_ex(&t, t.map_insts[pm].key_ty, t.map_insts[am].key_ty, &mut from_tys, &mut to_tys, allow_tp)
+                if !t.map_insts[pm].is_set {
+                    unify_types_ex(&t, t.map_insts[pm].val_ty, t.map_insts[am].val_ty, &mut from_tys, &mut to_tys, allow_tp)
+                }
+            }
+            pg := ht.builder_find_gen_inst(&t, pat_ty)
+            ag := ht.builder_find_gen_inst(&t, act_ty)
+            if pg >= 0 && ag >= 0 && t.gen_insts[pg].def_id == t.gen_insts[ag].def_id &&
+                t.gen_insts[pg].arg_count == t.gen_insts[ag].arg_count {
+                for i in 0..t.gen_insts[pg].arg_count {
+                    unify_types_ex(&t, t.gen_inst_args[t.gen_insts[pg].arg_start + i],
+                        t.gen_inst_args[t.gen_insts[ag].arg_start + i], &mut from_tys, &mut to_tys, allow_tp)
+                }
+            }
+        } else if pe.kind == .Enum && pe.count == ae.count {
+            pg := ht.builder_find_gen_inst(&t, pat_ty)
+            ag := ht.builder_find_gen_inst(&t, act_ty)
+            if pg >= 0 && ag >= 0 && t.gen_insts[pg].def_id == t.gen_insts[ag].def_id &&
+                t.gen_insts[pg].arg_count == t.gen_insts[ag].arg_count {
+                for i in 0..t.gen_insts[pg].arg_count {
+                    unify_types_ex(&t, t.gen_inst_args[t.gen_insts[pg].arg_start + i],
+                        t.gen_inst_args[t.gen_insts[ag].arg_start + i], &mut from_tys, &mut to_tys, allow_tp)
+                }
+            }
+            for vi in 0..pe.count {
+                pv := &t.variants[pe.inner_a + vi]
+                av := &t.variants[ae.inner_a + vi]
+                if pv.payload_count == av.payload_count {
+                    for pi in 0..pv.payload_count {
+                        unify_types_ex(&t, t.fields[pv.payload_start + pi].ty, t.fields[av.payload_start + pi].ty, &mut from_tys, &mut to_tys, allow_tp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn substitute_type(t: &mut ht.TypeTableBuilder, ty: i32, from_tys: &[]i32, to_tys: &[]i32) -> i32 {
+    if ty < 0 || ty >= t.entries.len || from_tys.len == 0 { return ty }
+    mapped := subst_find(&from_tys, &to_tys, ty)
+    if mapped >= 0 { return mapped }
+
+    k := t.entries[ty].kind
+    ia := t.entries[ty].inner_a
+    ib := t.entries[ty].inner_b
+    cnt := t.entries[ty].count
+
+    if k == .Ref {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_ref(&mut t, ni) }
+    } else if k == .MutRef {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_mut_ref(&mut t, ni) }
+    } else if k == .RawConst {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_raw_ptr(&mut t, ni, false) }
+    } else if k == .RawMut {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_raw_ptr(&mut t, ni, true) }
+    } else if k == .Array {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_array(&mut t, ni) }
+    } else if k == .FixedArr {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        n_sub := if cnt == 0 { subst_find(&from_tys, &to_tys, -100) } else { -1 }
+        nc := if n_sub >= 0 { n_sub } else { cnt }
+        if ni != ia || nc != cnt { return ht.add_fixed_array(&mut t, ni, nc) }
+    } else if k == .FatSlice {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_fat_slice(&mut t, ni) }
+    } else if k == .RegionSlice {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_region_slice(&mut t, ni) }
+    } else if k == .Task {
+        ni := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if ni != ia { return ht.add_task(&mut t, ni) }
+    } else if k == .Tuple {
+        mut changed := false
+        mut elems: []i32 = []
+        for i in 0..cnt {
+            oe := t.fields[ia + i].ty
+            ne := substitute_type(&mut t, oe, &from_tys, &to_tys)
+            if ne != oe { changed = true }
+            elems.push(ne)
+        }
+        if changed { return ht.add_tuple(&mut t, &elems) }
+    } else if k == .FnPtr || k == .ExternFn {
+        mut changed := false
+        new_ret := substitute_type(&mut t, ia, &from_tys, &to_tys)
+        if new_ret != ia { changed = true }
+        mut new_params: []ht.ParamEntry = []
+        for i in 0..cnt {
+            op := t.params[ib + i].ty
+            pm := t.params[ib + i].mode
+            np := substitute_type(&mut t, op, &from_tys, &to_tys)
+            if np != op { changed = true }
+            new_params.push(ht.ParamEntry { ty: np, mode: pm })
+        }
+        if changed {
+            if k == .ExternFn {
+                return ht.add_extern_fn_var(&mut t, &new_params, new_ret, t.entries[ty].flags.bit_and(ht.TF_VARIADIC) != 0)
+            }
+            mut new_from: []ht.FromEdge = []
+            fs := t.entries[ty].from_start
+            fl := t.entries[ty].from_len
+            for fi in 0..fl { new_from.push(t.from_edges[fs + fi]) }
+            if new_from.len == 0 && new_params.len == 1 {
+                ht.compute_layouts(&mut t)
+                if ht.builder_origin_count(&t, new_ret) > 0 {
+                    new_from.push(ht.FromEdge { param_idx: 0, field_slot: -1, ret_slot: 0 })
+                }
+            }
+            return ht.add_fn_ptr(&mut t, &new_params, new_ret, &new_from)
+        }
+    } else if k == .ClosureEnv {
+        mut changed := false
+        mut new_caps: []ht.FieldEntry = []
+        for i in 0..cnt {
+            oc := t.fields[ia + i].ty
+            nc := substitute_type(&mut t, oc, &from_tys, &to_tys)
+            if nc != oc { changed = true }
+            new_caps.push(ht.FieldEntry {
+                name: t.fields[ia + i].name.clone(), ty: nc, offset: 0,
+                is_pub: t.fields[ia + i].is_pub, origin_slot: -1,
+            })
+        }
+        new_sig := if ib >= 0 { substitute_type(&mut t, ib, &from_tys, &to_tys) } else { -1 }
+        if new_sig != ib { changed = true }
+        if changed && new_sig >= 0 {
+            new_ret := ht.builder_callable_ret(&t, new_sig)
+            p_start := ht.builder_callable_param_start(&t, new_sig)
+            p_cnt := ht.builder_callable_param_count(&t, new_sig)
+            mut new_params: []ht.ParamEntry = []
+            for pi in 0..p_cnt { new_params.push(t.params[p_start + pi]) }
+            mut new_from: []ht.FromEdge = []
+            fs := t.entries[ty].from_start
+            fl := t.entries[ty].from_len
+            for fi in 0..fl { new_from.push(t.from_edges[fs + fi]) }
+            if new_from.len == 0 && new_params.len == 1 {
+                ht.compute_layouts(&mut t)
+                if ht.builder_origin_count(&t, new_ret) > 0 {
+                    new_from.push(ht.FromEdge { param_idx: 0, field_slot: -1, ret_slot: 0 })
+                }
+            }
+            fl_bits := t.entries[ty].flags
+            cname := ht.builder_type_name(&t, ty)
+            omod := t.entries[ty].owner_mod
+            return ht.add_closure_env(&mut t, cname, omod,
+                fl_bits.bit_and(ht.TF_CLOSURE_MUT) != 0,
+                fl_bits.bit_and(ht.TF_CLOSURE_ONCE) != 0,
+                fl_bits.bit_and(ht.TF_CLOSURE_BORROWED) != 0,
+                &new_caps, &new_params, new_ret, &new_from)
+        }
+    } else if k == .Struct {
+        mi := ht.builder_find_map_inst(&t, ty)
+        if mi >= 0 {
+            ok := t.map_insts[mi].key_ty
+            ov := t.map_insts[mi].val_ty
+            is_s := t.map_insts[mi].is_set
+            nk := substitute_type(&mut t, ok, &from_tys, &to_tys)
+            nv := if is_s { nk } else { substitute_type(&mut t, ov, &from_tys, &to_tys) }
+            if nk != ok || nv != ov { return ht.add_map_or_set(&mut t, nk, nv, is_s) }
+        }
+        gi := ht.builder_find_gen_inst(&t, ty)
+        if gi >= 0 {
+            def_id := t.gen_insts[gi].def_id
+            a_st := t.gen_insts[gi].arg_start
+            a_cnt := t.gen_insts[gi].arg_count
+            mut changed := false
+            mut new_args: []i32 = []
+            for ai in 0..a_cnt {
+                oa := t.gen_inst_args[a_st + ai]
+                na := substitute_type(&mut t, oa, &from_tys, &to_tys)
+                if na != oa { changed = true }
+                new_args.push(na)
+            }
+            if changed {
+                ex := ht.builder_find_gen_inst_by_def_args(&t, def_id, &new_args)
+                if ex >= 0 { return ex }
+                mut new_fields: []ht.FieldEntry = []
+                for fi in 0..cnt {
+                    of := t.fields[ia + fi].ty
+                    nf := substitute_type(&mut t, of, &from_tys, &to_tys)
+                    new_fields.push(ht.FieldEntry {
+                        name: t.fields[ia + fi].name.clone(), ty: nf, offset: 0,
+                        is_pub: t.fields[ia + fi].is_pub, origin_slot: -1,
+                    })
+                }
+                base := ht.builder_type_name(&t, ty)
+                mut cut := base.len
+                for bi in 0..base.len { if base[bi] == u8(60) { cut = bi; break } }
+                mut cname := base[0..cut] + "<"
+                for ai in 0..new_args.len {
+                    if ai > 0 { cname += ", " }
+                    cname += ht.builder_type_name(&t, new_args[ai])
+                }
+                cname += ">"
+                fl := t.entries[ty].flags
+                omod := t.entries[ty].owner_mod
+                nt := ht.add_struct(&mut t, cname, omod, fl, &new_fields)
+                ht.record_gen_inst(&mut t, nt, def_id, &new_args)
+                return nt
+            }
+        }
+    } else if k == .Enum {
+        st := t.entries[ty].sem_tag
+        if st == .Option && cnt == 2 {
+            op := ht.builder_variant_payload_type(&t, ty, 0, 0)
+            np := substitute_type(&mut t, op, &from_tys, &to_tys)
+            if np != op { return ht.add_option(&mut t, np) }
+        } else if st == .Result && cnt == 2 {
+            ook := ht.builder_variant_payload_type(&t, ty, 0, 0)
+            oer := ht.builder_variant_payload_type(&t, ty, 1, 0)
+            nok := substitute_type(&mut t, ook, &from_tys, &to_tys)
+            ner := substitute_type(&mut t, oer, &from_tys, &to_tys)
+            if nok != ook || ner != oer { return ht.add_result(&mut t, nok, ner) }
+        }
+        gi := ht.builder_find_gen_inst(&t, ty)
+        if gi >= 0 {
+            def_id := t.gen_insts[gi].def_id
+            a_st := t.gen_insts[gi].arg_start
+            a_cnt := t.gen_insts[gi].arg_count
+            mut changed := false
+            mut new_args: []i32 = []
+            for ai in 0..a_cnt {
+                oa := t.gen_inst_args[a_st + ai]
+                na := substitute_type(&mut t, oa, &from_tys, &to_tys)
+                if na != oa { changed = true }
+                new_args.push(na)
+            }
+            if changed {
+                ex := ht.builder_find_gen_inst_by_def_args(&t, def_id, &new_args)
+                if ex >= 0 { return ex }
+                mut vars: []ht.VariantEntry = []
+                mut payloads: []ht.FieldEntry = []
+                for vi in 0..cnt {
+                    v_name := t.variants[ia + vi].name.clone()
+                    v_tag := t.variants[ia + vi].tag_value
+                    v_ps := t.variants[ia + vi].payload_start
+                    v_pc := t.variants[ia + vi].payload_count
+                    ps := payloads.len
+                    for pi in 0..v_pc {
+                        op := t.fields[v_ps + pi].ty
+                        np := substitute_type(&mut t, op, &from_tys, &to_tys)
+                        payloads.push(ht.FieldEntry { name: pi.str(), ty: np, offset: 0, is_pub: true, origin_slot: -1 })
+                    }
+                    vars.push(ht.VariantEntry { name: move v_name, tag_value: v_tag, payload_start: ps, payload_count: v_pc })
+                }
+                ename := ht.builder_type_name(&t, ty)
+                mut cut := ename.len
+                for bi in 0..ename.len { if ename[bi] == u8(60) { cut = bi; break } }
+                mut cname := ename[0..cut] + "<"
+                for ai in 0..new_args.len {
+                    if ai > 0 { cname += ", " }
+                    cname += ht.builder_type_name(&t, new_args[ai])
+                }
+                cname += ">"
+                fl := t.entries[ty].flags
+                omod := t.entries[ty].owner_mod
+                nt := ht.add_enum(&mut t, cname, omod, fl, &vars, &payloads)
+                ht.record_gen_inst(&mut t, nt, def_id, &new_args)
+                return nt
+            }
+        }
+    }
+    ty
+}
+
+// Zero-alloc &str key pass-through for borrowing Map<string, V> / Set<string> queries.
+pub fn map_lookup_key(t: &ht.TypeTableBuilder, buf: &mut hb.FnArenaBuf, key: i32, key_ty: i32, in_unsafe: bool) -> i32 {
+    if key_ty != ht.TY_STRING { return key }
+    arg_ty := buf.exprs[key].ty
+    if arg_ty < 0 || arg_ty >= t.entries.len { return key }
+    kind := t.entries[arg_ty].kind
+    inner := if kind == .Ref || kind == .MutRef { t.entries[arg_ty].inner_a } else { arg_ty }
+    if t.entries[inner].kind != .FatStr { return key }
+    if arg_ty == inner { return key }
+
+    start := buf.exprs[key].span_start
+    end := buf.exprs[key].span_end
+    hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, inner, key, 0, 0, 0, 0, 0, "", in_unsafe, start, end))
+}
+
+pub fn coerce_expr(t: &mut ht.TypeTableBuilder, buf: &mut hb.FnArenaBuf, expr_id: i32, expected_ty: i32, in_unsafe: bool) -> i32 {
+    if expected_ty < 0 || expected_ty >= t.entries.len || expr_id < 0 || expr_id >= buf.exprs.len {
+        return expr_id
+    }
+    got_ty := buf.exprs[expr_id].ty
+    if got_ty == expected_ty || expected_ty == ht.TY_ERROR { return expr_id }
+    exp_k := t.entries[expected_ty].kind
+    got_k := if got_ty >= 0 && got_ty < t.entries.len { t.entries[got_ty].kind } else { ht.TypeKind.Error }
+
+    if buf.exprs[expr_id].kind == .LitInt && (is_int_ty(expected_ty) || is_float_ty(expected_ty) || exp_k == .TypeParam) {
+        buf.exprs[expr_id].ty = expected_ty
+        if is_float_ty(expected_ty) {
+            buf.exprs[expr_id].int_val = rules.literal_float(buf.exprs[expr_id].text, expected_ty == ht.TY_F32).bits
+        }
+        return expr_id
+    }
+    if buf.exprs[expr_id].kind == .LitFloat && (is_float_ty(expected_ty) || exp_k == .TypeParam) {
+        buf.exprs[expr_id].ty = expected_ty
+        if is_float_ty(expected_ty) {
+            buf.exprs[expr_id].int_val = rules.literal_float(buf.exprs[expr_id].text, expected_ty == ht.TY_F32).bits
+        }
+        return expr_id
+    }
+    if buf.exprs[expr_id].kind == .ArrayLit {
+        if exp_k == .FixedArr {
+            count := if got_k == .FixedArr { t.entries[got_ty].count } else { buf.exprs[expr_id].arg_len }
+            if count == t.entries[expected_ty].count { buf.exprs[expr_id].ty = expected_ty }
+            return expr_id
+        }
+        if exp_k == .Array || (exp_k == .FatSlice && buf.exprs[expr_id].arg_len == 0) {
+            buf.exprs[expr_id].ty = expected_ty
+            return expr_id
+        }
+    }
+    if exp_k == .FatSlice && got_k == .Ref {
+        mut cur_e := expr_id
+        mut cur_t := got_ty
+        mut d_cnt := 0
+        while cur_t >= 0 && cur_t < t.entries.len && d_cnt < 16 && t.entries[cur_t].kind == .Ref {
+            inner := t.entries[cur_t].inner_a
+            sp_s := buf.exprs[cur_e].span_start
+            sp_e := buf.exprs[cur_e].span_end
+            if buf.exprs[cur_e].kind == .Ref {
+                cur_e = buf.exprs[cur_e].a
+            } else {
+                cur_e = hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, inner, cur_e, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            }
+            cur_t = inner
+            d_cnt += 1
+        }
+        if cur_t == expected_ty { return cur_e }
+        ck := if cur_t >= 0 && cur_t < t.entries.len { t.entries[cur_t].kind } else { ht.TypeKind.Error }
+        if (ck == .Array || ck == .FixedArr) &&
+            (t.entries[cur_t].inner_a == t.entries[expected_ty].inner_a ||
+                contains_type_param(&t, t.entries[expected_ty].inner_a, 0)) {
+            sp_s := buf.exprs[cur_e].span_start
+            sp_e := buf.exprs[cur_e].span_end
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.Slice, expected_ty, cur_e, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+    }
+    if exp_k == .FatSlice && (got_k == .Array || got_k == .FixedArr) &&
+        (t.entries[got_ty].inner_a == t.entries[expected_ty].inner_a ||
+            contains_type_param(&t, t.entries[expected_ty].inner_a, 0)) {
+        sp_s := buf.exprs[expr_id].span_start
+        sp_e := buf.exprs[expr_id].span_end
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Slice, expected_ty, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    }
+    if exp_k == .FatStr && (got_k == .Ref || got_k == .MutRef) {
+        inner := t.entries[got_ty].inner_a
+        if inner == expected_ty {
+            if buf.exprs[expr_id].kind == .Ref { return buf.exprs[expr_id].a }
+            sp_s := buf.exprs[expr_id].span_start
+            sp_e := buf.exprs[expr_id].span_end
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, expected_ty, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+        if inner == ht.TY_STRING {
+            sp_s := buf.exprs[expr_id].span_start
+            sp_e := buf.exprs[expr_id].span_end
+            if buf.exprs[expr_id].kind == .Ref {
+                base_e := buf.exprs[expr_id].a
+                return hb.buf_add_expr(&mut buf, hb.make_expr(.BytesView, expected_ty, base_e, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            }
+            d := hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, inner, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.BytesView, expected_ty, d, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+    }
+    if exp_k == .FatStr && got_ty == ht.TY_STRING {
+        sp_s := buf.exprs[expr_id].span_start
+        sp_e := buf.exprs[expr_id].span_end
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.BytesView, expected_ty, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    }
+    if exp_k == .FnPtr && got_k == .FnPtr {
+        if ht.builder_callable_ret(&t, got_ty) == ht.builder_callable_ret(&t, expected_ty) &&
+            ht.builder_callable_param_count(&t, got_ty) == ht.builder_callable_param_count(&t, expected_ty) {
+            g_ps := ht.builder_callable_param_start(&t, got_ty)
+            e_ps := ht.builder_callable_param_start(&t, expected_ty)
+            pc := ht.builder_callable_param_count(&t, expected_ty)
+            mut params_ok := true
+            ht.compute_layouts(&mut t)
+            for pi in 0..pc {
+                gp := t.params[g_ps + pi]
+                ep := t.params[e_ps + pi]
+                if gp.ty != ep.ty { params_ok = false; break }
+                if gp.mode != ep.mode {
+                    both_val := (gp.mode == .MoveVal || gp.mode == .BorrowOrCopy) && (ep.mode == .MoveVal || ep.mode == .BorrowOrCopy)
+                    if !(both_val && ht.builder_is_copy(&t, gp.ty)) { params_ok = false; break }
+                }
+            }
+            if params_ok {
+                g_fe := &t.entries[got_ty]
+                e_fe := &t.entries[expected_ty]
+                for gi in 0..g_fe.from_len {
+                    gp_idx := t.from_edges[g_fe.from_start + gi].param_idx
+                    mut matched_e := false
+                    for ei in 0..e_fe.from_len {
+                        if t.from_edges[e_fe.from_start + ei].param_idx == gp_idx {
+                            matched_e = true
+                            break
+                        }
+                    }
+                    if !matched_e { params_ok = false; break }
+                }
+            }
+            if params_ok {
+                sp_s := buf.exprs[expr_id].span_start
+                sp_e := buf.exprs[expr_id].span_end
+                return hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, expected_ty, expr_id, expected_ty, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            }
+        }
+    }
+    if exp_k == .ClosureEnv && (got_k == .ClosureEnv || got_k == .FnPtr) {
+        bor_escape := got_k == .ClosureEnv &&
+            ht.builder_has_flag(&t, got_ty, ht.TF_CLOSURE_BORROWED) &&
+            !ht.builder_has_flag(&t, expected_ty, ht.TF_CLOSURE_BORROWED)
+        if !bor_escape && ht.builder_callable_param_count(&t, got_ty) == ht.builder_callable_param_count(&t, expected_ty) {
+            sp_s := buf.exprs[expr_id].span_start
+            sp_e := buf.exprs[expr_id].span_end
+            if got_k == .ClosureEnv && !ht.builder_has_flag(&t, got_ty, ht.TF_CLOSURE_BORROWED) &&
+                ht.builder_has_flag(&t, expected_ty, ht.TF_CLOSURE_BORROWED) &&
+                (buf.exprs[expr_id].kind == .LocalRef || buf.exprs[expr_id].kind == .Field || buf.exprs[expr_id].kind == .Index) {
+                ref_c := ht.add_ref(&mut t, got_ty)
+                re := hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, ref_c, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+                return hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, expected_ty, re, expected_ty, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            }
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, expected_ty, expr_id, expected_ty, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+    }
+    if exp_k == .ClosureEnv && ht.builder_has_flag(&t, expected_ty, ht.TF_CLOSURE_BORROWED) &&
+        (got_k == .MutRef || got_k == .Ref) {
+        inner_c := t.entries[got_ty].inner_a
+        if inner_c >= 0 && inner_c < t.entries.len &&
+            (t.entries[inner_c].kind == .ClosureEnv || t.entries[inner_c].kind == .FnPtr) &&
+            ht.builder_callable_param_count(&t, inner_c) == ht.builder_callable_param_count(&t, expected_ty) {
+            sp_s := buf.exprs[expr_id].span_start
+            sp_e := buf.exprs[expr_id].span_end
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, expected_ty, expr_id, expected_ty, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+    }
+    if exp_k == .Ref && got_k == .MutRef && t.entries[exp_k_inner(&t, expected_ty)].kind == t.entries[t.entries[got_ty].inner_a].kind {
+        if t.entries[expected_ty].inner_a == t.entries[got_ty].inner_a {
+            sp_s := buf.exprs[expr_id].span_start
+            sp_e := buf.exprs[expr_id].span_end
+            d := hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, t.entries[got_ty].inner_a, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, expected_ty, d, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+    }
+    if exp_k == .FatSlice && got_k == .MutRef {
+        inner := t.entries[got_ty].inner_a
+        if t.entries[inner].kind == .Array && t.entries[inner].inner_a == t.entries[expected_ty].inner_a {
+            sp_s := buf.exprs[expr_id].span_start
+            sp_e := buf.exprs[expr_id].span_end
+            d := hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, inner, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+            return hb.buf_add_expr(&mut buf, hb.make_expr(.Slice, expected_ty, d, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        }
+    }
+    if exp_k == .Ref && t.entries[expected_ty].inner_a == got_ty {
+        sp_s := buf.exprs[expr_id].span_start
+        sp_e := buf.exprs[expr_id].span_end
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, expected_ty, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    }
+    if (got_k == .Ref || got_k == .MutRef) && t.entries[got_ty].inner_a == expected_ty {
+        sp_s := buf.exprs[expr_id].span_start
+        sp_e := buf.exprs[expr_id].span_end
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, expected_ty, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    }
+    if got_k == .RegionSlice && exp_k == .Array {
+        sp_s := buf.exprs[expr_id].span_start
+        sp_e := buf.exprs[expr_id].span_end
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, expected_ty, expr_id, expected_ty, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    }
+    if got_ty == ht.TY_ERROR {
+        buf.exprs[expr_id].ty = expected_ty
+        return expr_id
+    }
+    expr_id
+}
+
+pub fn auto_reborrow_mut_arg(t: &ht.TypeTableBuilder, buf: &mut hb.FnArenaBuf, expr_id: i32, expected_ty: i32, in_unsafe: bool) -> i32 {
+    if expr_id < 0 || expr_id >= buf.exprs.len || expected_ty < 0 || expected_ty >= t.entries.len {
+        return expr_id
+    }
+    if t.entries[expected_ty].kind != .MutRef { return expr_id }
+    got_ty := buf.exprs[expr_id].ty
+    if got_ty != expected_ty { return expr_id }
+    ek := buf.exprs[expr_id].kind
+    if ek != .LocalRef && ek != .Field && ek != .Index && ek != .Deref { return expr_id }
+    inner_ty := t.entries[got_ty].inner_a
+    sp_s := buf.exprs[expr_id].span_start
+    sp_e := buf.exprs[expr_id].span_end
+    deref_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, inner_ty, expr_id, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    hb.buf_add_expr(&mut buf, hb.make_expr(.MutRef, got_ty, deref_e, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+}
+
+pub fn auto_deref_copy(t: &ht.TypeTableBuilder, buf: &mut hb.FnArenaBuf, expr_id: i32, sp_s: i32, sp_e: i32, in_unsafe: bool) -> i32 {
+    mut cur := expr_id
+    mut d_cnt := 0
+    while d_cnt < 16 {
+        cty := buf.exprs[cur].ty
+        if cty < 0 || cty >= t.entries.len { break }
+        ck := t.entries[cty].kind
+        if ck != .Ref && ck != .MutRef { break }
+        inner := t.entries[cty].inner_a
+        if !ht.builder_is_copy(&t, inner) { break }
+        cur = hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, inner, cur, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+        d_cnt += 1
+    }
+    cur
+}
+
+pub fn is_non_isolated_task_ty(t: &ht.TypeTableBuilder, ty: i32, for_workspace: bool, depth: i32) -> bool {
+    if depth > 12 || ty < 0 || ty >= t.entries.len { return false }
+    e := &t.entries[ty]
+    k := e.kind
+    if k == .Ptr || k == .RawConst || k == .RawMut || k == .Ref || k == .MutRef ||
+        k == .FatStr || k == .FatSlice || k == .RegionSlice || k == .Task || k == .ClosureEnv {
+        return true
+    }
+    if k == .Struct {
+        if ht.builder_has_flag(&t, ty, ht.TF_EXPLICIT_SENDABLE) { return false }
+        mi := ht.builder_find_map_inst(&t, ty)
+        if mi >= 0 {
+            if is_non_isolated_task_ty(&t, t.map_insts[mi].key_ty, for_workspace, depth + 1) { return true }
+            if !t.map_insts[mi].is_set &&
+                is_non_isolated_task_ty(&t, t.map_insts[mi].val_ty, for_workspace, depth + 1) { return true }
+            return false
+        }
+        if ht.builder_has_flag(&t, ty, ht.TF_OPAQUE) { return true }
+        if !for_workspace && (ht.builder_has_flag(&t, ty, ht.TF_RESOURCE) || ht.builder_has_flag(&t, ty, ht.TF_SELF_DISPOSE)) {
+            return true
+        }
+        if for_workspace && ht.builder_has_flag(&t, ty, ht.TF_RESOURCE) && !ht.builder_has_flag(&t, ty, ht.TF_SELF_DISPOSE) {
+            return true
+        }
+        for i in 0..e.count {
+            if is_non_isolated_task_ty(&t, t.fields[e.inner_a + i].ty, for_workspace, depth + 1) { return true }
+        }
+        return false
+    }
+    if k == .Tuple {
+        for i in 0..e.count {
+            if is_non_isolated_task_ty(&t, t.fields[e.inner_a + i].ty, for_workspace, depth + 1) { return true }
+        }
+        return false
+    }
+    if k == .Array || k == .FixedArr {
+        return is_non_isolated_task_ty(&t, e.inner_a, for_workspace, depth + 1)
+    }
+    if k == .Enum {
+        for vi in 0..e.count {
+            v := &t.variants[e.inner_a + vi]
+            for pi in 0..v.payload_count {
+                if is_non_isolated_task_ty(&t, t.fields[v.payload_start + pi].ty, for_workspace, depth + 1) { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+pub fn has_non_sendable_resource(t: &ht.TypeTableBuilder, ty: i32, depth: i32) -> bool {
+    if depth > 12 || ty < 0 || ty >= t.entries.len { return false }
+    e := &t.entries[ty]
+    if ht.builder_has_flag(&t, ty, ht.TF_EXPLICIT_SENDABLE) || ht.builder_has_flag(&t, ty, ht.TF_SENDABLE) { return false }
+    if ht.builder_has_flag(&t, ty, ht.TF_RESOURCE) || ht.builder_has_flag(&t, ty, ht.TF_SELF_DISPOSE) {
+        return true
+    }
+    if e.kind == .Ref || e.kind == .MutRef {
+        return has_non_sendable_resource(&t, e.inner_a, depth + 1)
+    }
+    if e.kind == .Struct || e.kind == .Tuple {
+        for i in 0..e.count {
+            if has_non_sendable_resource(&t, t.fields[e.inner_a + i].ty, depth + 1) { return true }
+        }
+    } else if e.kind == .Enum {
+        for vi in 0..e.count {
+            v := &t.variants[e.inner_a + vi]
+            for pi in 0..v.payload_count {
+                if has_non_sendable_resource(&t, t.fields[v.payload_start + pi].ty, depth + 1) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn verify_safe_send_sync_impls(t: &mut ht.TypeTableBuilder, checks: &[]hb.SafeSendSyncCheck, diags: &mut []diag.Diagnostic, ok: &mut bool) {
+    ht.compute_layouts(&mut t)
+    mut any_stripped := false
+    for ci in 0..checks.len {
+        chk := &checks[ci]
+        ty := chk.ty_id
+        if ty < 0 || ty >= t.entries.len { continue }
+        tname := if chk.is_sync { "Sync" } else { "Sendable" }
+        ek := t.entries[ty].kind
+        e_start := t.entries[ty].inner_a
+        e_cnt := t.entries[ty].count
+        mut all_ok := true
+        mut bad_field := ""
+        if ek == .Struct || ek == .Tuple {
+            for fi in 0..e_cnt {
+                fty := t.fields[e_start + fi].ty
+                f_ok := if chk.is_sync { ht.builder_is_sync(&t, fty) } else { ht.builder_is_sendable(&t, fty) }
+                if !f_ok || ht.builder_origin_count(&t, fty) > 0 {
+                    all_ok = false
+                    bad_field = t.fields[e_start + fi].name.clone()
+                    break
+                }
+            }
+        } else if ek == .Enum {
+            for vi in 0..e_cnt {
+                p_start := t.variants[e_start + vi].payload_start
+                p_cnt := t.variants[e_start + vi].payload_count
+                for pi in 0..p_cnt {
+                    pty := t.fields[p_start + pi].ty
+                    p_ok := if chk.is_sync { ht.builder_is_sync(&t, pty) } else { ht.builder_is_sendable(&t, pty) }
+                    if !p_ok || ht.builder_origin_count(&t, pty) > 0 {
+                        all_ok = false
+                        bad_field = t.variants[e_start + vi].name.clone()
+                        break
+                    }
+                }
+                if !all_ok { break }
+            }
+        } else {
+            all_ok = false
+        }
+
+        if !all_ok {
+            hb.push_error(&mut diags, .E5004, chk.mod_id, chk.span_start, chk.span_end,
+                "cannot implement " + tname + " for '" + ht.builder_type_name(&t, ty) +
+                "': field '" + bad_field + "' does not satisfy " + tname)
+            ok = false
+            if chk.is_sync {
+                t.entries[ty].flags = t.entries[ty].flags
+                    .bit_and(ht.TF_EXPLICIT_SYNC.bit_not())
+                    .bit_and(ht.TF_SYNC.bit_not())
+            } else {
+                t.entries[ty].flags = t.entries[ty].flags
+                    .bit_and(ht.TF_EXPLICIT_SENDABLE.bit_not())
+                    .bit_and(ht.TF_SENDABLE.bit_not())
+            }
+            any_stripped = true
+        } else {
+            if chk.is_sync {
+                t.entries[ty].flags = t.entries[ty].flags.bit_or(ht.TF_EXPLICIT_SYNC)
+            } else {
+                t.entries[ty].flags = t.entries[ty].flags.bit_or(ht.TF_EXPLICIT_SENDABLE)
+            }
+            ht.mark_dirty(&mut t, ty)
+        }
+    }
+    if any_stripped {
+        ht.mark_dirty(&mut t, 0)
+        ht.compute_layouts(&mut t)
+    }
+}
+
+pub fn inline_ty_has_cycle(t: &ht.TypeTableBuilder, ty: i32, state: &mut []i32, depth: i32) -> bool {
+    if ty < 0 || ty >= t.entries.len { return false }
+    if depth > 64 { return true }
+    k := t.entries[ty].kind
+    if k == .Struct || k == .Enum {
+        if state[ty] == 1 { return true }
+        if state[ty] == 2 { return false }
+        state[ty] = 1
+        mut bad := false
+        if k == .Struct && ht.builder_find_map_inst(&t, ty) < 0 {
+            for fi in 0..t.entries[ty].count {
+                if inline_ty_has_cycle(&t, t.fields[t.entries[ty].inner_a + fi].ty, &mut state, depth + 1) {
+                    bad = true
+                    break
+                }
+            }
+        } else if k == .Enum {
+            for vi in 0..t.entries[ty].count {
+                v := &t.variants[t.entries[ty].inner_a + vi]
+                for pi in 0..v.payload_count {
+                    if inline_ty_has_cycle(&t, t.fields[v.payload_start + pi].ty, &mut state, depth + 1) {
+                        bad = true
+                        break
+                    }
+                }
+                if bad { break }
+            }
+        }
+        state[ty] = 2
+        return bad
+    }
+    if k == .FixedArr {
+        return inline_ty_has_cycle(&t, t.entries[ty].inner_a, &mut state, depth + 1)
+    }
+    if k == .Tuple {
+        for fi in 0..t.entries[ty].count {
+            if inline_ty_has_cycle(&t, t.fields[t.entries[ty].inner_a + fi].ty, &mut state, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn link_key_matches_platform(key: string, platform: i32) -> bool {
+    if key == "wasm32" { return platform == targets.WASM }
+    targets.matches(platform, key)
+}
+
+pub fn link_key_specificity(key: string) -> i32 {
+    id := targets.exact_id(key)
+    if id >= 0 && id != targets.ESP32 { return 3 }
+    if key == "darwin" { return 1 }
+    if targets.family_key(key) { return 2 }
+    1
+}
+
+pub fn validate_link_attrs(diags: &mut []diag.Diagnostic, ok: &mut bool, interner: &sources.StringInterner,
+    mod_id: i32, platform: i32, m: &ast.Module, first_attr: i32, attr_count: i32) {
+    mut exact_count := 0
+    mut family_count := 0
+    mut generic_count := 0
+    mut default_count := 0
+    for i in 0..attr_count {
+        a := &m.attrs[first_attr + i]
+        if interner.eq_sym(a.name, "link_name") {
+            if a.arg_count == 0 || m.attr_args[a.first_arg].value < 0 || interner.eq_sym(m.attr_args[a.first_arg].value, "") {
+                hb.push_error(&mut diags, .E1002, mod_id, a.span.start, a.span.end,
+                    "@link_name requires a non-empty symbol name")
+                ok = false
+            }
+            continue
+        }
+        if !interner.eq_sym(a.name, "link") { continue }
+        mut has_lib_key := false
+        for j in 0..a.arg_count {
+            arg := &m.attr_args[a.first_arg + j]
+            if arg.key < 0 || interner.eq_sym(arg.key, "") {
+                if arg.value < 0 || interner.eq_sym(arg.value, "") {
+                    hb.push_error(&mut diags, .E1002, mod_id, arg.span.start, arg.span.end,
+                        "@link library name must not be empty")
+                    ok = false
+                } else if !interner.eq_sym(arg.value, "weak") && !interner.eq_sym(arg.value, "delay") {
+                    has_lib_key = true
+                    generic_count += 1
+                }
+            } else if interner.eq_sym(arg.key, "default") {
+                has_lib_key = true
+                default_count += 1
+                if default_count > 1 {
+                    hb.push_error(&mut diags, .E1002, mod_id, arg.span.start, arg.span.end,
+                        "duplicate 'default' in @link")
+                    ok = false
+                }
+            } else if interner.eq_sym(arg.key, "name") || interner.eq_sym(arg.key, "framework") {
+                has_lib_key = true
+                if interner.eq_sym(arg.key, "framework") && targets.is_darwin(platform) { family_count += 1 }
+            } else {
+                kstr := interner.get_str(arg.key)
+                if targets.known_key(kstr) {
+                    has_lib_key = true
+                    if link_key_matches_platform(kstr, platform) {
+                        sp := link_key_specificity(kstr)
+                        if sp == 3 { exact_count += 1 }
+                        else if sp == 2 { family_count += 1 }
+                        else { generic_count += 1 }
+                    }
+                } else if kstr == "weak" || kstr == "delay" || kstr == "kind" {
+                    // valid option
+                } else {
+                    hb.push_error(&mut diags, .E1002, mod_id, arg.span.start, arg.span.end,
+                        "unknown @link option or target '" + kstr + "'")
+                    ok = false
+                }
+            }
+        }
+        if !has_lib_key {
+            hb.push_error(&mut diags, .E1002, mod_id, a.span.start, a.span.end,
+                "@link requires a library key, framework, or target mapping")
+            ok = false
+        }
+    }
+    if exact_count > 1 || family_count > 1 || generic_count > 1 {
+        hb.push_error(&mut diags, .E1002, mod_id, m.attrs[first_attr].span.start, m.attrs[first_attr].span.end,
+            "duplicate @link binding for this target")
+        ok = false
+    }
+}
+
+pub fn extract_link_attrs(interner: &sources.StringInterner, m: &ast.Module, first_attr: i32, attr_count: i32, platform: i32,
+    lib_out: &mut string, weak_out: &mut bool, delay_out: &mut bool) {
+    mut fallback := ""
+    mut matched := ""
+    mut best_spec := 0
+    mut had_platform_key := false
+    for i in 0..attr_count {
+        a := &m.attrs[first_attr + i]
+        if interner.eq_sym(a.name, "link") {
+            for j in 0..a.arg_count {
+                arg := &m.attr_args[a.first_arg + j]
+                val_s := interner.get_str(arg.value)
+                if arg.key < 0 || interner.eq_sym(arg.key, "") {
+                    if val_s == "weak" { weak_out = true }
+                    else if val_s == "delay" { delay_out = true }
+                    else if fallback == "" { fallback = move val_s }
+                } else {
+                    k_s := interner.get_str(arg.key)
+                    if link_key_matches_platform(k_s, platform) {
+                        had_platform_key = true
+                        sp := link_key_specificity(k_s)
+                        if sp >= best_spec {
+                            best_spec = sp
+                            matched = move val_s
+                        }
+                    } else if k_s == "framework" {
+                        had_platform_key = true
+                        if targets.is_darwin(platform) && best_spec <= 2 {
+                            best_spec = 2
+                            matched = "framework:" + val_s
+                        }
+                    } else if targets.known_key(k_s) {
+                        had_platform_key = true
+                    } else if (k_s == "name" || k_s == "default") && fallback == "" {
+                        fallback = move val_s
+                    } else if k_s == "kind" && val_s == "weak" {
+                        weak_out = true
+                    } else if k_s == "weak" && val_s == "true" {
+                        weak_out = true
+                    } else if k_s == "delay" && val_s == "true" {
+                        delay_out = true
+                    }
+                }
+            }
+        } else if interner.eq_sym(a.name, "weak") {
+            weak_out = true
+        } else if interner.eq_sym(a.name, "delay") {
+            delay_out = true
+        }
+    }
+    if matched != "" { lib_out = move matched }
+    else if fallback != "" { lib_out = move fallback }
+    else if had_platform_key && lib_out == "" { lib_out = "__missing_link" }
+}
+
+pub fn verify_reachable_extern_links_and_static_bytes(prog: &mut hb.HirProgram, has_static_bytes: bool) {
+    mut has_missing_link := false
+    for fi in 0..prog.fns.len {
+        if prog.fns[fi].is_extern && prog.fns[fi].extern_lib == "__missing_link" {
+            has_missing_link = true
+            break
+        }
+    }
+    if !(has_missing_link || has_static_bytes) || prog.fns.len == 0 { return }
+    mut reach: []bool = []
+    for _ in 0..prog.fns.len { reach.push(false) }
+    mut rq: []i32 = []
+    if prog.entry_fn >= 0 && prog.entry_fn < prog.fns.len {
+        reach[prog.entry_fn] = true
+        rq.push(prog.entry_fn)
+    } else {
+        for fi in 0..prog.fns.len {
+            if !prog.fns[fi].is_generic_template && prog.fns[fi].owner_mod == 0 && prog.fns[fi].is_pub {
+                reach[fi] = true
+                rq.push(fi)
+            }
+        }
+    }
+    if targets.is_android(prog.types.platform) {
+        for fi in 0..prog.fns.len {
+            if prog.fns[fi].export_name != "" && !reach[fi] {
+                reach[fi] = true
+                rq.push(fi)
+            }
+        }
+    }
+    mut rqi := 0
+    while rqi < rq.len {
+        cf := rq[rqi]
+        rqi += 1
+        el := prog.fns[cf].expr_len
+        for ei in 0..el {
+            mut is_sb := false
+            mut a0 := -1
+            mut ex_ss := 0
+            mut ex_se := 0
+            {
+                ex := hb.fn_expr(&prog, cf, ei)
+                if ex.kind == .Call && ex.c == 3 && ex.a == hb.INTRINSIC_STATIC_BYTES && ex.arg_len >= 1 {
+                    is_sb = true
+                    a0 = hb.fn_expr_arg(&prog, cf, ex.arg_start)
+                    ex_ss = ex.span_start
+                    ex_se = ex.span_end
+                }
+            }
+            if is_sb && a0 >= 0 && a0 < el {
+                mut is_lit_str := false
+                mut plat_s := ""
+                {
+                    ae0 := hb.fn_expr(&prog, cf, a0)
+                    if ae0.kind == .LitStr {
+                        is_lit_str = true
+                        plat_s = ae0.text.clone()
+                    }
+                }
+                if is_lit_str {
+                    p := prog.types.platform
+                    plat_ok := plat_s == "" || (if plat_s == "wasm32" { p == targets.WASM }
+                        else { (targets.is_native(p) || targets.is_wasm(p)) && targets.matches(p, plat_s) })
+                    if !plat_ok {
+                        hb.push_error(&mut prog.diagnostics, .E3099, prog.fns[cf].owner_mod, ex_ss, ex_se,
+                            "static_bytes(\"" + plat_s + "\") requires the selected native platform")
+                        prog.ok = false
+                    }
+                }
+            }
+            mut tgt := -1
+            mut ex_k := hb.HirExprKind.Error
+            mut ex_c := 0
+            mut ex_a := -1
+            {
+                ex := hb.fn_expr(&prog, cf, ei)
+                ex_k = ex.kind
+                ex_c = ex.c
+                ex_a = ex.a
+                ex_ss = ex.span_start
+                ex_se = ex.span_end
+            }
+            if (ex_k == .Call && (ex_c == 0 || ex_c == 2)) || ex_k == .MethodCall || ex_k == .FnRef || ex_k == .Closure {
+                tgt = ex_a
+            }
+            if tgt >= 0 && tgt < prog.fns.len {
+                if prog.fns[tgt].is_extern && prog.fns[tgt].extern_lib == "__missing_link" {
+                    hb.push_error(&mut prog.diagnostics, .E5003, prog.fns[cf].owner_mod, ex_ss, ex_se,
+                        "extern function '" + prog.fns[tgt].name + "' has no @link binding for this target")
+                    prog.ok = false
+                } else if !reach[tgt] && !prog.fns[tgt].is_generic_template {
+                    reach[tgt] = true
+                    rq.push(tgt)
+                }
+            }
+        }
+    }
+}

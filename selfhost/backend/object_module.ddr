@@ -143,6 +143,57 @@ pub struct FuncRange {
     end_byte: i32,
 }
 
+pub enum RelocTarget {
+    Global(i32),
+    Local(i32),
+    Runtime(i32),
+    Import(i32),
+}
+
+pub struct LocalSym {
+    name: string,
+    kind: ObjSymKind,
+    section: SectionKind,
+    offset: i32,
+    size: i32,
+    align: i32,
+    blob_start: i32,
+    blob_len: i32,
+}
+
+pub struct ChunkReloc {
+    section: SectionKind,
+    offset: i32,
+    kind: ObjRelocKind,
+    target: RelocTarget,
+    addend: i64,
+    reg: i32,
+}
+
+pub struct ChunkGlobalSite {
+    text_offset: i32,
+    bss_off: i32,
+    is_local_bss: bool,
+}
+
+pub struct ChunkOutput {
+    fn_id: i32,
+    fn_name: string,
+    is_exported: bool,
+    text_align: i32,
+    code: []u8,
+    rodata: []u8,
+    bss_bytes: i32,
+    local_syms: []LocalSym,
+    relocs: []ChunkReloc,
+    import_specs: []imports.SymbolSpec,
+    global_sites: []ChunkGlobalSite,
+    debug_files: []string,
+    func_ranges: []FuncRange,
+    debug_lines: []DebugLine,
+    ext_names: []string,
+}
+
 pub struct ObjectModule {
     target: TargetKind,
     text: []u8,
@@ -161,6 +212,10 @@ pub struct ObjectModule {
     debug_lines: []DebugLine,
     func_ranges: []FuncRange,
     entry_sym: i32,
+    sym_by_name: Map<string, i32>,
+    import_by_key: Map<string, i32>,
+    debug_file_by_path: Map<string, i32>,
+    rodata_interner: Map<u64, i32>,
 }
 
 pub struct LinkedImageData {
@@ -193,6 +248,10 @@ pub fn new(target: TargetKind) -> ObjectModule {
         debug_lines: [],
         func_ranges: [],
         entry_sym: -1,
+        sym_by_name: Map<string, i32>::new(),
+        import_by_key: Map<string, i32>::new(),
+        debug_file_by_path: Map<string, i32>::new(),
+        rodata_interner: Map<u64, i32>::new(),
     }
 }
 
@@ -258,6 +317,9 @@ pub fn reserve_bss(m: &mut ObjectModule, size: i32, align: i32) -> i32 {
 pub fn add_symbol(m: &mut ObjectModule, name: string, kind: ObjSymKind, section: SectionKind,
     offset: i32, size: i32, is_exported: bool) -> i32 {
     id := m.symbols.len
+    if name != "" && !m.sym_by_name.contains(name) {
+        m.sym_by_name.put(name.clone(), id)
+    }
     m.symbols.push(ObjSym {
         name: name.clone(),
         kind: kind,
@@ -270,10 +332,47 @@ pub fn add_symbol(m: &mut ObjectModule, name: string, kind: ObjSymKind, section:
 }
 
 pub fn find_symbol(m: &ObjectModule, name: string) -> i32 {
-    for i in 0..m.symbols.len {
-        if m.symbols[i].name == name { return i }
+    m.sym_by_name.get_or(name, -1)
+}
+
+pub fn hash_rodata_blob(blob: &[]u8, start: i32, len: i32, align: i32, sym_addend: i32) -> u64 {
+    mut h: u64 = 14695981039346656037
+    h = h.bit_xor(u64(align)).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(sym_addend)).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(len)).wrapping_mul(1099511628211)
+    for i in 0..len {
+        h = h.bit_xor(u64(blob[start + i])).wrapping_mul(1099511628211)
     }
-    -1
+    h
+}
+
+pub fn intern_rodata_slice(m: &mut ObjectModule, name: string, blob: &[]u8, start: i32, len: i32,
+    align: i32, sym_addend: i32) -> i32 {
+    h := hash_rodata_blob(&blob, start, len, align, sym_addend)
+    existing := m.rodata_interner.get_or(h, -1)
+    if existing >= 0 && existing < m.symbols.len {
+        ex := &m.symbols[existing]
+        ex_start := ex.offset - sym_addend
+        if ex.section == .Rodata && ex.kind == .RodataBlob && ex_start >= 0 &&
+            ex.size == len - sym_addend && (align <= 1 || ex_start % align == 0) &&
+            ex_start + len <= m.rodata.len {
+            mut eq := true
+            for k in 0..len {
+                if m.rodata[ex_start + k] != blob[start + k] { eq = false; break }
+            }
+            if eq { return existing }
+        }
+    }
+    align_bytes(&mut m.rodata, align)
+    off := m.rodata.len
+    if len > 0 { bytes.extend_range(&mut m.rodata, &blob, start, start + len) }
+    id := add_symbol(&mut m, name, .RodataBlob, .Rodata, off + sym_addend, len - sym_addend, false)
+    if existing < 0 { m.rodata_interner.put(h, id) }
+    id
+}
+
+pub fn intern_rodata(m: &mut ObjectModule, name: string, blob: &[]u8, align: i32, sym_addend: i32) -> i32 {
+    intern_rodata_slice(&mut m, name, &blob, 0, blob.len, align, sym_addend)
 }
 
 pub fn add_reloc(m: &mut ObjectModule, section: SectionKind, offset: i32, kind: ObjRelocKind,
@@ -304,14 +403,17 @@ fn clone_spec(s: &imports.SymbolSpec) -> imports.SymbolSpec {
     }
 }
 
+fn import_key(spec: &imports.SymbolSpec) -> string {
+    k := if spec.kind == .Function { "F" } else { "D" }
+    spec.library + "\n" + spec.name + "\n" + k
+}
+
 pub fn add_import(m: &mut ObjectModule, spec: &imports.SymbolSpec) -> i32 {
-    for i in 0..m.imports.len {
-        ex := &m.imports[i].spec
-        if ex.library == spec.library && ex.name == spec.name && ex.kind == spec.kind {
-            return i
-        }
-    }
+    key := import_key(&spec)
+    existing := m.import_by_key.get_or(key, -1)
+    if existing >= 0 { return existing }
     id := m.imports.len
+    m.import_by_key.put(move key, id)
     m.imports.push(ObjImport { spec: clone_spec(&spec), sites: [] })
     id
 }
@@ -399,11 +501,12 @@ pub fn add_wasm_sig(m: &mut ObjectModule, params: &[]WasmValType, rets: &[]WasmV
 }
 
 pub fn add_debug_file(m: &mut ObjectModule, path: string) -> i32 {
-    for i in 0..m.debug_files.len {
-        if m.debug_files[i] == path { return i + 1 }
-    }
+    existing := m.debug_file_by_path.get_or(path, -1)
+    if existing >= 0 { return existing }
     m.debug_files.push(path.clone())
-    m.debug_files.len
+    idx := m.debug_files.len
+    m.debug_file_by_path.put(path, idx)
+    idx
 }
 
 pub fn add_func_range(m: &mut ObjectModule, name: string, file_index: i32, line: i32, start_byte: i32, end_byte: i32) {
@@ -423,6 +526,190 @@ pub fn add_debug_line(m: &mut ObjectModule, byte_offset: i32, file_index: i32, l
         line: line,
         column: column,
     })
+}
+
+// --- Typed Per-Function ChunkOutput Builders & Merge ---
+
+pub fn new_chunk(fn_id: i32, fn_name: string, is_exported: bool, text_align: i32) -> ChunkOutput {
+    ChunkOutput {
+        fn_id: fn_id,
+        fn_name: fn_name.clone(),
+        is_exported: is_exported,
+        text_align: text_align,
+        code: [],
+        rodata: [],
+        bss_bytes: 0,
+        local_syms: [],
+        relocs: [],
+        import_specs: [],
+        global_sites: [],
+        debug_files: [],
+        func_ranges: [],
+        debug_lines: [],
+        ext_names: [],
+    }
+}
+
+pub fn chunk_intern_rodata(ch: &mut ChunkOutput, interner: &mut Map<u64, i32>,
+    name: string, blob: &[]u8, align: i32, sym_addend: i32) -> i32 {
+    h := hash_rodata_blob(&blob, 0, blob.len, align, sym_addend)
+    existing := interner.get_or(h, -1)
+    if existing >= 0 && existing < ch.local_syms.len {
+        ls := &ch.local_syms[existing]
+        if ls.section == .Rodata && ls.kind == .RodataBlob && ls.blob_len == blob.len &&
+            ls.offset - ls.blob_start == sym_addend && (align <= 1 || ls.blob_start % align == 0) {
+            mut eq := true
+            for k in 0..blob.len {
+                if ch.rodata[ls.blob_start + k] != blob[k] { eq = false; break }
+            }
+            if eq { return existing }
+        }
+    }
+    align_bytes(&mut ch.rodata, align)
+    bstart := ch.rodata.len
+    bytes.extend(&mut ch.rodata, &blob)
+    id := ch.local_syms.len
+    ch.local_syms.push(LocalSym {
+        name: name.clone(),
+        kind: .RodataBlob,
+        section: .Rodata,
+        offset: bstart + sym_addend,
+        size: blob.len - sym_addend,
+        align: align,
+        blob_start: bstart,
+        blob_len: blob.len,
+    })
+    if existing < 0 { interner.put(h, id) }
+    id
+}
+
+pub fn chunk_add_import(ch: &mut ChunkOutput, imp_map: &mut Map<string, i32>, spec: &imports.SymbolSpec) -> i32 {
+    key := import_key(&spec)
+    existing := imp_map.get_or(key, -1)
+    if existing >= 0 { return existing }
+    id := ch.import_specs.len
+    imp_map.put(move key, id)
+    ch.import_specs.push(clone_spec(&spec))
+    id
+}
+
+pub fn chunk_reserve_bss(ch: &mut ChunkOutput, size: i32, align: i32) -> i32 {
+    if align > 1 {
+        rem := ch.bss_bytes % align
+        if rem != 0 { ch.bss_bytes += align - rem }
+    }
+    off := ch.bss_bytes
+    ch.bss_bytes += size
+    off
+}
+
+pub fn chunk_add_debug_file(ch: &mut ChunkOutput, dbg_map: &mut Map<string, i32>, path: string) -> i32 {
+    existing := dbg_map.get_or(path, -1)
+    if existing >= 0 { return existing }
+    ch.debug_files.push(path.clone())
+    idx := ch.debug_files.len
+    dbg_map.put(path.clone(), idx)
+    idx
+}
+
+pub fn merge_chunk_output(m: &mut ObjectModule, ch: &ChunkOutput, fn_sym_id: i32) -> bool {
+    text_base := append_text(&mut m, &ch.code, ch.text_align)
+    if fn_sym_id >= 0 && fn_sym_id < m.symbols.len {
+        m.symbols[fn_sym_id].offset = text_base
+        m.symbols[fn_sym_id].size = ch.code.len
+    } else if ch.fn_name != "" {
+        existing := find_symbol(&m, ch.fn_name)
+        if existing >= 0 {
+            m.symbols[existing].offset = text_base
+            m.symbols[existing].size = ch.code.len
+        } else {
+            _ := add_symbol(&mut m, ch.fn_name.clone(), .Function, .Text, text_base, ch.code.len, ch.is_exported)
+        }
+    }
+
+    mut local_sym_remap: []i32 = []
+    local_sym_remap.reserve(ch.local_syms.len)
+    mut chunk_ro_base := -1
+    for si in 0..ch.local_syms.len {
+        ls := &ch.local_syms[si]
+        if ls.section == .Rodata && ls.kind == .RodataBlob && ls.blob_len >= 0 &&
+            ls.blob_start >= 0 && ls.blob_start + ls.blob_len <= ch.rodata.len {
+            sym_addend := if ls.blob_len > 0 { ls.offset - ls.blob_start } else { 0 }
+            mapped := intern_rodata_slice(&mut m, ls.name.clone(), &ch.rodata, ls.blob_start, ls.blob_len, ls.align, sym_addend)
+            local_sym_remap.push(mapped)
+        } else {
+            if chunk_ro_base < 0 {
+                chunk_ro_base = if ch.rodata.len > 0 { append_rodata(&mut m, &ch.rodata, 8) } else { m.rodata.len }
+            }
+            ro_off := if ls.section == .Rodata { chunk_ro_base + ls.offset } else { ls.offset }
+            local_sym_remap.push(add_symbol(&mut m, ls.name.clone(), ls.kind, ls.section, ro_off, ls.size, false))
+        }
+    }
+
+    mut imp_remap: []i32 = []
+    imp_remap.reserve(ch.import_specs.len)
+    for ii in 0..ch.import_specs.len {
+        imp_remap.push(add_import(&mut m, &ch.import_specs[ii]))
+    }
+
+    bss_base := if ch.bss_bytes > 0 { reserve_bss(&mut m, ch.bss_bytes, 8) } else { 0 }
+
+    has_ext := ch.ext_names.len > 0
+    for ri in 0..ch.relocs.len {
+        r := ch.relocs[ri]
+        off := text_base + r.offset
+        match r.target {
+            .Import(local_imp) => {
+                if local_imp < 0 || local_imp >= imp_remap.len { return false }
+                add_import_site(&mut m, imp_remap[local_imp], off)
+            },
+            .Local(local_sym) => {
+                if local_sym < 0 || local_sym >= local_sym_remap.len { return false }
+                _ := add_reloc(&mut m, r.section, off, r.kind, local_sym_remap[local_sym], r.addend, r.reg)
+            },
+            .Global(id) => {
+                mut target_sym := id
+                if has_ext {
+                    if id < 0 || id >= ch.ext_names.len { return false }
+                    target_sym = find_symbol(&m, ch.ext_names[id])
+                    if target_sym < 0 { return false }
+                }
+                _ := add_reloc(&mut m, r.section, off, r.kind, target_sym, r.addend, r.reg)
+            },
+            .Runtime(id) => {
+                mut target_sym := id
+                if has_ext {
+                    if id < 0 || id >= ch.ext_names.len { return false }
+                    target_sym = find_symbol(&m, ch.ext_names[id])
+                    if target_sym < 0 { return false }
+                }
+                _ := add_reloc(&mut m, r.section, off, r.kind, target_sym, r.addend, r.reg)
+            },
+        }
+    }
+
+    for gi in 0..ch.global_sites.len {
+        gs := ch.global_sites[gi]
+        real_boff := if gs.is_local_bss { bss_base + gs.bss_off } else { gs.bss_off }
+        add_global_site(&mut m, text_base + gs.text_offset, real_boff)
+    }
+
+    mut fmap: []i32 = []
+    fmap.reserve(ch.debug_files.len)
+    for fi in 0..ch.debug_files.len {
+        fmap.push(add_debug_file(&mut m, ch.debug_files[fi].clone()))
+    }
+    for fri in 0..ch.func_ranges.len {
+        fr := &ch.func_ranges[fri]
+        fidx := if fr.file_index >= 1 && fr.file_index <= fmap.len { fmap[fr.file_index - 1] } else { fr.file_index }
+        add_func_range(&mut m, fr.name.clone(), fidx, fr.line, text_base + fr.start_byte, text_base + fr.end_byte)
+    }
+    for dli in 0..ch.debug_lines.len {
+        dl := ch.debug_lines[dli]
+        fidx := if dl.file_index >= 1 && dl.file_index <= fmap.len { fmap[dl.file_index - 1] } else { dl.file_index }
+        add_debug_line(&mut m, text_base + dl.byte_offset, fidx, dl.line, dl.column)
+    }
+    true
 }
 
 // --- Per-Function Parallel Fragment Merge ---
@@ -760,12 +1047,12 @@ pub fn emit_elf_opts(m: &ObjectModule, cfg: &elf.ElfConfig,
     }
     if debug_info {
         dbg := build_dwarf(&m, linked.text.len, base_vaddr, producer, comp_dir, main_file)
-        return elf.attach_debug(&base_elf, linked.text.len, &dbg)
+        return elf.attach_debug(move base_elf, linked.text.len, &dbg)
     }
     if symbols {
         text_vaddr := bytes.i64_le(&base_elf, 24)
         syms := build_symbol_bundle(&m, linked.text.len, text_vaddr)
-        return elf.attach_symbols(&base_elf, linked.text.len, &syms)
+        return elf.attach_symbols(move base_elf, linked.text.len, &syms)
     }
     base_elf
 }

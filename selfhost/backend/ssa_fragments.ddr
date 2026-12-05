@@ -20,6 +20,7 @@ import std.fs as fs
 import std.sha256 as sha256
 import sys
 import ..frontend.diagnostics as diag
+import ..frontend.sources as sources
 import ..hir.hir_types as ht
 import ..hir.hir_body as hb
 import ..mir2.mir_build as mir_build
@@ -31,6 +32,8 @@ import ..ssa.ssa_ir as ssa
 import ..ssa.ssa_lower as ssa_lower
 import ..ssa.ssa_opt as ssa_opt
 import ..ssa.ssa_verify as ssa_verify
+import ..ssa.ssa_expand as ssa_expand
+import ..ssa.ssa_runtime as rt
 import object_module as obj
 import arm64_isel
 import x86_isel
@@ -41,7 +44,7 @@ import elf
 import pe
 
 pub const FRAGMENT_MAGIC: i64   = 0x47465344  // "DSFG" little-endian
-pub const FRAGMENT_VERSION: i32 = 1
+pub const FRAGMENT_VERSION: i32 = 2
 
 // =========================================================================
 // Public Cache & Result Types
@@ -50,9 +53,9 @@ pub const FRAGMENT_VERSION: i32 = 1
 pub struct FragmentCache {
     cache_dir: string,
     disk_enabled: bool,
-    mem_keys: []string,
-    mem_frags: []obj.ObjectModule,
-    wasm_keys: []string,
+    mem_index: Map<string, i32>,
+    mem_chunks: []obj.ChunkOutput,
+    wasm_index: Map<string, i32>,
     wasm_funcs: []ssa.SsaFunc,
 }
 
@@ -81,9 +84,9 @@ pub fn new_cache(cache_dir: string) -> FragmentCache {
     FragmentCache {
         cache_dir: cache_dir.clone(),
         disk_enabled: cache_dir.len > 0,
-        mem_keys: [],
-        mem_frags: [],
-        wasm_keys: [],
+        mem_index: Map<string, i32>::new(),
+        mem_chunks: [],
+        wasm_index: Map<string, i32>::new(),
         wasm_funcs: [],
     }
 }
@@ -93,9 +96,9 @@ pub fn new_memory_cache() -> FragmentCache {
 }
 
 pub fn clear_memory(cache: &mut FragmentCache) {
-    cache.mem_keys.clear()
-    cache.mem_frags.clear()
-    cache.wasm_keys.clear()
+    cache.mem_index = Map<string, i32>::new()
+    cache.mem_chunks.clear()
+    cache.wasm_index = Map<string, i32>::new()
     cache.wasm_funcs.clear()
 }
 
@@ -188,107 +191,166 @@ fn rd_blob(buf: &[]u8, r: &mut Reader) -> []u8 {
 // Canonical Structural Content Hashing (HirFn + Referenced Types & Callees)
 // =========================================================================
 
-fn hash_type_canonical(out: &mut []u8, types: &ht.TypeTable, ty: i32, visited: &mut []bool) {
+struct TypeHashCache {
+    type_hashes: []u64,
+    computed: []bool,
+    visited: []bool,
+}
+
+fn new_type_hash_cache(types: &ht.SealedTypeTable) -> TypeHashCache {
+    nt := types.entries.len
+    mut th: []u64 = []
+    mut comp: []bool = []
+    mut vis: []bool = []
+    th.reserve(nt)
+    comp.reserve(nt)
+    vis.reserve(nt)
+    for _ in 0..nt {
+        th.push(u64(0))
+        comp.push(false)
+        vis.push(false)
+    }
+    TypeHashCache {
+        type_hashes: move th,
+        computed: move comp,
+        visited: move vis,
+    }
+}
+
+fn fnv1a_bytes(b: &[]u8) -> u64 {
+    mut h: u64 = 14695981039346656037
+    for i in 0..b.len {
+        h = h.bit_xor(u64(b[i])).wrapping_mul(1099511628211)
+    }
+    h = h.bit_xor(u64(b.len)).wrapping_mul(1099511628211)
+    h
+}
+
+fn put_u64(out: &mut []u8, v: u64) {
+    for i in 0..8 {
+        out.push(u8(v.shr(i * 8).bit_and(u64(255))))
+    }
+}
+
+fn hash_type_canonical_cached(out: &mut []u8, tc: &mut TypeHashCache, types: &ht.SealedTypeTable, ty: i32) -> bool {
     if ty < 0 || ty >= types.entries.len {
         put_i32(&mut out, -1)
-        return
+        return false
     }
-    if visited[ty] {
+    if tc.computed[ty] {
+        put_u8(&mut out, 0xfd)
+        put_u64(&mut out, tc.type_hashes[ty])
+        return false
+    }
+    if tc.visited[ty] {
         // Back-edge marker for recursive types: identify by name + kind
         put_u8(&mut out, 0xfe)
         put_i32(&mut out, i32(types.entries[ty].kind))
-        put_str(&mut out, types.entries[ty].name.clone())
-        return
+        put_str(&mut out, ht.type_name(&types, ty))
+        return true
     }
-    visited[ty] = true
+    tc.visited[ty] = true
 
+    mut sub: []u8 = []
+    mut used_cycle := false
     e := &types.entries[ty]
-    put_u8(&mut out, 0x01)
-    put_i32(&mut out, i32(e.kind))
-    put_str(&mut out, e.name.clone())
-    put_i32(&mut out, e.size)
-    put_i32(&mut out, e.align)
-    put_i64(&mut out, e.flags)
-    put_i32(&mut out, e.origin_count)
-    put_bool(&mut out, e.dispose_fn >= 0)
-    put_i32(&mut out, e.repr_ty)
+    put_u8(&mut sub, 0x01)
+    put_i32(&mut sub, i32(e.kind))
+    put_str(&mut sub, ht.type_name(&types, ty))
+    put_i32(&mut sub, e.size)
+    put_i32(&mut sub, e.align)
+    put_i64(&mut sub, e.flags)
+    put_i32(&mut sub, e.origin_count)
+    put_bool(&mut sub, ht.dispose_fn(&types, ty) >= 0)
+    put_i32(&mut sub, ht.repr_ty(&types, ty))
 
     k := e.kind
     if k == .Ref || k == .MutRef || k == .FatSlice || k == .RegionSlice ||
         k == .Array || k == .RawConst || k == .RawMut || k == .Task {
-        hash_type_canonical(&mut out, &types, e.inner_a, &mut visited)
+        if hash_type_canonical_cached(&mut sub, &mut tc, &types, e.inner_a) { used_cycle = true }
     } else if k == .FixedArr {
-        put_i32(&mut out, e.count)
-        hash_type_canonical(&mut out, &types, e.inner_a, &mut visited)
+        put_i32(&mut sub, e.count)
+        if hash_type_canonical_cached(&mut sub, &mut tc, &types, e.inner_a) { used_cycle = true }
     } else if k == .Struct || k == .Tuple || k == .Union {
-        put_i32(&mut out, e.count)
+        put_i32(&mut sub, e.count)
         for fi in 0..e.count {
             fld := &types.fields[e.inner_a + fi]
-            put_str(&mut out, fld.name.clone())
-            put_i32(&mut out, fld.offset)
-            put_bool(&mut out, fld.is_pub)
-            put_i32(&mut out, fld.origin_slot)
-            hash_type_canonical(&mut out, &types, fld.ty, &mut visited)
+            put_str(&mut sub, fld.name.clone())
+            put_i32(&mut sub, fld.offset)
+            put_bool(&mut sub, fld.is_pub)
+            put_i32(&mut sub, fld.origin_slot)
+            if hash_type_canonical_cached(&mut sub, &mut tc, &types, fld.ty) { used_cycle = true }
         }
     } else if k == .Enum {
-        put_i32(&mut out, e.count)
+        put_i32(&mut sub, e.count)
         for vi in 0..e.count {
             v := &types.variants[e.inner_a + vi]
-            put_str(&mut out, v.name.clone())
-            put_i64(&mut out, v.tag_value)
-            put_i32(&mut out, v.payload_count)
+            put_str(&mut sub, v.name.clone())
+            put_i64(&mut sub, v.tag_value)
+            put_i32(&mut sub, v.payload_count)
             for pi in 0..v.payload_count {
                 pf := &types.fields[v.payload_start + pi]
-                put_str(&mut out, pf.name.clone())
-                put_i32(&mut out, pf.offset)
-                hash_type_canonical(&mut out, &types, pf.ty, &mut visited)
+                put_str(&mut sub, pf.name.clone())
+                put_i32(&mut sub, pf.offset)
+                if hash_type_canonical_cached(&mut sub, &mut tc, &types, pf.ty) { used_cycle = true }
             }
         }
     } else if k == .FnPtr || k == .ExternFn {
-        hash_type_canonical(&mut out, &types, e.inner_a, &mut visited)
-        put_i32(&mut out, e.count)
+        if hash_type_canonical_cached(&mut sub, &mut tc, &types, e.inner_a) { used_cycle = true }
+        put_i32(&mut sub, e.count)
         for pi in 0..e.count {
             pe := types.params[e.inner_b + pi]
-            put_i32(&mut out, i32(pe.mode))
-            hash_type_canonical(&mut out, &types, pe.ty, &mut visited)
+            put_i32(&mut sub, i32(pe.mode))
+            if hash_type_canonical_cached(&mut sub, &mut tc, &types, pe.ty) { used_cycle = true }
         }
-        put_i32(&mut out, e.from_len)
+        put_i32(&mut sub, e.from_len)
         for fi in 0..e.from_len {
             fe := types.from_edges[e.from_start + fi]
-            put_i32(&mut out, fe.param_idx)
-            put_i32(&mut out, fe.field_slot)
-            put_i32(&mut out, fe.ret_slot)
+            put_i32(&mut sub, fe.param_idx)
+            put_i32(&mut sub, fe.field_slot)
+            put_i32(&mut sub, fe.ret_slot)
         }
     } else if k == .ClosureEnv {
-        hash_type_canonical(&mut out, &types, e.inner_b, &mut visited)
-        put_i32(&mut out, e.count)
+        if hash_type_canonical_cached(&mut sub, &mut tc, &types, e.inner_b) { used_cycle = true }
+        put_i32(&mut sub, e.count)
         for fi in 0..e.count {
             fld := &types.fields[e.inner_a + fi]
-            put_str(&mut out, fld.name.clone())
-            put_i32(&mut out, fld.offset)
-            hash_type_canonical(&mut out, &types, fld.ty, &mut visited)
+            put_str(&mut sub, fld.name.clone())
+            put_i32(&mut sub, fld.offset)
+            if hash_type_canonical_cached(&mut sub, &mut tc, &types, fld.ty) { used_cycle = true }
         }
     }
-    visited[ty] = false
+    tc.visited[ty] = false
+
+    if !used_cycle {
+        h := fnv1a_bytes(&sub)
+        tc.type_hashes[ty] = h
+        tc.computed[ty] = true
+        put_u8(&mut out, 0xfd)
+        put_u64(&mut out, h)
+    } else {
+        bytes.extend(&mut out, &sub)
+    }
+    used_cycle
 }
 
-fn hash_type_fresh(out: &mut []u8, types: &ht.TypeTable, ty: i32) {
-    mut visited: []bool = []
-    for _ in 0..types.entries.len { visited.push(false) }
-    hash_type_canonical(&mut out, &types, ty, &mut visited)
+fn hash_type_memo(out: &mut []u8, tc: &mut TypeHashCache, types: &ht.SealedTypeTable, ty: i32) {
+    _ := hash_type_canonical_cached(&mut out, &mut tc, &types, ty)
 }
 
-pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind, run_opt: bool) -> string {
+fn hash_fn_fragment_cached(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
+    run_opt: bool, emit_debug: bool, tc: &mut TypeHashCache) -> string {
     assert(fn_id >= 0 && fn_id < hir.fns.len)
     hf := &hir.fns[fn_id]
     mut buf: []u8 = []
     buf.reserve(512)
 
-    // Domain separation: version, target, opt level, entry status
-    put_str(&mut buf, "dunder-ssa-frag-v1")
+    // Domain separation: version, target, opt level, debug mode, entry status
+    put_str(&mut buf, "dunder-ssa-frag-v2")
     put_i32(&mut buf, FRAGMENT_VERSION)
     put_i32(&mut buf, obj.target_to_platform(target))
     put_bool(&mut buf, run_opt)
+    put_bool(&mut buf, emit_debug)
     put_bool(&mut buf, fn_id == hir.entry_fn)
 
     // Canonical function header (deliberately excludes source span_start/span_end)
@@ -309,24 +371,24 @@ pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
     put_bool(&mut buf, hf.link_delay)
     put_i32(&mut buf, hf.body_stmt)
 
-    hash_type_fresh(&mut buf, &hir.types, hf.sig_ty)
-    hash_type_fresh(&mut buf, &hir.types, hf.ret_ty)
+    hash_type_memo(&mut buf, &mut tc, &hir.types, hf.sig_ty)
+    hash_type_memo(&mut buf, &mut tc, &hir.types, hf.ret_ty)
 
     // Locals
-    put_i32(&mut buf, hf.locals.len)
-    for i in 0..hf.locals.len {
-        loc := &hf.locals[i]
+    put_i32(&mut buf, hf.local_len)
+    for i in 0..hf.local_len {
+        loc := &hir.locals[hf.local_start + i]
         put_str(&mut buf, loc.name.clone())
         put_i32(&mut buf, i32(loc.mode))
         put_bool(&mut buf, loc.is_mut)
         put_bool(&mut buf, loc.is_param)
-        hash_type_fresh(&mut buf, &hir.types, loc.ty)
+        hash_type_memo(&mut buf, &mut tc, &hir.types, loc.ty)
     }
 
     // Statements
-    put_i32(&mut buf, hf.stmts.len)
-    for i in 0..hf.stmts.len {
-        st := hf.stmts[i]
+    put_i32(&mut buf, hf.stmt_len)
+    for i in 0..hf.stmt_len {
+        st := hir.stmts[hf.stmt_start + i]
         put_i32(&mut buf, i32(st.kind))
         put_i32(&mut buf, st.local_id)
         put_i32(&mut buf, st.expr_a)
@@ -337,13 +399,23 @@ pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
     }
 
     // Expressions + callee signatures + referenced constants
-    put_i32(&mut buf, hf.exprs.len)
-    for i in 0..hf.exprs.len {
-        ex := &hf.exprs[i]
+    put_i32(&mut buf, hf.expr_len)
+    for i in 0..hf.expr_len {
+        ex := &hir.exprs[hf.expr_start + i]
         put_i32(&mut buf, i32(ex.kind))
-        hash_type_fresh(&mut buf, &hir.types, ex.ty)
-        put_i32(&mut buf, ex.a)
-        put_i32(&mut buf, ex.b)
+        hash_type_memo(&mut buf, &mut tc, &hir.types, ex.ty)
+        is_direct_fn_ref := (ex.kind == .Call && ex.c != 1 && ex.a >= 0) ||
+            ex.kind == .MethodCall || ex.kind == .FnRef || ex.kind == .Closure
+        if is_direct_fn_ref {
+            put_i32(&mut buf, -999)
+        } else {
+            put_i32(&mut buf, ex.a)
+        }
+        if ex.kind == .Cast || ((ex.kind == .Call || ex.kind == .MethodCall) && ex.a != hb.INTRINSIC_EMBED_BYTES) {
+            hash_type_memo(&mut buf, &mut tc, &hir.types, ex.b)
+        } else {
+            put_i32(&mut buf, ex.b)
+        }
         put_i32(&mut buf, ex.c)
         put_i32(&mut buf, ex.arg_start)
         put_i32(&mut buf, ex.arg_len)
@@ -361,8 +433,8 @@ pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
                 put_bool(&mut buf, cf.is_extern)
                 put_str(&mut buf, cf.extern_lib.clone())
                 put_str(&mut buf, cf.extern_symbol.clone())
-                hash_type_fresh(&mut buf, &hir.types, cf.sig_ty)
-                hash_type_fresh(&mut buf, &hir.types, cf.ret_ty)
+                hash_type_memo(&mut buf, &mut tc, &hir.types, cf.sig_ty)
+                hash_type_memo(&mut buf, &mut tc, &hir.types, cf.ret_ty)
             }
         } else if ex.kind == .ConstRef {
             cid := ex.a
@@ -372,17 +444,17 @@ pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
                 put_str(&mut buf, hc.name.clone())
                 put_i64(&mut buf, hc.int_val)
                 put_str(&mut buf, hc.text_val.clone())
-                hash_type_fresh(&mut buf, &hir.types, hc.ty)
+                hash_type_memo(&mut buf, &mut tc, &hir.types, hc.ty)
             }
         }
     }
 
     // Patterns
-    put_i32(&mut buf, hf.pats.len)
-    for i in 0..hf.pats.len {
-        pt := hf.pats[i]
+    put_i32(&mut buf, hf.pat_len)
+    for i in 0..hf.pat_len {
+        pt := hir.pats[hf.pat_start + i]
         put_i32(&mut buf, i32(pt.kind))
-        hash_type_fresh(&mut buf, &hir.types, pt.ty)
+        hash_type_memo(&mut buf, &mut tc, &hir.types, pt.ty)
         put_i32(&mut buf, pt.local_id)
         put_i32(&mut buf, pt.tag)
         put_i32(&mut buf, pt.child_start)
@@ -391,14 +463,19 @@ pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
     }
 
     // Index lists
-    put_i32(&mut buf, hf.expr_list.len)
-    for i in 0..hf.expr_list.len { put_i32(&mut buf, hf.expr_list[i]) }
-    put_i32(&mut buf, hf.stmt_list.len)
-    for i in 0..hf.stmt_list.len { put_i32(&mut buf, hf.stmt_list[i]) }
-    put_i32(&mut buf, hf.pat_list.len)
-    for i in 0..hf.pat_list.len { put_i32(&mut buf, hf.pat_list[i]) }
+    put_i32(&mut buf, hf.expr_list_len)
+    for i in 0..hf.expr_list_len { put_i32(&mut buf, hir.expr_list[hf.expr_list_start + i]) }
+    put_i32(&mut buf, hf.stmt_list_len)
+    for i in 0..hf.stmt_list_len { put_i32(&mut buf, hir.stmt_list[hf.stmt_list_start + i]) }
+    put_i32(&mut buf, hf.pat_list_len)
+    for i in 0..hf.pat_list_len { put_i32(&mut buf, hir.pat_list[hf.pat_list_start + i]) }
 
     sha256.hex_bytes(&buf)
+}
+
+pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind, run_opt: bool) -> string {
+    mut tc := new_type_hash_cache(&hir.types)
+    hash_fn_fragment_cached(&hir, fn_id, target, run_opt, false, &mut tc)
 }
 
 // =========================================================================
@@ -478,42 +555,126 @@ pub fn clone_object_module(src: &obj.ObjectModule) -> obj.ObjectModule {
     dst
 }
 
-pub fn encode_fragment(key: string, m: &obj.ObjectModule) -> []u8 {
+fn reloc_target_parts(t: obj.RelocTarget) -> (i32, i32) {
+    match t {
+        .Global(id) => (0, id),
+        .Local(id) => (1, id),
+        .Runtime(id) => (2, id),
+        .Import(id) => (3, id),
+    }
+}
+
+fn reloc_target_from_parts(tag: i32, id: i32) -> obj.RelocTarget {
+    if tag == 1 { return .Local(id) }
+    if tag == 2 { return .Runtime(id) }
+    if tag == 3 { return .Import(id) }
+    .Global(id)
+}
+
+fn clone_chunk_output(src: &obj.ChunkOutput) -> obj.ChunkOutput {
+    mut local_syms: []obj.LocalSym = []
+    local_syms.reserve(src.local_syms.len)
+    for i in 0..src.local_syms.len {
+        ls := &src.local_syms[i]
+        local_syms.push(obj.LocalSym {
+            name: ls.name.clone(),
+            kind: ls.kind,
+            section: ls.section,
+            offset: ls.offset,
+            size: ls.size,
+            align: ls.align,
+            blob_start: ls.blob_start,
+            blob_len: ls.blob_len,
+        })
+    }
+    mut import_specs: []native_imports.SymbolSpec = []
+    import_specs.reserve(src.import_specs.len)
+    for i in 0..src.import_specs.len {
+        sp := &src.import_specs[i]
+        import_specs.push(native_imports.SymbolSpec {
+            library: sp.library.clone(),
+            name: sp.name.clone(),
+            kind: sp.kind,
+            weak: sp.weak,
+            delay: sp.delay,
+            lib_weak: sp.lib_weak,
+            ordinal: sp.ordinal,
+            version_lib: sp.version_lib.clone(),
+            version_name: sp.version_name.clone(),
+        })
+    }
+    mut func_ranges: []obj.FuncRange = []
+    func_ranges.reserve(src.func_ranges.len)
+    for i in 0..src.func_ranges.len {
+        fr := &src.func_ranges[i]
+        func_ranges.push(obj.FuncRange {
+            name: fr.name.clone(),
+            file_index: fr.file_index,
+            line: fr.line,
+            start_byte: fr.start_byte,
+            end_byte: fr.end_byte,
+        })
+    }
+    obj.ChunkOutput {
+        fn_id: src.fn_id,
+        fn_name: src.fn_name.clone(),
+        is_exported: src.is_exported,
+        text_align: src.text_align,
+        code: src.code.clone(),
+        rodata: src.rodata.clone(),
+        bss_bytes: src.bss_bytes,
+        local_syms: move local_syms,
+        relocs: src.relocs.clone(),
+        import_specs: move import_specs,
+        global_sites: src.global_sites.clone(),
+        debug_files: src.debug_files.clone(),
+        func_ranges: move func_ranges,
+        debug_lines: src.debug_lines.clone(),
+        ext_names: src.ext_names.clone(),
+    }
+}
+
+pub fn encode_chunk_fragment(key: string, target: obj.TargetKind, ch: &obj.ChunkOutput) -> []u8 {
     mut payload: []u8 = []
-    payload.reserve(m.text.len + m.rodata.len + 256)
+    payload.reserve(ch.code.len + ch.rodata.len + 256)
 
-    put_blob(&mut payload, &m.text)
-    put_blob(&mut payload, &m.rodata)
-    put_blob(&mut payload, &m.data)
-    put_i32(&mut payload, m.bss_bytes)
-    put_i32(&mut payload, m.entry_sym)
+    put_i32(&mut payload, ch.fn_id)
+    put_str(&mut payload, ch.fn_name.clone())
+    put_bool(&mut payload, ch.is_exported)
+    put_i32(&mut payload, ch.text_align)
+    put_blob(&mut payload, &ch.code)
+    put_blob(&mut payload, &ch.rodata)
+    put_i32(&mut payload, ch.bss_bytes)
 
-    put_i32(&mut payload, m.symbols.len)
-    for i in 0..m.symbols.len {
-        s := &m.symbols[i]
-        put_str(&mut payload, s.name.clone())
-        put_i32(&mut payload, i32(s.kind))
-        put_i32(&mut payload, i32(s.section))
-        put_i32(&mut payload, s.offset)
-        put_i32(&mut payload, s.size)
-        put_bool(&mut payload, s.is_exported)
+    put_i32(&mut payload, ch.local_syms.len)
+    for i in 0..ch.local_syms.len {
+        ls := &ch.local_syms[i]
+        put_str(&mut payload, ls.name.clone())
+        put_i32(&mut payload, i32(ls.kind))
+        put_i32(&mut payload, i32(ls.section))
+        put_i32(&mut payload, ls.offset)
+        put_i32(&mut payload, ls.size)
+        put_i32(&mut payload, ls.align)
+        put_i32(&mut payload, ls.blob_start)
+        put_i32(&mut payload, ls.blob_len)
     }
 
-    put_i32(&mut payload, m.relocs.len)
-    for i in 0..m.relocs.len {
-        r := m.relocs[i]
+    put_i32(&mut payload, ch.relocs.len)
+    for i in 0..ch.relocs.len {
+        r := ch.relocs[i]
+        (ttag, tid) := reloc_target_parts(r.target)
         put_i32(&mut payload, i32(r.section))
         put_i32(&mut payload, r.offset)
         put_i32(&mut payload, i32(r.kind))
-        put_i32(&mut payload, r.sym_id)
+        put_i32(&mut payload, ttag)
+        put_i32(&mut payload, tid)
         put_i64(&mut payload, r.addend)
         put_i32(&mut payload, r.reg)
     }
 
-    put_i32(&mut payload, m.imports.len)
-    for i in 0..m.imports.len {
-        imp := &m.imports[i]
-        sp := &imp.spec
+    put_i32(&mut payload, ch.import_specs.len)
+    for i in 0..ch.import_specs.len {
+        sp := &ch.import_specs[i]
         put_str(&mut payload, sp.library.clone())
         put_str(&mut payload, sp.name.clone())
         put_i32(&mut payload, i32(sp.kind))
@@ -523,22 +684,22 @@ pub fn encode_fragment(key: string, m: &obj.ObjectModule) -> []u8 {
         put_i32(&mut payload, sp.ordinal)
         put_str(&mut payload, sp.version_lib.clone())
         put_str(&mut payload, sp.version_name.clone())
-        put_i32(&mut payload, imp.sites.len)
-        for k in 0..imp.sites.len { put_i32(&mut payload, imp.sites[k]) }
     }
 
-    put_i32(&mut payload, m.global_sites.len)
-    for i in 0..m.global_sites.len {
-        put_i32(&mut payload, m.global_sites[i])
-        put_i32(&mut payload, m.global_offs[i])
+    put_i32(&mut payload, ch.global_sites.len)
+    for i in 0..ch.global_sites.len {
+        gs := ch.global_sites[i]
+        put_i32(&mut payload, gs.text_offset)
+        put_i32(&mut payload, gs.bss_off)
+        put_bool(&mut payload, gs.is_local_bss)
     }
 
-    put_i32(&mut payload, m.debug_files.len)
-    for i in 0..m.debug_files.len { put_str(&mut payload, m.debug_files[i].clone()) }
+    put_i32(&mut payload, ch.debug_files.len)
+    for i in 0..ch.debug_files.len { put_str(&mut payload, ch.debug_files[i].clone()) }
 
-    put_i32(&mut payload, m.func_ranges.len)
-    for i in 0..m.func_ranges.len {
-        fr := &m.func_ranges[i]
+    put_i32(&mut payload, ch.func_ranges.len)
+    for i in 0..ch.func_ranges.len {
+        fr := &ch.func_ranges[i]
         put_str(&mut payload, fr.name.clone())
         put_i32(&mut payload, fr.file_index)
         put_i32(&mut payload, fr.line)
@@ -546,30 +707,33 @@ pub fn encode_fragment(key: string, m: &obj.ObjectModule) -> []u8 {
         put_i32(&mut payload, fr.end_byte)
     }
 
-    put_i32(&mut payload, m.debug_lines.len)
-    for i in 0..m.debug_lines.len {
-        dl := m.debug_lines[i]
+    put_i32(&mut payload, ch.debug_lines.len)
+    for i in 0..ch.debug_lines.len {
+        dl := ch.debug_lines[i]
         put_i32(&mut payload, dl.byte_offset)
         put_i32(&mut payload, dl.file_index)
         put_i32(&mut payload, dl.line)
         put_i32(&mut payload, dl.column)
     }
 
+    put_i32(&mut payload, ch.ext_names.len)
+    for i in 0..ch.ext_names.len { put_str(&mut payload, ch.ext_names[i].clone()) }
+
     payload_sig := sha256.hex_bytes(&payload)
     mut out: []u8 = []
     out.reserve(140 + payload.len)
     bytes.append_le(&mut out, FRAGMENT_MAGIC, 4)
     put_i32(&mut out, FRAGMENT_VERSION)
-    put_i32(&mut out, obj.target_to_platform(m.target))
+    put_i32(&mut out, obj.target_to_platform(target))
     bytes.append_utf8(&mut out, key)
     bytes.append_utf8(&mut out, payload_sig)
     bytes.extend(&mut out, &payload)
     out
 }
 
-pub fn decode_fragment(expected_key: string, expected_target: obj.TargetKind,
-    raw: &[]u8) -> (bool, obj.ObjectModule) {
-    empty := obj.new(expected_target)
+pub fn decode_chunk_fragment(expected_key: string, expected_target: obj.TargetKind,
+    raw: &[]u8) -> (bool, obj.ChunkOutput) {
+    empty := obj.new_chunk(-1, "", false, 16)
     if expected_key.len != 64 || raw.len < 140 { return (false, move empty) }
     magic := bytes.u32_le(&raw, 0)
     ver := i32(bytes.u32_le(&raw, 4))
@@ -592,42 +756,56 @@ pub fn decode_fragment(expected_key: string, expected_target: obj.TargetKind,
     }
 
     mut r := Reader { pos: 0, ok: true }
-    mut m := obj.new(expected_target)
-    m.text = rd_blob(&payload_vec, &mut r)
-    m.rodata = rd_blob(&payload_vec, &mut r)
-    m.data = rd_blob(&payload_vec, &mut r)
-    m.bss_bytes = rd_i32(&payload_vec, &mut r)
-    m.entry_sym = rd_i32(&payload_vec, &mut r)
+    fn_id := rd_i32(&payload_vec, &mut r)
+    fn_name := rd_str(&payload_vec, &mut r)
+    is_exp := rd_bool(&payload_vec, &mut r)
+    t_align := rd_i32(&payload_vec, &mut r)
+    mut ch := obj.new_chunk(fn_id, move fn_name, is_exp, t_align)
+    ch.code = rd_blob(&payload_vec, &mut r)
+    ch.rodata = rd_blob(&payload_vec, &mut r)
+    ch.bss_bytes = rd_i32(&payload_vec, &mut r)
 
-    n_syms := rd_i32(&payload_vec, &mut r)
-    if !r.ok || n_syms < 0 { return (false, move empty) }
-    for _ in 0..n_syms {
-        sname := rd_str(&payload_vec, &mut r)
+    n_ls := rd_i32(&payload_vec, &mut r)
+    if !r.ok || n_ls < 0 { return (false, move empty) }
+    ch.local_syms.reserve(n_ls)
+    for _ in 0..n_ls {
+        nm := rd_str(&payload_vec, &mut r)
         sk := sym_kind_from_i32(rd_i32(&payload_vec, &mut r))
         ssec := section_from_i32(rd_i32(&payload_vec, &mut r))
         soff := rd_i32(&payload_vec, &mut r)
         ssz := rd_i32(&payload_vec, &mut r)
-        sexp := rd_bool(&payload_vec, &mut r)
+        sal := rd_i32(&payload_vec, &mut r)
+        sbs := rd_i32(&payload_vec, &mut r)
+        sbl := rd_i32(&payload_vec, &mut r)
         if !r.ok { return (false, move empty) }
-        _ := obj.add_symbol(&mut m, sname, sk, ssec, soff, ssz, sexp)
+        ch.local_syms.push(obj.LocalSym {
+            name: move nm, kind: sk, section: ssec, offset: soff,
+            size: ssz, align: sal, blob_start: sbs, blob_len: sbl,
+        })
     }
 
-    n_relocs := rd_i32(&payload_vec, &mut r)
-    if !r.ok || n_relocs < 0 { return (false, move empty) }
-    for _ in 0..n_relocs {
+    n_rel := rd_i32(&payload_vec, &mut r)
+    if !r.ok || n_rel < 0 { return (false, move empty) }
+    ch.relocs.reserve(n_rel)
+    for _ in 0..n_rel {
         rsec := section_from_i32(rd_i32(&payload_vec, &mut r))
         roff := rd_i32(&payload_vec, &mut r)
         rk := reloc_kind_from_i32(rd_i32(&payload_vec, &mut r))
-        rsym := rd_i32(&payload_vec, &mut r)
+        ttag := rd_i32(&payload_vec, &mut r)
+        tid := rd_i32(&payload_vec, &mut r)
         radd := rd_i64(&payload_vec, &mut r)
         rreg := rd_i32(&payload_vec, &mut r)
         if !r.ok { return (false, move empty) }
-        _ := obj.add_reloc(&mut m, rsec, roff, rk, rsym, radd, rreg)
+        ch.relocs.push(obj.ChunkReloc {
+            section: rsec, offset: roff, kind: rk,
+            target: reloc_target_from_parts(ttag, tid), addend: radd, reg: rreg,
+        })
     }
 
-    n_imps := rd_i32(&payload_vec, &mut r)
-    if !r.ok || n_imps < 0 { return (false, move empty) }
-    for _ in 0..n_imps {
+    n_imp := rd_i32(&payload_vec, &mut r)
+    if !r.ok || n_imp < 0 { return (false, move empty) }
+    ch.import_specs.reserve(n_imp)
+    for _ in 0..n_imp {
         lib := rd_str(&payload_vec, &mut r)
         nm := rd_str(&payload_vec, &mut r)
         ik := import_kind_from_i32(rd_i32(&payload_vec, &mut r))
@@ -637,39 +815,36 @@ pub fn decode_fragment(expected_key: string, expected_target: obj.TargetKind,
         ord := rd_i32(&payload_vec, &mut r)
         vlib := rd_str(&payload_vec, &mut r)
         vnm := rd_str(&payload_vec, &mut r)
-        ns := rd_i32(&payload_vec, &mut r)
-        if !r.ok || ns < 0 { return (false, move empty) }
-        spec := native_imports.SymbolSpec {
+        if !r.ok { return (false, move empty) }
+        ch.import_specs.push(native_imports.SymbolSpec {
             library: move lib, name: move nm, kind: ik, weak: wk, delay: dl,
             lib_weak: lwk, ordinal: ord, version_lib: move vlib, version_name: move vnm,
-        }
-        iid := obj.add_import(&mut m, &spec)
-        for _ in 0..ns {
-            st := rd_i32(&payload_vec, &mut r)
-            if !r.ok { return (false, move empty) }
-            obj.add_import_site(&mut m, iid, st)
-        }
+        })
     }
 
     n_gs := rd_i32(&payload_vec, &mut r)
     if !r.ok || n_gs < 0 { return (false, move empty) }
+    ch.global_sites.reserve(n_gs)
     for _ in 0..n_gs {
-        gs := rd_i32(&payload_vec, &mut r)
-        go := rd_i32(&payload_vec, &mut r)
+        to := rd_i32(&payload_vec, &mut r)
+        bo := rd_i32(&payload_vec, &mut r)
+        lb := rd_bool(&payload_vec, &mut r)
         if !r.ok { return (false, move empty) }
-        obj.add_global_site(&mut m, gs, go)
+        ch.global_sites.push(obj.ChunkGlobalSite { text_offset: to, bss_off: bo, is_local_bss: lb })
     }
 
     n_df := rd_i32(&payload_vec, &mut r)
     if !r.ok || n_df < 0 { return (false, move empty) }
+    ch.debug_files.reserve(n_df)
     for _ in 0..n_df {
         p := rd_str(&payload_vec, &mut r)
         if !r.ok { return (false, move empty) }
-        _ := obj.add_debug_file(&mut m, p)
+        ch.debug_files.push(move p)
     }
 
     n_fr := rd_i32(&payload_vec, &mut r)
     if !r.ok || n_fr < 0 { return (false, move empty) }
+    ch.func_ranges.reserve(n_fr)
     for _ in 0..n_fr {
         nm := rd_str(&payload_vec, &mut r)
         fi := rd_i32(&payload_vec, &mut r)
@@ -677,51 +852,55 @@ pub fn decode_fragment(expected_key: string, expected_target: obj.TargetKind,
         sb := rd_i32(&payload_vec, &mut r)
         eb := rd_i32(&payload_vec, &mut r)
         if !r.ok { return (false, move empty) }
-        obj.add_func_range(&mut m, nm, fi, ln, sb, eb)
+        ch.func_ranges.push(obj.FuncRange { name: move nm, file_index: fi, line: ln, start_byte: sb, end_byte: eb })
     }
 
     n_dl := rd_i32(&payload_vec, &mut r)
     if !r.ok || n_dl < 0 { return (false, move empty) }
+    ch.debug_lines.reserve(n_dl)
     for _ in 0..n_dl {
         bo := rd_i32(&payload_vec, &mut r)
         fi := rd_i32(&payload_vec, &mut r)
         ln := rd_i32(&payload_vec, &mut r)
         co := rd_i32(&payload_vec, &mut r)
         if !r.ok { return (false, move empty) }
-        obj.add_debug_line(&mut m, bo, fi, ln, co)
+        ch.debug_lines.push(obj.DebugLine { byte_offset: bo, file_index: fi, line: ln, column: co })
+    }
+
+    n_ex := rd_i32(&payload_vec, &mut r)
+    if !r.ok || n_ex < 0 { return (false, move empty) }
+    ch.ext_names.reserve(n_ex)
+    for _ in 0..n_ex {
+        en := rd_str(&payload_vec, &mut r)
+        if !r.ok { return (false, move empty) }
+        ch.ext_names.push(move en)
     }
 
     if !r.ok || r.pos != payload_vec.len { return (false, move empty) }
-    (true, move m)
+    (true, move ch)
 }
 
 fn cache_file_path(cache_dir: string, key: string) -> string {
     cache_dir + "/" + key + ".frag"
 }
 
-fn lookup_mem_frag(cache: &FragmentCache, key: string) -> i32 {
-    for i in 0..cache.mem_keys.len {
-        if cache.mem_keys[i] == key { return i }
-    }
-    -1
-}
-
-fn store_frag_cache(cache: &mut FragmentCache, key: string, frag: &obj.ObjectModule) {
-    if lookup_mem_frag(&cache, key) < 0 {
-        cache.mem_keys.push(key.clone())
-        cache.mem_frags.push(clone_object_module(&frag))
+fn store_chunk_cache(cache: &mut FragmentCache, key: string, target: obj.TargetKind, ch: &obj.ChunkOutput) {
+    if !cache.mem_index.contains(key) {
+        idx := cache.mem_chunks.len
+        cache.mem_index.put(key.clone(), idx)
+        cache.mem_chunks.push(clone_chunk_output(&ch))
     }
     if cache.disk_enabled {
         _ := fs.mkdir_all(cache.cache_dir)
-        encoded := encode_fragment(key, &frag)
+        encoded := encode_chunk_fragment(key, target, &ch)
         _ := fs.write_private_atomic(cache_file_path(cache.cache_dir, key), &encoded)
     }
 }
 
-fn load_frag_cache(cache: &mut FragmentCache, key: string, target: obj.TargetKind) -> (bool, obj.ObjectModule) {
-    midx := lookup_mem_frag(&cache, key)
-    if midx >= 0 {
-        return (true, clone_object_module(&cache.mem_frags[midx]))
+fn load_chunk_cache(cache: &mut FragmentCache, key: string, target: obj.TargetKind) -> (bool, obj.ChunkOutput) {
+    midx := cache.mem_index.get_or(key, -1)
+    if midx >= 0 && midx < cache.mem_chunks.len {
+        return (true, clone_chunk_output(&cache.mem_chunks[midx]))
     }
     if cache.disk_enabled {
         path := cache_file_path(cache.cache_dir, key)
@@ -729,67 +908,148 @@ fn load_frag_cache(cache: &mut FragmentCache, key: string, target: obj.TargetKin
         if meta.is_file && meta.size >= 140 && meta.size <= 67108864 {
             rd := sys.read_u8(path)
             if rd.ok {
-                (ok, decoded) := decode_fragment(key, target, &rd.value)
+                (ok, decoded) := decode_chunk_fragment(key, target, &rd.value)
                 if ok {
-                    cache.mem_keys.push(key.clone())
-                    cache.mem_frags.push(clone_object_module(&decoded))
+                    idx := cache.mem_chunks.len
+                    cache.mem_index.put(key.clone(), idx)
+                    cache.mem_chunks.push(clone_chunk_output(&decoded))
                     return (true, move decoded)
                 }
             }
         }
     }
-    (false, obj.new(target))
+    (false, obj.new_chunk(-1, "", false, 16))
 }
 
-fn lookup_wasm_func(cache: &FragmentCache, key: string) -> i32 {
-    for i in 0..cache.wasm_keys.len {
-        if cache.wasm_keys[i] == key { return i }
+fn u64_to_hex(v: u64) -> string {
+    mut buf: []u8 = []
+    buf.reserve(8)
+    for i in 0..8 {
+        buf.push(u8(v.shr((7 - i) * 8).bit_and(u64(255))))
     }
-    -1
+    bytes.hex_u8(&buf)
+}
+
+fn hash_type_u64(types: &ht.SealedTypeTable, tc: &mut TypeHashCache, ty: i32) -> u64 {
+    mut buf: []u8 = []
+    _ := hash_type_canonical_cached(&mut buf, &mut tc, &types, ty)
+    if ty >= 0 && ty < tc.computed.len && tc.computed[ty] {
+        return tc.type_hashes[ty]
+    }
+    fnv1a_bytes(&buf)
+}
+
+fn str_starts_with(s: string, prefix: &string) -> bool {
+    if s.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        if s[i] != prefix[i] { return false }
+    }
+    true
+}
+
+fn parse_exact_nonneg_i32(s: string, start: i32) -> (bool, i32) {
+    if start < 0 || start >= s.len { return (false, -1) }
+    mut v: i64 = 0
+    for i in start..s.len {
+        b := s[i]
+        if b < u8(48) || b > u8(57) { return (false, -1) }
+        v = v * 10 + i64(b - u8(48))
+        if v > 2000000000 { return (false, -1) }
+    }
+    (true, i32(v))
+}
+
+fn match_synth_helper_prefix(name: string) -> (string, i32) {
+    if name.len < 10 { return ("", -1) }
+    if name[0] != u8(95) || name[1] != u8(95) { return ("", -1) }
+    prefixes := [
+        "__dunder_eq_",
+        "__dunder_cmp_",
+        "__dunder_tcmp_",
+        "__ssa_str_",
+        "__ssa_enum_str_",
+        "__dunder_drop_",
+        "__dunder_clone_",
+        "__dunder_iso_clone_",
+        "__dunder_shared_rc_freeze_",
+        "__dunder_exp_drop_",
+        "__dunder_exp_clone_",
+        "__dunder_ssa_hash_ty_",
+        "__dunder_ssa_eq_ty_",
+        "__dunder_rt_hash_ty_",
+        "__dunder_rt_eq_ty_",
+        "__dunder_rt_map_eq_",
+        "__dunder_rt_cl_drop_",
+        "__dunder_rt_cldrop_",
+    ]
+    for pi in 0..prefixes.len {
+        pfx := &prefixes[pi]
+        if str_starts_with(name, pfx) {
+            (ok, tid) := parse_exact_nonneg_i32(name, pfx.len)
+            if ok { return (pfx.clone(), tid) }
+        }
+    }
+    ("", -1)
+}
+
+pub fn canonicalize_synth_helper_name(types: &ht.SealedTypeTable, tc: &mut TypeHashCache, name: string) -> string {
+    (pfx, tid) := match_synth_helper_prefix(name)
+    if tid < 0 || tid >= types.entries.len { return name.clone() }
+    h := hash_type_u64(&types, &mut tc, tid)
+    pfx + "h" + u64_to_hex(h)
+}
+
+fn register_canonical_helper_aliases(types: &ht.SealedTypeTable, tc: &mut TypeHashCache, m: &mut obj.ObjectModule) {
+    n := m.symbols.len
+    for si in 0..n {
+        canon := canonicalize_synth_helper_name(&types, &mut tc, m.symbols[si].name)
+        if canon != m.symbols[si].name && !m.sym_by_name.contains(canon) {
+            m.sym_by_name.put(move canon, si)
+        }
+    }
+}
+
+fn intern_ext_name(ch: &mut obj.ChunkOutput, ext_map: &mut Map<string, i32>, name: string) -> i32 {
+    existing := ext_map.get_or(name, -1)
+    if existing >= 0 { return existing }
+    id := ch.ext_names.len
+    ext_map.put(name.clone(), id)
+    ch.ext_names.push(name.clone())
+    id
+}
+
+fn canonicalize_chunk_for_cache(types: &ht.SealedTypeTable, tc: &mut TypeHashCache,
+    base_m: &obj.ObjectModule, ch: &mut obj.ChunkOutput) {
+    mut ext_map := Map<string, i32>::new()
+    for ri in 0..ch.relocs.len {
+        r := ch.relocs[ri]
+        match r.target {
+            .Global(id) => {
+                if id >= 0 && id < base_m.symbols.len {
+                    nm := canonicalize_synth_helper_name(&types, &mut tc, base_m.symbols[id].name)
+                    eid := intern_ext_name(&mut ch, &mut ext_map, move nm)
+                    ch.relocs[ri].target = .Global(eid)
+                }
+            },
+            .Runtime(id) => {
+                if id >= 0 && id < base_m.symbols.len {
+                    nm := canonicalize_synth_helper_name(&types, &mut tc, base_m.symbols[id].name)
+                    eid := intern_ext_name(&mut ch, &mut ext_map, move nm)
+                    ch.relocs[ri].target = .Runtime(eid)
+                }
+            },
+            .Local(_) => {},
+            .Import(_) => {},
+        }
+    }
 }
 
 fn clone_ssa_func(f: &ssa.SsaFunc) -> ssa.SsaFunc {
-    mut slots: []ssa.StackSlot = []
-    for i in 0..f.slots.len {
-        s := &f.slots[i]
-        slots.push(ssa.StackSlot {
-            id: s.id, ty: s.ty, size: s.size, align: s.align,
-            addr_taken: s.addr_taken, is_param: s.is_param, is_sret: s.is_sret,
-            dead: s.dead, name: s.name.clone(),
-        })
-    }
-    ssa.SsaFunc {
-        fn_id: f.fn_id,
-        owner_mod: f.owner_mod,
-        name: f.name.clone(),
-        path: f.path.clone(),
-        sig_ty: f.sig_ty,
-        ret_ty: f.ret_ty,
-        param_count: f.param_count,
-        is_unsafe: f.is_unsafe,
-        is_extern: f.is_extern,
-        is_closure_body: f.is_closure_body,
-        inline_hint: f.inline_hint,
-        slots: move slots,
-        vals: f.vals.clone(),
-        param_vals: f.param_vals.clone(),
-        blocks: f.blocks.clone(),
-        block_params: f.block_params.clone(),
-        block_insts: f.block_insts.clone(),
-        insts: f.insts.clone(),
-        terms: f.terms.clone(),
-        preds: f.preds.clone(),
-        val_args: f.val_args.clone(),
-        const_strs: f.const_strs.clone(),
-        switch_vals: f.switch_vals.clone(),
-        switch_bbs: f.switch_bbs.clone(),
-        switch_arg_starts: f.switch_arg_starts.clone(),
-        switch_arg_lens: f.switch_arg_lens.clone(),
-    }
+    ssa.clone_func_data(&f)
 }
 
 // =========================================================================
-// Per-Function HIR -> MIR2 -> SSA -> Native ObjectModule Fragment Pipeline
+// Per-Function HIR -> MIR2 -> SSA -> Native ChunkOutput Pipeline
 // =========================================================================
 
 fn make_stub_ssa_func(hir: &hb.HirProgram, fn_id: i32) -> ssa.SsaFunc {
@@ -804,197 +1064,286 @@ fn make_stub_ssa_func(hir: &hb.HirProgram, fn_id: i32) -> ssa.SsaFunc {
     sf
 }
 
-fn emit_native_base_module(hir: &hb.HirProgram, target: obj.TargetKind) -> obj.ObjectModule {
-    mut stub_prog := ssa.new_program(hir.fns.len, hir.entry_fn)
+fn seed_hir_synth_stubs(hir: &hb.HirProgram, prog: &mut ssa.SsaProgram) {
+    types := &hir.types
+    nt := types.entries.len
+    mut seen_fn: []i32 = []
+    mut seen_cl: []i32 = []
+    mut seen_drop: []i32 = []
+    mut seen_map: []i32 = []
+    mut seen_eq: []i32 = []
+    mut seen_cmp: []i32 = []
+    seen_fn.reserve(hir.fns.len)
+    for _ in 0..hir.fns.len { seen_fn.push(0) }
+    seen_cl.reserve(nt)
+    seen_drop.reserve(nt)
+    seen_map.reserve(nt)
+    seen_eq.reserve(nt)
+    seen_cmp.reserve(nt)
+    for _ in 0..nt {
+        seen_cl.push(0)
+        seen_drop.push(0)
+        seen_map.push(0)
+        seen_eq.push(0)
+        seen_cmp.push(0)
+    }
+
     for fi in 0..hir.fns.len {
-        _ := ssa.add_program_func(&mut stub_prog, make_stub_ssa_func(&hir, fi))
+        hf := &hir.fns[fi]
+        if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 { continue }
+        fidx := if hf.id >= 0 && hf.id < prog.fn_id_to_idx.len { prog.fn_id_to_idx[hf.id] } else { fi }
+        if fidx < 0 || fidx >= prog.funcs.len { continue }
+        stamp := fi + 1
+        mut sf := replace(&mut prog.funcs[fidx], ssa.empty_func())
+        mut cur_bb := ssa.add_block(&mut sf)
+
+        for i in 0..hf.expr_len {
+            ex := &hir.exprs[hf.expr_start + i]
+            if ex.kind == .Closure {
+                if ex.ty >= 0 && ex.ty < nt && seen_cl[ex.ty] != stamp {
+                    seen_cl[ex.ty] = stamp
+                    _ := ssa.emit_inst(&mut sf, cur_bb, ssa.make_inst(.ClosureMake, ex.ty, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+                }
+            } else if ex.kind == .FnRef {
+                if ex.a >= 0 && ex.a < hir.fns.len && seen_fn[ex.a] != stamp {
+                    seen_fn[ex.a] = stamp
+                    _ := ssa.emit_inst(&mut sf, cur_bb, ssa.make_inst(.ConstFn, ex.ty, -1, -1, -1, ex.a, -1, 0, -1, 0, 0))
+                }
+            } else if ex.kind == .Call || ex.kind == .MethodCall {
+                if ex.a >= 0 && ex.a < hir.fns.len {
+                    if seen_fn[ex.a] != stamp {
+                        seen_fn[ex.a] = stamp
+                        _ := ssa.emit_inst(&mut sf, cur_bb, ssa.make_inst(.ConstFn, ex.ty, -1, -1, -1, ex.a, -1, 0, -1, 0, 0))
+                    }
+                } else if ex.a < 0 {
+                    mut avals: []i32 = []
+                    avals.reserve(ex.arg_len)
+                    for ai in 0..ex.arg_len {
+                        ae := hir.expr_list[hf.expr_list_start + ex.arg_start + ai]
+                        aty := if ae >= 0 && ae < hf.expr_len { hir.exprs[hf.expr_start + ae].ty } else { ht.TY_I64 }
+                        avals.push(ssa.add_val(&mut sf, aty, cur_bb, ssa.DEF_FN_PARAM))
+                    }
+                    dv := if ex.ty >= 0 && ex.ty < nt { ssa.add_val(&mut sf, ex.ty, cur_bb, ssa.DEF_TERM_RESULT) } else { -1 }
+                    next_bb := ssa.add_block(&mut sf)
+                    mut tm := ssa.make_term(.IntrinsicCall)
+                    tm.callee = ex.a
+                    tm.arg_start = ssa.push_val_args(&mut sf, &avals)
+                    tm.arg_len = avals.len
+                    tm.dest_val = dv
+                    tm.target_a = next_bb
+                    _ := ssa.set_term(&mut sf, cur_bb, tm)
+                    cur_bb = next_bb
+                }
+            } else if ex.kind == .Binary {
+                op := ex.c
+                is_eq := op == hb.BINOP_EQ || op == hb.BINOP_NE
+                is_cmp := op == hb.BINOP_LT || op == hb.BINOP_LE || op == hb.BINOP_GT || op == hb.BINOP_GE
+                if is_eq || is_cmp {
+                    if ex.a >= 0 && ex.a < hf.expr_len && ex.b >= 0 && ex.b < hf.expr_len {
+                        mut lty := hir.exprs[hf.expr_start + ex.a].ty
+                        if lty >= 0 && lty < nt && (types.entries[lty].kind == .Ref || types.entries[lty].kind == .MutRef) {
+                            lty = types.entries[lty].inner_a
+                        }
+                        mut rty := hir.exprs[hf.expr_start + ex.b].ty
+                        if rty >= 0 && rty < nt && (types.entries[rty].kind == .Ref || types.entries[rty].kind == .MutRef) {
+                            rty = types.entries[rty].inner_a
+                        }
+                        if lty >= 0 && lty < nt {
+                            lk := types.entries[lty].kind
+                            if lk == .Array || lk == .FatSlice || lk == .RegionSlice ||
+                                lk == .FixedArr || lk == .Struct || lk == .Tuple || lk == .Enum {
+                                if is_eq && seen_eq[lty] != stamp {
+                                    seen_eq[lty] = stamp
+                                    va := ssa.add_val(&mut sf, lty, cur_bb, ssa.DEF_FN_PARAM)
+                                    vb := ssa.add_val(&mut sf, rty, cur_bb, ssa.DEF_FN_PARAM)
+                                    _ := ssa.emit_binary(&mut sf, cur_bb, ht.TY_BOOL, op, va, vb, 0, 0)
+                                } else if is_cmp && seen_cmp[lty] != stamp {
+                                    seen_cmp[lty] = stamp
+                                    va := ssa.add_val(&mut sf, lty, cur_bb, ssa.DEF_FN_PARAM)
+                                    vb := ssa.add_val(&mut sf, rty, cur_bb, ssa.DEF_FN_PARAM)
+                                    _ := ssa.emit_binary(&mut sf, cur_bb, ht.TY_BOOL, op, va, vb, 0, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if ex.kind == .Replace || ex.kind == .Swap {
+                // Handled inside expand_other_intrinsic (no extra runtime fn IDs needed)
+            }
+            ty := ex.ty
+            if ty >= 0 && ty < nt {
+                if seen_drop[ty] != stamp && rt.type_needs_exp_drop(&types, ty, 0) {
+                    seen_drop[ty] = stamp
+                    av := ssa.add_val(&mut sf, ty, cur_bb, ssa.DEF_FN_PARAM)
+                    next_bb := ssa.add_block(&mut sf)
+                    mut dtm := ssa.make_term(.IntrinsicCall)
+                    dtm.callee = hb.INTRINSIC_DROP
+                    dtm.arg_start = ssa.push_val_args(&mut sf, &[av])
+                    dtm.arg_len = 1
+                    dtm.target_a = next_bb
+                    _ := ssa.set_term(&mut sf, cur_bb, dtm)
+                    cur_bb = next_bb
+                }
+                if seen_map[ty] != stamp && ht.find_map_inst(&types, ty) >= 0 {
+                    seen_map[ty] = stamp
+                    dv := ssa.add_val(&mut sf, ty, cur_bb, ssa.DEF_TERM_RESULT)
+                    next_bb := ssa.add_block(&mut sf)
+                    mut mtm := ssa.make_term(.IntrinsicCall)
+                    mtm.callee = hb.INTRINSIC_MAP_NEW
+                    mtm.dest_val = dv
+                    mtm.target_a = next_bb
+                    _ := ssa.set_term(&mut sf, cur_bb, mtm)
+                    cur_bb = next_bb
+                }
+            }
+        }
+
+        for li in 0..hf.local_len {
+            ty := hir.locals[hf.local_start + li].ty
+            if ty >= 0 && ty < nt {
+                if seen_drop[ty] != stamp && rt.type_needs_exp_drop(&types, ty, 0) {
+                    seen_drop[ty] = stamp
+                    av := ssa.add_val(&mut sf, ty, cur_bb, ssa.DEF_FN_PARAM)
+                    next_bb := ssa.add_block(&mut sf)
+                    mut dtm := ssa.make_term(.IntrinsicCall)
+                    dtm.callee = hb.INTRINSIC_DROP
+                    dtm.arg_start = ssa.push_val_args(&mut sf, &[av])
+                    dtm.arg_len = 1
+                    dtm.target_a = next_bb
+                    _ := ssa.set_term(&mut sf, cur_bb, dtm)
+                    cur_bb = next_bb
+                }
+                if seen_map[ty] != stamp && ht.find_map_inst(&types, ty) >= 0 {
+                    seen_map[ty] = stamp
+                    dv := ssa.add_val(&mut sf, ty, cur_bb, ssa.DEF_TERM_RESULT)
+                    next_bb := ssa.add_block(&mut sf)
+                    mut mtm := ssa.make_term(.IntrinsicCall)
+                    mtm.callee = hb.INTRINSIC_MAP_NEW
+                    mtm.dest_val = dv
+                    mtm.target_a = next_bb
+                    _ := ssa.set_term(&mut sf, cur_bb, mtm)
+                    cur_bb = next_bb
+                }
+            }
+        }
+
+        for si in 0..hf.stmt_len {
+            st := hir.stmts[hf.stmt_start + si]
+            if st.kind == .TaskScope && st.expr_a >= 0 && st.expr_a < hf.expr_len {
+                sty := hir.exprs[hf.expr_start + st.expr_a].ty
+                if sty >= 0 && sty < nt {
+                    av := ssa.add_val(&mut sf, sty, cur_bb, ssa.DEF_FN_PARAM)
+                    dv := ssa.add_val(&mut sf, sty, cur_bb, ssa.DEF_TERM_RESULT)
+                    next_bb := ssa.add_block(&mut sf)
+                    mut ctm := ssa.make_term(.IntrinsicCall)
+                    ctm.callee = hb.INTRINSIC_CLONE
+                    ctm.arg_start = ssa.push_val_args(&mut sf, &[av])
+                    ctm.arg_len = 1
+                    ctm.dest_val = dv
+                    ctm.target_a = next_bb
+                    _ := ssa.set_term(&mut sf, cur_bb, ctm)
+                    cur_bb = next_bb
+                }
+            }
+        }
+
+        _ := ssa.set_return(&mut sf, cur_bb, -1, 0, 0)
+        prog.funcs[fidx] = move sf
     }
-    if obj.is_arm64(target) {
-        return arm64_isel.emit_program(&stub_prog, &hir, target)
-    }
-    x86_isel.emit_program(&stub_prog, &hir, target)
 }
 
-fn compile_single_fn_ssa(hir: &hb.HirProgram, fn_id: i32, run_opt: bool,
-    diags: &mut []diag.Diagnostic) -> (bool, ssa.SsaFunc) {
+fn strip_seed_keep_closures(hir: &hb.HirProgram, prog: &mut ssa.SsaProgram) {
+    for i in 0..hir.fns.len {
+        if i >= prog.funcs.len { break }
+        mut cl_insts: []ssa.SsaInst = []
+        for ii in 0..prog.funcs[i].insts.len {
+            if prog.funcs[i].insts[ii].kind == .ClosureMake {
+                cl_insts.push(prog.funcs[i].insts[ii])
+            }
+        }
+        mut clean := make_stub_ssa_func(&hir, i)
+        clean.insts = move cl_insts
+        prog.funcs[i] = move clean
+    }
+}
+
+fn remap_helper_fids_in_func(f: &mut ssa.SsaFunc, sp1: &ssa.SsaProgram, n_hir_fns: i32,
+    synth_name_to_fid: &Map<string, i32>) -> string {
+    for ti in 0..f.terms.len {
+        tm := f.terms[ti]
+        if tm.kind == .Call && tm.callee >= n_hir_fns {
+            if tm.callee >= sp1.fn_id_to_idx.len { return "oob_call_" + tm.callee.str() }
+            cidx := sp1.fn_id_to_idx[tm.callee]
+            if cidx < 0 || cidx >= sp1.funcs.len { return "bad_cidx_" + tm.callee.str() }
+            mapped := synth_name_to_fid.get_or(sp1.funcs[cidx].name, -1)
+            if mapped < 0 { return "call:" + sp1.funcs[cidx].name.clone() }
+            f.terms[ti].callee = mapped
+        }
+    }
+    for ii in 0..f.insts.len {
+        ins := f.insts[ii]
+        if ins.kind == .ConstFn && ins.aux >= n_hir_fns {
+            if ins.aux >= sp1.fn_id_to_idx.len { return "oob_constfn_" + ins.aux.str() }
+            cidx := sp1.fn_id_to_idx[ins.aux]
+            if cidx < 0 || cidx >= sp1.funcs.len { return "bad_cf_cidx_" + ins.aux.str() }
+            mapped := synth_name_to_fid.get_or(sp1.funcs[cidx].name, -1)
+            if mapped < 0 { return "constfn:" + sp1.funcs[cidx].name.clone() }
+            f.insts[ii].aux = mapped
+        }
+    }
+    ""
+}
+
+fn compile_single_fn_ssa_expanded(hir: &hb.HirProgram, fn_id: i32, run_opt: bool,
+    synth_name_to_fid: &Map<string, i32>, diags: &mut []diag.Diagnostic) -> (bool, string, ssa.SsaFunc) {
     mut body := mir_build.build_body(&hir, fn_id, &mut diags)
     if !mir_verify.verify_body(&hir.types, &body, &mut diags) {
-        return (false, make_stub_ssa_func(&hir, fn_id))
+        return (false, "mir_verify", make_stub_ssa_func(&hir, fn_id))
     }
     init := mir_init.check_init(&hir.types, &body, &mut diags)
     if !init.ok {
-        return (false, make_stub_ssa_func(&hir, fn_id))
+        return (false, "mir_init", make_stub_ssa_func(&hir, fn_id))
     }
     if !mir_borrowck.check_borrows(&hir.types, &body, &init, &mut diags) {
-        return (false, make_stub_ssa_func(&hir, fn_id))
+        return (false, "mir_borrowck", make_stub_ssa_func(&hir, fn_id))
     }
     mir_drop_elab.elaborate_drops(&hir.types, &mut body, &init)
     if !mir_verify.verify_body(&hir.types, &body, &mut diags) {
-        return (false, make_stub_ssa_func(&hir, fn_id))
+        return (false, "mir_verify_post_drop", make_stub_ssa_func(&hir, fn_id))
     }
     mut sf := ssa_lower.lower_body(&hir, &body, &mut diags)
     if !ssa_verify.verify_func(&hir.types, &sf, &mut diags) {
-        return (false, move sf)
+        return (false, "ssa_verify_pre", move sf)
+    }
+
+    // Wrap in a single-function program so structural eq/cmp/str + ssa_expand expand cleanly
+    mut sp1 := ssa.new_program(hir.fns.len, -1)
+    mut mask1: []bool = []
+    mask1.reserve(hir.fns.len)
+    for fi in 0..hir.fns.len {
+        _ := ssa.add_program_func(&mut sp1, make_stub_ssa_func(&hir, fi))
+        mask1.push(fi == fn_id)
+    }
+    fidx := if fn_id >= 0 && fn_id < sp1.fn_id_to_idx.len { sp1.fn_id_to_idx[fn_id] } else { fn_id }
+    sp1.funcs[fidx] = move sf
+    ssa_lower.lower_structural_eq_and_ord_masked(&hir, &mut sp1, &mask1)
+    _ := ssa_expand.expand_program(&hir.types, &mut sp1, sp1.funcs.len)
+
+    mut out_sf := replace(&mut sp1.funcs[fidx], ssa.empty_func())
+    remap_err := remap_helper_fids_in_func(&mut out_sf, &sp1, hir.fns.len, &synth_name_to_fid)
+    if remap_err != "" {
+        return (false, "remap(" + remap_err + ")", move out_sf)
+    }
+    if !ssa_verify.verify_func(&hir.types, &out_sf, &mut diags) {
+        return (false, "ssa_verify_post_expand", move out_sf)
     }
     if run_opt {
-        _ := ssa_opt.optimize_func(&hir.types, &mut sf, true, &mut diags)
-        if !ssa_verify.verify_func(&hir.types, &sf, &mut diags) {
-            return (false, move sf)
+        _ := ssa_opt.optimize_func(&hir.types, &mut out_sf, true, &mut diags)
+        if !ssa_verify.verify_func(&hir.types, &out_sf, &mut diags) {
+            return (false, "ssa_verify_post_opt", move out_sf)
         }
     }
-    (true, move sf)
-}
-
-// Extract a self-contained per-function ObjectModule fragment from `mini_mod`:
-//   - `.text` contains ONLY this function's machine code (rebased to 0)
-//   - `.rodata` contains ONLY this function's own rodata blobs (rebased to 0)
-//   - Symbol 0 is the defined function (size > 0); local rodata blobs have size > 0;
-//     external/cross-fragment refs (callees & runtime stubs) are emitted with `size = -1`
-//     so `resolve_cross_fragment_symbols` binds them cleanly after `object_module.merge_fragment`.
-fn extract_fn_fragment(mini_mod: &obj.ObjectModule, fn_name: string, is_entry: bool,
-    base_rodata_len: i32) -> (bool, obj.ObjectModule) {
-    mut fn_sym_idx := -1
-    for i in 0..mini_mod.symbols.len {
-        s := &mini_mod.symbols[i]
-        if s.kind == .Function && s.name == fn_name && s.size > 0 {
-            fn_sym_idx = i
-            break
-        }
-    }
-    if fn_sym_idx < 0 {
-        return (false, obj.new(mini_mod.target))
-    }
-
-    fsym := &mini_mod.symbols[fn_sym_idx]
-    fn_start := fsym.offset
-    fn_size := fsym.size
-    fn_end := fn_start + fn_size
-
-    // Align base_rodata_len up to 8 so fragment .rodata preserves 8-byte alignment of RC headers & blobs
-    ro_rem := base_rodata_len % 8
-    aligned_ro_base := if ro_rem == 0 { base_rodata_len } else { base_rodata_len + (8 - ro_rem) }
-
-    mut frag := obj.new(mini_mod.target)
-    if fn_size > 0 {
-        frag.text.reserve(fn_size)
-        bytes.extend_range(&mut frag.text, &mini_mod.text, fn_start, fn_end)
-    }
-    if mini_mod.rodata.len > aligned_ro_base {
-        frag.rodata.reserve(mini_mod.rodata.len - aligned_ro_base)
-        bytes.extend_range(&mut frag.rodata, &mini_mod.rodata, aligned_ro_base, mini_mod.rodata.len)
-    }
-
-    // Symbol 0: the function itself (defined)
-    _ := obj.add_symbol(&mut frag, fn_name.clone(), .Function, .Text, 0, fn_size, is_entry)
-
-    // Map mini_mod sym_id -> frag sym_id
-    mut sym_map: []i32 = []
-    for _ in 0..mini_mod.symbols.len { sym_map.push(-1) }
-    sym_map[fn_sym_idx] = 0
-
-    // Rebase relocations belonging to this function's .text or its own .rodata
-    for i in 0..mini_mod.relocs.len {
-        r := mini_mod.relocs[i]
-        in_fn_text := r.section == .Text && r.offset >= fn_start && r.offset < fn_end
-        in_fn_rodata := r.section == .Rodata && r.offset >= aligned_ro_base
-        if !in_fn_text && !in_fn_rodata { continue }
-
-        mut mapped_sym := sym_map[r.sym_id]
-        if mapped_sym < 0 {
-            os := &mini_mod.symbols[r.sym_id]
-            if os.section == .Rodata && os.offset >= aligned_ro_base {
-                // Local rodata blob owned by this fragment (size > 0 so cross-fragment resolver preserves it!)
-                ro_sz := if os.size > 0 { os.size } else { 1 }
-                mapped_sym = obj.add_symbol(&mut frag, os.name.clone(), os.kind, .Rodata,
-                    os.offset - aligned_ro_base, ro_sz, false)
-            } else {
-                // External-to-fragment reference (other user function or shared runtime stub): size = -1
-                mapped_sym = obj.add_symbol(&mut frag, os.name.clone(), os.kind, os.section,
-                    0, -1, false)
-            }
-            sym_map[r.sym_id] = mapped_sym
-        }
-        new_off := if in_fn_text { r.offset - fn_start } else { r.offset - aligned_ro_base }
-        _ := obj.add_reloc(&mut frag, r.section, new_off, r.kind, mapped_sym, r.addend, r.reg)
-    }
-
-    // Rebase external dynamic imports referenced within [fn_start, fn_end)
-    for i in 0..mini_mod.imports.len {
-        imp := &mini_mod.imports[i]
-        mut added_id := -1
-        for k in 0..imp.sites.len {
-            st := imp.sites[k]
-            if st >= fn_start && st < fn_end {
-                if added_id < 0 { added_id = obj.add_import(&mut frag, &imp.spec) }
-                obj.add_import_site(&mut frag, added_id, st - fn_start)
-            }
-        }
-    }
-
-    // Rebase debug ranges belonging to this function
-    for i in 0..mini_mod.debug_files.len {
-        _ := obj.add_debug_file(&mut frag, mini_mod.debug_files[i].clone())
-    }
-    for i in 0..mini_mod.func_ranges.len {
-        fr := &mini_mod.func_ranges[i]
-        if fr.start_byte >= fn_start && fr.end_byte <= fn_end {
-            obj.add_func_range(&mut frag, fr.name.clone(), fr.file_index, fr.line,
-                fr.start_byte - fn_start, fr.end_byte - fn_start)
-        }
-    }
-
-    (true, move frag)
-}
-
-// Compile a single function into a cached or freshly lowered `ObjectModule` fragment.
-pub fn compile_fn_fragment(cache: &mut FragmentCache, hir: &hb.HirProgram, fn_id: i32,
-    target: obj.TargetKind, run_opt: bool, base_rodata_len: i32,
-    diags: &mut []diag.Diagnostic) -> FnFragmentResult {
-    key := hash_fn_fragment(&hir, fn_id, target, run_opt)
-    (hit, cached_frag) := load_frag_cache(&mut cache, key, target)
-    if hit {
-        return FnFragmentResult {
-            ok: true, error: "", hash: key, from_cache: true, fragment: move cached_frag,
-        }
-    }
-
-    (ssa_ok, sf) := compile_single_fn_ssa(&hir, fn_id, run_opt, &mut diags)
-    if !ssa_ok {
-        return FnFragmentResult {
-            ok: false, error: "per-function MIR/SSA lowering failed for " + hir.fns[fn_id].name,
-            hash: key, from_cache: false, fragment: obj.new(target),
-        }
-    }
-
-    // Build single-function mini SsaProgram (all other functions remain empty stubs)
-    mut mini_prog := ssa.new_program(hir.fns.len, -1)
-    for fi in 0..hir.fns.len {
-        if fi == fn_id {
-            _ := ssa.add_program_func(&mut mini_prog, clone_ssa_func(&sf))
-        } else {
-            _ := ssa.add_program_func(&mut mini_prog, make_stub_ssa_func(&hir, fi))
-        }
-    }
-
-    mini_mod := if obj.is_arm64(target) {
-        arm64_isel.emit_program(&mini_prog, &hir, target)
-    } else {
-        x86_isel.emit_program(&mini_prog, &hir, target)
-    }
-
-    (ext_ok, frag) := extract_fn_fragment(&mini_mod, hir.fns[fn_id].name.clone(),
-        fn_id == hir.entry_fn, base_rodata_len)
-    if !ext_ok {
-        return FnFragmentResult {
-            ok: false, error: "failed to extract fragment for " + hir.fns[fn_id].name,
-            hash: key, from_cache: false, fragment: obj.new(target),
-        }
-    }
-
-    store_frag_cache(&mut cache, key, &frag)
-    FnFragmentResult {
-        ok: true, error: "", hash: key, from_cache: false, fragment: move frag,
-    }
+    (true, "", move out_sf)
 }
 
 // =========================================================================
@@ -1002,13 +1351,11 @@ pub fn compile_fn_fragment(cache: &mut FragmentCache, hir: &hb.HirProgram, fn_id
 // =========================================================================
 
 pub fn resolve_cross_fragment_symbols(m: &mut obj.ObjectModule) -> bool {
-    mut def_names: []string = []
-    mut def_ids: []i32 = []
+    mut def_map := Map<string, i32>::new()
     for i in 0..m.symbols.len {
         s := &m.symbols[i]
-        if s.size > 0 {
-            def_names.push(s.name.clone())
-            def_ids.push(i)
+        if s.size > 0 && s.name != "" && !def_map.contains(s.name) {
+            def_map.put(s.name.clone(), i)
         }
     }
 
@@ -1016,11 +1363,7 @@ pub fn resolve_cross_fragment_symbols(m: &mut obj.ObjectModule) -> bool {
         sid := m.relocs[ri].sym_id
         if sid < 0 || sid >= m.symbols.len { return false }
         if m.symbols[sid].size > 0 { continue }
-        target_name := m.symbols[sid].name.clone()
-        mut found := -1
-        for di in 0..def_names.len {
-            if def_names[di] == target_name { found = def_ids[di]; break }
-        }
+        found := def_map.get_or(m.symbols[sid].name, -1)
         if found < 0 { return false }
         m.relocs[ri].sym_id = found
     }
@@ -1042,11 +1385,17 @@ fn emit_native_executable(m: &obj.ObjectModule) -> []u8 {
     obj.emit_pe(&m, &pcfg)
 }
 
-// Compile an entire HirProgram using the per-function fragment cache.
-// Unchanged functions reuse cached fragments (0 re-lowering/re-opt/re-ISel);
-// merged via `object_module.merge_fragment` to produce 100% byte-identical executables.
+// Compile an entire HirProgram using the per-function ChunkOutput cache.
+// Unchanged functions reuse cached ChunkOutputs (0 re-lowering/re-opt/re-ISel/preamble re-emission);
+// merged via `object_module.merge_chunk_output` to produce 100% byte-identical executables.
 pub fn compile_program_cached(cache: &mut FragmentCache, hir: &hb.HirProgram,
     target: obj.TargetKind, run_opt: bool) -> CachedBuildResult {
+    empty_srcs := sources.new_store()
+    compile_program_cached_with_sources(&mut cache, &hir, target, run_opt, false, &empty_srcs)
+}
+
+pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.HirProgram,
+    target: obj.TargetKind, run_opt: bool, emit_debug: bool, srcs: &sources.SourceStore) -> CachedBuildResult {
     mut diags: []diag.Diagnostic = []
     mut recompiled: []i32 = []
     mut fn_hashes: []string = []
@@ -1062,9 +1411,41 @@ pub fn compile_program_cached(cache: &mut FragmentCache, hir: &hb.HirProgram,
         }
     }
 
-    // WASM path: cache verified post-opt SsaFuncs per content hash, emit canonical .wasm binary
+    mut tc := new_type_hash_cache(&hir.types)
+
+    // Synthesize whole-program structural eq/cmp/str + ssa_expand runtime helpers ONCE deterministically from HIR
+    mut synth_prog := ssa.new_program(hir.fns.len, hir.entry_fn)
+    for fi in 0..hir.fns.len {
+        _ := ssa.add_program_func(&mut synth_prog, make_stub_ssa_func(&hir, fi))
+    }
+    seed_hir_synth_stubs(&hir, &mut synth_prog)
+    mut all_mask: []bool = []
+    all_mask.reserve(synth_prog.funcs.len)
+    for _ in 0..synth_prog.funcs.len { all_mask.push(true) }
+    ssa_lower.lower_structural_eq_and_ord_masked(&hir, &mut synth_prog, &all_mask)
+    // Expand with entry_fn = -1 so runtime helpers are synthesized for ALL HIR functions
+    // (including library/derived methods not directly called from main), matching single-fn expansion.
+    synth_prog.entry_fn = -1
+    _ := ssa_expand.expand_program(&hir.types, &mut synth_prog, synth_prog.funcs.len)
+    synth_prog.entry_fn = hir.entry_fn
+
+    mut synth_name_to_fid := Map<string, i32>::new()
+    for si in hir.fns.len..synth_prog.funcs.len {
+        if run_opt {
+            _ := ssa_opt.optimize_func(&hir.types, &mut synth_prog.funcs[si], true, &mut diags)
+        }
+        synth_name_to_fid.put(synth_prog.funcs[si].name.clone(), synth_prog.funcs[si].fn_id)
+    }
+    arm_hints := if obj.is_arm64(target) {
+        arm64_isel.collect_preamble_hints(&hir.types, &synth_prog)
+    } else {
+        arm64_isel.empty_preamble_hints()
+    }
+    strip_seed_keep_closures(&hir, &mut synth_prog)
+
+    // WASM path: cache verified post-opt expanded SsaFuncs per content hash, emit canonical .wasm binary
     if target == .Wasm32 || target == .Wasm32Wasi {
-        mut ssa_prog := ssa.new_program(hir.fns.len, hir.entry_fn)
+        mut ssa_prog := ssa.new_program(hir.fns.len + synth_prog.funcs.len, hir.entry_fn)
         for fi in 0..hir.fns.len {
             hf := &hir.fns[fi]
             if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
@@ -1072,31 +1453,37 @@ pub fn compile_program_cached(cache: &mut FragmentCache, hir: &hb.HirProgram,
                 continue
             }
             total_fns += 1
-            key := hash_fn_fragment(&hir, fi, target, run_opt)
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, &mut tc)
             fn_hashes.push(key.clone())
-            widx := lookup_wasm_func(&cache, key)
-            if widx >= 0 {
+            widx := cache.wasm_index.get_or(key, -1)
+            if widx >= 0 && widx < cache.wasm_funcs.len {
                 hits += 1
                 mut cached_sf := clone_ssa_func(&cache.wasm_funcs[widx])
-                cached_sf.fn_id = fi
+                cached_sf.fn_id = hf.id
                 _ := ssa.add_program_func(&mut ssa_prog, move cached_sf)
             } else {
                 misses += 1
                 recompiled.push(fi)
-                (ok_fn, sf) := compile_single_fn_ssa(&hir, fi, run_opt, &mut diags)
+                (ok_fn, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, run_opt, &synth_name_to_fid, &mut diags)
                 if !ok_fn {
                     return CachedBuildResult {
-                        ok: false, error: "WASM per-function compilation failed for " + hf.name,
+                        ok: false, error: "WASM per-function compilation failed for " + hf.name + ": " + fail_stage,
                         module: obj.new(target), executable: [], total_fns: total_fns,
                         cache_hits: hits, cache_misses: misses,
                         recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
                         diagnostics: move diags,
                     }
                 }
-                cache.wasm_keys.push(move key)
+                idx := cache.wasm_funcs.len
+                cache.wasm_index.put(move key, idx)
                 cache.wasm_funcs.push(clone_ssa_func(&sf))
                 _ := ssa.add_program_func(&mut ssa_prog, move sf)
             }
+        }
+        ssa_prog.exp_clone_fns = synth_prog.exp_clone_fns.clone()
+        ssa_prog.exp_drop_fns = synth_prog.exp_drop_fns.clone()
+        for si in hir.fns.len..synth_prog.funcs.len {
+            _ := ssa.add_program_func(&mut ssa_prog, clone_ssa_func(&synth_prog.funcs[si]))
         }
         wasm_bin := wasm_isel.emit_wasm(&ssa_prog, &hir, target == .Wasm32Wasi)
         mut wmod := obj.new(target)
@@ -1109,43 +1496,129 @@ pub fn compile_program_cached(cache: &mut FragmentCache, hir: &hb.HirProgram,
         }
     }
 
-    // Native ARM64 / x86_64 path: emit shared runtime base + merge per-function ObjectModule fragments!
-    mut final_mod := emit_native_base_module(&hir, target)
-    base_rodata_len := final_mod.rodata.len
-
-    for fi in 0..hir.fns.len {
-        hf := &hir.fns[fi]
-        if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
-            fn_hashes.push("")
-            continue
-        }
-        total_fns += 1
-        res := compile_fn_fragment(&mut cache, &hir, fi, target, run_opt, base_rodata_len, &mut diags)
-        fn_hashes.push(res.hash.clone())
-        if !res.ok {
-            return CachedBuildResult {
-                ok: false, error: res.error, module: move final_mod, executable: [],
-                total_fns: total_fns, cache_hits: hits, cache_misses: misses,
-                recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
-                diagnostics: move diags,
+    // Native ARM64 / x86_64 path: emit shared runtime base ONCE + merge per-function ChunkOutputs!
+    mut final_mod := obj.new(target)
+    if obj.is_arm64(target) {
+        bctx := arm64_isel.emit_base_module_ctx(&synth_prog, &hir, target, &srcs, false, &arm_hints)
+        final_mod = move bctx.m
+        register_canonical_helper_aliases(&hir.types, &mut tc, &mut final_mod)
+        sh := move bctx.shared
+        for fi in 0..hir.fns.len {
+            hf := &hir.fns[fi]
+            if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
+                fn_hashes.push("")
+                continue
+            }
+            total_fns += 1
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, &mut tc)
+            fn_hashes.push(key.clone())
+            (hit, cached_ch) := load_chunk_cache(&mut cache, key, target)
+            mut ch := move cached_ch
+            if hit {
+                hits += 1
+            } else {
+                misses += 1
+                recompiled.push(fi)
+                (ssa_ok, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, run_opt, &synth_name_to_fid, &mut diags)
+                if !ssa_ok {
+                    return CachedBuildResult {
+                        ok: false, error: "per-function MIR/SSA lowering failed for " + hf.name + ": " + fail_stage,
+                        module: move final_mod, executable: [], total_fns: total_fns,
+                        cache_hits: hits, cache_misses: misses,
+                        recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                        diagnostics: move diags,
+                    }
+                }
+                ch = arm64_isel.emit_single_func(&sh, &sf, emit_debug)
+                canonicalize_chunk_for_cache(&hir.types, &mut tc, &final_mod, &mut ch)
+                store_chunk_cache(&mut cache, key, target, &ch)
+            }
+            fn_sym := if hf.id >= 0 && hf.id < sh.fn_syms.len { sh.fn_syms[hf.id] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &ch, fn_sym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging cached chunk for " + hf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
             }
         }
-        if res.from_cache {
-            hits += 1
-        } else {
-            misses += 1
-            recompiled.push(fi)
+        for si in hir.fns.len..synth_prog.funcs.len {
+            hsf := &synth_prog.funcs[si]
+            hch := arm64_isel.emit_single_func(&sh, &hsf, false)
+            hsym := if hsf.fn_id >= 0 && hsf.fn_id < sh.fn_syms.len { sh.fn_syms[hsf.fn_id] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &hch, hsym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging helper " + hsf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
         }
-        _ := obj.merge_fragment(&mut final_mod, &res.fragment)
-    }
-
-    if !resolve_cross_fragment_symbols(&mut final_mod) {
-        return CachedBuildResult {
-            ok: false, error: "unresolved cross-fragment symbol during link",
-            module: move final_mod, executable: [], total_fns: total_fns,
-            cache_hits: hits, cache_misses: misses,
-            recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
-            diagnostics: move diags,
+    } else {
+        bctx := x86_isel.emit_base_module_ctx(&synth_prog, &hir, target, &srcs, false)
+        final_mod = move bctx.m
+        register_canonical_helper_aliases(&hir.types, &mut tc, &mut final_mod)
+        sh := move bctx.shared
+        for fi in 0..hir.fns.len {
+            hf := &hir.fns[fi]
+            if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
+                fn_hashes.push("")
+                continue
+            }
+            total_fns += 1
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, &mut tc)
+            fn_hashes.push(key.clone())
+            (hit, cached_ch) := load_chunk_cache(&mut cache, key, target)
+            mut ch := move cached_ch
+            if hit {
+                hits += 1
+            } else {
+                misses += 1
+                recompiled.push(fi)
+                (ssa_ok, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, run_opt, &synth_name_to_fid, &mut diags)
+                if !ssa_ok {
+                    return CachedBuildResult {
+                        ok: false, error: "per-function MIR/SSA lowering failed for " + hf.name + ": " + fail_stage,
+                        module: move final_mod, executable: [], total_fns: total_fns,
+                        cache_hits: hits, cache_misses: misses,
+                        recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                        diagnostics: move diags,
+                    }
+                }
+                ch = x86_isel.emit_single_func(&sh, &sf, emit_debug)
+                canonicalize_chunk_for_cache(&hir.types, &mut tc, &final_mod, &mut ch)
+                store_chunk_cache(&mut cache, key, target, &ch)
+            }
+            fidx := if hf.id >= 0 && hf.id < sh.fn_id_to_idx.len { sh.fn_id_to_idx[hf.id] } else { -1 }
+            fn_sym := if fidx >= 0 && fidx < sh.fn_syms.len { sh.fn_syms[fidx] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &ch, fn_sym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging cached chunk for " + hf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
+        }
+        for si in hir.fns.len..synth_prog.funcs.len {
+            hsf := &synth_prog.funcs[si]
+            hch := x86_isel.emit_single_func(&sh, &hsf, false)
+            fidx := if hsf.fn_id >= 0 && hsf.fn_id < sh.fn_id_to_idx.len { sh.fn_id_to_idx[hsf.fn_id] } else { -1 }
+            hsym := if fidx >= 0 && fidx < sh.fn_syms.len { sh.fn_syms[fidx] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &hch, hsym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging helper " + hsf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
         }
     }
 

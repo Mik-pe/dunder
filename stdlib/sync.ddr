@@ -1,5 +1,6 @@
 capability unsafe
 
+import std.ffi as ffi
 import std.net as net
 import std.signal as signal
 import sys
@@ -28,6 +29,12 @@ extern "C" {
     @link_name("ioctl")
     @thread_safe
     fn sync_c_ioctl(fd: i32, req: usize, ...) -> i32
+    @link_name("__ulock_wait")
+    @thread_safe
+    fn sync_darwin_ulock_wait(operation: u32, address: ptr, value: u64, timeout_us: u32) -> i32
+    @link_name("__ulock_wake")
+    @thread_safe
+    fn sync_darwin_ulock_wake(operation: u32, address: ptr, wake_value: u64) -> i32
 }
 
 @link("kernel32")
@@ -64,55 +71,12 @@ extern "system" {
     fn sync_win_cv_wake_all(cv: ptr)
 }
 
-@link(darwin = "pthread", linux = "pthread", android = "c")
-extern "C" {
-    @link_name("pthread_mutex_init")
-    @thread_safe
-    fn sync_pthread_mutex_init(mtx: ptr, attr: ptr) -> i32
-    @link_name("pthread_mutex_destroy")
-    @thread_safe
-    fn sync_pthread_mutex_destroy(mtx: ptr) -> i32
-    @link_name("pthread_mutex_lock")
-    @thread_safe
-    fn sync_pthread_mutex_lock(mtx: ptr) -> i32
-    @link_name("pthread_mutex_trylock")
-    @thread_safe
-    fn sync_pthread_mutex_trylock(mtx: ptr) -> i32
-    @link_name("pthread_mutex_unlock")
-    @thread_safe
-    fn sync_pthread_mutex_unlock(mtx: ptr) -> i32
-    @link_name("pthread_cond_init")
-    @thread_safe
-    fn sync_pthread_cond_init(cond: ptr, attr: ptr) -> i32
-    @link_name("pthread_cond_destroy")
-    @thread_safe
-    fn sync_pthread_cond_destroy(cond: ptr) -> i32
-    @link_name("pthread_cond_wait")
-    @thread_safe
-    fn sync_pthread_cond_wait(cond: ptr, mtx: ptr) -> i32
-    @link_name("pthread_cond_timedwait")
-    @thread_safe
-    fn sync_pthread_cond_timedwait(cond: ptr, mtx: ptr, abstime: ptr) -> i32
-    @link_name("pthread_cond_signal")
-    @thread_safe
-    fn sync_pthread_cond_signal(cond: ptr) -> i32
-    @link_name("pthread_cond_broadcast")
-    @thread_safe
-    fn sync_pthread_cond_broadcast(cond: ptr) -> i32
-    @link_name("clock_gettime")
-    @thread_safe
-    fn sync_clock_gettime(clk_id: i32, tp: ptr) -> i32
-}
-
 @thread_safe
 unsafe fn sync_page_bytes() -> usize {
     if target_is("darwin") { return usize(16384) }
     if target_is("linux") || target_is("android") { return usize(4096) }
     usize(4096)
 }
-
-@thread_safe
-unsafe fn mini_pool_bytes() -> i64 { 16384 }
 
 @thread_safe
 unsafe fn align_up(value: usize, align: usize) -> usize {
@@ -159,36 +123,6 @@ unsafe fn sync_munmap(raw: ptr, length: usize) {
 }
 
 @thread_safe
-unsafe fn unmap_extra_slabs(pool: ptr) {
-    mut extra := load_ptr(ptr(usize(pool) + usize(240)))
-    store_ptr(ptr(usize(pool) + usize(240)), ptr(0))
-    while usize(extra) != usize(0) {
-        next := load_ptr(extra)
-        slab_len := load_i64(ptr(usize(extra) + usize(8)))
-        sync_munmap(extra, usize(slab_len))
-        extra = next
-    }
-}
-
-@thread_safe
-unsafe fn reset_mini_pool(pool: ptr) {
-    if usize(pool) == usize(0) || !target_is("native") { return }
-    unmap_extra_slabs(pool)
-    sys.memory_zero(pool, usize(512))
-}
-
-@thread_safe
-unsafe fn unmap_mini_pool(pool: ptr, pool_size: i64) {
-    if usize(pool) == usize(0) { return }
-    if target_is("native") {
-        unmap_extra_slabs(pool)
-        sync_munmap(pool, usize(pool_size))
-    } else {
-        sys.pool_free(pool)
-    }
-}
-
-@thread_safe
 unsafe fn spin_lock(lock: ptr) {
     mut spins: i32 = 0
     while sys.atomic_cas_i64(lock, 0, 1) != 0 {
@@ -204,6 +138,244 @@ unsafe fn spin_lock(lock: ptr) {
 unsafe fn spin_unlock(lock: ptr) {
     sys.atomic_store_i64(lock, 0)
 }
+
+// =========================================================================
+// OS Futex Primitives (Darwin __ulock_*, Linux/Android SYS_futex)
+// =========================================================================
+
+@thread_safe
+unsafe fn futex_wait(uaddr: ptr, expected: u32, timeout_ms: i64) -> bool {
+    if timeout_ms == 0 { return false }
+    if target_is("darwin") {
+        op := u32(0x01000001) // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+        if timeout_ms < 0 {
+            while true {
+                rc := sync_darwin_ulock_wait(op, uaddr, u64(expected), u32(0))
+                if rc == -4 { continue } // EINTR
+                return true
+            }
+        }
+        deadline := sys.now_ms() + timeout_ms
+        while true {
+            rem := deadline - sys.now_ms()
+            if rem <= 0 { return false }
+            chunk: i64 = if rem > 1000000 { i64(1000000) } else { rem }
+            us := u32(chunk * 1000)
+            rc := sync_darwin_ulock_wait(op, uaddr, u64(expected), us)
+            if rc == -60 {
+                if sys.now_ms() >= deadline { return false }
+                continue
+            }
+            if rc == -4 { continue }
+            return true
+        }
+    }
+    if target_is("linux") || target_is("android") {
+        // SYS_futex = 98 (ARM64; mapped to 202 on x86-64 by backend), FUTEX_WAIT_PRIVATE = 128
+        if timeout_ms < 0 {
+            while true {
+                rc := sys.linux_syscall(98, i64(usize(uaddr)), 128, i64(expected), 0, 0, 0)
+                if rc == -4 { continue } // EINTR
+                return true
+            }
+        }
+        deadline := sys.now_ms() + timeout_ms
+        while true {
+            rem := deadline - sys.now_ms()
+            if rem <= 0 { return false }
+            mut ts: [i64; 2] = [rem / 1000, (rem % 1000) * 1000000]
+            rc := sys.linux_syscall(98, i64(usize(uaddr)), 128, i64(expected), i64(usize(addr(&ts[0]))), 0, 0)
+            if rc == -110 { return false } // ETIMEDOUT
+            if rc == -4 { continue } // EINTR
+            return true
+        }
+    }
+    if timeout_ms > 0 {
+        sys.sleep_ms(if timeout_ms > 1 { 1 } else { timeout_ms })
+        return false
+    }
+    sys.sleep_ms(1)
+    true
+}
+
+@thread_safe
+unsafe fn futex_wake_one(uaddr: ptr) {
+    if target_is("darwin") {
+        _ := sync_darwin_ulock_wake(u32(0x01000001), uaddr, u64(0))
+    } else if target_is("linux") || target_is("android") {
+        _ := sys.linux_syscall(98, i64(usize(uaddr)), 129, 1, 0, 0, 0)
+    }
+}
+
+@thread_safe
+unsafe fn futex_wake_all(uaddr: ptr) {
+    if target_is("darwin") {
+        _ := sync_darwin_ulock_wake(u32(0x01000101), uaddr, u64(0))
+    } else if target_is("linux") || target_is("android") {
+        _ := sys.linux_syscall(98, i64(usize(uaddr)), 129, 2147483647, 0, 0, 0)
+    }
+}
+
+// =========================================================================
+// SyncSlab: 64 KiB page-allocated blocks with ABA-safe lock-free free lists
+// for 64 B / 128 B / 256 B slots.
+// =========================================================================
+
+const SLAB_MAGIC: u32 = u32(0x53594e43)
+const SLAB_BLOCK_BYTES: usize = usize(65536)
+const SLAB_MAX_BLOCKS: i32 = 4096
+
+@repr(C, align(64))
+struct SlabClassHead {
+    head: i64,
+    _pad: [u8; 56],
+}
+
+@repr(C)
+struct SlabBlockHeader {
+    magic: u32,
+    block_id: u32,
+    class_idx: u32,
+    slot_size: u32,
+}
+
+static mut SLAB_HEADS: [SlabClassHead; 3] = zeroed()
+static mut SLAB_ALLOC_LOCK: i64 = 0
+static mut SLAB_NUM_BLOCKS: u32 = u32(0)
+static mut SLAB_BLOCKS: [i64; 4096] = [0; 4096]
+
+@thread_safe
+unsafe fn slab_class_for(bytes: usize) -> (i32, usize) {
+    if bytes <= usize(64) { return (0, usize(64)) }
+    if bytes <= usize(128) { return (1, usize(128)) }
+    (2, usize(256))
+}
+
+@thread_safe
+unsafe fn slab_alloc_64k_aligned() -> ptr {
+    if target_is("windows") {
+        blk := sync_mmap(SLAB_BLOCK_BYTES)
+        assert(usize(blk).bit_and(usize(65535)) == usize(0))
+        return blk
+    }
+    raw := sync_mmap(usize(131072))
+    raw_u := usize(raw)
+    rem := raw_u.bit_and(usize(65535))
+    aligned_u := if rem == usize(0) { raw_u } else { raw_u + (SLAB_BLOCK_BYTES - rem) }
+    prefix := aligned_u - raw_u
+    suffix := (raw_u + usize(131072)) - (aligned_u + SLAB_BLOCK_BYTES)
+    if prefix > usize(0) { sync_munmap(raw, prefix) }
+    if suffix > usize(0) { sync_munmap(ptr(aligned_u + SLAB_BLOCK_BYTES), suffix) }
+    ptr(aligned_u)
+}
+
+@thread_safe
+unsafe fn slab_pop(cls: i32, slot_sz: usize) -> ptr {
+    head_ptr := addr(&mut SLAB_HEADS[cls].head)
+    while true {
+        cur := sys.atomic_load_i64(head_ptr)
+        enc := u32(cur.bit_and(0xffffffff))
+        if enc == u32(0) { return ptr(0) }
+        slot_id := enc - u32(1)
+        b_idx := i32(slot_id.shr(12))
+        s_idx := usize(slot_id.bit_and(u32(0xfff)))
+        b_base := usize(sys.atomic_load_i64(addr(&SLAB_BLOCKS[b_idx])))
+        slot_p := ptr(b_base + s_idx * slot_sz)
+        next_enc := sys.atomic_load_u32(slot_p)
+        next_tag := u32(cur.shr(32).bit_and(0xffffffff)).wrapping_add(u32(1))
+        next_head := i64(next_tag).shl(32).bit_or(i64(next_enc))
+        if sys.atomic_cas_i64(head_ptr, cur, next_head) == cur {
+            sys.memory_zero(slot_p, slot_sz)
+            return slot_p
+        }
+    }
+    ptr(0)
+}
+
+@thread_safe
+unsafe fn sync_slab_alloc(bytes: usize) -> ptr {
+    pair := slab_class_for(bytes)
+    cls := pair.0
+    slot_sz := pair.1
+    if !target_is("native") {
+        p := sys.pool_alloc_try(slot_sz)
+        assert(usize(p) != usize(0))
+        sys.memory_zero(p, slot_sz)
+        return p
+    }
+    fast := slab_pop(cls, slot_sz)
+    if usize(fast) != usize(0) { return fast }
+
+    spin_lock(addr(&mut SLAB_ALLOC_LOCK))
+    recheck := slab_pop(cls, slot_sz)
+    if usize(recheck) != usize(0) {
+        spin_unlock(addr(&mut SLAB_ALLOC_LOCK))
+        return recheck
+    }
+    b_idx := sys.atomic_load_u32(addr(&SLAB_NUM_BLOCKS))
+    assert(i32(b_idx) < SLAB_MAX_BLOCKS)
+    blk := slab_alloc_64k_aligned()
+    blk_u := usize(blk)
+    store_u32(ptr(blk_u + offset_of(SlabBlockHeader, magic)), SLAB_MAGIC)
+    store_u32(ptr(blk_u + offset_of(SlabBlockHeader, block_id)), b_idx)
+    store_u32(ptr(blk_u + offset_of(SlabBlockHeader, class_idx)), u32(cls))
+    store_u32(ptr(blk_u + offset_of(SlabBlockHeader, slot_size)), u32(slot_sz))
+    sys.atomic_store_i64(addr(&mut SLAB_BLOCKS[i32(b_idx)]), i64(blk_u))
+    sys.atomic_store_u32(addr(&mut SLAB_NUM_BLOCKS), b_idx + u32(1))
+    sys.atomic_fence()
+
+    n_slots := SLAB_BLOCK_BYTES / slot_sz
+    for s in 2..(i32(n_slots) - 1) {
+        next_enc := (b_idx.shl(12)).bit_or(u32(s + 1)) + u32(1)
+        store_u32(ptr(blk_u + usize(s) * slot_sz), next_enc)
+    }
+    first_enc := (b_idx.shl(12)).bit_or(u32(2)) + u32(1)
+    last_p := ptr(blk_u + (n_slots - usize(1)) * slot_sz)
+    head_ptr := addr(&mut SLAB_HEADS[cls].head)
+    while true {
+        cur := sys.atomic_load_i64(head_ptr)
+        cur_enc := u32(cur.bit_and(0xffffffff))
+        sys.atomic_store_u32(last_p, cur_enc)
+        next_tag := u32(cur.shr(32).bit_and(0xffffffff)).wrapping_add(u32(1))
+        next_head := i64(next_tag).shl(32).bit_or(i64(first_enc))
+        if sys.atomic_cas_i64(head_ptr, cur, next_head) == cur { break }
+    }
+    spin_unlock(addr(&mut SLAB_ALLOC_LOCK))
+
+    slot1 := ptr(blk_u + slot_sz)
+    sys.memory_zero(slot1, slot_sz)
+    slot1
+}
+
+@thread_safe
+unsafe fn sync_slab_free(p: ptr) {
+    if usize(p) == usize(0) { return }
+    if !target_is("native") {
+        sys.pool_free(p)
+        return
+    }
+    p_u := usize(p)
+    blk_u := p_u - p_u.bit_and(usize(65535))
+    assert(load_u32(ptr(blk_u + offset_of(SlabBlockHeader, magic))) == SLAB_MAGIC)
+    b_idx := load_u32(ptr(blk_u + offset_of(SlabBlockHeader, block_id)))
+    cls := i32(load_u32(ptr(blk_u + offset_of(SlabBlockHeader, class_idx))))
+    slot_sz := usize(load_u32(ptr(blk_u + offset_of(SlabBlockHeader, slot_size))))
+    s_idx := u32((p_u - blk_u) / slot_sz)
+    enc := (b_idx.shl(12)).bit_or(s_idx) + u32(1)
+    head_ptr := addr(&mut SLAB_HEADS[cls].head)
+    while true {
+        cur := sys.atomic_load_i64(head_ptr)
+        cur_enc := u32(cur.bit_and(0xffffffff))
+        sys.atomic_store_u32(p, cur_enc)
+        next_tag := u32(cur.shr(32).bit_and(0xffffffff)).wrapping_add(u32(1))
+        next_head := i64(next_tag).shl(32).bit_or(i64(enc))
+        if sys.atomic_cas_i64(head_ptr, cur, next_head) == cur { return }
+    }
+}
+
+// =========================================================================
+// Optional Poll-FD Helpers (used ONLY when .fd() / register_poll() / select_ready() called)
+// =========================================================================
 
 @thread_safe
 unsafe fn wake_pair_open() -> (i32, i32, i64) {
@@ -232,10 +404,11 @@ unsafe fn wake_pair_signal(rfd: i32, wfd: i32, is_efd: i64) {
         mut val: u64 = 1
         _ := sys.linux_syscall(64, i64(rfd), i64(usize(addr(&val))), 8, 0, 0, 0)
     } else if wfd >= 0 {
-        mut b: i64 = 1
         if target_is("darwin") {
+            mut b: i64 = 1
             _ := sync_c_write(wfd, addr(&b), usize(1))
         } else if target_is("linux") || target_is("android") {
+            mut b: i64 = 1
             _ := sys.linux_syscall(64, i64(wfd), i64(usize(addr(&b))), 1, 0, 0, 0)
         }
     }
@@ -247,10 +420,11 @@ unsafe fn wake_pair_drain(rfd: i32, is_efd: i64) {
         mut val: u64 = 0
         while sys.linux_syscall(63, i64(rfd), i64(usize(addr(&mut val))), 8, 0, 0, 0) > 0 {}
     } else if rfd >= 0 {
-        mut buf: [u64; 8] = [0; 8]
         if target_is("darwin") {
+            mut buf: [u64; 8] = [0; 8]
             while sync_c_read(rfd, addr(&mut buf[0]), usize(64)) > 0 {}
         } else if target_is("linux") || target_is("android") {
+            mut buf: [u64; 8] = [0; 8]
             while sys.linux_syscall(63, i64(rfd), i64(usize(addr(&mut buf[0]))), 64, 0, 0, 0) > 0 {}
         }
     }
@@ -305,8 +479,150 @@ unsafe fn poll_fd_ready_zero(fd: i32) -> bool {
 }
 
 // =========================================================================
-// AtomicI64 & AtomicBool
+// Shared WaitTarget & WaiterList (for futex/Windows CV registration)
 // =========================================================================
+
+@repr(C)
+struct WaitTarget {
+    seq: u32,
+    _pad: u32,
+    win_srw: usize,
+    win_cv: usize,
+}
+
+@repr(C)
+struct WaiterList {
+    items: ptr,
+    len: i32,
+    cap: i32,
+    waking: u32,
+    _pad: u32,
+}
+
+@thread_safe
+unsafe fn wait_target_init(wt: ptr) {
+    store_u32(ptr(usize(wt) + offset_of(WaitTarget, seq)), u32(0))
+    if target_is("windows") {
+        sync_win_srw_init(ptr(usize(wt) + offset_of(WaitTarget, win_srw)))
+        sync_win_cv_init(ptr(usize(wt) + offset_of(WaitTarget, win_cv)))
+    }
+}
+
+@thread_safe
+unsafe fn wait_target_wake(wt: ptr) {
+    if usize(wt) == usize(0) { return }
+    seq_p := ptr(usize(wt) + offset_of(WaitTarget, seq))
+    _ := sys.atomic_fetch_add_u32(seq_p, u32(1))
+    if target_is("windows") {
+        srw_p := ptr(usize(wt) + offset_of(WaitTarget, win_srw))
+        cv_p := ptr(usize(wt) + offset_of(WaitTarget, win_cv))
+        sync_win_srw_lock(srw_p)
+        sync_win_cv_wake_all(cv_p)
+        sync_win_srw_unlock(srw_p)
+    } else {
+        futex_wake_all(seq_p)
+    }
+}
+
+@thread_safe
+unsafe fn wait_target_sleep(wt: ptr, expected_seq: u32, timeout_ms: i64) -> bool {
+    if target_is("windows") {
+        srw_p := ptr(usize(wt) + offset_of(WaitTarget, win_srw))
+        cv_p := ptr(usize(wt) + offset_of(WaitTarget, win_cv))
+        seq_p := ptr(usize(wt) + offset_of(WaitTarget, seq))
+        sync_win_srw_lock(srw_p)
+        if sys.atomic_load_u32(seq_p) != expected_seq {
+            sync_win_srw_unlock(srw_p)
+            return true
+        }
+        w_ms := if timeout_ms < 0 { u32(0xffffffff) } else if timeout_ms == 0 { u32(0) } else { u32(timeout_ms) }
+        ok := sync_win_cv_sleep(cv_p, srw_p, w_ms, u32(0)) != 0
+        sync_win_srw_unlock(srw_p)
+        return ok
+    }
+    futex_wait(ptr(usize(wt) + offset_of(WaitTarget, seq)), expected_seq, timeout_ms)
+}
+
+@thread_safe
+unsafe fn waiter_list_push(wl: ptr, target: ptr) {
+    arr_p := ptr(usize(wl) + offset_of(WaiterList, items))
+    len_p := ptr(usize(wl) + offset_of(WaiterList, len))
+    cap_p := ptr(usize(wl) + offset_of(WaiterList, cap))
+    mut arr := load_ptr(arr_p)
+    n := load_i32(len_p)
+    mut cap := load_i32(cap_p)
+    if n >= cap {
+        mut next_cap := if cap < 8 { 8 } else { cap * 2 }
+        next_bytes := align_up(usize(next_cap) * usize(8), sync_page_bytes())
+        next_arr := sync_mmap(next_bytes)
+        if n > 0 && usize(arr) != usize(0) {
+            sys.memory_copy(next_arr, arr, usize(n) * usize(8))
+        }
+        if usize(arr) != usize(0) {
+            old_bytes := align_up(usize(cap) * usize(8), sync_page_bytes())
+            sync_munmap(arr, old_bytes)
+        }
+        arr = next_arr
+        cap = i32(next_bytes / usize(8))
+        store_ptr(arr_p, arr)
+        store_i32(cap_p, cap)
+    }
+    store_ptr(ptr(usize(arr) + usize(n) * usize(8)), target)
+    store_i32(len_p, n + 1)
+}
+
+@thread_safe
+unsafe fn waiter_list_remove(wl: ptr, target: ptr) -> bool {
+    arr := load_ptr(ptr(usize(wl) + offset_of(WaiterList, items)))
+    len_p := ptr(usize(wl) + offset_of(WaiterList, len))
+    n := load_i32(len_p)
+    for i in 0..n {
+        slot := ptr(usize(arr) + usize(i) * usize(8))
+        if load_ptr(slot) == target {
+            if i < n - 1 {
+                last := load_ptr(ptr(usize(arr) + usize(n - 1) * usize(8)))
+                store_ptr(slot, last)
+            }
+            store_i32(len_p, n - 1)
+            return true
+        }
+    }
+    false
+}
+
+@thread_safe
+unsafe fn waiter_list_free(wl: ptr) {
+    if usize(wl) == usize(0) { return }
+    arr := load_ptr(ptr(usize(wl) + offset_of(WaiterList, items)))
+    cap := load_i32(ptr(usize(wl) + offset_of(WaiterList, cap)))
+    if usize(arr) != usize(0) {
+        sync_munmap(arr, align_up(usize(cap) * usize(8), sync_page_bytes()))
+    }
+    sync_slab_free(wl)
+}
+
+// =========================================================================
+// AtomicI64, AtomicU32 & AtomicBool
+// =========================================================================
+
+@repr(C)
+struct AtomicI64Header {
+    refcount: i64,
+    value: i64,
+}
+
+@repr(C)
+struct AtomicU32Header {
+    refcount: i64,
+    value: u32,
+    _pad: u32,
+}
+
+@repr(C)
+struct AtomicBoolHeader {
+    refcount: i64,
+    value: i64,
+}
 
 @resource(dispose)
 pub opaque struct AtomicI64 { state: ptr }
@@ -317,9 +633,9 @@ impl AtomicI64 {
     @thread_safe
     pub fn new(initial: i64) -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), initial)
+            st := sync_slab_alloc(size_of(AtomicI64Header))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(AtomicI64Header, refcount)), 1)
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(AtomicI64Header, value)), initial)
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -328,7 +644,7 @@ impl AtomicI64 {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(AtomicI64Header, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -336,19 +652,19 @@ impl AtomicI64 {
 
     @thread_safe
     pub fn load(&self) -> i64 {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) }
+        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + offset_of(AtomicI64Header, value))) }
         0
     }
 
     @thread_safe
     pub fn store(&self, value: i64) {
-        unsafe { sys.atomic_store_i64(ptr(usize(self.state) + usize(8)), value) }
+        unsafe { sys.atomic_store_i64(ptr(usize(self.state) + offset_of(AtomicI64Header, value)), value) }
     }
 
     @thread_safe
     pub fn swap(&self, value: i64) -> i64 {
         unsafe {
-            val_ptr := ptr(usize(self.state) + usize(8))
+            val_ptr := ptr(usize(self.state) + offset_of(AtomicI64Header, value))
             while true {
                 cur := sys.atomic_load_i64(val_ptr)
                 if sys.atomic_cas_i64(val_ptr, cur, value) == cur { return cur }
@@ -360,7 +676,7 @@ impl AtomicI64 {
     @thread_safe
     pub fn compare_exchange(&self, expected: i64, desired: i64) -> (bool, i64) {
         unsafe {
-            prev := sys.atomic_cas_i64(ptr(usize(self.state) + usize(8)), expected, desired)
+            prev := sys.atomic_cas_i64(ptr(usize(self.state) + offset_of(AtomicI64Header, value)), expected, desired)
             return (prev == expected, prev)
         }
         (false, 0)
@@ -368,7 +684,7 @@ impl AtomicI64 {
 
     @thread_safe
     pub fn fetch_add(&self, delta: i64) -> i64 {
-        unsafe { return sys.atomic_fetch_add_i64(ptr(usize(self.state) + usize(8)), delta) }
+        unsafe { return sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(AtomicI64Header, value)), delta) }
         0
     }
 
@@ -383,8 +699,8 @@ impl AtomicI64 {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                sync_munmap(st, sync_page_bytes())
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(AtomicI64Header, refcount)), -1) == 1 {
+                sync_slab_free(st)
             }
         }
     }
@@ -399,9 +715,9 @@ impl AtomicU32 {
     @thread_safe
     pub fn new(initial: u32) -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_u32(ptr(usize(st) + usize(8)), initial)
+            st := sync_slab_alloc(size_of(AtomicU32Header))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(AtomicU32Header, refcount)), 1)
+            sys.atomic_store_u32(ptr(usize(st) + offset_of(AtomicU32Header, value)), initial)
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -410,7 +726,7 @@ impl AtomicU32 {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(AtomicU32Header, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -418,19 +734,19 @@ impl AtomicU32 {
 
     @thread_safe
     pub fn load(&self) -> u32 {
-        unsafe { return sys.atomic_load_u32(ptr(usize(self.state) + usize(8))) }
+        unsafe { return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(AtomicU32Header, value))) }
         u32(0)
     }
 
     @thread_safe
     pub fn store(&self, value: u32) {
-        unsafe { sys.atomic_store_u32(ptr(usize(self.state) + usize(8)), value) }
+        unsafe { sys.atomic_store_u32(ptr(usize(self.state) + offset_of(AtomicU32Header, value)), value) }
     }
 
     @thread_safe
     pub fn swap(&self, value: u32) -> u32 {
         unsafe {
-            val_ptr := ptr(usize(self.state) + usize(8))
+            val_ptr := ptr(usize(self.state) + offset_of(AtomicU32Header, value))
             while true {
                 cur := sys.atomic_load_u32(val_ptr)
                 if sys.atomic_cas_u32(val_ptr, cur, value) == cur { return cur }
@@ -442,7 +758,7 @@ impl AtomicU32 {
     @thread_safe
     pub fn compare_exchange(&self, expected: u32, desired: u32) -> (bool, u32) {
         unsafe {
-            prev := sys.atomic_cas_u32(ptr(usize(self.state) + usize(8)), expected, desired)
+            prev := sys.atomic_cas_u32(ptr(usize(self.state) + offset_of(AtomicU32Header, value)), expected, desired)
             return (prev == expected, prev)
         }
         (false, u32(0))
@@ -450,7 +766,7 @@ impl AtomicU32 {
 
     @thread_safe
     pub fn fetch_add(&self, delta: u32) -> u32 {
-        unsafe { return sys.atomic_fetch_add_u32(ptr(usize(self.state) + usize(8)), delta) }
+        unsafe { return sys.atomic_fetch_add_u32(ptr(usize(self.state) + offset_of(AtomicU32Header, value)), delta) }
         u32(0)
     }
 
@@ -465,193 +781,8 @@ impl AtomicU32 {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                sync_munmap(st, sync_page_bytes())
-            }
-        }
-    }
-}
-
-// =========================================================================
-// Mutex & Condvar (OS pthread / Win32 SRWLOCK primitives)
-// Layout in mmap'd page:
-//   [0]     refcount (i64)
-//   [16..]  OS mutex / condvar object
-// =========================================================================
-
-@resource(dispose)
-pub opaque struct Mutex { state: ptr }
-unsafe impl Sendable for Mutex {}
-unsafe impl Sync for Mutex {}
-
-impl Mutex {
-    @thread_safe
-    pub fn new() -> Self {
-        unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            obj := ptr(usize(st) + usize(16))
-            if target_is("windows") {
-                sync_win_srw_init(obj)
-            } else {
-                _ := sync_pthread_mutex_init(obj, ptr(0))
-            }
-            return Self { state: st }
-        }
-        unsafe { Self { state: ptr(0) } }
-    }
-
-    @thread_safe
-    pub fn clone_handle(&self) -> Self {
-        unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
-            return Self { state: self.state }
-        }
-        unsafe { Self { state: ptr(0) } }
-    }
-
-    @thread_safe
-    pub fn lock(&self) {
-        unsafe {
-            obj := ptr(usize(self.state) + usize(16))
-            if target_is("windows") { sync_win_srw_lock(obj) }
-            else { _ := sync_pthread_mutex_lock(obj) }
-        }
-    }
-
-    @thread_safe
-    pub fn try_lock(&self) -> bool {
-        unsafe {
-            obj := ptr(usize(self.state) + usize(16))
-            if target_is("windows") { return sync_win_srw_try_lock(obj) != u8(0) }
-            return sync_pthread_mutex_trylock(obj) == 0
-        }
-        false
-    }
-
-    @thread_safe
-    pub fn unlock(&self) {
-        unsafe {
-            obj := ptr(usize(self.state) + usize(16))
-            if target_is("windows") { sync_win_srw_unlock(obj) }
-            else { _ := sync_pthread_mutex_unlock(obj) }
-        }
-    }
-
-    @thread_safe
-    fn dispose(&mut self) {
-        unsafe {
-            st := self.state
-            self.state = ptr(0)
-            if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                if !target_is("windows") {
-                    _ := sync_pthread_mutex_destroy(ptr(usize(st) + usize(16)))
-                }
-                sync_munmap(st, sync_page_bytes())
-            }
-        }
-    }
-}
-
-@resource(dispose)
-pub opaque struct Condvar { state: ptr }
-unsafe impl Sendable for Condvar {}
-unsafe impl Sync for Condvar {}
-
-impl Condvar {
-    @thread_safe
-    pub fn new() -> Self {
-        unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            obj := ptr(usize(st) + usize(16))
-            if target_is("windows") {
-                sync_win_cv_init(obj)
-            } else {
-                _ := sync_pthread_cond_init(obj, ptr(0))
-            }
-            return Self { state: st }
-        }
-        unsafe { Self { state: ptr(0) } }
-    }
-
-    @thread_safe
-    pub fn clone_handle(&self) -> Self {
-        unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
-            return Self { state: self.state }
-        }
-        unsafe { Self { state: ptr(0) } }
-    }
-
-    @thread_safe
-    pub fn wait(&self, mtx: &Mutex) {
-        unsafe {
-            c_obj := ptr(usize(self.state) + usize(16))
-            m_obj := ptr(usize(mtx.state) + usize(16))
-            if target_is("windows") {
-                _ := sync_win_cv_sleep(c_obj, m_obj, u32(0xffffffff), u32(0))
-            } else {
-                _ := sync_pthread_cond_wait(c_obj, m_obj)
-            }
-        }
-    }
-
-    @thread_safe
-    pub fn wait_timeout_ms(&self, mtx: &Mutex, ms: i64) -> bool {
-        unsafe {
-            c_obj := ptr(usize(self.state) + usize(16))
-            m_obj := ptr(usize(mtx.state) + usize(16))
-            if target_is("windows") {
-                w_ms := if ms <= 0 { u32(0) } else { u32(ms) }
-                return sync_win_cv_sleep(c_obj, m_obj, w_ms, u32(0)) != 0
-            }
-            mut ts: [i64; 2] = [0; 2]
-            _ := sync_clock_gettime(0, addr(&mut ts[0]))
-            add_ms: i64 = if ms < 0 { 0 } else { ms }
-            mut sec := ts[0] + add_ms / 1000
-            mut nsec := ts[1] + (add_ms % 1000) * 1000000
-            if nsec >= 1000000000 {
-                sec += nsec / 1000000000
-                nsec = nsec % 1000000000
-            }
-            ts[0] = sec
-            ts[1] = nsec
-            return sync_pthread_cond_timedwait(c_obj, m_obj, addr(&ts[0])) == 0
-        }
-        false
-    }
-
-    @thread_safe
-    pub fn notify_one(&self) {
-        unsafe {
-            c_obj := ptr(usize(self.state) + usize(16))
-            if target_is("windows") { sync_win_cv_wake(c_obj) }
-            else { _ := sync_pthread_cond_signal(c_obj) }
-        }
-    }
-
-    @thread_safe
-    pub fn notify_all(&self) {
-        unsafe {
-            c_obj := ptr(usize(self.state) + usize(16))
-            if target_is("windows") { sync_win_cv_wake_all(c_obj) }
-            else { _ := sync_pthread_cond_broadcast(c_obj) }
-        }
-    }
-
-    @thread_safe
-    fn dispose(&mut self) {
-        unsafe {
-            st := self.state
-            self.state = ptr(0)
-            if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                if !target_is("windows") {
-                    _ := sync_pthread_cond_destroy(ptr(usize(st) + usize(16)))
-                }
-                sync_munmap(st, sync_page_bytes())
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(AtomicU32Header, refcount)), -1) == 1 {
+                sync_slab_free(st)
             }
         }
     }
@@ -666,9 +797,9 @@ impl AtomicBool {
     @thread_safe
     pub fn new(initial: bool) -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), if initial { 1 } else { 0 })
+            st := sync_slab_alloc(size_of(AtomicBoolHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(AtomicBoolHeader, refcount)), 1)
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(AtomicBoolHeader, value)), if initial { 1 } else { 0 })
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -677,7 +808,7 @@ impl AtomicBool {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(AtomicBoolHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -685,19 +816,19 @@ impl AtomicBool {
 
     @thread_safe
     pub fn load(&self) -> bool {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) != 0 }
+        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + offset_of(AtomicBoolHeader, value))) != 0 }
         false
     }
 
     @thread_safe
     pub fn store(&self, value: bool) {
-        unsafe { sys.atomic_store_i64(ptr(usize(self.state) + usize(8)), if value { 1 } else { 0 }) }
+        unsafe { sys.atomic_store_i64(ptr(usize(self.state) + offset_of(AtomicBoolHeader, value)), if value { 1 } else { 0 }) }
     }
 
     @thread_safe
     pub fn swap(&self, value: bool) -> bool {
         unsafe {
-            val_ptr := ptr(usize(self.state) + usize(8))
+            val_ptr := ptr(usize(self.state) + offset_of(AtomicBoolHeader, value))
             des: i64 = if value { 1 } else { 0 }
             while true {
                 cur := sys.atomic_load_i64(val_ptr)
@@ -712,7 +843,7 @@ impl AtomicBool {
         unsafe {
             exp: i64 = if expected { 1 } else { 0 }
             des: i64 = if desired { 1 } else { 0 }
-            prev := sys.atomic_cas_i64(ptr(usize(self.state) + usize(8)), exp, des)
+            prev := sys.atomic_cas_i64(ptr(usize(self.state) + offset_of(AtomicBoolHeader, value)), exp, des)
             return (prev == exp, prev != 0)
         }
         (false, false)
@@ -724,24 +855,359 @@ impl AtomicBool {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                sync_munmap(st, sync_page_bytes())
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(AtomicBoolHeader, refcount)), -1) == 1 {
+                sync_slab_free(st)
             }
         }
     }
 }
 
 // =========================================================================
-// Semaphore & SemaphorePermit
-// Layout (page):
-//   [0]  refcount
-//   [8]  lock
-//   [16] permits
-//   [24] rfd
-//   [32] wfd
-//   [40] is_efd
-//   [48] signaled (level-triggered: permits > 0)
+// Typed Mutex<T>, RAII MutexGuard<T>, and Generic Condvar
 // =========================================================================
+
+@repr(C)
+struct MutexHeader {
+    refcount: i64,
+    lock_state: u32,
+    alloc_kind: u32,
+    payload_ptr: ptr,
+    payload_bytes: usize,
+    srw_lock: usize,
+    _pad: u64,
+}
+
+@repr(C)
+struct CondvarHeader {
+    refcount: i64,
+    seq: u32,
+    waiters: u32,
+    win_cv: usize,
+}
+
+@resource(dispose)
+pub opaque struct Mutex<T> where T: Sendable + Storable { state: ptr }
+unsafe impl Sendable for Mutex<T> where T: Sendable + Storable {}
+unsafe impl Sync for Mutex<T> where T: Sendable + Storable {}
+
+@resource(dispose)
+pub opaque struct MutexGuard<T> {
+    mutex: &Mutex<T>,
+    active: bool,
+}
+
+@resource(dispose)
+pub opaque struct Condvar { state: ptr }
+unsafe impl Sendable for Condvar {}
+unsafe impl Sync for Condvar {}
+
+@thread_safe
+unsafe fn mutex_lock_raw(st: ptr) {
+    if target_is("windows") {
+        sync_win_srw_lock(ptr(usize(st) + offset_of(MutexHeader, srw_lock)))
+        return
+    }
+    lock_ptr := ptr(usize(st) + offset_of(MutexHeader, lock_state))
+    if sys.atomic_cas_u32(lock_ptr, u32(0), u32(1)) == u32(0) { return }
+    mut state := sys.atomic_load_u32(lock_ptr)
+    while true {
+        if state == u32(0) {
+            if sys.atomic_cas_u32(lock_ptr, u32(0), u32(2)) == u32(0) { return }
+            state = sys.atomic_load_u32(lock_ptr)
+            continue
+        }
+        if state != u32(2) {
+            if sys.atomic_cas_u32(lock_ptr, u32(1), u32(2)) != u32(1) {
+                state = sys.atomic_load_u32(lock_ptr)
+                continue
+            }
+        }
+        _ := futex_wait(lock_ptr, u32(2), -1)
+        state = sys.atomic_load_u32(lock_ptr)
+    }
+}
+
+@thread_safe
+unsafe fn mutex_try_lock_raw(st: ptr) -> bool {
+    if target_is("windows") {
+        return sync_win_srw_try_lock(ptr(usize(st) + offset_of(MutexHeader, srw_lock))) != u8(0)
+    }
+    lock_ptr := ptr(usize(st) + offset_of(MutexHeader, lock_state))
+    sys.atomic_cas_u32(lock_ptr, u32(0), u32(1)) == u32(0)
+}
+
+@thread_safe
+unsafe fn mutex_unlock_raw(st: ptr) {
+    if target_is("windows") {
+        sync_win_srw_unlock(ptr(usize(st) + offset_of(MutexHeader, srw_lock)))
+        return
+    }
+    lock_ptr := ptr(usize(st) + offset_of(MutexHeader, lock_state))
+    if sys.atomic_cas_u32(lock_ptr, u32(1), u32(0)) == u32(1) { return }
+    _ := sys.atomic_cas_u32(lock_ptr, u32(2), u32(0))
+    futex_wake_one(lock_ptr)
+}
+
+impl Mutex<T> where T: Sendable + Storable {
+    @thread_safe
+    pub fn new(move value: T) -> Self {
+        unsafe {
+            hdr_sz := size_of(MutexHeader)
+            tsz := size_of(T)
+            talign := align_of(T)
+            pay_sz := if tsz < usize(8) { usize(8) } else { tsz }
+            inline_ok := talign <= usize(16) && hdr_sz + pay_sz <= usize(256)
+            mut st := ptr(0)
+            mut payload := ptr(0)
+            mut akind := u32(0)
+            mut pbytes := usize(0)
+            if inline_ok {
+                st = sync_slab_alloc(hdr_sz + pay_sz)
+                payload = ptr(usize(st) + hdr_sz)
+            } else {
+                st = sync_slab_alloc(hdr_sz)
+                pbytes = align_up(pay_sz, sync_page_bytes())
+                payload = sync_mmap(pbytes)
+                akind = u32(1)
+            }
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(MutexHeader, refcount)), 1)
+            sys.atomic_store_u32(ptr(usize(st) + offset_of(MutexHeader, lock_state)), u32(0))
+            store_u32(ptr(usize(st) + offset_of(MutexHeader, alloc_kind)), akind)
+            store_ptr(ptr(usize(st) + offset_of(MutexHeader, payload_ptr)), payload)
+            store_i64(ptr(usize(st) + offset_of(MutexHeader, payload_bytes)), i64(pbytes))
+            if target_is("windows") {
+                sync_win_srw_init(ptr(usize(st) + offset_of(MutexHeader, srw_lock)))
+            }
+            word := __sync_pack(T, ptr(0), 0, move value)
+            src_ref := __sync_borrow_ref(T, &word, addr(&word))
+            box_p := addr(&src_ref)
+            sys.memory_copy(payload, box_p, tsz)
+            if usize(box_p) != usize(addr(&word)) {
+                sys.pool_free(box_p)
+            }
+            return Self { state: st }
+        }
+    }
+
+    @thread_safe
+    pub fn clone_handle(&self) -> Self {
+        unsafe {
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(MutexHeader, refcount)), 1)
+            return Self { state: self.state }
+        }
+        unsafe { Self { state: ptr(0) } }
+    }
+
+    @thread_safe
+    pub fn lock(&self) -> MutexGuard<T> from self {
+        unsafe { mutex_lock_raw(self.state) }
+        MutexGuard<T> { mutex: &self, active: true }
+    }
+
+    @thread_safe
+    pub fn try_lock(&self) -> Option<MutexGuard<T>> from self {
+        unsafe {
+            if mutex_try_lock_raw(self.state) {
+                return .Some(MutexGuard<T> { mutex: &self, active: true })
+            }
+        }
+        .None
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        unsafe {
+            st := self.state
+            self.state = ptr(0)
+            if usize(st) == usize(0) { return }
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(MutexHeader, refcount)), -1) == 1 {
+                payload := load_ptr(ptr(usize(st) + offset_of(MutexHeader, payload_ptr)))
+                akind := load_u32(ptr(usize(st) + offset_of(MutexHeader, alloc_kind)))
+                pbytes := usize(load_i64(ptr(usize(st) + offset_of(MutexHeader, payload_bytes))))
+                if usize(payload) != usize(0) {
+                    dead := ffi.from_addr<T>(usize(payload)).read()
+                    _ := &dead
+                    if akind != u32(0) {
+                        sync_munmap(payload, pbytes)
+                    }
+                }
+                sync_slab_free(st)
+            }
+        }
+    }
+}
+
+impl MutexGuard<T> {
+    @thread_safe
+    pub fn get(&self) -> &T from self {
+        unsafe {
+            payload := load_ptr(ptr(usize(self.mutex.state) + offset_of(MutexHeader, payload_ptr)))
+            return ffi.from_addr<T>(usize(payload)).as_ref(&self).unwrap()
+        }
+    }
+
+    @thread_safe
+    pub fn get_mut(&mut self) -> &mut T from self {
+        unsafe {
+            payload := load_ptr(ptr(usize(self.mutex.state) + offset_of(MutexHeader, payload_ptr)))
+            return ffi.from_addr_mut<T>(usize(payload)).as_mut(&mut self).unwrap()
+        }
+    }
+
+    @thread_safe
+    pub fn unlock(move self) {
+        mut g := self
+        g.dispose()
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        if self.active {
+            self.active = false
+            unsafe { mutex_unlock_raw(self.mutex.state) }
+        }
+    }
+}
+
+impl Condvar {
+    @thread_safe
+    pub fn new() -> Self {
+        unsafe {
+            st := sync_slab_alloc(size_of(CondvarHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(CondvarHeader, refcount)), 1)
+            sys.atomic_store_u32(ptr(usize(st) + offset_of(CondvarHeader, seq)), u32(0))
+            sys.atomic_store_u32(ptr(usize(st) + offset_of(CondvarHeader, waiters)), u32(0))
+            if target_is("windows") {
+                sync_win_cv_init(ptr(usize(st) + offset_of(CondvarHeader, win_cv)))
+            }
+            return Self { state: st }
+        }
+        unsafe { Self { state: ptr(0) } }
+    }
+
+    @thread_safe
+    pub fn clone_handle(&self) -> Self {
+        unsafe {
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(CondvarHeader, refcount)), 1)
+            return Self { state: self.state }
+        }
+        unsafe { Self { state: ptr(0) } }
+    }
+
+    @thread_safe
+    pub fn wait<T>(&self, guard: &mut MutexGuard<T>) {
+        assert(guard.active)
+        unsafe {
+            m_st := guard.mutex.state
+            if target_is("windows") {
+                cv_p := ptr(usize(self.state) + offset_of(CondvarHeader, win_cv))
+                srw_p := ptr(usize(m_st) + offset_of(MutexHeader, srw_lock))
+                _ := sync_win_cv_sleep(cv_p, srw_p, u32(0xffffffff), u32(0))
+                return
+            }
+            seq_p := ptr(usize(self.state) + offset_of(CondvarHeader, seq))
+            wait_p := ptr(usize(self.state) + offset_of(CondvarHeader, waiters))
+            _ := sys.atomic_fetch_add_u32(wait_p, u32(1))
+            seq := sys.atomic_load_u32(seq_p)
+            mutex_unlock_raw(m_st)
+            _ := futex_wait(seq_p, seq, -1)
+            _ := sys.atomic_fetch_add_u32(wait_p, u32(0).wrapping_sub(u32(1)))
+            mutex_lock_raw(m_st)
+        }
+    }
+
+    @thread_safe
+    pub fn wait_timeout_ms<T>(&self, guard: &mut MutexGuard<T>, ms: i64) -> bool {
+        assert(guard.active)
+        if ms < 0 {
+            self.wait<T>(guard)
+            return true
+        }
+        unsafe {
+            m_st := guard.mutex.state
+            if target_is("windows") {
+                cv_p := ptr(usize(self.state) + offset_of(CondvarHeader, win_cv))
+                srw_p := ptr(usize(m_st) + offset_of(MutexHeader, srw_lock))
+                w_ms := if ms <= 0 { u32(0) } else { u32(ms) }
+                return sync_win_cv_sleep(cv_p, srw_p, w_ms, u32(0)) != 0
+            }
+            if ms == 0 {
+                mutex_unlock_raw(m_st)
+                mutex_lock_raw(m_st)
+                return false
+            }
+            seq_p := ptr(usize(self.state) + offset_of(CondvarHeader, seq))
+            wait_p := ptr(usize(self.state) + offset_of(CondvarHeader, waiters))
+            _ := sys.atomic_fetch_add_u32(wait_p, u32(1))
+            seq := sys.atomic_load_u32(seq_p)
+            mutex_unlock_raw(m_st)
+            woke := futex_wait(seq_p, seq, ms)
+            _ := sys.atomic_fetch_add_u32(wait_p, u32(0).wrapping_sub(u32(1)))
+            mutex_lock_raw(m_st)
+            return woke
+        }
+        false
+    }
+
+    @thread_safe
+    pub fn notify_one(&self) {
+        unsafe {
+            if target_is("windows") {
+                sync_win_cv_wake(ptr(usize(self.state) + offset_of(CondvarHeader, win_cv)))
+                return
+            }
+            seq_p := ptr(usize(self.state) + offset_of(CondvarHeader, seq))
+            wait_p := ptr(usize(self.state) + offset_of(CondvarHeader, waiters))
+            _ := sys.atomic_fetch_add_u32(seq_p, u32(1))
+            if sys.atomic_load_u32(wait_p) > u32(0) {
+                futex_wake_one(seq_p)
+            }
+        }
+    }
+
+    @thread_safe
+    pub fn notify_all(&self) {
+        unsafe {
+            if target_is("windows") {
+                sync_win_cv_wake_all(ptr(usize(self.state) + offset_of(CondvarHeader, win_cv)))
+                return
+            }
+            seq_p := ptr(usize(self.state) + offset_of(CondvarHeader, seq))
+            wait_p := ptr(usize(self.state) + offset_of(CondvarHeader, waiters))
+            _ := sys.atomic_fetch_add_u32(seq_p, u32(1))
+            if sys.atomic_load_u32(wait_p) > u32(0) {
+                futex_wake_all(seq_p)
+            }
+        }
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        unsafe {
+            st := self.state
+            self.state = ptr(0)
+            if usize(st) == usize(0) { return }
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(CondvarHeader, refcount)), -1) == 1 {
+                sync_slab_free(st)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Semaphore & SemaphorePermit (OS Futex / Win32 SRWLOCK+CV, 0 FDs)
+// =========================================================================
+
+@repr(C)
+struct SemaphoreHeader {
+    refcount: i64,
+    lock: i64,
+    permits: i64,
+    seq: u32,
+    waiters: u32,
+    win_srw: usize,
+    win_cv: usize,
+}
 
 @resource(dispose)
 pub opaque struct Semaphore { state: ptr }
@@ -755,55 +1221,65 @@ unsafe impl Sendable for SemaphorePermit {}
 @thread_safe
 unsafe fn sem_release_raw(st: ptr, count: i64) {
     assert(count > 0)
-    spin_lock(ptr(usize(st) + usize(8)))
-    p_ptr := ptr(usize(st) + usize(16))
-    prev := sys.atomic_load_i64(p_ptr)
-    next := prev + count
-    sys.atomic_store_i64(p_ptr, next)
-    sig_ptr := ptr(usize(st) + usize(48))
-    if next > 0 && sys.atomic_load_i64(sig_ptr) == 0 {
-        rfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(24))))
-        wfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(32))))
-        is_efd := sys.atomic_load_i64(ptr(usize(st) + usize(40)))
-        wake_pair_signal(rfd, wfd, is_efd)
-        sys.atomic_store_i64(sig_ptr, 1)
+    if target_is("windows") {
+        srw_p := ptr(usize(st) + offset_of(SemaphoreHeader, win_srw))
+        cv_p := ptr(usize(st) + offset_of(SemaphoreHeader, win_cv))
+        p_ptr := ptr(usize(st) + offset_of(SemaphoreHeader, permits))
+        sync_win_srw_lock(srw_p)
+        store_i64(p_ptr, load_i64(p_ptr) + count)
+        sync_win_srw_unlock(srw_p)
+        if count == 1 { sync_win_cv_wake(cv_p) } else { sync_win_cv_wake_all(cv_p) }
+        return
     }
-    spin_unlock(ptr(usize(st) + usize(8)))
+    lock_p := ptr(usize(st) + offset_of(SemaphoreHeader, lock))
+    p_ptr := ptr(usize(st) + offset_of(SemaphoreHeader, permits))
+    seq_p := ptr(usize(st) + offset_of(SemaphoreHeader, seq))
+    wait_p := ptr(usize(st) + offset_of(SemaphoreHeader, waiters))
+    spin_lock(lock_p)
+    prev := sys.atomic_load_i64(p_ptr)
+    sys.atomic_store_i64(p_ptr, prev + count)
+    w := sys.atomic_load_u32(wait_p)
+    if w > u32(0) {
+        _ := sys.atomic_fetch_add_u32(seq_p, u32(1))
+    }
+    spin_unlock(lock_p)
+    if w > u32(0) {
+        if count == 1 { futex_wake_one(seq_p) } else { futex_wake_all(seq_p) }
+    }
 }
 
 @thread_safe
 unsafe fn sem_try_acquire_raw(st: ptr) -> bool {
-    spin_lock(ptr(usize(st) + usize(8)))
-    p_ptr := ptr(usize(st) + usize(16))
+    p_ptr := ptr(usize(st) + offset_of(SemaphoreHeader, permits))
+    if target_is("windows") {
+        srw_p := ptr(usize(st) + offset_of(SemaphoreHeader, win_srw))
+        sync_win_srw_lock(srw_p)
+        cur := load_i64(p_ptr)
+        mut ok := false
+        if cur > 0 {
+            store_i64(p_ptr, cur - 1)
+            ok = true
+        }
+        sync_win_srw_unlock(srw_p)
+        return ok
+    }
+    lock_p := ptr(usize(st) + offset_of(SemaphoreHeader, lock))
+    spin_lock(lock_p)
     cur := sys.atomic_load_i64(p_ptr)
     mut ok := false
     if cur > 0 {
-        next := cur - 1
-        sys.atomic_store_i64(p_ptr, next)
-        if next == 0 {
-            sig_ptr := ptr(usize(st) + usize(48))
-            if sys.atomic_load_i64(sig_ptr) != 0 {
-                rfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(24))))
-                is_efd := sys.atomic_load_i64(ptr(usize(st) + usize(40)))
-                wake_pair_drain(rfd, is_efd)
-                sys.atomic_store_i64(sig_ptr, 0)
-            }
-        }
+        sys.atomic_store_i64(p_ptr, cur - 1)
         ok = true
     }
-    spin_unlock(ptr(usize(st) + usize(8)))
+    spin_unlock(lock_p)
     ok
 }
 
 @thread_safe
 unsafe fn sem_state_drop(st: ptr) {
     if usize(st) == usize(0) { return }
-    if sys.atomic_fetch_add_i64(st, -1) != 1 { return }
-    rfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(24))))
-    wfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(32))))
-    is_efd := sys.atomic_load_i64(ptr(usize(st) + usize(40)))
-    wake_pair_close(rfd, wfd, is_efd)
-    sync_munmap(st, sync_page_bytes())
+    if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(SemaphoreHeader, refcount)), -1) != 1 { return }
+    sync_slab_free(st)
 }
 
 impl Semaphore {
@@ -811,19 +1287,12 @@ impl Semaphore {
     pub fn new(permits: i64) -> Self {
         assert(permits >= 0)
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            pair := wake_pair_open()
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), 0)
-            sys.atomic_store_i64(ptr(usize(st) + usize(16)), permits)
-            sys.atomic_store_i64(ptr(usize(st) + usize(24)), i64(pair.0))
-            sys.atomic_store_i64(ptr(usize(st) + usize(32)), i64(pair.1))
-            sys.atomic_store_i64(ptr(usize(st) + usize(40)), pair.2)
-            if permits > 0 {
-                wake_pair_signal(pair.0, pair.1, pair.2)
-                sys.atomic_store_i64(ptr(usize(st) + usize(48)), 1)
-            } else {
-                sys.atomic_store_i64(ptr(usize(st) + usize(48)), 0)
+            st := sync_slab_alloc(size_of(SemaphoreHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(SemaphoreHeader, refcount)), 1)
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(SemaphoreHeader, permits)), permits)
+            if target_is("windows") {
+                sync_win_srw_init(ptr(usize(st) + offset_of(SemaphoreHeader, win_srw)))
+                sync_win_cv_init(ptr(usize(st) + offset_of(SemaphoreHeader, win_cv)))
             }
             return Self { state: st }
         }
@@ -833,7 +1302,7 @@ impl Semaphore {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(SemaphoreHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -841,7 +1310,7 @@ impl Semaphore {
 
     @thread_safe
     pub fn available(&self) -> i64 {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(16))) }
+        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + offset_of(SemaphoreHeader, permits))) }
         0
     }
 
@@ -859,25 +1328,64 @@ impl Semaphore {
     @thread_safe
     pub fn acquire_timeout(&self, timeout_ms: i64) -> bool {
         unsafe {
-            if sem_try_acquire_raw(self.state) { return true }
-            if timeout_ms == 0 { return false }
+            st := self.state
+            p_ptr := ptr(usize(st) + offset_of(SemaphoreHeader, permits))
+            if target_is("windows") {
+                srw_p := ptr(usize(st) + offset_of(SemaphoreHeader, win_srw))
+                cv_p := ptr(usize(st) + offset_of(SemaphoreHeader, win_cv))
+                deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
+                sync_win_srw_lock(srw_p)
+                while load_i64(p_ptr) <= 0 {
+                    if timeout_ms == 0 {
+                        sync_win_srw_unlock(srw_p)
+                        return false
+                    }
+                    mut w_ms := u32(0xffffffff)
+                    if timeout_ms > 0 {
+                        rem := deadline - sys.now_ms()
+                        if rem <= 0 {
+                            sync_win_srw_unlock(srw_p)
+                            return false
+                        }
+                        w_ms = u32(rem)
+                    }
+                    _ := sync_win_cv_sleep(cv_p, srw_p, w_ms, u32(0))
+                }
+                store_i64(p_ptr, load_i64(p_ptr) - 1)
+                sync_win_srw_unlock(srw_p)
+                return true
+            }
+
+            lock_p := ptr(usize(st) + offset_of(SemaphoreHeader, lock))
+            seq_p := ptr(usize(st) + offset_of(SemaphoreHeader, seq))
+            wait_p := ptr(usize(st) + offset_of(SemaphoreHeader, waiters))
             deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
-            rfd := i32(sys.atomic_load_i64(ptr(usize(self.state) + usize(24))))
-            fds: []i32 = [rfd]
-            mut revs: []i32 = []
             while true {
-                if sem_try_acquire_raw(self.state) { return true }
+                spin_lock(lock_p)
+                cur := sys.atomic_load_i64(p_ptr)
+                if cur > 0 {
+                    sys.atomic_store_i64(p_ptr, cur - 1)
+                    spin_unlock(lock_p)
+                    return true
+                }
+                if timeout_ms == 0 {
+                    spin_unlock(lock_p)
+                    return false
+                }
                 mut delay: i64 = -1
                 if timeout_ms > 0 {
                     rem := deadline - sys.now_ms()
-                    if rem <= 0 { return sem_try_acquire_raw(self.state) }
+                    if rem <= 0 {
+                        spin_unlock(lock_p)
+                        return false
+                    }
                     delay = rem
                 }
-                if rfd < 0 {
-                    sys.sleep_ms(if delay < 0 || delay > 1 { 1 } else { delay })
-                    continue
-                }
-                _ := poll_wait_raw(&fds, delay, &mut revs)
+                seq := sys.atomic_load_u32(seq_p)
+                _ := sys.atomic_fetch_add_u32(wait_p, u32(1))
+                spin_unlock(lock_p)
+                _ := futex_wait(seq_p, seq, delay)
+                _ := sys.atomic_fetch_add_u32(wait_p, u32(0).wrapping_sub(u32(1)))
             }
         }
         false
@@ -887,7 +1395,7 @@ impl Semaphore {
     pub fn try_acquire_permit(&self) -> Option<SemaphorePermit> {
         unsafe {
             if !sem_try_acquire_raw(self.state) { return .None }
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(SemaphoreHeader, refcount)), 1)
             return .Some(SemaphorePermit { state: self.state })
         }
         .None
@@ -897,7 +1405,7 @@ impl Semaphore {
     pub fn acquire_permit(&self) -> SemaphorePermit {
         self.acquire()
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(SemaphoreHeader, refcount)), 1)
             return SemaphorePermit { state: self.state }
         }
         unsafe { SemaphorePermit { state: ptr(0) } }
@@ -942,26 +1450,35 @@ impl SemaphorePermit {
 }
 
 // =========================================================================
-// CancelToken (integrated with std.signal & net.Waker)
-// Layout (page):
-//   [0]   refcount
-//   [8]   cancelled (0/1)
-//   [16]  lock
-//   [24]  rfd
-//   [32]  wfd
-//   [40]  is_efd
-//   [48]  sig_fd (-1 if none)
-//   [56]  sig_mask
-//   [64]  owns_sig (1 if dispose calls signal.close_raw_watcher)
-//   [72]  children_ptr (mmap ptr array of child CancelToken state ptrs)
-//   [80]  children_len
-//   [88]  children_cap
-//   [96]  wakers_ptr (mmap ptr array of retained net.Waker state ptrs)
-//   [104] wakers_len
-//   [112] wakers_cap
-//   [120] children_bytes
-//   [128] wakers_bytes
+// CancelToken (Futex-backed + lazy PollSet FD + std.signal + net.Waker)
 // =========================================================================
+
+@repr(C)
+struct CancelHeader {
+    refcount: i64,
+    cancelled: u32,
+    waiters: u32,
+    lock: i64,
+    sig_fd: i32,
+    sig_mask: u32,
+    owns_sig: i32,
+    is_efd: i32,
+    rfd: i32,
+    wfd: i32,
+    children_ptr: ptr,
+    children_len: i32,
+    children_cap: i32,
+    wakers_ptr: ptr,
+    wakers_len: i32,
+    wakers_cap: i32,
+    futex_ptrs: ptr,
+    futex_len: i32,
+    futex_cap: i32,
+    win_srw: usize,
+    win_cv: usize,
+    waking: u32,
+    _pad: u32,
+}
 
 @resource(dispose)
 pub opaque struct CancelToken { state: ptr }
@@ -969,40 +1486,29 @@ unsafe impl Sendable for CancelToken {}
 unsafe impl Sync for CancelToken {}
 
 @thread_safe
-unsafe fn cancel_token_alloc(sig_fd: i32, sig_mask: u32, owns_sig: i64, cancelled_init: i64) -> ptr {
-    st := sync_mmap(sync_page_bytes())
-    pair := wake_pair_open()
-    sys.atomic_store_i64(st, 1)
-    sys.atomic_store_i64(ptr(usize(st) + usize(8)), cancelled_init)
-    sys.atomic_store_i64(ptr(usize(st) + usize(16)), 0)
-    sys.atomic_store_i64(ptr(usize(st) + usize(24)), i64(pair.0))
-    sys.atomic_store_i64(ptr(usize(st) + usize(32)), i64(pair.1))
-    sys.atomic_store_i64(ptr(usize(st) + usize(40)), pair.2)
-    sys.atomic_store_i64(ptr(usize(st) + usize(48)), i64(sig_fd))
-    sys.atomic_store_i64(ptr(usize(st) + usize(56)), i64(sig_mask))
-    sys.atomic_store_i64(ptr(usize(st) + usize(64)), owns_sig)
-    store_ptr(ptr(usize(st) + usize(72)), ptr(0))
-    store_i64(ptr(usize(st) + usize(80)), 0)
-    store_i64(ptr(usize(st) + usize(88)), 0)
-    store_ptr(ptr(usize(st) + usize(96)), ptr(0))
-    store_i64(ptr(usize(st) + usize(104)), 0)
-    store_i64(ptr(usize(st) + usize(112)), 0)
-    store_i64(ptr(usize(st) + usize(120)), 0)
-    store_i64(ptr(usize(st) + usize(128)), 0)
-    if cancelled_init != 0 {
-        wake_pair_signal(pair.0, pair.1, pair.2)
+unsafe fn cancel_token_alloc(sig_fd: i32, sig_mask: u32, owns_sig: i32, cancelled_init: u32) -> ptr {
+    st := sync_slab_alloc(size_of(CancelHeader))
+    sys.atomic_store_i64(ptr(usize(st) + offset_of(CancelHeader, refcount)), 1)
+    sys.atomic_store_u32(ptr(usize(st) + offset_of(CancelHeader, cancelled)), cancelled_init)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, sig_fd)), sig_fd)
+    store_u32(ptr(usize(st) + offset_of(CancelHeader, sig_mask)), sig_mask)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, owns_sig)), owns_sig)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, rfd)), -1)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, wfd)), -1)
+    if target_is("windows") {
+        sync_win_srw_init(ptr(usize(st) + offset_of(CancelHeader, win_srw)))
+        sync_win_cv_init(ptr(usize(st) + offset_of(CancelHeader, win_cv)))
     }
     st
 }
 
 @thread_safe
-unsafe fn cancel_push_ptr(list_slot: ptr, len_slot: ptr, cap_slot: ptr, bytes_slot: ptr, item: ptr) {
+unsafe fn cancel_push_ptr(list_slot: ptr, len_slot: ptr, cap_slot: ptr, item: ptr) {
     mut arr := load_ptr(list_slot)
-    n := load_i64(len_slot)
-    mut cap := load_i64(cap_slot)
+    n := load_i32(len_slot)
+    mut cap := load_i32(cap_slot)
     if n >= cap {
-        mut next_cap := cap * 2
-        if next_cap < 16 { next_cap = 16 }
+        mut next_cap := if cap < 16 { 16 } else { cap * 2 }
         page := sync_page_bytes()
         next_bytes := align_up(usize(next_cap) * usize(8), page)
         next_arr := sync_mmap(next_bytes)
@@ -1010,95 +1516,198 @@ unsafe fn cancel_push_ptr(list_slot: ptr, len_slot: ptr, cap_slot: ptr, bytes_sl
             sys.memory_copy(next_arr, arr, usize(n) * usize(8))
         }
         if usize(arr) != usize(0) {
-            old_bytes := load_i64(bytes_slot)
-            sync_munmap(arr, usize(old_bytes))
+            old_bytes := align_up(usize(cap) * usize(8), page)
+            sync_munmap(arr, old_bytes)
         }
         arr = next_arr
-        cap = i64(next_bytes / usize(8))
+        cap = i32(next_bytes / usize(8))
         store_ptr(list_slot, arr)
-        store_i64(cap_slot, cap)
-        store_i64(bytes_slot, i64(next_bytes))
+        store_i32(cap_slot, cap)
     }
     store_ptr(ptr(usize(arr) + usize(n) * usize(8)), item)
-    store_i64(len_slot, n + 1)
+    store_i32(len_slot, n + 1)
+}
+
+@thread_safe
+unsafe fn cancel_remove_ptr(list_slot: ptr, len_slot: ptr, item: ptr) -> bool {
+    arr := load_ptr(list_slot)
+    n := load_i32(len_slot)
+    for i in 0..n {
+        slot := ptr(usize(arr) + usize(i) * usize(8))
+        if load_ptr(slot) == item {
+            if i < n - 1 {
+                last := load_ptr(ptr(usize(arr) + usize(n - 1) * usize(8)))
+                store_ptr(slot, last)
+            }
+            store_i32(len_slot, n - 1)
+            return true
+        }
+    }
+    false
+}
+
+@thread_safe
+unsafe fn cancel_register_waiter(st: ptr, target_ptr: ptr) -> bool {
+    if usize(st) == usize(0) { return true }
+    if cancel_state_is_cancelled(st) { return false }
+    lock_p := ptr(usize(st) + offset_of(CancelHeader, lock))
+    spin_lock(lock_p)
+    if sys.atomic_load_u32(ptr(usize(st) + offset_of(CancelHeader, cancelled))) != u32(0) {
+        spin_unlock(lock_p)
+        return false
+    }
+    cancel_push_ptr(
+        ptr(usize(st) + offset_of(CancelHeader, futex_ptrs)),
+        ptr(usize(st) + offset_of(CancelHeader, futex_len)),
+        ptr(usize(st) + offset_of(CancelHeader, futex_cap)),
+        target_ptr
+    )
+    spin_unlock(lock_p)
+    true
+}
+
+@thread_safe
+unsafe fn cancel_unregister_waiter(st: ptr, target_ptr: ptr) {
+    if usize(st) == usize(0) { return }
+    lock_p := ptr(usize(st) + offset_of(CancelHeader, lock))
+    waking_p := ptr(usize(st) + offset_of(CancelHeader, waking))
+    spin_lock(lock_p)
+    removed := cancel_remove_ptr(
+        ptr(usize(st) + offset_of(CancelHeader, futex_ptrs)),
+        ptr(usize(st) + offset_of(CancelHeader, futex_len)),
+        target_ptr
+    )
+    if !removed {
+        while sys.atomic_load_u32(waking_p) != u32(0) {
+            spin_unlock(lock_p)
+            sys.sleep_ms(0)
+            spin_lock(lock_p)
+        }
+    }
+    spin_unlock(lock_p)
 }
 
 @thread_safe
 unsafe fn cancel_state_release(st: ptr) {
     if usize(st) == usize(0) { return }
-    if sys.atomic_fetch_add_i64(st, -1) != 1 { return }
-    c_arr := load_ptr(ptr(usize(st) + usize(72)))
-    c_len := load_i64(ptr(usize(st) + usize(80)))
-    c_bytes := load_i64(ptr(usize(st) + usize(120)))
-    for i in 0..i32(c_len) {
+    if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(CancelHeader, refcount)), -1) != 1 { return }
+    page := sync_page_bytes()
+    c_arr := load_ptr(ptr(usize(st) + offset_of(CancelHeader, children_ptr)))
+    c_len := load_i32(ptr(usize(st) + offset_of(CancelHeader, children_len)))
+    c_cap := load_i32(ptr(usize(st) + offset_of(CancelHeader, children_cap)))
+    for i in 0..c_len {
         child_st := load_ptr(ptr(usize(c_arr) + usize(i) * usize(8)))
         cancel_state_release(child_st)
     }
-    if usize(c_arr) != usize(0) { sync_munmap(c_arr, usize(c_bytes)) }
-    w_arr := load_ptr(ptr(usize(st) + usize(96)))
-    w_len := load_i64(ptr(usize(st) + usize(104)))
-    w_bytes := load_i64(ptr(usize(st) + usize(128)))
-    for i in 0..i32(w_len) {
+    if usize(c_arr) != usize(0) { sync_munmap(c_arr, align_up(usize(c_cap) * usize(8), page)) }
+
+    w_arr := load_ptr(ptr(usize(st) + offset_of(CancelHeader, wakers_ptr)))
+    w_len := load_i32(ptr(usize(st) + offset_of(CancelHeader, wakers_len)))
+    w_cap := load_i32(ptr(usize(st) + offset_of(CancelHeader, wakers_cap)))
+    for i in 0..w_len {
         w_st := load_ptr(ptr(usize(w_arr) + usize(i) * usize(8)))
         net.waker_release_raw(w_st)
     }
-    if usize(w_arr) != usize(0) { sync_munmap(w_arr, usize(w_bytes)) }
-    rfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(24))))
-    wfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(32))))
-    is_efd := sys.atomic_load_i64(ptr(usize(st) + usize(40)))
+    if usize(w_arr) != usize(0) { sync_munmap(w_arr, align_up(usize(w_cap) * usize(8), page)) }
+
+    f_arr := load_ptr(ptr(usize(st) + offset_of(CancelHeader, futex_ptrs)))
+    f_cap := load_i32(ptr(usize(st) + offset_of(CancelHeader, futex_cap)))
+    if usize(f_arr) != usize(0) { sync_munmap(f_arr, align_up(usize(f_cap) * usize(8), page)) }
+
+    rfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, rfd)))
+    wfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, wfd)))
+    is_efd := i64(load_i32(ptr(usize(st) + offset_of(CancelHeader, is_efd))))
     wake_pair_close(rfd, wfd, is_efd)
-    sfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(48))))
-    smask := u32(sys.atomic_load_i64(ptr(usize(st) + usize(56))))
-    owns_sig := sys.atomic_load_i64(ptr(usize(st) + usize(64)))
+
+    sfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, sig_fd)))
+    smask := load_u32(ptr(usize(st) + offset_of(CancelHeader, sig_mask)))
+    owns_sig := load_i32(ptr(usize(st) + offset_of(CancelHeader, owns_sig)))
     if owns_sig != 0 && sfd >= 0 {
         signal.close_raw_watcher(sfd, smask)
     }
-    sync_munmap(st, sync_page_bytes())
+    sync_slab_free(st)
 }
 
 @thread_safe
 unsafe fn cancel_state_fire(st: ptr) {
     if usize(st) == usize(0) { return }
-    if sys.atomic_cas_i64(ptr(usize(st) + usize(8)), 0, 1) != 0 { return }
-    rfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(24))))
-    wfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(32))))
-    is_efd := sys.atomic_load_i64(ptr(usize(st) + usize(40)))
-    wake_pair_signal(rfd, wfd, is_efd)
-    spin_lock(ptr(usize(st) + usize(16)))
-    c_arr := load_ptr(ptr(usize(st) + usize(72)))
-    c_len := load_i64(ptr(usize(st) + usize(80)))
-    c_bytes := load_i64(ptr(usize(st) + usize(120)))
-    store_ptr(ptr(usize(st) + usize(72)), ptr(0))
-    store_i64(ptr(usize(st) + usize(80)), 0)
-    store_i64(ptr(usize(st) + usize(88)), 0)
-    store_i64(ptr(usize(st) + usize(120)), 0)
-    w_arr := load_ptr(ptr(usize(st) + usize(96)))
-    w_len := load_i64(ptr(usize(st) + usize(104)))
-    w_bytes := load_i64(ptr(usize(st) + usize(128)))
-    store_ptr(ptr(usize(st) + usize(96)), ptr(0))
-    store_i64(ptr(usize(st) + usize(104)), 0)
-    store_i64(ptr(usize(st) + usize(112)), 0)
-    store_i64(ptr(usize(st) + usize(128)), 0)
-    spin_unlock(ptr(usize(st) + usize(16)))
-    for i in 0..i32(c_len) {
+    can_p := ptr(usize(st) + offset_of(CancelHeader, cancelled))
+    if sys.atomic_cas_u32(can_p, u32(0), u32(1)) != u32(0) { return }
+
+    // Wake CancelToken::wait() waiters
+    if target_is("windows") {
+        srw_p := ptr(usize(st) + offset_of(CancelHeader, win_srw))
+        cv_p := ptr(usize(st) + offset_of(CancelHeader, win_cv))
+        sync_win_srw_lock(srw_p)
+        sync_win_cv_wake_all(cv_p)
+        sync_win_srw_unlock(srw_p)
+    } else if sys.atomic_load_u32(ptr(usize(st) + offset_of(CancelHeader, waiters))) > u32(0) {
+        futex_wake_all(can_p)
+    }
+
+    lock_p := ptr(usize(st) + offset_of(CancelHeader, lock))
+    waking_p := ptr(usize(st) + offset_of(CancelHeader, waking))
+    spin_lock(lock_p)
+    rfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, rfd)))
+    wfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, wfd)))
+    is_efd := i64(load_i32(ptr(usize(st) + offset_of(CancelHeader, is_efd))))
+    c_arr := load_ptr(ptr(usize(st) + offset_of(CancelHeader, children_ptr)))
+    c_len := load_i32(ptr(usize(st) + offset_of(CancelHeader, children_len)))
+    c_cap := load_i32(ptr(usize(st) + offset_of(CancelHeader, children_cap)))
+    store_ptr(ptr(usize(st) + offset_of(CancelHeader, children_ptr)), ptr(0))
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, children_len)), 0)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, children_cap)), 0)
+
+    w_arr := load_ptr(ptr(usize(st) + offset_of(CancelHeader, wakers_ptr)))
+    w_len := load_i32(ptr(usize(st) + offset_of(CancelHeader, wakers_len)))
+    w_cap := load_i32(ptr(usize(st) + offset_of(CancelHeader, wakers_cap)))
+    store_ptr(ptr(usize(st) + offset_of(CancelHeader, wakers_ptr)), ptr(0))
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, wakers_len)), 0)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, wakers_cap)), 0)
+
+    f_arr := load_ptr(ptr(usize(st) + offset_of(CancelHeader, futex_ptrs)))
+    f_len := load_i32(ptr(usize(st) + offset_of(CancelHeader, futex_len)))
+    f_cap := load_i32(ptr(usize(st) + offset_of(CancelHeader, futex_cap)))
+    store_ptr(ptr(usize(st) + offset_of(CancelHeader, futex_ptrs)), ptr(0))
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, futex_len)), 0)
+    store_i32(ptr(usize(st) + offset_of(CancelHeader, futex_cap)), 0)
+    if f_len > 0 { _ := sys.atomic_fetch_add_u32(waking_p, u32(1)) }
+    spin_unlock(lock_p)
+
+    if rfd >= 0 { wake_pair_signal(rfd, wfd, is_efd) }
+
+    for i in 0..f_len {
+        wt := load_ptr(ptr(usize(f_arr) + usize(i) * usize(8)))
+        wait_target_wake(wt)
+    }
+    if f_len > 0 {
+        spin_lock(lock_p)
+        _ := sys.atomic_fetch_add_u32(waking_p, u32(0).wrapping_sub(u32(1)))
+        spin_unlock(lock_p)
+    }
+    page := sync_page_bytes()
+    if usize(f_arr) != usize(0) { sync_munmap(f_arr, align_up(usize(f_cap) * usize(8), page)) }
+
+    for i in 0..c_len {
         child_st := load_ptr(ptr(usize(c_arr) + usize(i) * usize(8)))
         cancel_state_fire(child_st)
         cancel_state_release(child_st)
     }
-    if usize(c_arr) != usize(0) { sync_munmap(c_arr, usize(c_bytes)) }
-    for i in 0..i32(w_len) {
+    if usize(c_arr) != usize(0) { sync_munmap(c_arr, align_up(usize(c_cap) * usize(8), page)) }
+
+    for i in 0..w_len {
         w_st := load_ptr(ptr(usize(w_arr) + usize(i) * usize(8)))
         net.waker_wake_raw(w_st)
         net.waker_release_raw(w_st)
     }
-    if usize(w_arr) != usize(0) { sync_munmap(w_arr, usize(w_bytes)) }
+    if usize(w_arr) != usize(0) { sync_munmap(w_arr, align_up(usize(w_cap) * usize(8), page)) }
 }
 
 @thread_safe
 unsafe fn cancel_state_is_cancelled(st: ptr) -> bool {
     if usize(st) == usize(0) { return false }
-    if sys.atomic_load_i64(ptr(usize(st) + usize(8))) != 0 { return true }
-    sfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(48))))
+    if sys.atomic_load_u32(ptr(usize(st) + offset_of(CancelHeader, cancelled))) != u32(0) { return true }
+    sfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, sig_fd)))
     if sfd >= 0 && poll_fd_ready_zero(sfd) {
         cancel_state_fire(st)
         return true
@@ -1107,18 +1716,38 @@ unsafe fn cancel_state_is_cancelled(st: ptr) -> bool {
 }
 
 @thread_safe
+unsafe fn cancel_ensure_fd(st: ptr) -> i32 {
+    if usize(st) == usize(0) { return -1 }
+    lock_p := ptr(usize(st) + offset_of(CancelHeader, lock))
+    spin_lock(lock_p)
+    mut rfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, rfd)))
+    if rfd < 0 && (target_is("darwin") || target_is("linux") || target_is("android")) {
+        pair := wake_pair_open()
+        store_i32(ptr(usize(st) + offset_of(CancelHeader, rfd)), pair.0)
+        store_i32(ptr(usize(st) + offset_of(CancelHeader, wfd)), pair.1)
+        store_i32(ptr(usize(st) + offset_of(CancelHeader, is_efd)), i32(pair.2))
+        if sys.atomic_load_u32(ptr(usize(st) + offset_of(CancelHeader, cancelled))) != u32(0) {
+            wake_pair_signal(pair.0, pair.1, pair.2)
+        }
+        rfd = pair.0
+    }
+    spin_unlock(lock_p)
+    rfd
+}
+
+@thread_safe
 unsafe fn cancel_collect_fds(st: ptr, out: &mut []i32) {
     if usize(st) == usize(0) { return }
-    rfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(24))))
+    rfd := cancel_ensure_fd(st)
     if rfd >= 0 { out.push(rfd) }
-    sfd := i32(sys.atomic_load_i64(ptr(usize(st) + usize(48))))
+    sfd := load_i32(ptr(usize(st) + offset_of(CancelHeader, sig_fd)))
     if sfd >= 0 { out.push(sfd) }
 }
 
 impl CancelToken {
     @thread_safe
     pub fn new() -> Self {
-        unsafe { return Self { state: cancel_token_alloc(-1, u32(0), 0, 0) } }
+        unsafe { return Self { state: cancel_token_alloc(-1, u32(0), 0, u32(0)) } }
         unsafe { Self { state: ptr(0) } }
     }
 
@@ -1127,7 +1756,7 @@ impl CancelToken {
         mask := watcher.mask()
         fd := watcher.detach_fd()
         if fd < 0 { return .Err(.BadDescriptor) }
-        unsafe { return .Ok(Self { state: cancel_token_alloc(fd, mask, 1, 0) }) }
+        unsafe { return .Ok(Self { state: cancel_token_alloc(fd, mask, 1, u32(0)) }) }
         .Err(.Unsupported)
     }
 
@@ -1139,7 +1768,7 @@ impl CancelToken {
 
     pub fn from_shutdown_handler() -> Self {
         fd := signal.shutdown_fd()
-        triggered := if signal.shutdown_requested() { i64(1) } else { i64(0) }
+        triggered := if signal.shutdown_requested() { u32(1) } else { u32(0) }
         unsafe { return Self { state: cancel_token_alloc(fd, u32(0), 0, triggered) } }
         unsafe { Self { state: ptr(0) } }
     }
@@ -1147,7 +1776,7 @@ impl CancelToken {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(CancelHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -1157,22 +1786,22 @@ impl CancelToken {
     pub fn child(&self) -> Self {
         unsafe {
             if cancel_state_is_cancelled(self.state) {
-                return Self { state: cancel_token_alloc(-1, u32(0), 0, 1) }
+                return Self { state: cancel_token_alloc(-1, u32(0), 0, u32(1)) }
             }
-            c_st := cancel_token_alloc(-1, u32(0), 0, 0)
-            _ := sys.atomic_fetch_add_i64(c_st, 1)
-            spin_lock(ptr(usize(self.state) + usize(16)))
-            already := sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) != 0
+            c_st := cancel_token_alloc(-1, u32(0), 0, u32(0))
+            _ := sys.atomic_fetch_add_i64(ptr(usize(c_st) + offset_of(CancelHeader, refcount)), 1)
+            lock_p := ptr(usize(self.state) + offset_of(CancelHeader, lock))
+            spin_lock(lock_p)
+            already := sys.atomic_load_u32(ptr(usize(self.state) + offset_of(CancelHeader, cancelled))) != u32(0)
             if !already {
                 cancel_push_ptr(
-                    ptr(usize(self.state) + usize(72)),
-                    ptr(usize(self.state) + usize(80)),
-                    ptr(usize(self.state) + usize(88)),
-                    ptr(usize(self.state) + usize(120)),
+                    ptr(usize(self.state) + offset_of(CancelHeader, children_ptr)),
+                    ptr(usize(self.state) + offset_of(CancelHeader, children_len)),
+                    ptr(usize(self.state) + offset_of(CancelHeader, children_cap)),
                     c_st
                 )
             }
-            spin_unlock(ptr(usize(self.state) + usize(16)))
+            spin_unlock(lock_p)
             if already {
                 cancel_state_fire(c_st)
                 cancel_state_release(c_st)
@@ -1195,13 +1824,13 @@ impl CancelToken {
 
     @thread_safe
     pub fn fd(&self) -> i32 {
-        unsafe { return i32(sys.atomic_load_i64(ptr(usize(self.state) + usize(24)))) }
+        unsafe { return cancel_ensure_fd(self.state) }
         -1
     }
 
     @thread_safe
     pub fn signal_fd(&self) -> i32 {
-        unsafe { return i32(sys.atomic_load_i64(ptr(usize(self.state) + usize(48)))) }
+        unsafe { return load_i32(ptr(usize(self.state) + offset_of(CancelHeader, sig_fd))) }
         -1
     }
 
@@ -1215,18 +1844,18 @@ impl CancelToken {
                 return
             }
             net.waker_retain_raw(w_st)
-            spin_lock(ptr(usize(self.state) + usize(16)))
-            already := sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) != 0
+            lock_p := ptr(usize(self.state) + offset_of(CancelHeader, lock))
+            spin_lock(lock_p)
+            already := sys.atomic_load_u32(ptr(usize(self.state) + offset_of(CancelHeader, cancelled))) != u32(0)
             if !already {
                 cancel_push_ptr(
-                    ptr(usize(self.state) + usize(96)),
-                    ptr(usize(self.state) + usize(104)),
-                    ptr(usize(self.state) + usize(112)),
-                    ptr(usize(self.state) + usize(128)),
+                    ptr(usize(self.state) + offset_of(CancelHeader, wakers_ptr)),
+                    ptr(usize(self.state) + offset_of(CancelHeader, wakers_len)),
+                    ptr(usize(self.state) + offset_of(CancelHeader, wakers_cap)),
                     w_st
                 )
             }
-            spin_unlock(ptr(usize(self.state) + usize(16)))
+            spin_unlock(lock_p)
             if already {
                 net.waker_wake_raw(w_st)
                 net.waker_release_raw(w_st)
@@ -1253,9 +1882,8 @@ impl CancelToken {
             if cancel_state_is_cancelled(self.state) { return true }
             if timeout_ms == 0 { return false }
             deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
-            mut fds: []i32 = []
-            cancel_collect_fds(self.state, &mut fds)
-            mut revs: []i32 = []
+            has_sfd := load_i32(ptr(usize(self.state) + offset_of(CancelHeader, sig_fd))) >= 0
+            can_p := ptr(usize(self.state) + offset_of(CancelHeader, cancelled))
             while true {
                 if cancel_state_is_cancelled(self.state) { return true }
                 mut delay: i64 = -1
@@ -1264,11 +1892,28 @@ impl CancelToken {
                     if rem <= 0 { return cancel_state_is_cancelled(self.state) }
                     delay = rem
                 }
-                if fds.len == 0 {
-                    sys.sleep_ms(if delay < 0 || delay > 1 { 1 } else { delay })
-                    continue
+                if has_sfd && (delay < 0 || delay > 10) {
+                    delay = 10
                 }
-                _ := poll_wait_raw(&fds, delay, &mut revs)
+                if target_is("windows") {
+                    srw_p := ptr(usize(self.state) + offset_of(CancelHeader, win_srw))
+                    cv_p := ptr(usize(self.state) + offset_of(CancelHeader, win_cv))
+                    sync_win_srw_lock(srw_p)
+                    if sys.atomic_load_u32(can_p) != u32(0) {
+                        sync_win_srw_unlock(srw_p)
+                        return true
+                    }
+                    w_ms := if delay < 0 { u32(0xffffffff) } else { u32(delay) }
+                    _ := sync_win_cv_sleep(cv_p, srw_p, w_ms, u32(0))
+                    sync_win_srw_unlock(srw_p)
+                } else {
+                    wait_p := ptr(usize(self.state) + offset_of(CancelHeader, waiters))
+                    _ := sys.atomic_fetch_add_u32(wait_p, u32(1))
+                    if sys.atomic_load_u32(can_p) == u32(0) {
+                        _ := futex_wait(can_p, u32(0), delay)
+                    }
+                    _ := sys.atomic_fetch_add_u32(wait_p, u32(0).wrapping_sub(u32(1)))
+                }
             }
         }
         false
@@ -1285,33 +1930,45 @@ impl CancelToken {
 }
 
 // =========================================================================
-// Bounded Channel<T> (Sender<T> / Receiver<T>, T: Sendable)
-// Header layout (256 bytes) + ring buffer (capacity * 16 bytes):
-//   [0]   send_refs (i64)
-//   [8]   recv_refs (i64)
-//   [16]  total_refs (i64)
-//   [24]  lock (i64)
-//   [32]  capacity (i64)
-//   [40]  head (i64)
-//   [48]  tail (i64)
-//   [56]  count (i64)
-//   [64]  send_closed (i64)
-//   [72]  recv_closed (i64)
-//   [80]  ne_rfd
-//   [88]  ne_wfd
-//   [96]  ne_efd
-//   [104] nf_rfd
-//   [112] nf_wfd
-//   [120] nf_efd
-//   [128] rx_waker (ptr)
-//   [136] tx_waker (ptr)
-//   [144] alloc_bytes (i64)
-//   [152] pool_cache_count (i64, <= 8)
-//   [160..224] pool_cache[0..8]
-//   [224] ne_signaled (i64)
-//   [232] nf_signaled (i64)
-//   [256..] ring slots: 16 bytes each (packed_word: i64, pool: ptr)
+// Bounded Channel<T> (Cache-line padded @repr(C) header, OS Futex, 0 FDs)
+// Line 0 [0..64]:   Producer (send_refs, tail, nf_target, send_closed, tx_waker)
+// Line 1 [64..128]: Consumer (recv_refs, head, ne_target, recv_closed, rx_waker)
+// Line 2 [128..192]: Shared (total_refs, lock, count, capacity, flags, alloc_bytes, win_srw, ne_rfd, ne_wfd, waiters_ptr)
+// [192..]: Ring slots: 8 bytes each (packed_word: i64)
 // =========================================================================
+
+@repr(C)
+struct ChannelHeader {
+    // Cache line 0: Producer hot fields (64 bytes)
+    send_refs: i64,
+    tail: i64,
+    nf_target: WaitTarget, // 24 bytes: seq (4), _pad (4), win_srw (8), win_cv (8)
+    nf_waiters: u32,
+    send_closed: u32,
+    tx_waker: ptr,
+    _pad0: u64,
+
+    // Cache line 1: Consumer hot fields (64 bytes)
+    recv_refs: i64,
+    head: i64,
+    ne_target: WaitTarget, // 24 bytes
+    ne_waiters: u32,
+    recv_closed: u32,
+    rx_waker: ptr,
+    _pad1: u64,
+
+    // Cache line 2: Shared control & lazy poll FD (64 bytes)
+    total_refs: i64,
+    lock: i64,
+    count: i64,
+    capacity: i32,
+    flags: u32, // bit 0: ne_is_efd, bit 1: ne_signaled
+    alloc_bytes: usize,
+    win_srw: usize,
+    ne_rfd: i32,
+    ne_wfd: i32,
+    waiters_ptr: ptr,
+}
 
 pub enum TryRecv<T> {
     Value(T),
@@ -1345,39 +2002,49 @@ unsafe impl Sendable for Receiver<T> where T: Sendable {}
 unsafe impl Sync for Receiver<T> where T: Sendable {}
 
 @thread_safe
-unsafe fn chan_sync_signals_locked(st: ptr) {
-    count := load_i64(ptr(usize(st) + usize(56)))
-    cap := load_i64(ptr(usize(st) + usize(32)))
-    sc := load_i64(ptr(usize(st) + usize(64)))
-    rc := load_i64(ptr(usize(st) + usize(72)))
-
-    want_ne: i64 = if count > 0 || sc != 0 { 1 } else { 0 }
-    want_nf: i64 = if count < cap || rc != 0 { 1 } else { 0 }
-
-    ne_sig_ptr := ptr(usize(st) + usize(224))
-    nf_sig_ptr := ptr(usize(st) + usize(232))
-    cur_ne := load_i64(ne_sig_ptr)
-    cur_nf := load_i64(nf_sig_ptr)
-
-    if want_ne != cur_ne {
-        rfd := i32(load_i64(ptr(usize(st) + usize(80))))
-        wfd := i32(load_i64(ptr(usize(st) + usize(88))))
-        efd := load_i64(ptr(usize(st) + usize(96)))
-        if want_ne != 0 { wake_pair_signal(rfd, wfd, efd) } else { wake_pair_drain(rfd, efd) }
-        store_i64(ne_sig_ptr, want_ne)
-    }
-    if want_nf != cur_nf {
-        rfd := i32(load_i64(ptr(usize(st) + usize(104))))
-        wfd := i32(load_i64(ptr(usize(st) + usize(112))))
-        efd := load_i64(ptr(usize(st) + usize(120)))
-        if want_nf != 0 { wake_pair_signal(rfd, wfd, efd) } else { wake_pair_drain(rfd, efd) }
-        store_i64(nf_sig_ptr, want_nf)
+unsafe fn chan_lock(st: ptr) {
+    if target_is("windows") {
+        sync_win_srw_lock(ptr(usize(st) + offset_of(ChannelHeader, win_srw)))
+    } else {
+        spin_lock(ptr(usize(st) + offset_of(ChannelHeader, lock)))
     }
 }
 
 @thread_safe
-unsafe fn chan_retain_waker_locked(st: ptr, offset: usize) -> ptr {
-    w := load_ptr(ptr(usize(st) + offset))
+unsafe fn chan_unlock(st: ptr) {
+    if target_is("windows") {
+        sync_win_srw_unlock(ptr(usize(st) + offset_of(ChannelHeader, win_srw)))
+    } else {
+        spin_unlock(ptr(usize(st) + offset_of(ChannelHeader, lock)))
+    }
+}
+
+@thread_safe
+unsafe fn chan_sync_ne_fd_locked(st: ptr) {
+    rfd := load_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_rfd)))
+    if rfd < 0 { return }
+    count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+    sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+    want_ne := count > 0 || sc != u32(0)
+    flags_p := ptr(usize(st) + offset_of(ChannelHeader, flags))
+    flags := load_u32(flags_p)
+    cur_ne := flags.bit_and(u32(2)) != u32(0)
+    if want_ne != cur_ne {
+        wfd := load_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_wfd)))
+        efd := i64(flags.bit_and(u32(1)))
+        if want_ne {
+            wake_pair_signal(rfd, wfd, efd)
+            store_u32(flags_p, flags.bit_or(u32(2)))
+        } else {
+            wake_pair_drain(rfd, efd)
+            store_u32(flags_p, flags.bit_and(u32(2).bit_not()))
+        }
+    }
+}
+
+@thread_safe
+unsafe fn chan_retain_waker_locked(st: ptr, off: usize) -> ptr {
+    w := load_ptr(ptr(usize(st) + off))
     if usize(w) != usize(0) { net.waker_retain_raw(w) }
     w
 }
@@ -1390,111 +2057,178 @@ unsafe fn chan_notify_waker(w: ptr) {
 }
 
 @thread_safe
-unsafe fn chan_take_cached_pool_locked(st: ptr) -> ptr {
-    cnt_ptr := ptr(usize(st) + usize(152))
-    n := load_i64(cnt_ptr)
-    if n <= 0 { return ptr(0) }
-    idx := n - 1
-    store_i64(cnt_ptr, idx)
-    slot := ptr(usize(st) + usize(160) + usize(idx) * usize(8))
-    p := load_ptr(slot)
-    store_ptr(slot, ptr(0))
-    p
+unsafe fn chan_bump_ne_locked(st: ptr) -> (bool, ptr) {
+    w := sys.atomic_load_u32(ptr(usize(st) + offset_of(ChannelHeader, ne_waiters)))
+    mut wake_self := false
+    if w > u32(0) {
+        _ := sys.atomic_fetch_add_u32(ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, seq)), u32(1))
+        wake_self = true
+    }
+    wl := load_ptr(ptr(usize(st) + offset_of(ChannelHeader, waiters_ptr)))
+    mut wake_list := ptr(0)
+    if usize(wl) != usize(0) && load_i32(ptr(usize(wl) + offset_of(WaiterList, len))) > 0 {
+        _ := sys.atomic_fetch_add_u32(ptr(usize(wl) + offset_of(WaiterList, waking)), u32(1))
+        wake_list = wl
+    }
+    (wake_self, wake_list)
 }
 
 @thread_safe
-unsafe fn chan_return_pool_locked(st: ptr, pool: ptr) -> bool {
-    if usize(pool) == usize(0) { return true }
-    cnt_ptr := ptr(usize(st) + usize(152))
-    n := load_i64(cnt_ptr)
-    if n >= 8 { return false }
-    slot := ptr(usize(st) + usize(160) + usize(n) * usize(8))
-    store_ptr(slot, pool)
-    store_i64(cnt_ptr, n + 1)
-    true
+unsafe fn chan_bump_nf_locked(st: ptr) -> bool {
+    w := sys.atomic_load_u32(ptr(usize(st) + offset_of(ChannelHeader, nf_waiters)))
+    if w > u32(0) {
+        _ := sys.atomic_fetch_add_u32(ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, seq)), u32(1))
+        return true
+    }
+    false
+}
+
+@thread_safe
+unsafe fn chan_wake_ne_post_unlock(st: ptr, wake_self: bool, wl: ptr) {
+    if wake_self {
+        if target_is("windows") {
+            sync_win_cv_wake_all(ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, win_cv)))
+        } else {
+            futex_wake_all(ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, seq)))
+        }
+    }
+    if usize(wl) != usize(0) {
+        chan_lock(st)
+        n := load_i32(ptr(usize(wl) + offset_of(WaiterList, len)))
+        arr := load_ptr(ptr(usize(wl) + offset_of(WaiterList, items)))
+        mut local_targets: []ptr = []
+        local_targets.reserve(n)
+        for i in 0..n {
+            local_targets.push(load_ptr(ptr(usize(arr) + usize(i) * usize(8))))
+        }
+        chan_unlock(st)
+        for wt in local_targets {
+            wait_target_wake(wt)
+        }
+        chan_lock(st)
+        _ := sys.atomic_fetch_add_u32(ptr(usize(wl) + offset_of(WaiterList, waking)), u32(0).wrapping_sub(u32(1)))
+        chan_unlock(st)
+    }
+}
+
+@thread_safe
+unsafe fn chan_wake_nf_post_unlock(st: ptr, wake_self: bool) {
+    if !wake_self { return }
+    if target_is("windows") {
+        sync_win_cv_wake_all(ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, win_cv)))
+    } else {
+        futex_wake_all(ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, seq)))
+    }
+}
+
+@thread_safe
+unsafe fn chan_register_select_waiter(st: ptr, wt: ptr) {
+    chan_lock(st)
+    mut wl := load_ptr(ptr(usize(st) + offset_of(ChannelHeader, waiters_ptr)))
+    if usize(wl) == usize(0) {
+        wl = sync_slab_alloc(size_of(WaiterList))
+        store_ptr(ptr(usize(st) + offset_of(ChannelHeader, waiters_ptr)), wl)
+    }
+    waiter_list_push(wl, wt)
+    chan_unlock(st)
+}
+
+@thread_safe
+unsafe fn chan_unregister_select_waiter(st: ptr, wt: ptr) {
+    chan_lock(st)
+    wl := load_ptr(ptr(usize(st) + offset_of(ChannelHeader, waiters_ptr)))
+    if usize(wl) != usize(0) {
+        _ := waiter_list_remove(wl, wt)
+        waking_p := ptr(usize(wl) + offset_of(WaiterList, waking))
+        while sys.atomic_load_u32(waking_p) != u32(0) {
+            chan_unlock(st)
+            sys.sleep_ms(0)
+            chan_lock(st)
+        }
+    }
+    chan_unlock(st)
 }
 
 @thread_safe
 unsafe fn chan_close_send_raw(st: ptr) {
     if usize(st) == usize(0) { return }
-    spin_lock(ptr(usize(st) + usize(24)))
-    store_i64(ptr(usize(st) + usize(64)), 1)
-    chan_sync_signals_locked(st)
-    rw := chan_retain_waker_locked(st, usize(128))
-    spin_unlock(ptr(usize(st) + usize(24)))
+    chan_lock(st)
+    store_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)), u32(1))
+    chan_sync_ne_fd_locked(st)
+    rw := chan_retain_waker_locked(st, offset_of(ChannelHeader, rx_waker))
+    ne_w := chan_bump_ne_locked(st)
+    chan_unlock(st)
+    chan_wake_ne_post_unlock(st, ne_w.0, ne_w.1)
     chan_notify_waker(rw)
 }
 
 @thread_safe
 unsafe fn chan_close_recv_raw(st: ptr) {
     if usize(st) == usize(0) { return }
-    spin_lock(ptr(usize(st) + usize(24)))
-    store_i64(ptr(usize(st) + usize(72)), 1)
-    chan_sync_signals_locked(st)
-    tw := chan_retain_waker_locked(st, usize(136))
-    spin_unlock(ptr(usize(st) + usize(24)))
+    chan_lock(st)
+    store_u32(ptr(usize(st) + offset_of(ChannelHeader, recv_closed)), u32(1))
+    tw := chan_retain_waker_locked(st, offset_of(ChannelHeader, tx_waker))
+    nf_w := chan_bump_nf_locked(st)
+    chan_unlock(st)
+    chan_wake_nf_post_unlock(st, nf_w)
     chan_notify_waker(tw)
 }
 
 @thread_safe
-unsafe fn chan_free_state_arrays(st: ptr) {
-    ne_rfd := i32(load_i64(ptr(usize(st) + usize(80))))
-    ne_wfd := i32(load_i64(ptr(usize(st) + usize(88))))
-    ne_efd := load_i64(ptr(usize(st) + usize(96)))
+unsafe fn chan_free_state(st: ptr) {
+    ne_rfd := load_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_rfd)))
+    ne_wfd := load_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_wfd)))
+    ne_efd := i64(load_u32(ptr(usize(st) + offset_of(ChannelHeader, flags))).bit_and(u32(1)))
     wake_pair_close(ne_rfd, ne_wfd, ne_efd)
 
-    nf_rfd := i32(load_i64(ptr(usize(st) + usize(104))))
-    nf_wfd := i32(load_i64(ptr(usize(st) + usize(112))))
-    nf_efd := load_i64(ptr(usize(st) + usize(120)))
-    wake_pair_close(nf_rfd, nf_wfd, nf_efd)
-
-    rw := load_ptr(ptr(usize(st) + usize(128)))
+    rw := load_ptr(ptr(usize(st) + offset_of(ChannelHeader, rx_waker)))
     if usize(rw) != usize(0) { net.waker_release_raw(rw) }
-    tw := load_ptr(ptr(usize(st) + usize(136)))
+    tw := load_ptr(ptr(usize(st) + offset_of(ChannelHeader, tx_waker)))
     if usize(tw) != usize(0) { net.waker_release_raw(tw) }
 
-    cached := load_i64(ptr(usize(st) + usize(152)))
-    psz := mini_pool_bytes()
-    for i in 0..i32(cached) {
-        p := load_ptr(ptr(usize(st) + usize(160) + usize(i) * usize(8)))
-        unmap_mini_pool(p, psz)
+    wl := load_ptr(ptr(usize(st) + offset_of(ChannelHeader, waiters_ptr)))
+    waiter_list_free(wl)
+
+    alloc_len := usize(load_i64(ptr(usize(st) + offset_of(ChannelHeader, alloc_bytes))))
+    if alloc_len == usize(0) {
+        sync_slab_free(st)
+    } else {
+        sync_munmap(st, alloc_len)
     }
-    alloc_len := load_i64(ptr(usize(st) + usize(144)))
-    sync_munmap(st, usize(alloc_len))
 }
 
 @thread_safe
-unsafe fn chan_try_pop_locked(st: ptr) -> (i32, i64, ptr, ptr) {
-    // Returns (status: 1=ok, 0=empty, -1=closed; word, pool, tx_waker_to_wake)
-    count := load_i64(ptr(usize(st) + usize(56)))
+unsafe fn chan_try_pop_locked(st: ptr) -> (i32, i64, ptr, bool) {
+    // Returns (status: 1=ok, 0=empty, -1=closed; word, tx_waker_to_wake, wake_nf)
+    count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
     if count > 0 {
-        cap := load_i64(ptr(usize(st) + usize(32)))
-        head := load_i64(ptr(usize(st) + usize(40)))
-        slot := ptr(usize(st) + usize(256) + usize(head) * usize(16))
+        cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+        head := load_i64(ptr(usize(st) + offset_of(ChannelHeader, head)))
+        ring_base := usize(st) + size_of(ChannelHeader)
+        slot := ptr(ring_base + usize(head) * usize(8))
         word := load_i64(slot)
-        pool := load_ptr(ptr(usize(slot) + usize(8)))
         store_i64(slot, 0)
-        store_ptr(ptr(usize(slot) + usize(8)), ptr(0))
-        store_i64(ptr(usize(st) + usize(40)), (head + 1) % cap)
-        store_i64(ptr(usize(st) + usize(56)), count - 1)
-        chan_sync_signals_locked(st)
-        tw := chan_retain_waker_locked(st, usize(136))
-        return (1, word, pool, tw)
+        store_i64(ptr(usize(st) + offset_of(ChannelHeader, head)), (head + 1) % cap)
+        store_i64(ptr(usize(st) + offset_of(ChannelHeader, count)), count - 1)
+        chan_sync_ne_fd_locked(st)
+        tw := chan_retain_waker_locked(st, offset_of(ChannelHeader, tx_waker))
+        nf_w := chan_bump_nf_locked(st)
+        return (1, word, tw, nf_w)
     }
-    if load_i64(ptr(usize(st) + usize(64))) != 0 {
-        return (-1, 0, ptr(0), ptr(0))
+    if load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed))) != u32(0) {
+        return (-1, 0, ptr(0), false)
     }
-    (0, 0, ptr(0), ptr(0))
+    (0, 0, ptr(0), false)
 }
 
 @thread_safe
-unsafe fn chan_set_waker_raw(st: ptr, offset: usize, waker: &net.Waker) {
+unsafe fn chan_set_waker_raw(st: ptr, off: usize, waker: &net.Waker) {
     w_st := waker.raw_state()
     if usize(w_st) != usize(0) { net.waker_retain_raw(w_st) }
-    spin_lock(ptr(usize(st) + usize(24)))
-    old := load_ptr(ptr(usize(st) + offset))
-    store_ptr(ptr(usize(st) + offset), w_st)
-    spin_unlock(ptr(usize(st) + usize(24)))
+    chan_lock(st)
+    old := load_ptr(ptr(usize(st) + off))
+    store_ptr(ptr(usize(st) + off), w_st)
+    chan_unlock(st)
     if usize(old) != usize(0) { net.waker_release_raw(old) }
 }
 
@@ -1502,34 +2236,28 @@ unsafe fn chan_set_waker_raw(st: ptr, offset: usize, waker: &net.Waker) {
 pub fn channel<T>(capacity: i32) -> (Sender<T>, Receiver<T>) where T: Sendable {
     assert(capacity > 0)
     unsafe {
-        page := sync_page_bytes()
-        total_bytes := align_up(usize(256) + usize(capacity) * usize(16), page)
-        st := sync_mmap(total_bytes)
-        ne := wake_pair_open()
-        nf := wake_pair_open()
-        sys.atomic_store_i64(st, 1)
-        sys.atomic_store_i64(ptr(usize(st) + usize(8)), 1)
-        sys.atomic_store_i64(ptr(usize(st) + usize(16)), 2)
-        store_i64(ptr(usize(st) + usize(24)), 0)
-        store_i64(ptr(usize(st) + usize(32)), i64(capacity))
-        store_i64(ptr(usize(st) + usize(40)), 0)
-        store_i64(ptr(usize(st) + usize(48)), 0)
-        store_i64(ptr(usize(st) + usize(56)), 0)
-        store_i64(ptr(usize(st) + usize(64)), 0)
-        store_i64(ptr(usize(st) + usize(72)), 0)
-        store_i64(ptr(usize(st) + usize(80)), i64(ne.0))
-        store_i64(ptr(usize(st) + usize(88)), i64(ne.1))
-        store_i64(ptr(usize(st) + usize(96)), ne.2)
-        store_i64(ptr(usize(st) + usize(104)), i64(nf.0))
-        store_i64(ptr(usize(st) + usize(112)), i64(nf.1))
-        store_i64(ptr(usize(st) + usize(120)), nf.2)
-        store_ptr(ptr(usize(st) + usize(128)), ptr(0))
-        store_ptr(ptr(usize(st) + usize(136)), ptr(0))
-        store_i64(ptr(usize(st) + usize(144)), i64(total_bytes))
-        store_i64(ptr(usize(st) + usize(152)), 0)
-        store_i64(ptr(usize(st) + usize(224)), 0)
-        wake_pair_signal(nf.0, nf.1, nf.2)
-        store_i64(ptr(usize(st) + usize(232)), 1)
+        hdr_sz := size_of(ChannelHeader)
+        need_bytes := hdr_sz + usize(capacity) * usize(8)
+        mut st := ptr(0)
+        mut alloc_len := usize(0)
+        if need_bytes <= usize(256) {
+            st = sync_slab_alloc(need_bytes)
+        } else {
+            alloc_len = align_up(need_bytes, sync_page_bytes())
+            st = sync_mmap(alloc_len)
+        }
+        sys.atomic_store_i64(ptr(usize(st) + offset_of(ChannelHeader, send_refs)), 1)
+        sys.atomic_store_i64(ptr(usize(st) + offset_of(ChannelHeader, recv_refs)), 1)
+        sys.atomic_store_i64(ptr(usize(st) + offset_of(ChannelHeader, total_refs)), 2)
+        store_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity)), capacity)
+        store_i64(ptr(usize(st) + offset_of(ChannelHeader, alloc_bytes)), i64(alloc_len))
+        store_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_rfd)), -1)
+        store_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_wfd)), -1)
+        if target_is("windows") {
+            sync_win_srw_init(ptr(usize(st) + offset_of(ChannelHeader, win_srw)))
+            wait_target_init(ptr(usize(st) + offset_of(ChannelHeader, nf_target)))
+            wait_target_init(ptr(usize(st) + offset_of(ChannelHeader, ne_target)))
+        }
         tx := Sender<T> { state: st }
         rx := Receiver<T> { state: st }
         return (move tx, move rx)
@@ -1541,8 +2269,8 @@ impl Sender<T> where T: Sendable {
     @thread_safe
     pub fn clone_sender(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + usize(16)), 1)
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(ChannelHeader, total_refs)), 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(ChannelHeader, send_refs)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -1556,170 +2284,75 @@ impl Sender<T> where T: Sendable {
     @thread_safe
     pub fn is_closed(&self) -> bool {
         unsafe {
-            return sys.atomic_load_i64(ptr(usize(self.state) + usize(64))) != 0 ||
-                sys.atomic_load_i64(ptr(usize(self.state) + usize(72))) != 0
+            return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(ChannelHeader, send_closed))) != u32(0) ||
+                sys.atomic_load_u32(ptr(usize(self.state) + offset_of(ChannelHeader, recv_closed))) != u32(0)
         }
         true
     }
 
     @thread_safe
     pub fn len(&self) -> i32 {
-        unsafe { return i32(sys.atomic_load_i64(ptr(usize(self.state) + usize(56)))) }
+        unsafe { return i32(sys.atomic_load_i64(ptr(usize(self.state) + offset_of(ChannelHeader, count)))) }
         0
     }
 
     @thread_safe
     pub fn capacity(&self) -> i32 {
-        unsafe { return i32(load_i64(ptr(usize(self.state) + usize(32)))) }
+        unsafe { return load_i32(ptr(usize(self.state) + offset_of(ChannelHeader, capacity))) }
         0
     }
 
     @thread_safe
     pub fn attach_waker(&self, waker: &net.Waker) {
-        unsafe { chan_set_waker_raw(self.state, usize(136), &waker) }
+        unsafe { chan_set_waker_raw(self.state, offset_of(ChannelHeader, tx_waker), &waker) }
     }
 
     @thread_safe
     pub fn try_send(&self, move val: T) -> SendResult<T> {
         unsafe {
             st := self.state
-            needs_pool := __sync_needs_pool(T)
-            mut pool := ptr(0)
             mut closed := false
             mut full := false
-            spin_lock(ptr(usize(st) + usize(24)))
-            if load_i64(ptr(usize(st) + usize(64))) != 0 || load_i64(ptr(usize(st) + usize(72))) != 0 {
+            chan_lock(st)
+            if load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed))) != u32(0) ||
+               load_u32(ptr(usize(st) + offset_of(ChannelHeader, recv_closed))) != u32(0) {
                 closed = true
-            } else if load_i64(ptr(usize(st) + usize(56))) >= load_i64(ptr(usize(st) + usize(32))) {
+            } else if load_i64(ptr(usize(st) + offset_of(ChannelHeader, count))) >= i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity)))) {
                 full = true
-            } else if needs_pool {
-                pool = chan_take_cached_pool_locked(st)
             }
-            spin_unlock(ptr(usize(st) + usize(24)))
-            if closed { return .Closed(move val) }
-            if full { return .Full(move val) }
-            psz := mini_pool_bytes()
-            if needs_pool && usize(pool) == usize(0) {
-                pool = sync_mmap(usize(psz))
+            if closed || full {
+                chan_unlock(st)
+                if closed { return .Closed(move val) }
+                return .Full(move val)
             }
-            packed := __sync_pack(T, pool, psz, move val)
-            mut outcome: i32 = 0
-            mut rw := ptr(0)
-            spin_lock(ptr(usize(st) + usize(24)))
-            if load_i64(ptr(usize(st) + usize(64))) != 0 || load_i64(ptr(usize(st) + usize(72))) != 0 {
-                outcome = -1
-            } else {
-                count := load_i64(ptr(usize(st) + usize(56)))
-                cap := load_i64(ptr(usize(st) + usize(32)))
-                if count >= cap {
-                    outcome = -2
-                } else {
-                    tail := load_i64(ptr(usize(st) + usize(48)))
-                    slot := ptr(usize(st) + usize(256) + usize(tail) * usize(16))
-                    store_i64(slot, packed)
-                    store_ptr(ptr(usize(slot) + usize(8)), pool)
-                    store_i64(ptr(usize(st) + usize(48)), (tail + 1) % cap)
-                    store_i64(ptr(usize(st) + usize(56)), count + 1)
-                    chan_sync_signals_locked(st)
-                    rw = chan_retain_waker_locked(st, usize(128))
-                    outcome = 1
-                }
-            }
-            spin_unlock(ptr(usize(st) + usize(24)))
-            if outcome == 1 {
-                chan_notify_waker(rw)
-                return .Ok
-            }
-            ret_val := __sync_unpack(T, packed)
-            if needs_pool && usize(pool) != usize(0) {
-                reset_mini_pool(pool)
-                spin_lock(ptr(usize(st) + usize(24)))
-                kept := chan_return_pool_locked(st, pool)
-                spin_unlock(ptr(usize(st) + usize(24)))
-                if !kept { unmap_mini_pool(pool, psz) }
-            }
-            if outcome == -1 { return .Closed(move ret_val) }
-            return .Full(move ret_val)
+            packed := __sync_pack(T, ptr(0), 0, move val)
+            count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+            cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+            tail := load_i64(ptr(usize(st) + offset_of(ChannelHeader, tail)))
+            ring_base := usize(st) + size_of(ChannelHeader)
+            store_i64(ptr(ring_base + usize(tail) * usize(8)), packed)
+            store_i64(ptr(usize(st) + offset_of(ChannelHeader, tail)), (tail + 1) % cap)
+            store_i64(ptr(usize(st) + offset_of(ChannelHeader, count)), count + 1)
+            chan_sync_ne_fd_locked(st)
+            rw := chan_retain_waker_locked(st, offset_of(ChannelHeader, rx_waker))
+            ne_w := chan_bump_ne_locked(st)
+            chan_unlock(st)
+            chan_wake_ne_post_unlock(st, ne_w.0, ne_w.1)
+            chan_notify_waker(rw)
+            return .Ok
         }
         panic("unreachable")
     }
 
     @thread_safe
     pub fn send(&self, move val: T) -> bool {
-        unsafe {
-            st := self.state
-            needs_pool := __sync_needs_pool(T)
-            psz := mini_pool_bytes()
-            mut pending: Option<T> = .Some(move val)
-            mut has_packed := false
-            mut packed: i64 = 0
-            mut pool := ptr(0)
-            mut revs: []i32 = []
-            nf_rfd := i32(load_i64(ptr(usize(st) + usize(104))))
-            nf_fds: []i32 = [nf_rfd]
-            while true {
-                mut status: i32 = 0
-                mut rw := ptr(0)
-                mut take_cached := ptr(0)
-                spin_lock(ptr(usize(st) + usize(24)))
-                if load_i64(ptr(usize(st) + usize(64))) != 0 || load_i64(ptr(usize(st) + usize(72))) != 0 {
-                    status = -1
-                } else {
-                    count := load_i64(ptr(usize(st) + usize(56)))
-                    cap := load_i64(ptr(usize(st) + usize(32)))
-                    if count < cap {
-                        if has_packed || !needs_pool {
-                            if !has_packed {
-                                packed = match replace(&mut pending, .None) {
-                                    .Some(v) => __sync_pack(T, ptr(0), psz, move v),
-                                    .None => panic("sync channel internal send state"),
-                                }
-                                has_packed = true
-                            }
-                            tail := load_i64(ptr(usize(st) + usize(48)))
-                            slot := ptr(usize(st) + usize(256) + usize(tail) * usize(16))
-                            store_i64(slot, packed)
-                            store_ptr(ptr(usize(slot) + usize(8)), pool)
-                            store_i64(ptr(usize(st) + usize(48)), (tail + 1) % cap)
-                            store_i64(ptr(usize(st) + usize(56)), count + 1)
-                            chan_sync_signals_locked(st)
-                            rw = chan_retain_waker_locked(st, usize(128))
-                            status = 1
-                        } else {
-                            take_cached = chan_take_cached_pool_locked(st)
-                            status = 2
-                        }
-                    }
-                }
-                spin_unlock(ptr(usize(st) + usize(24)))
-                if status == 1 {
-                    chan_notify_waker(rw)
-                    return true
-                }
-                if status == -1 {
-                    if has_packed {
-                        __sync_drop_packed(T, pool, psz, packed)
-                        unmap_mini_pool(pool, psz)
-                    }
-                    return false
-                }
-                if status == 2 {
-                    pool = if usize(take_cached) != usize(0) { take_cached } else { sync_mmap(usize(psz)) }
-                    packed = match replace(&mut pending, .None) {
-                        .Some(v) => __sync_pack(T, pool, psz, move v),
-                        .None => panic("sync channel internal send state"),
-                    }
-                    has_packed = true
-                    continue
-                }
-                if nf_rfd < 0 {
-                    sys.sleep_ms(1)
-                } else {
-                    _ := poll_wait_raw(&nf_fds, -1, &mut revs)
-                }
-            }
+        match self.send_timeout(move val, -1) {
+            .Ok => true,
+            .Closed(v) => { _ := v; false },
+            .Full(v) => { _ := v; false },
+            .TimedOut(v) => { _ := v; false },
+            .Cancelled(v) => { _ := v; false },
         }
-        false
     }
 
     @thread_safe
@@ -1728,9 +2361,8 @@ impl Sender<T> where T: Sendable {
             st := self.state
             mut pending: Option<T> = .Some(move val)
             deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
-            nf_rfd := i32(load_i64(ptr(usize(st) + usize(104))))
-            nf_fds: []i32 = [nf_rfd]
-            mut revs: []i32 = []
+            nf_seq_p := ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, seq))
+            nf_wait_p := ptr(usize(st) + offset_of(ChannelHeader, nf_waiters))
             while true {
                 cur_val := match replace(&mut pending, .None) {
                     .Some(v) => v,
@@ -1743,14 +2375,41 @@ impl Sender<T> where T: Sendable {
                     .TimedOut(v) => { return .TimedOut(move v) },
                     .Full(v) => {
                         if timeout_ms == 0 { return .Full(move v) }
+                        mut delay: i64 = -1
                         if timeout_ms > 0 {
                             rem := deadline - sys.now_ms()
                             if rem <= 0 { return .TimedOut(move v) }
-                            pending = .Some(move v)
-                            if nf_rfd < 0 { sys.sleep_ms(1) } else { _ := poll_wait_raw(&nf_fds, rem, &mut revs) }
+                            delay = rem
+                        }
+                        pending = .Some(move v)
+                        if target_is("windows") {
+                            srw_p := ptr(usize(st) + offset_of(ChannelHeader, win_srw))
+                            cv_p := ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, win_cv))
+                            chan_lock(st)
+                            count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                            cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+                            sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                            rc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, recv_closed)))
+                            if count >= cap && sc == u32(0) && rc == u32(0) {
+                                w_ms := if delay < 0 { u32(0xffffffff) } else { u32(delay) }
+                                _ := sync_win_cv_sleep(cv_p, srw_p, w_ms, u32(0))
+                            }
+                            chan_unlock(st)
                         } else {
-                            pending = .Some(move v)
-                            if nf_rfd < 0 { sys.sleep_ms(1) } else { _ := poll_wait_raw(&nf_fds, -1, &mut revs) }
+                            chan_lock(st)
+                            count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                            cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+                            sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                            rc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, recv_closed)))
+                            if count < cap || sc != u32(0) || rc != u32(0) {
+                                chan_unlock(st)
+                                continue
+                            }
+                            seq := sys.atomic_load_u32(nf_seq_p)
+                            _ := sys.atomic_fetch_add_u32(nf_wait_p, u32(1))
+                            chan_unlock(st)
+                            _ := futex_wait(nf_seq_p, seq, delay)
+                            _ := sys.atomic_fetch_add_u32(nf_wait_p, u32(0).wrapping_sub(u32(1)))
                         }
                     },
                 }
@@ -1765,11 +2424,11 @@ impl Sender<T> where T: Sendable {
             st := self.state
             if cancel.is_cancelled() { return .Cancelled(move val) }
             mut pending: Option<T> = .Some(move val)
-            nf_rfd := i32(load_i64(ptr(usize(st) + usize(104))))
-            mut fds: []i32 = []
-            if nf_rfd >= 0 { fds.push(nf_rfd) }
-            cancel_collect_fds(cancel.state, &mut fds)
-            mut revs: []i32 = []
+            mut wt := WaitTarget { seq: u32(0), _pad: u32(0), win_srw: usize(0), win_cv: usize(0) }
+            wait_target_init(addr(&mut wt))
+            has_sfd := load_i32(ptr(usize(cancel.state) + offset_of(CancelHeader, sig_fd))) >= 0
+            nf_seq_p := ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, seq))
+            nf_wait_p := ptr(usize(st) + offset_of(ChannelHeader, nf_waiters))
             while true {
                 cur_val := match replace(&mut pending, .None) {
                     .Some(v) => v,
@@ -1784,7 +2443,50 @@ impl Sender<T> where T: Sendable {
                     .Full(v) => {
                         if cancel.is_cancelled() { return .Cancelled(move v) }
                         pending = .Some(move v)
-                        if fds.len == 0 { sys.sleep_ms(1) } else { _ := poll_wait_raw(&fds, -1, &mut revs) }
+                        if target_is("windows") {
+                            // Register stack WaitTarget? No, register channel's nf_target so Windows CV wakes,
+                            // OR use a 10ms bounded sleep / registered channel target.
+                            // Even cleaner: register nf_target on cancel (if we store win_srw into nf_target? No, channel uses win_srw!).
+                            // Wait on nf_target with bounded 10ms when CancelToken is attached on Windows, OR wake via CancelHeader!
+                            srw_p := ptr(usize(st) + offset_of(ChannelHeader, win_srw))
+                            cv_p := ptr(usize(st) + offset_of(ChannelHeader, nf_target) + offset_of(WaitTarget, win_cv))
+                            chan_lock(st)
+                            count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                            cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+                            sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                            rc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, recv_closed)))
+                            if count >= cap && sc == u32(0) && rc == u32(0) && !cancel.is_cancelled() {
+                                _ := sync_win_cv_sleep(cv_p, srw_p, u32(10), u32(0))
+                            }
+                            chan_unlock(st)
+                            continue
+                        }
+                        if !cancel_register_waiter(cancel.state, ptr(usize(st) + offset_of(ChannelHeader, nf_target))) {
+                            cur_ret := match replace(&mut pending, .None) {
+                                .Some(x) => x,
+                                .None => panic("sync channel internal send state"),
+                            }
+                            return .Cancelled(move cur_ret)
+                        }
+                        chan_lock(st)
+                        count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                        cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+                        sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                        rc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, recv_closed)))
+                        if count < cap || sc != u32(0) || rc != u32(0) {
+                            chan_unlock(st)
+                            cancel_unregister_waiter(cancel.state, ptr(usize(st) + offset_of(ChannelHeader, nf_target)))
+                            continue
+                        }
+                        seq := sys.atomic_load_u32(nf_seq_p)
+                        _ := sys.atomic_fetch_add_u32(nf_wait_p, u32(1))
+                        chan_unlock(st)
+                        if !cancel.is_cancelled() {
+                            delay: i64 = if has_sfd { 10 } else { -1 }
+                            _ := futex_wait(nf_seq_p, seq, delay)
+                        }
+                        _ := sys.atomic_fetch_add_u32(nf_wait_p, u32(0).wrapping_sub(u32(1)))
+                        cancel_unregister_waiter(cancel.state, ptr(usize(st) + offset_of(ChannelHeader, nf_target)))
                     },
                 }
             }
@@ -1798,24 +2500,21 @@ impl Sender<T> where T: Sendable {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(ChannelHeader, send_refs)), -1) == 1 {
                 chan_close_send_raw(st)
             }
-            if sys.atomic_fetch_add_i64(ptr(usize(st) + usize(16)), -1) == 1 {
-                cap := load_i64(ptr(usize(st) + usize(32)))
-                mut head := load_i64(ptr(usize(st) + usize(40)))
-                mut count := load_i64(ptr(usize(st) + usize(56)))
-                psz := mini_pool_bytes()
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(ChannelHeader, total_refs)), -1) == 1 {
+                cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+                mut head := load_i64(ptr(usize(st) + offset_of(ChannelHeader, head)))
+                mut count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                ring_base := usize(st) + size_of(ChannelHeader)
                 while count > 0 {
-                    slot := ptr(usize(st) + usize(256) + usize(head) * usize(16))
-                    word := load_i64(slot)
-                    pool := load_ptr(ptr(usize(slot) + usize(8)))
-                    __sync_drop_packed(T, pool, psz, word)
-                    unmap_mini_pool(pool, psz)
+                    word := load_i64(ptr(ring_base + usize(head) * usize(8)))
+                    __sync_drop_packed(T, ptr(0), 0, word)
                     head = (head + 1) % cap
                     count -= 1
                 }
-                chan_free_state_arrays(st)
+                chan_free_state(st)
             }
         }
     }
@@ -1825,8 +2524,8 @@ impl Receiver<T> where T: Sendable {
     @thread_safe
     pub fn clone_receiver(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + usize(16)), 1)
-            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + usize(8)), 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(ChannelHeader, total_refs)), 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(ChannelHeader, recv_refs)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -1840,53 +2539,69 @@ impl Receiver<T> where T: Sendable {
     @thread_safe
     pub fn is_closed(&self) -> bool {
         unsafe {
-            return sys.atomic_load_i64(ptr(usize(self.state) + usize(64))) != 0 ||
-                sys.atomic_load_i64(ptr(usize(self.state) + usize(72))) != 0
+            return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(ChannelHeader, send_closed))) != u32(0) ||
+                sys.atomic_load_u32(ptr(usize(self.state) + offset_of(ChannelHeader, recv_closed))) != u32(0)
         }
         true
     }
 
     @thread_safe
     pub fn len(&self) -> i32 {
-        unsafe { return i32(sys.atomic_load_i64(ptr(usize(self.state) + usize(56)))) }
+        unsafe { return i32(sys.atomic_load_i64(ptr(usize(self.state) + offset_of(ChannelHeader, count)))) }
         0
     }
 
     @thread_safe
     pub fn capacity(&self) -> i32 {
-        unsafe { return i32(load_i64(ptr(usize(self.state) + usize(32)))) }
+        unsafe { return load_i32(ptr(usize(self.state) + offset_of(ChannelHeader, capacity))) }
         0
     }
 
     @thread_safe
     pub fn fd(&self) -> i32 {
-        unsafe { return i32(load_i64(ptr(usize(self.state) + usize(80)))) }
+        unsafe {
+            st := self.state
+            chan_lock(st)
+            mut rfd := load_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_rfd)))
+            if rfd < 0 && (target_is("darwin") || target_is("linux") || target_is("android")) {
+                pair := wake_pair_open()
+                store_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_rfd)), pair.0)
+                store_i32(ptr(usize(st) + offset_of(ChannelHeader, ne_wfd)), pair.1)
+                flags_p := ptr(usize(st) + offset_of(ChannelHeader, flags))
+                mut flags := load_u32(flags_p)
+                if pair.2 != 0 { flags = flags.bit_or(u32(1)) }
+                count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                if count > 0 || sc != u32(0) {
+                    wake_pair_signal(pair.0, pair.1, pair.2)
+                    flags = flags.bit_or(u32(2))
+                }
+                store_u32(flags_p, flags)
+                rfd = pair.0
+            }
+            chan_unlock(st)
+            return rfd
+        }
         -1
     }
 
     @thread_safe
     pub fn attach_waker(&self, waker: &net.Waker) {
-        unsafe { chan_set_waker_raw(self.state, usize(128), &waker) }
+        unsafe { chan_set_waker_raw(self.state, offset_of(ChannelHeader, rx_waker), &waker) }
     }
 
     @thread_safe
     pub fn try_recv(&self) -> TryRecv<T> {
         unsafe {
             st := self.state
-            spin_lock(ptr(usize(st) + usize(24)))
+            chan_lock(st)
             res := chan_try_pop_locked(st)
-            spin_unlock(ptr(usize(st) + usize(24)))
-            chan_notify_waker(res.3)
+            chan_unlock(st)
+            chan_wake_nf_post_unlock(st, res.3)
+            chan_notify_waker(res.2)
             if res.0 == 0 { return .Empty }
             if res.0 < 0 { return .Closed }
             val := __sync_unpack(T, res.1)
-            if usize(res.2) != usize(0) {
-                reset_mini_pool(res.2)
-                spin_lock(ptr(usize(st) + usize(24)))
-                kept := chan_return_pool_locked(st, res.2)
-                spin_unlock(ptr(usize(st) + usize(24)))
-                if !kept { unmap_mini_pool(res.2, mini_pool_bytes()) }
-            }
             return .Value(move val)
         }
         .Closed
@@ -1910,10 +2625,10 @@ impl Receiver<T> where T: Sendable {
                 .Empty => {},
             }
             if timeout_ms == 0 { return .Empty }
+            st := self.state
             deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
-            ne_rfd := i32(load_i64(ptr(usize(self.state) + usize(80))))
-            fds: []i32 = [ne_rfd]
-            mut revs: []i32 = []
+            ne_seq_p := ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, seq))
+            ne_wait_p := ptr(usize(st) + offset_of(ChannelHeader, ne_waiters))
             while true {
                 match self.try_recv() {
                     .Value(v) => { return .Value(move v) },
@@ -1926,11 +2641,31 @@ impl Receiver<T> where T: Sendable {
                     if rem <= 0 { return .Empty }
                     delay = rem
                 }
-                if ne_rfd < 0 {
-                    sys.sleep_ms(if delay < 0 || delay > 1 { 1 } else { delay })
-                    continue
+                if target_is("windows") {
+                    srw_p := ptr(usize(st) + offset_of(ChannelHeader, win_srw))
+                    cv_p := ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, win_cv))
+                    chan_lock(st)
+                    count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                    sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                    if count == 0 && sc == u32(0) {
+                        w_ms := if delay < 0 { u32(0xffffffff) } else { u32(delay) }
+                        _ := sync_win_cv_sleep(cv_p, srw_p, w_ms, u32(0))
+                    }
+                    chan_unlock(st)
+                } else {
+                    chan_lock(st)
+                    count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                    sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                    if count > 0 || sc != u32(0) {
+                        chan_unlock(st)
+                        continue
+                    }
+                    seq := sys.atomic_load_u32(ne_seq_p)
+                    _ := sys.atomic_fetch_add_u32(ne_wait_p, u32(1))
+                    chan_unlock(st)
+                    _ := futex_wait(ne_seq_p, seq, delay)
+                    _ := sys.atomic_fetch_add_u32(ne_wait_p, u32(0).wrapping_sub(u32(1)))
                 }
-                _ := poll_wait_raw(&fds, delay, &mut revs)
             }
         }
         .Closed
@@ -1945,11 +2680,10 @@ impl Receiver<T> where T: Sendable {
                 .Closed => { return .None },
                 .Empty => {},
             }
-            ne_rfd := i32(load_i64(ptr(usize(self.state) + usize(80))))
-            mut fds: []i32 = []
-            if ne_rfd >= 0 { fds.push(ne_rfd) }
-            cancel_collect_fds(cancel.state, &mut fds)
-            mut revs: []i32 = []
+            st := self.state
+            has_sfd := load_i32(ptr(usize(cancel.state) + offset_of(CancelHeader, sig_fd))) >= 0
+            ne_seq_p := ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, seq))
+            ne_wait_p := ptr(usize(st) + offset_of(ChannelHeader, ne_waiters))
             while true {
                 if cancel.is_cancelled() { return .None }
                 match self.try_recv() {
@@ -1957,11 +2691,37 @@ impl Receiver<T> where T: Sendable {
                     .Closed => { return .None },
                     .Empty => {},
                 }
-                if fds.len == 0 {
-                    sys.sleep_ms(1)
-                } else {
-                    _ := poll_wait_raw(&fds, -1, &mut revs)
+                if target_is("windows") {
+                    srw_p := ptr(usize(st) + offset_of(ChannelHeader, win_srw))
+                    cv_p := ptr(usize(st) + offset_of(ChannelHeader, ne_target) + offset_of(WaitTarget, win_cv))
+                    chan_lock(st)
+                    count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                    sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                    if count == 0 && sc == u32(0) && !cancel.is_cancelled() {
+                        _ := sync_win_cv_sleep(cv_p, srw_p, u32(10), u32(0))
+                    }
+                    chan_unlock(st)
+                    continue
                 }
+                ne_wt_p := ptr(usize(st) + offset_of(ChannelHeader, ne_target))
+                if !cancel_register_waiter(cancel.state, ne_wt_p) { return .None }
+                chan_lock(st)
+                count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                sc := load_u32(ptr(usize(st) + offset_of(ChannelHeader, send_closed)))
+                if count > 0 || sc != u32(0) {
+                    chan_unlock(st)
+                    cancel_unregister_waiter(cancel.state, ne_wt_p)
+                    continue
+                }
+                seq := sys.atomic_load_u32(ne_seq_p)
+                _ := sys.atomic_fetch_add_u32(ne_wait_p, u32(1))
+                chan_unlock(st)
+                if !cancel.is_cancelled() {
+                    delay: i64 = if has_sfd { 10 } else { -1 }
+                    _ := futex_wait(ne_seq_p, seq, delay)
+                }
+                _ := sys.atomic_fetch_add_u32(ne_wait_p, u32(0).wrapping_sub(u32(1)))
+                cancel_unregister_waiter(cancel.state, ne_wt_p)
             }
         }
         .None
@@ -1973,24 +2733,21 @@ impl Receiver<T> where T: Sendable {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(ptr(usize(st) + usize(8)), -1) == 1 {
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(ChannelHeader, recv_refs)), -1) == 1 {
                 chan_close_recv_raw(st)
             }
-            if sys.atomic_fetch_add_i64(ptr(usize(st) + usize(16)), -1) == 1 {
-                cap := load_i64(ptr(usize(st) + usize(32)))
-                mut head := load_i64(ptr(usize(st) + usize(40)))
-                mut count := load_i64(ptr(usize(st) + usize(56)))
-                psz := mini_pool_bytes()
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(ChannelHeader, total_refs)), -1) == 1 {
+                cap := i64(load_i32(ptr(usize(st) + offset_of(ChannelHeader, capacity))))
+                mut head := load_i64(ptr(usize(st) + offset_of(ChannelHeader, head)))
+                mut count := load_i64(ptr(usize(st) + offset_of(ChannelHeader, count)))
+                ring_base := usize(st) + size_of(ChannelHeader)
                 while count > 0 {
-                    slot := ptr(usize(st) + usize(256) + usize(head) * usize(16))
-                    word := load_i64(slot)
-                    pool := load_ptr(ptr(usize(slot) + usize(8)))
-                    __sync_drop_packed(T, pool, psz, word)
-                    unmap_mini_pool(pool, psz)
+                    word := load_i64(ptr(ring_base + usize(head) * usize(8)))
+                    __sync_drop_packed(T, ptr(0), 0, word)
                     head = (head + 1) % cap
                     count -= 1
                 }
-                chan_free_state_arrays(st)
+                chan_free_state(st)
             }
         }
     }
@@ -2010,33 +2767,36 @@ pub fn select2<A, B>(first: &Receiver<A>, second: &Receiver<B>, timeout_ms: i64)
     }
     if timeout_ms == 0 { return .Timeout }
     deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
-    mut fds: []i32 = []
-    f0 := first.fd()
-    f1 := second.fd()
-    if f0 >= 0 { fds.push(f0) }
-    if f1 >= 0 { fds.push(f1) }
-    mut revs: []i32 = []
-    while true {
-        match first.try_recv() {
-            .Value(v) => { return .First(.Some(move v)) },
-            .Closed => { return .First(.None) },
-            .Empty => {},
+    unsafe {
+        mut wt := WaitTarget { seq: u32(0), _pad: u32(0), win_srw: usize(0), win_cv: usize(0) }
+        wt_p := addr(&mut wt)
+        wait_target_init(wt_p)
+        chan_register_select_waiter(first.state, wt_p)
+        chan_register_select_waiter(second.state, wt_p)
+        defer {
+            chan_unregister_select_waiter(first.state, wt_p)
+            chan_unregister_select_waiter(second.state, wt_p)
         }
-        match second.try_recv() {
-            .Value(v) => { return .Second(.Some(move v)) },
-            .Closed => { return .Second(.None) },
-            .Empty => {},
-        }
-        mut delay: i64 = -1
-        if timeout_ms > 0 {
-            rem := deadline - sys.now_ms()
-            if rem <= 0 { return .Timeout }
-            delay = rem
-        }
-        if fds.len == 0 {
-            sys.sleep_ms(if delay < 0 || delay > 1 { 1 } else { delay })
-        } else {
-            unsafe { _ := poll_wait_raw(&fds, delay, &mut revs) }
+        seq_p := ptr(usize(wt_p) + offset_of(WaitTarget, seq))
+        while true {
+            seq := sys.atomic_load_u32(seq_p)
+            match first.try_recv() {
+                .Value(v) => { return .First(.Some(move v)) },
+                .Closed => { return .First(.None) },
+                .Empty => {},
+            }
+            match second.try_recv() {
+                .Value(v) => { return .Second(.Some(move v)) },
+                .Closed => { return .Second(.None) },
+                .Empty => {},
+            }
+            mut delay: i64 = -1
+            if timeout_ms > 0 {
+                rem := deadline - sys.now_ms()
+                if rem <= 0 { return .Timeout }
+                delay = rem
+            }
+            _ := wait_target_sleep(wt_p, seq, delay)
         }
     }
     .Timeout
@@ -2057,35 +2817,43 @@ pub fn select2_cancel<A, B>(first: &Receiver<A>, second: &Receiver<B>, cancel: &
     }
     if timeout_ms == 0 { return .Timeout }
     deadline := if timeout_ms > 0 { sys.now_ms() + timeout_ms } else { 0 }
-    mut fds: []i32 = []
-    f0 := first.fd()
-    f1 := second.fd()
-    if f0 >= 0 { fds.push(f0) }
-    if f1 >= 0 { fds.push(f1) }
-    unsafe { cancel_collect_fds(cancel.state, &mut fds) }
-    mut revs: []i32 = []
-    while true {
-        if cancel.is_cancelled() { return .Cancelled }
-        match first.try_recv() {
-            .Value(v) => { return .First(.Some(move v)) },
-            .Closed => { return .First(.None) },
-            .Empty => {},
+    unsafe {
+        mut wt := WaitTarget { seq: u32(0), _pad: u32(0), win_srw: usize(0), win_cv: usize(0) }
+        wt_p := addr(&mut wt)
+        wait_target_init(wt_p)
+        if !cancel_register_waiter(cancel.state, wt_p) { return .Cancelled }
+        chan_register_select_waiter(first.state, wt_p)
+        chan_register_select_waiter(second.state, wt_p)
+        defer {
+            chan_unregister_select_waiter(first.state, wt_p)
+            chan_unregister_select_waiter(second.state, wt_p)
+            cancel_unregister_waiter(cancel.state, wt_p)
         }
-        match second.try_recv() {
-            .Value(v) => { return .Second(.Some(move v)) },
-            .Closed => { return .Second(.None) },
-            .Empty => {},
-        }
-        mut delay: i64 = -1
-        if timeout_ms > 0 {
-            rem := deadline - sys.now_ms()
-            if rem <= 0 { return .Timeout }
-            delay = rem
-        }
-        if fds.len == 0 {
-            sys.sleep_ms(if delay < 0 || delay > 1 { 1 } else { delay })
-        } else {
-            unsafe { _ := poll_wait_raw(&fds, delay, &mut revs) }
+        has_sfd := load_i32(ptr(usize(cancel.state) + offset_of(CancelHeader, sig_fd))) >= 0
+        seq_p := ptr(usize(wt_p) + offset_of(WaitTarget, seq))
+        while true {
+            seq := sys.atomic_load_u32(seq_p)
+            if cancel.is_cancelled() { return .Cancelled }
+            match first.try_recv() {
+                .Value(v) => { return .First(.Some(move v)) },
+                .Closed => { return .First(.None) },
+                .Empty => {},
+            }
+            match second.try_recv() {
+                .Value(v) => { return .Second(.Some(move v)) },
+                .Closed => { return .Second(.None) },
+                .Empty => {},
+            }
+            mut delay: i64 = -1
+            if timeout_ms > 0 {
+                rem := deadline - sys.now_ms()
+                if rem <= 0 { return .Timeout }
+                delay = rem
+            }
+            if has_sfd && (delay < 0 || delay > 10) {
+                delay = 10
+            }
+            _ := wait_target_sleep(wt_p, seq, delay)
         }
     }
     .Timeout
@@ -2155,16 +2923,21 @@ pub fn select_ready_cancel(fds: &[]i32, cancel: &CancelToken, timeout_ms: i64) -
 
 // =========================================================================
 // Updatable Frozen Snapshots: Published<T> & ReadGuard<T>
-// PubState (page):
-//   [0]  handles (i64, atomic)
-//   [8]  rw (i64, atomic: bit 0 = writer active, bits 1..62 = acquire window count)
-//   [16] current_snap (ptr as i64, atomic)
-// Snap (page):
-//   [0]  refcount (i64, atomic)
-//   [8]  pool (ptr, owned mini-pool)
-//   [16] packed_word (i64)
-//   [24] pool_size (i64)
 // =========================================================================
+
+@repr(C)
+struct PubStateHeader {
+    handles: i64,
+    rw: i64,
+    current_snap: i64,
+}
+
+@repr(C)
+struct SnapHeader {
+    refcount: i64,
+    _pad: i64,
+    packed_word: i64,
+}
 
 @resource(dispose)
 pub opaque struct Published<T> { state: ptr }
@@ -2177,26 +2950,18 @@ pub opaque struct ReadGuard<T> { snap: ptr }
 @thread_safe
 unsafe fn snap_release_typed<T>(snap: ptr) {
     if usize(snap) == usize(0) { return }
-    if sys.atomic_fetch_add_i64(snap, -1) != 1 { return }
-    pool := load_ptr(ptr(usize(snap) + usize(8)))
-    word := load_i64(ptr(usize(snap) + usize(16)))
-    psz := load_i64(ptr(usize(snap) + usize(24)))
-    __sync_drop_packed(T, pool, psz, word)
-    unmap_mini_pool(pool, psz)
-    sync_munmap(snap, sync_page_bytes())
+    if sys.atomic_fetch_add_i64(ptr(usize(snap) + offset_of(SnapHeader, refcount)), -1) != 1 { return }
+    word := load_i64(ptr(usize(snap) + offset_of(SnapHeader, packed_word)))
+    __sync_drop_packed(T, ptr(0), 0, word)
+    sync_slab_free(snap)
 }
 
 @thread_safe
 unsafe fn snap_alloc_frozen<T>(move value: T) -> ptr {
-    snap := sync_mmap(sync_page_bytes())
-    needs_pool := __sync_needs_pool(T)
-    psz := mini_pool_bytes()
-    pool := if needs_pool { sync_mmap(usize(psz)) } else { ptr(0) }
-    word := __sync_freeze(T, pool, psz, move value)
-    sys.atomic_store_i64(snap, 1)
-    store_ptr(ptr(usize(snap) + usize(8)), pool)
-    store_i64(ptr(usize(snap) + usize(16)), word)
-    store_i64(ptr(usize(snap) + usize(24)), psz)
+    snap := sync_slab_alloc(size_of(SnapHeader))
+    word := __sync_freeze(T, ptr(0), 0, move value)
+    sys.atomic_store_i64(ptr(usize(snap) + offset_of(SnapHeader, refcount)), 1)
+    store_i64(ptr(usize(snap) + offset_of(SnapHeader, packed_word)), word)
     snap
 }
 
@@ -2205,10 +2970,10 @@ impl Published<T> where T: Sendable + Sync {
     pub fn new(move initial: T) -> Self {
         unsafe {
             snap := snap_alloc_frozen<T>(move initial)
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), 0)
-            sys.atomic_store_i64(ptr(usize(st) + usize(16)), i64(usize(snap)))
+            st := sync_slab_alloc(size_of(PubStateHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(PubStateHeader, handles)), 1)
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(PubStateHeader, rw)), 0)
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(PubStateHeader, current_snap)), i64(usize(snap)))
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2217,7 +2982,7 @@ impl Published<T> where T: Sendable + Sync {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(PubStateHeader, handles)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2227,8 +2992,8 @@ impl Published<T> where T: Sendable + Sync {
     pub fn publish(&self, move next: T) {
         unsafe {
             new_snap := snap_alloc_frozen<T>(move next)
-            rw_ptr := ptr(usize(self.state) + usize(8))
-            cur_ptr := ptr(usize(self.state) + usize(16))
+            rw_ptr := ptr(usize(self.state) + offset_of(PubStateHeader, rw))
+            cur_ptr := ptr(usize(self.state) + offset_of(PubStateHeader, current_snap))
             mut spins: i32 = 0
             while true {
                 w := sys.atomic_load_i64(rw_ptr)
@@ -2250,15 +3015,15 @@ impl Published<T> where T: Sendable + Sync {
     @thread_safe
     pub fn read(&self) -> ReadGuard<T> {
         unsafe {
-            rw_ptr := ptr(usize(self.state) + usize(8))
-            cur_ptr := ptr(usize(self.state) + usize(16))
+            rw_ptr := ptr(usize(self.state) + offset_of(PubStateHeader, rw))
+            cur_ptr := ptr(usize(self.state) + offset_of(PubStateHeader, current_snap))
             mut snap := ptr(0)
             while true {
                 w := sys.atomic_load_i64(rw_ptr)
                 if w.bit_and(1) != 0 { continue }
                 if sys.atomic_cas_i64(rw_ptr, w, w + 2) == w {
                     snap = ptr(usize(sys.atomic_load_i64(cur_ptr)))
-                    _ := sys.atomic_fetch_add_i64(snap, 1)
+                    _ := sys.atomic_fetch_add_i64(ptr(usize(snap) + offset_of(SnapHeader, refcount)), 1)
                     _ := sys.atomic_fetch_add_i64(rw_ptr, -2)
                     break
                 }
@@ -2274,10 +3039,10 @@ impl Published<T> where T: Sendable + Sync {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) != 1 { return }
-            cur_snap := ptr(usize(sys.atomic_load_i64(ptr(usize(st) + usize(16)))))
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(PubStateHeader, handles)), -1) != 1 { return }
+            cur_snap := ptr(usize(sys.atomic_load_i64(ptr(usize(st) + offset_of(PubStateHeader, current_snap)))))
             snap_release_typed<T>(cur_snap)
-            sync_munmap(st, sync_page_bytes())
+            sync_slab_free(st)
         }
     }
 }
@@ -2285,7 +3050,7 @@ impl Published<T> where T: Sendable + Sync {
 impl ReadGuard<T> {
     @thread_safe
     pub fn get(&self) -> &T from self {
-        unsafe { return __sync_borrow_ref(T, &self, ptr(usize(self.snap) + usize(16))) }
+        unsafe { return __sync_borrow_ref(T, &self, ptr(usize(self.snap) + offset_of(SnapHeader, packed_word))) }
     }
 
     @thread_safe
@@ -2299,15 +3064,41 @@ impl ReadGuard<T> {
 }
 
 // =========================================================================
-// Once, OnceU64, OncePtr, OnceCell<T>
-//
-// Shared layout in mmap'd page:
-//   [0]  refcount (i64)
-//   [8]  state (i64: 0 = uninitialized, 1 = initializing, 2 = initialized)
-//   [16] value / packed_word (i64)
-//   [24] pool (ptr, OnceCell only)
-//   [32] pool_size (i64, OnceCell only)
+// Once, OnceU64, OncePtr, OnceCell<T> (SyncSlab-backed + futex wait)
 // =========================================================================
+
+@repr(C)
+struct OnceHeader {
+    refcount: i64,
+    state: u32,
+    waiters: u32,
+    value: i64,
+}
+
+@thread_safe
+unsafe fn once_wait(st: ptr) {
+    st_ptr := ptr(usize(st) + offset_of(OnceHeader, state))
+    wait_p := ptr(usize(st) + offset_of(OnceHeader, waiters))
+    if target_is("windows") {
+        sys.sleep_ms(1)
+        return
+    }
+    _ := sys.atomic_fetch_add_u32(wait_p, u32(1))
+    if sys.atomic_load_u32(st_ptr) == u32(1) {
+        _ := futex_wait(st_ptr, u32(1), -1)
+    }
+    _ := sys.atomic_fetch_add_u32(wait_p, u32(0).wrapping_sub(u32(1)))
+}
+
+@thread_safe
+unsafe fn once_publish_state(st: ptr, new_state: u32) {
+    st_ptr := ptr(usize(st) + offset_of(OnceHeader, state))
+    wait_p := ptr(usize(st) + offset_of(OnceHeader, waiters))
+    sys.atomic_store_u32(st_ptr, new_state)
+    if !target_is("windows") && sys.atomic_load_u32(wait_p) > u32(0) {
+        futex_wake_all(st_ptr)
+    }
+}
 
 @resource(dispose)
 pub opaque struct Once { state: ptr }
@@ -2318,9 +3109,8 @@ impl Once {
     @thread_safe
     pub fn new() -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), 0)
+            st := sync_slab_alloc(size_of(OnceHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2329,7 +3119,7 @@ impl Once {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2337,29 +3127,24 @@ impl Once {
 
     @thread_safe
     pub fn is_completed(&self) -> bool {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) == 2 }
+        unsafe { return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(OnceHeader, state))) == u32(2) }
         false
     }
 
     @thread_safe
     pub fn call_once(&self, init: &Fn()) {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 { return }
-            mut spins: i32 = 0
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) { return }
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 { return }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) { return }
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     init()
-                    sys.atomic_store_i64(st_ptr, 2)
+                    once_publish_state(self.state, u32(2))
                     return
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
     }
@@ -2367,29 +3152,24 @@ impl Once {
     @thread_safe
     pub fn call_once_try(&self, init: &Fn() -> Result<(), string>) -> Result<(), string> {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 { return .Ok }
-            mut spins: i32 = 0
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) { return .Ok }
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 { return .Ok }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) { return .Ok }
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     match init() {
                         .Ok => {
-                            sys.atomic_store_i64(st_ptr, 2)
+                            once_publish_state(self.state, u32(2))
                             return .Ok
                         },
                         .Err(e) => {
-                            sys.atomic_store_i64(st_ptr, 0)
+                            once_publish_state(self.state, u32(0))
                             return .Err(e)
                         },
                     }
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         .Ok
@@ -2401,8 +3181,8 @@ impl Once {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                sync_munmap(st, sync_page_bytes())
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), -1) == 1 {
+                sync_slab_free(st)
             }
         }
     }
@@ -2417,10 +3197,8 @@ impl OnceU64 {
     @thread_safe
     pub fn new() -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), 0)
-            sys.atomic_store_i64(ptr(usize(st) + usize(16)), 0)
+            st := sync_slab_alloc(size_of(OnceHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2429,7 +3207,7 @@ impl OnceU64 {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2437,16 +3215,16 @@ impl OnceU64 {
 
     @thread_safe
     pub fn is_initialized(&self) -> bool {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) == 2 }
+        unsafe { return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(OnceHeader, state))) == u32(2) }
         false
     }
 
     @thread_safe
     pub fn get(&self) -> Option<u64> {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 {
-                return .Some(sys.atomic_load_i64(ptr(usize(self.state) + usize(16))).cast_unsigned())
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
+                return .Some(sys.atomic_load_i64(ptr(usize(self.state) + offset_of(OnceHeader, value))).cast_unsigned())
             }
         }
         .None
@@ -2455,22 +3233,17 @@ impl OnceU64 {
     @thread_safe
     pub fn set(&self, value: u64) -> bool {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            val_ptr := ptr(usize(self.state) + usize(16))
-            mut spins: i32 = 0
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            val_ptr := ptr(usize(self.state) + offset_of(OnceHeader, value))
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 { return false }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) { return false }
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     sys.atomic_store_i64(val_ptr, value.cast_signed())
-                    sys.atomic_store_i64(st_ptr, 2)
+                    once_publish_state(self.state, u32(2))
                     return true
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         false
@@ -2479,28 +3252,23 @@ impl OnceU64 {
     @thread_safe
     pub fn get_or_init(&self, init: &Fn() -> u64) -> u64 {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            val_ptr := ptr(usize(self.state) + usize(16))
-            if sys.atomic_load_i64(st_ptr) == 2 {
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            val_ptr := ptr(usize(self.state) + offset_of(OnceHeader, value))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
                 return sys.atomic_load_i64(val_ptr).cast_unsigned()
             }
-            mut spins: i32 = 0
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) {
                     return sys.atomic_load_i64(val_ptr).cast_unsigned()
                 }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     v := init()
                     sys.atomic_store_i64(val_ptr, v.cast_signed())
-                    sys.atomic_store_i64(st_ptr, 2)
+                    once_publish_state(self.state, u32(2))
                     return v
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         u64(0)
@@ -2509,35 +3277,30 @@ impl OnceU64 {
     @thread_safe
     pub fn get_or_try_init(&self, init: &Fn() -> Result<u64, string>) -> Result<u64, string> {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            val_ptr := ptr(usize(self.state) + usize(16))
-            if sys.atomic_load_i64(st_ptr) == 2 {
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            val_ptr := ptr(usize(self.state) + offset_of(OnceHeader, value))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
                 return .Ok(sys.atomic_load_i64(val_ptr).cast_unsigned())
             }
-            mut spins: i32 = 0
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) {
                     return .Ok(sys.atomic_load_i64(val_ptr).cast_unsigned())
                 }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     match init() {
                         .Ok(v) => {
                             sys.atomic_store_i64(val_ptr, v.cast_signed())
-                            sys.atomic_store_i64(st_ptr, 2)
+                            once_publish_state(self.state, u32(2))
                             return .Ok(v)
                         },
                         .Err(e) => {
-                            sys.atomic_store_i64(st_ptr, 0)
+                            once_publish_state(self.state, u32(0))
                             return .Err(e)
                         },
                     }
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         .Err("unreachable")
@@ -2549,8 +3312,8 @@ impl OnceU64 {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                sync_munmap(st, sync_page_bytes())
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), -1) == 1 {
+                sync_slab_free(st)
             }
         }
     }
@@ -2565,10 +3328,8 @@ impl OncePtr {
     @thread_safe
     pub fn new() -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), 0)
-            sys.atomic_store_i64(ptr(usize(st) + usize(16)), 0)
+            st := sync_slab_alloc(size_of(OnceHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2577,7 +3338,7 @@ impl OncePtr {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2585,16 +3346,16 @@ impl OncePtr {
 
     @thread_safe
     pub fn is_initialized(&self) -> bool {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) == 2 }
+        unsafe { return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(OnceHeader, state))) == u32(2) }
         false
     }
 
     @thread_safe
     pub fn get(&self) -> Option<ptr> {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 {
-                return .Some(ptr(usize(sys.atomic_load_i64(ptr(usize(self.state) + usize(16))))))
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
+                return .Some(ptr(usize(sys.atomic_load_i64(ptr(usize(self.state) + offset_of(OnceHeader, value))))))
             }
         }
         .None
@@ -2603,9 +3364,9 @@ impl OncePtr {
     @thread_safe
     pub fn get_raw(&self) -> ptr {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 {
-                return ptr(usize(sys.atomic_load_i64(ptr(usize(self.state) + usize(16)))))
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
+                return ptr(usize(sys.atomic_load_i64(ptr(usize(self.state) + offset_of(OnceHeader, value)))))
             }
             return ptr(0)
         }
@@ -2615,22 +3376,17 @@ impl OncePtr {
     @thread_safe
     pub fn set(&self, value: ptr) -> bool {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            val_ptr := ptr(usize(self.state) + usize(16))
-            mut spins: i32 = 0
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            val_ptr := ptr(usize(self.state) + offset_of(OnceHeader, value))
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 { return false }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) { return false }
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     sys.atomic_store_i64(val_ptr, i64(usize(value)))
-                    sys.atomic_store_i64(st_ptr, 2)
+                    once_publish_state(self.state, u32(2))
                     return true
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         false
@@ -2639,28 +3395,23 @@ impl OncePtr {
     @thread_safe
     pub fn get_or_init(&self, init: &Fn() -> ptr) -> ptr {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            val_ptr := ptr(usize(self.state) + usize(16))
-            if sys.atomic_load_i64(st_ptr) == 2 {
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            val_ptr := ptr(usize(self.state) + offset_of(OnceHeader, value))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
                 return ptr(usize(sys.atomic_load_i64(val_ptr)))
             }
-            mut spins: i32 = 0
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) {
                     return ptr(usize(sys.atomic_load_i64(val_ptr)))
                 }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     p := init()
                     sys.atomic_store_i64(val_ptr, i64(usize(p)))
-                    sys.atomic_store_i64(st_ptr, 2)
+                    once_publish_state(self.state, u32(2))
                     return p
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         unsafe { ptr(0) }
@@ -2669,35 +3420,30 @@ impl OncePtr {
     @thread_safe
     pub fn get_or_try_init(&self, init: &Fn() -> Result<ptr, string>) -> Result<ptr, string> {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            val_ptr := ptr(usize(self.state) + usize(16))
-            if sys.atomic_load_i64(st_ptr) == 2 {
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            val_ptr := ptr(usize(self.state) + offset_of(OnceHeader, value))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
                 return .Ok(ptr(usize(sys.atomic_load_i64(val_ptr))))
             }
-            mut spins: i32 = 0
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 {
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) {
                     return .Ok(ptr(usize(sys.atomic_load_i64(val_ptr))))
                 }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     match init() {
                         .Ok(p) => {
                             sys.atomic_store_i64(val_ptr, i64(usize(p)))
-                            sys.atomic_store_i64(st_ptr, 2)
+                            once_publish_state(self.state, u32(2))
                             return .Ok(p)
                         },
                         .Err(e) => {
-                            sys.atomic_store_i64(st_ptr, 0)
+                            once_publish_state(self.state, u32(0))
                             return .Err(e)
                         },
                     }
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         .Err("unreachable")
@@ -2709,8 +3455,8 @@ impl OncePtr {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) == 1 {
-                sync_munmap(st, sync_page_bytes())
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), -1) == 1 {
+                sync_slab_free(st)
             }
         }
     }
@@ -2725,12 +3471,8 @@ impl OnceCell<T> where T: Sendable + Sync {
     @thread_safe
     pub fn new() -> Self {
         unsafe {
-            st := sync_mmap(sync_page_bytes())
-            sys.atomic_store_i64(st, 1)
-            sys.atomic_store_i64(ptr(usize(st) + usize(8)), 0)
-            sys.atomic_store_i64(ptr(usize(st) + usize(16)), 0)
-            store_ptr(ptr(usize(st) + usize(24)), ptr(0))
-            store_i64(ptr(usize(st) + usize(32)), 0)
+            st := sync_slab_alloc(size_of(OnceHeader))
+            sys.atomic_store_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: st }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2739,7 +3481,7 @@ impl OnceCell<T> where T: Sendable + Sync {
     @thread_safe
     pub fn clone_handle(&self) -> Self {
         unsafe {
-            _ := sys.atomic_fetch_add_i64(self.state, 1)
+            _ := sys.atomic_fetch_add_i64(ptr(usize(self.state) + offset_of(OnceHeader, refcount)), 1)
             return Self { state: self.state }
         }
         unsafe { Self { state: ptr(0) } }
@@ -2747,16 +3489,16 @@ impl OnceCell<T> where T: Sendable + Sync {
 
     @thread_safe
     pub fn is_initialized(&self) -> bool {
-        unsafe { return sys.atomic_load_i64(ptr(usize(self.state) + usize(8))) == 2 }
+        unsafe { return sys.atomic_load_u32(ptr(usize(self.state) + offset_of(OnceHeader, state))) == u32(2) }
         false
     }
 
     @thread_safe
     pub fn get(&self) -> Option<&T> from self {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 {
-                return .Some(__sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16))))
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
+                return .Some(__sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value))))
             }
         }
         .None
@@ -2765,27 +3507,17 @@ impl OnceCell<T> where T: Sendable + Sync {
     @thread_safe
     pub fn set(&self, move value: T) -> bool {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            mut spins: i32 = 0
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 { return false }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
-                    needs_pool := __sync_needs_pool(T)
-                    psz := mini_pool_bytes()
-                    pool := if needs_pool { sync_mmap(usize(psz)) } else { ptr(0) }
-                    word := __sync_freeze(T, pool, psz, move value)
-                    store_ptr(ptr(usize(self.state) + usize(24)), pool)
-                    store_i64(ptr(usize(self.state) + usize(32)), psz)
-                    store_i64(ptr(usize(self.state) + usize(16)), word)
-                    sys.atomic_store_i64(st_ptr, 2)
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) { return false }
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
+                    word := __sync_freeze(T, ptr(0), 0, move value)
+                    store_i64(ptr(usize(self.state) + offset_of(OnceHeader, value)), word)
+                    once_publish_state(self.state, u32(2))
                     return true
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         false
@@ -2794,76 +3526,56 @@ impl OnceCell<T> where T: Sendable + Sync {
     @thread_safe
     pub fn get_or_init(&self, init: &Fn() -> T) -> &T from self {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 {
-                return __sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16)))
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
+                return __sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value)))
             }
-            mut spins: i32 = 0
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 {
-                    return __sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16)))
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) {
+                    return __sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value)))
                 }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     v := init()
-                    needs_pool := __sync_needs_pool(T)
-                    psz := mini_pool_bytes()
-                    pool := if needs_pool { sync_mmap(usize(psz)) } else { ptr(0) }
-                    word := __sync_freeze(T, pool, psz, move v)
-                    store_ptr(ptr(usize(self.state) + usize(24)), pool)
-                    store_i64(ptr(usize(self.state) + usize(32)), psz)
-                    store_i64(ptr(usize(self.state) + usize(16)), word)
-                    sys.atomic_store_i64(st_ptr, 2)
-                    return __sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16)))
+                    word := __sync_freeze(T, ptr(0), 0, move v)
+                    store_i64(ptr(usize(self.state) + offset_of(OnceHeader, value)), word)
+                    once_publish_state(self.state, u32(2))
+                    return __sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value)))
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
-            return __sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16)))
+            return __sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value)))
         }
     }
 
     @thread_safe
     pub fn get_or_try_init(&self, init: &Fn() -> Result<T, string>) -> Result<&T, string> from self {
         unsafe {
-            st_ptr := ptr(usize(self.state) + usize(8))
-            if sys.atomic_load_i64(st_ptr) == 2 {
-                return .Ok(__sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16))))
+            st_ptr := ptr(usize(self.state) + offset_of(OnceHeader, state))
+            if sys.atomic_load_u32(st_ptr) == u32(2) {
+                return .Ok(__sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value))))
             }
-            mut spins: i32 = 0
             while true {
-                cur := sys.atomic_load_i64(st_ptr)
-                if cur == 2 {
-                    return .Ok(__sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16))))
+                cur := sys.atomic_load_u32(st_ptr)
+                if cur == u32(2) {
+                    return .Ok(__sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value))))
                 }
-                if cur == 0 && sys.atomic_cas_i64(st_ptr, 0, 1) == 0 {
+                if cur == u32(0) && sys.atomic_cas_u32(st_ptr, u32(0), u32(1)) == u32(0) {
                     res := init()
                     match move res {
                         .Ok(v) => {
-                            needs_pool := __sync_needs_pool(T)
-                            psz := mini_pool_bytes()
-                            pool := if needs_pool { sync_mmap(usize(psz)) } else { ptr(0) }
-                            word := __sync_freeze(T, pool, psz, move v)
-                            store_ptr(ptr(usize(self.state) + usize(24)), pool)
-                            store_i64(ptr(usize(self.state) + usize(32)), psz)
-                            store_i64(ptr(usize(self.state) + usize(16)), word)
-                            sys.atomic_store_i64(st_ptr, 2)
-                            return .Ok(__sync_borrow_ref(T, &self, ptr(usize(self.state) + usize(16))))
+                            word := __sync_freeze(T, ptr(0), 0, move v)
+                            store_i64(ptr(usize(self.state) + offset_of(OnceHeader, value)), word)
+                            once_publish_state(self.state, u32(2))
+                            return .Ok(__sync_borrow_ref(T, &self, ptr(usize(self.state) + offset_of(OnceHeader, value))))
                         },
                         .Err(e) => {
-                            sys.atomic_store_i64(st_ptr, 0)
+                            once_publish_state(self.state, u32(0))
                             return .Err(e)
                         },
                     }
                 }
-                spins += 1
-                if spins >= 64 {
-                    sys.sleep_ms(1)
-                    spins = 0
-                }
+                once_wait(self.state)
             }
         }
         .Err("unreachable")
@@ -2875,15 +3587,12 @@ impl OnceCell<T> where T: Sendable + Sync {
             st := self.state
             self.state = ptr(0)
             if usize(st) == usize(0) { return }
-            if sys.atomic_fetch_add_i64(st, -1) != 1 { return }
-            if sys.atomic_load_i64(ptr(usize(st) + usize(8))) == 2 {
-                word := load_i64(ptr(usize(st) + usize(16)))
-                pool := load_ptr(ptr(usize(st) + usize(24)))
-                psz := load_i64(ptr(usize(st) + usize(32)))
-                __sync_drop_packed(T, pool, psz, word)
-                unmap_mini_pool(pool, psz)
+            if sys.atomic_fetch_add_i64(ptr(usize(st) + offset_of(OnceHeader, refcount)), -1) != 1 { return }
+            if sys.atomic_load_u32(ptr(usize(st) + offset_of(OnceHeader, state))) == u32(2) {
+                word := load_i64(ptr(usize(st) + offset_of(OnceHeader, value)))
+                __sync_drop_packed(T, ptr(0), 0, word)
             }
-            sync_munmap(st, sync_page_bytes())
+            sync_slab_free(st)
         }
     }
 }
@@ -3204,5 +3913,235 @@ impl StaticOncePtr {
             }
         }
         .Err("unreachable")
+    }
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+@resource(dispose)
+struct DropSpy {
+    count_ptr: usize,
+    tag: i64,
+}
+unsafe impl Sendable for DropSpy {}
+
+impl DropSpy {
+    @thread_safe
+    fn dispose(&mut self) {
+        if self.count_ptr != usize(0) {
+            unsafe { _ := sys.atomic_fetch_add_i64(ptr(self.count_ptr), self.tag) }
+            self.count_ptr = usize(0)
+        }
+    }
+}
+
+struct PairPayload { a: i64, b: i64 }
+struct BigPayload { vals: [i64; 40] }
+
+fn early_return_with_mutex(m: &Mutex<i64>, fail_early: bool) -> Result<i64, string> {
+    mut g := m.lock()
+    cur: i64 = g.get()
+    if fail_early {
+        return .Err("early")
+    }
+    r := g.get_mut()
+    r = cur + 10
+    .Ok(g.get())
+}
+
+@test fn sync_header_layouts_and_cache_line_padding() {
+    assert(size_of(AtomicI64Header) <= usize(64))
+    assert(size_of(AtomicU32Header) <= usize(64))
+    assert(size_of(AtomicBoolHeader) <= usize(64))
+    assert(size_of(OnceHeader) <= usize(64))
+    assert(size_of(MutexHeader) == usize(48))
+    assert(size_of(CondvarHeader) <= usize(64))
+    assert(size_of(SemaphoreHeader) <= usize(64))
+    assert(size_of(CancelHeader) <= usize(128))
+    assert(size_of(ChannelHeader) == usize(192))
+    assert(offset_of(ChannelHeader, send_refs) == usize(0))
+    assert(offset_of(ChannelHeader, recv_refs) == usize(64))
+    assert(offset_of(ChannelHeader, total_refs) == usize(128))
+}
+
+@test fn sync_slab_reuse_and_no_fd_exhaustion() {
+    mut atomics: []AtomicI64 = []
+    for i in 0..1500 {
+        atomics.push(AtomicI64::new(i64(i)))
+    }
+    assert(atomics[1499].load() == 1499)
+    atomics.clear()
+    for i in 0..1500 {
+        atomics.push(AtomicI64::new(i64(i * 2)))
+    }
+    assert(atomics[1499].load() == 2998)
+
+    // Create >260 live channels (exceeding macOS 256-FD limit if pipes were opened)
+    mut txs: []Sender<i64> = []
+    mut rxs: []Receiver<i64> = []
+    for i in 0..300 {
+        p := channel<i64>(2)
+        assert(p.0.send(i64(i)))
+        txs.push(move p.0)
+        rxs.push(move p.1)
+    }
+    for i in 0..300 {
+        assert(rxs[i].recv().unwrap() == i64(i))
+    }
+}
+
+@test fn mutex_typed_representations_drop_and_early_return_unlock() {
+    // REPR_GP (i64) + early `?` return auto-unlock
+    m := Mutex<i64>::new(5)
+    assert(early_return_with_mutex(&m, true) == .Err("early"))
+    {
+        opt := m.try_lock()
+        assert(opt.is_some())
+    }
+    assert(early_return_with_mutex(&m, false) == .Ok(15))
+    {
+        g := m.lock()
+        assert(g.get() == 15)
+        assert(m.try_lock().is_none())
+    }
+    {
+        opt2 := m.try_lock()
+        assert(opt2.is_some())
+    }
+
+    // REPR_FP (f64)
+    mf := Mutex<f64>::new(1.5)
+    {
+        mut gf := mf.lock()
+        cur_f: f64 = gf.get()
+        rf := gf.get_mut()
+        rf = cur_f + 2.25
+    }
+    assert(mf.lock().get() == 3.75)
+
+    // REPR_PAIR (16 B struct)
+    mp := Mutex<PairPayload>::new(PairPayload { a: 10, b: 20 })
+    {
+        mut gp := mp.lock()
+        gp.get_mut().b = 99
+    }
+    {
+        gp2 := mp.lock()
+        assert(gp2.get().a == 10 && gp2.get().b == 99)
+    }
+
+    // REPR_MEM (> 256 B external fallback)
+    mut big := BigPayload { vals: [0; 40] }
+    big.vals[39] = 777
+    mb := Mutex<BigPayload>::new(move big)
+    {
+        mut gb := mb.lock()
+        gb.get_mut().vals[0] = 111
+    }
+    {
+        gb2 := mb.lock()
+        assert(gb2.get().vals[0] == 111 && gb2.get().vals[39] == 777)
+    }
+
+    // @resource(dispose) drop when last Mutex handle disposes
+    mut drop_sum: i64 = 0
+    mut dp: usize = usize(0)
+    unsafe { dp = usize(addr(&mut drop_sum)) }
+    {
+        ms := Mutex<DropSpy>::new(DropSpy { count_ptr: dp, tag: 42 })
+        ms2 := ms.clone_handle()
+        assert(ms2.lock().get().tag == 42)
+        unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 0) }
+    }
+    unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 42) }
+
+    // Repeated Mutex<PairPayload> & Mutex<BigPayload> create/dispose must not leak
+    for i in 0..200 {
+        m_pair := Mutex<PairPayload>::new(PairPayload { a: i64(i), b: i64(i + 1) })
+        assert(m_pair.lock().get().b == i64(i + 1))
+        mut b_pay := BigPayload { vals: [0; 40] }
+        b_pay.vals[0] = i64(i)
+        m_big := Mutex<BigPayload>::new(move b_pay)
+        assert(m_big.lock().get().vals[0] == i64(i))
+    }
+}
+
+struct MtxWorkerCtx {
+    mtx: Mutex<i64>,
+    cv: Condvar,
+    ready: AtomicI64,
+}
+
+fn mtx_worker(move ctx: MtxWorkerCtx) -> i64 {
+    for _ in 0..100 {
+        mut g := ctx.mtx.lock()
+        cur: i64 = g.get()
+        r := g.get_mut()
+        r = cur + 1
+    }
+    {
+        g := ctx.mtx.lock()
+        _ := ctx.ready.fetch_add(1)
+        ctx.cv.notify_all()
+        g.unlock()
+    }
+    1
+}
+
+fn cancel_after_15ms(move tok: CancelToken) -> i32 {
+    sys.sleep_ms(15)
+    tok.cancel()
+    1
+}
+
+@test fn mutex_condvar_and_cancel_futex_under_concurrency() {
+    mtx := Mutex<i64>::new(0)
+    cv := Condvar::new()
+    ready := AtomicI64::new(0)
+    task scope s(4) {
+        mut ts: []Task<i64> = []
+        for _ in 0..4 {
+            ts.push(s.spawn(mtx_worker, MtxWorkerCtx {
+                mtx: mtx.clone_handle(),
+                cv: cv.clone_handle(),
+                ready: ready.clone_handle(),
+            }))
+        }
+        mut g := mtx.lock()
+        while ready.load() < 4 {
+            assert(cv.wait_timeout_ms<i64>(&mut g, 5000))
+        }
+        assert(g.get() == 400)
+        g.unlock()
+        for t in move ts { assert(t.join() == 1) }
+    }
+
+    // Timeout path
+    m2 := Mutex<i64>::new(0)
+    cv2 := Condvar::new()
+    mut g2 := m2.lock()
+    assert(!cv2.wait_timeout_ms<i64>(&mut g2, 5))
+    g2.unlock()
+
+    // send_cancel + recv_cancel futex wakeup
+    ch := channel<i64>(1)
+    assert(ch.0.send(1))
+    tok := CancelToken::new()
+    task scope s2(2) {
+        t_cancel := s2.spawn(cancel_after_15ms, tok.clone_handle())
+        match ch.0.send_cancel(&tok, 99) {
+            .Cancelled(v) => assert(v == 99),
+            _ => assert(false),
+        }
+        assert(t_cancel.join() == 1)
+    }
+    assert(ch.1.recv().unwrap() == 1)
+    tok2 := CancelToken::new()
+    task scope s3(2) {
+        t_c := s3.spawn(cancel_after_15ms, tok2.clone_handle())
+        assert(ch.1.recv_cancel(&tok2).is_none())
+        assert(t_c.join() == 1)
     }
 }

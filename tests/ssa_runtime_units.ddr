@@ -16,15 +16,19 @@ capability process, filesystem
 import std.fs as fs
 import std.process as process
 import sys
+import ..selfhost.driver.modules as modules
 import ..selfhost.frontend.diagnostics as diag
-import ..selfhost.frontend.parser as parser
 import ..selfhost.hir.hir_types as ht
 import ..selfhost.hir.hir_body as hb
 import ..selfhost.hir.hir_lower as hir_lower
 import ..selfhost.hir.hir_mono as hir_mono
+import ..selfhost.mir2.mir_check as mir_check
+import ..selfhost.frontend.sources as sources
 import ..selfhost.ssa.ssa_ir as ssa
 import ..selfhost.ssa.ssa_verify as ssa_verify
 import ..selfhost.ssa.ssa_runtime as rt
+import ..selfhost.ssa.ssa_expand as ssa_expand
+import ..selfhost.backend.ssa_driver as driver
 import ..selfhost.backend.object_module as obj
 import ..selfhost.backend.arm64_isel as arm64_isel
 import ..selfhost.backend.x86_isel as x86_isel
@@ -80,12 +84,10 @@ fn host_arm64_target() -> obj.TargetKind {
 
 fn parse_and_lower_hir(src: string, target: obj.TargetKind) -> hb.HirProgram {
     platform := obj.target_to_platform(target)
-    tree := parser.parse_source("frag_test.ddr", src)
-    mods: []hb.ModuleInput = [hb.ModuleInput {
-        mod_id: 0, path: "frag_test.ddr", source: src.clone(), caps_mask: 0, ast: move tree,
-    }]
-    edges: []hb.ImportEdge = []
-    mut prog := hir_lower.lower_modules(&mods, &edges, platform)
+    files: []modules.FileContent = [modules.FileContent { path: "frag_test.ddr", content: src.clone() }]
+    imps: []modules.MemoryImport = []
+    ws := modules.make_memory_workspace(&files, &imps)
+    mut prog := hir_lower.lower_workspace(&ws, platform, 1)
     assert(prog.ok)
     hir_mono.monomorphize(&mut prog)
     prog
@@ -115,13 +117,14 @@ fn make_p_copy(ty: i32) -> ht.ParamEntry {
 
 fn build_rich_runtime_fixture(platform: i32) -> RuntimeFixture {
     mut hir := hb.new_program(platform)
+    mut tb := ht.unseal(move hir.types)
     empty_from: []ht.FromEdge = []
 
     // 1. Add user `dispose_res(self: ptr)` function that increments counter at `[self + 0]`
     //    (proving live that `dispose` runs strictly at `rc == 1` and NOT at `rc == 2`!).
     p_ptr: []ht.ParamEntry = [make_p_copy(ht.TY_PTR)]
-    sig_dispose := ht.add_fn_ptr(&mut hir.types, &p_ptr, ht.TY_UNIT, &empty_from)
-    sig_worker := ht.add_fn_ptr(&mut hir.types, &p_ptr, ht.TY_I64, &empty_from)
+    sig_dispose := ht.add_fn_ptr(&mut tb, &p_ptr, ht.TY_UNIT, &empty_from)
+    sig_worker := ht.add_fn_ptr(&mut tb, &p_ptr, ht.TY_I64, &empty_from)
 
     // Reserve fn_id 0 = dispose_res, fn_id 1 = sample_worker
     fn_dispose_id := 0
@@ -133,21 +136,21 @@ fn build_rich_runtime_fixture(platform: i32) -> RuntimeFixture {
         ht.FieldEntry { name: "tag", ty: ht.TY_I64, offset: 0, is_pub: true, origin_slot: -1 },
         ht.FieldEntry { name: "label", ty: ht.TY_STRING, offset: 8, is_pub: true, origin_slot: -1 },
     ]
-    ty_record := ht.add_struct(&mut hir.types, "Record", 0, 0, &rec_fields)
+    ty_record := ht.add_struct(&mut tb, "Record", 0, 0, &rec_fields)
 
     //    - `@resource(dispose) Handle { counter_ptr: ptr, name: string }`
     res_fields: []ht.FieldEntry = [
         ht.FieldEntry { name: "counter_ptr", ty: ht.TY_PTR, offset: 0, is_pub: false, origin_slot: -1 },
         ht.FieldEntry { name: "name", ty: ht.TY_STRING, offset: 8, is_pub: false, origin_slot: -1 },
     ]
-    ty_resource := ht.add_struct(&mut hir.types, "Handle", 0,
+    ty_resource := ht.add_struct(&mut tb, "Handle", 0,
         ht.TF_RESOURCE.bit_or(ht.TF_DISPOSE), &res_fields)
-    hir.types.entries[ty_resource].dispose_fn = fn_dispose_id
+    ht.set_dispose_fn(&mut tb, ty_resource, fn_dispose_id)
 
     //    - `[]string`, `[][]string`, `[string; 3]`
-    ty_arr_str := ht.add_array(&mut hir.types, ht.TY_STRING)
-    ty_nested_arr := ht.add_array(&mut hir.types, ty_arr_str)
-    ty_fixed_str := ht.add_fixed_array(&mut hir.types, ht.TY_STRING, 3)
+    ty_arr_str := ht.add_array(&mut tb, ht.TY_STRING)
+    ty_nested_arr := ht.add_array(&mut tb, ty_arr_str)
+    ty_fixed_str := ht.add_fixed_array(&mut tb, ht.TY_STRING, 3)
 
     //    - `PayloadEnum { Text(string), List([]string), Empty }`
     epay: []ht.FieldEntry = [
@@ -159,9 +162,9 @@ fn build_rich_runtime_fixture(platform: i32) -> RuntimeFixture {
         ht.VariantEntry { name: "List", tag_value: 1, payload_start: 1, payload_count: 1 },
         ht.VariantEntry { name: "Empty", tag_value: 2, payload_start: 2, payload_count: 0 },
     ]
-    ty_enum := ht.add_enum(&mut hir.types, "PayloadEnum", 0, 0, &evars, &epay)
+    ty_enum := ht.add_enum(&mut tb, "PayloadEnum", 0, 0, &evars, &epay)
 
-    ht.seal(&mut hir.types)
+    hir.types = ht.seal(move tb)
 
     mut prog := ssa.new_program(2, -1)
 
@@ -191,8 +194,8 @@ fn build_rich_runtime_fixture(platform: i32) -> RuntimeFixture {
     ssa.compute_preds(&mut f_wrk)
     _ := ssa.add_program_func(&mut prog, move f_wrk)
 
-    // Synthesize all structured SSA runtime + type helpers!
-    reg := rt.synthesize_runtime(&mut hir.types, &mut prog, 2)
+    // Synthesize all structured SSA runtime + type helpers (READ-ONLY TypeTable)!
+    reg := rt.synthesize_runtime(&hir.types, &mut prog, 2)
 
     RuntimeFixture {
         hir: move hir,
@@ -361,16 +364,17 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
     p_cb_pop: []ht.ParamEntry = [make_p_copy(ht.TY_PTR), make_p_copy(ht.TY_PTR), make_p_copy(ht.TY_PTR)]
     p_cb_pair: []ht.ParamEntry = [make_p_copy(ht.TY_PTR), make_p_copy(ht.TY_PTR)]
 
-    sig_main := ht.add_fn_ptr(&mut fx.hir.types, &p0, ht.TY_I32, &empty_from)
-    sig_p2u := ht.add_fn_ptr(&mut fx.hir.types, &p1_ptr, ht.TY_UNIT, &empty_from)
-    sig_p2p := ht.add_fn_ptr(&mut fx.hir.types, &p1_ptr, ht.TY_PTR, &empty_from)
-    sig_p2i64 := ht.add_fn_ptr(&mut fx.hir.types, &p1_ptr, ht.TY_I64, &empty_from)
-    sig_bump := ht.add_fn_ptr(&mut fx.hir.types, &p_ptr_i64, ht.TY_PTR, &empty_from)
-    sig_cb_push := ht.add_fn_ptr(&mut fx.hir.types, &p_cb_push, ht.TY_UNIT, &empty_from)
-    sig_cb_pop := ht.add_fn_ptr(&mut fx.hir.types, &p_cb_pop, ht.TY_UNIT, &empty_from)
-    sig_cb_enter := ht.add_fn_ptr(&mut fx.hir.types, &p_cb_pair, ht.TY_PTR, &empty_from)
-    sig_cb_exit := ht.add_fn_ptr(&mut fx.hir.types, &p_cb_pair, ht.TY_UNIT, &empty_from)
-    ht.seal(&mut fx.hir.types)
+    mut tb := ht.unseal(move fx.hir.types)
+    sig_main := ht.add_fn_ptr(&mut tb, &p0, ht.TY_I32, &empty_from)
+    sig_p2u := ht.add_fn_ptr(&mut tb, &p1_ptr, ht.TY_UNIT, &empty_from)
+    sig_p2p := ht.add_fn_ptr(&mut tb, &p1_ptr, ht.TY_PTR, &empty_from)
+    sig_p2i64 := ht.add_fn_ptr(&mut tb, &p1_ptr, ht.TY_I64, &empty_from)
+    sig_bump := ht.add_fn_ptr(&mut tb, &p_ptr_i64, ht.TY_PTR, &empty_from)
+    sig_cb_push := ht.add_fn_ptr(&mut tb, &p_cb_push, ht.TY_UNIT, &empty_from)
+    sig_cb_pop := ht.add_fn_ptr(&mut tb, &p_cb_pop, ht.TY_UNIT, &empty_from)
+    sig_cb_enter := ht.add_fn_ptr(&mut tb, &p_cb_pair, ht.TY_PTR, &empty_from)
+    sig_cb_exit := ht.add_fn_ptr(&mut tb, &p_cb_pair, ht.TY_UNIT, &empty_from)
+    fx.hir.types = ht.seal(move tb)
 
     main_id := fx.reg.next_fn_id
     mut fm := ssa.new_func(main_id, 0, "main", "rt_live.ddr", sig_main, ht.TY_I32, 0, true)
@@ -383,7 +387,7 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
     c1 := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, 1, 0, 0)
     c2 := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, 2, 0, 0)
 
-    arena_ctx := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    arena_ctx := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     ssa.emit_store(&mut fm, bb, ht.TY_I64, arena_ctx, c0, 0, -1, 0, 0)
     ssa.emit_store(&mut fm, bb, ht.TY_I64, arena_ctx, c0, 8, -1, 0, 0)
 
@@ -404,11 +408,11 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
     bb = emit_assert_eq(&mut fm, bb, diff12, c32, 11)
 
     // --- B. `@resource(dispose)` strictly runs at rc == 1 (NOT at rc == 2!) ---
-    counter_box := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    counter_box := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     ssa.emit_store(&mut fm, bb, ht.TY_I64, counter_box, c0, 0, -1, 0, 0)
 
     // Allocate RC-headered Handle box: [raw+0]=rc=2, [raw+8]=counter_ptr, [raw+16]=name=null
-    res_raw := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c64, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    res_raw := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c64, -1, -1, 0, -1, 1, -1, 0, 0))
     ssa.emit_store(&mut fm, bb, ht.TY_I64, res_raw, c2, 0, -1, 0, 0)
     res_obj := ptr_offset(&mut fm, bb, res_raw, 8)
     ssa.emit_store(&mut fm, bb, ht.TY_PTR, res_obj, counter_box, 0, -1, 0, 0)
@@ -438,7 +442,7 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
     bb = emit_assert_eq(&mut fm, bb, rc_after2, cm1, 15)
 
     // --- C. Frozen string (rc == -2) deep-clones to fresh address with rc == 1 ---
-    str_raw := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    str_raw := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     cm2 := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, rt.RC_FROZEN_STR, 0, 0)
     ssa.emit_store(&mut fm, bb, ht.TY_I64, str_raw, cm2, 0, -1, 0, 0)
     str_obj := ptr_offset(&mut fm, bb, str_raw, 8)
@@ -462,7 +466,7 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
 
     // --- D. Frozen compound Record (rc == -3 - desc_id) dispatches via TYPE_DESC_TABLE ---
     rec_desc_id := fx.reg.type_desc_ids[fx.ty_record]
-    rec_raw := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    rec_raw := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     frozen_rec_rc := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, rt.RC_FROZEN_COMPOUND_BASE - i64(rec_desc_id), 0, 0)
     ssa.emit_store(&mut fm, bb, ht.TY_I64, rec_raw, frozen_rec_rc, 0, -1, 0, 0)
     rec_obj := ptr_offset(&mut fm, bb, rec_raw, 8)
@@ -481,10 +485,10 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
     bb = emit_assert_eq(&mut fm, bb, crec_tag, c777, 20)
 
     // --- E. TLS CallbackFrame nested push -> trampoline enter -> arena update -> exit -> pop ---
-    tls_slot := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    tls_slot := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     ssa.emit_store(&mut fm, bb, ht.TY_PTR, tls_slot, null_p, 0, -1, 0, 0)
-    cb_frame := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c64, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
-    cb_arena := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    cb_frame := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c64, -1, -1, 0, -1, 1, -1, 0, 0))
+    cb_arena := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     c999 := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, 999, 0, 0)
     push_args: []i32 = [tls_slot, cb_frame, arena_ctx, c999]
     bb_cp := ssa.add_block(&mut fm)
@@ -513,14 +517,14 @@ fn ssa_runtime_live_exec_rc_dispose_frozen_bump_tls_and_worker() {
     bb = emit_assert_eq(&mut fm, bb, outer_cur, c123456, 21)
 
     // --- F. Task worker entry (R-3: zeroed saved_fp + IndirectCall result == 42 + state == 2) ---
-    tdesc := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c64, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    tdesc := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c64, -1, -1, 0, -1, 1, -1, 0, 0))
     c512 := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, 512, 0, 0)
-    wpool := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c512, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
-    warg_box := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    wpool := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c512, -1, -1, 0, -1, 1, -1, 0, 0))
+    warg_box := ssa.emit_inst(&mut fm, bb, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     c16 := ssa.emit_const_int(&mut fm, bb, ht.TY_I64, 16, 0, 0)
     ssa.emit_store(&mut fm, bb, ht.TY_I64, warg_box, c16, 0, -1, 0, 0) // 16 * 2 + 10 == 42!
     wfn_ptr := ssa.emit_inst(&mut fm, bb,
-        ssa.make_inst(.ConstFn, sig_p2i64, -1, -1, -1, fx.fn_sample_worker, -1, 0, -1, 0, 0, 0, 0))
+        ssa.make_inst(.ConstFn, sig_p2i64, -1, -1, -1, fx.fn_sample_worker, -1, 0, -1, 0, 0))
     ssa.emit_store(&mut fm, bb, ht.TY_I64, tdesc, c0, 0, -1, 0, 0)
     ssa.emit_store(&mut fm, bb, ht.TY_PTR, tdesc, wpool, 8, -1, 0, 0)
     ssa.emit_store(&mut fm, bb, ht.TY_I64, tdesc, c512, 16, -1, 0, 0)
@@ -568,16 +572,17 @@ fn run_rc_trap_probe(rc_val: i64, name: string) -> i32 {
     empty_from: []ht.FromEdge = []
     p0: []ht.ParamEntry = []
     p1_ptr: []ht.ParamEntry = [make_p_copy(ht.TY_PTR)]
-    sig_main := ht.add_fn_ptr(&mut fx.hir.types, &p0, ht.TY_I32, &empty_from)
-    sig_p2p := ht.add_fn_ptr(&mut fx.hir.types, &p1_ptr, ht.TY_PTR, &empty_from)
-    ht.seal(&mut fx.hir.types)
+    mut tb := ht.unseal(move fx.hir.types)
+    sig_main := ht.add_fn_ptr(&mut tb, &p0, ht.TY_I32, &empty_from)
+    sig_p2p := ht.add_fn_ptr(&mut tb, &p1_ptr, ht.TY_PTR, &empty_from)
+    fx.hir.types = ht.seal(move tb)
 
     main_id := fx.reg.next_fn_id
     mut fm := ssa.new_func(main_id, 0, "main", "trap_probe.ddr", sig_main, ht.TY_I32, 0, true)
     bb0 := ssa.add_block(&mut fm)
     bb1 := ssa.add_block(&mut fm)
     c32 := ssa.emit_const_int(&mut fm, bb0, ht.TY_I64, 32, 0, 0)
-    raw := ssa.emit_inst(&mut fm, bb0, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    raw := ssa.emit_inst(&mut fm, bb0, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     bad_rc := ssa.emit_const_int(&mut fm, bb0, ht.TY_I64, rc_val, 0, 0)
     ssa.emit_store(&mut fm, bb0, ht.TY_I64, raw, bad_rc, 0, -1, 0, 0)
     obj_p := ptr_offset(&mut fm, bb0, raw, 8)
@@ -609,9 +614,10 @@ fn ssa_runtime_live_traps_oob_desc_112_uaf_110_and_foreign_cb_111() {
     empty_from: []ht.FromEdge = []
     p0: []ht.ParamEntry = []
     p_pair: []ht.ParamEntry = [make_p_copy(ht.TY_PTR), make_p_copy(ht.TY_PTR)]
-    sig_main := ht.add_fn_ptr(&mut fx.hir.types, &p0, ht.TY_I32, &empty_from)
-    sig_enter := ht.add_fn_ptr(&mut fx.hir.types, &p_pair, ht.TY_PTR, &empty_from)
-    ht.seal(&mut fx.hir.types)
+    mut tb := ht.unseal(move fx.hir.types)
+    sig_main := ht.add_fn_ptr(&mut tb, &p0, ht.TY_I32, &empty_from)
+    sig_enter := ht.add_fn_ptr(&mut tb, &p_pair, ht.TY_PTR, &empty_from)
+    fx.hir.types = ht.seal(move tb)
 
     main_id := fx.reg.next_fn_id
     mut fm := ssa.new_func(main_id, 0, "main", "cb_trap.ddr", sig_main, ht.TY_I32, 0, true)
@@ -620,8 +626,8 @@ fn ssa_runtime_live_traps_oob_desc_112_uaf_110_and_foreign_cb_111() {
     c32 := ssa.emit_const_int(&mut fm, bb0, ht.TY_I64, 32, 0, 0)
     c0 := ssa.emit_const_int(&mut fm, bb0, ht.TY_I64, 0, 0, 0)
     null_p := ssa.emit_cast(&mut fm, bb0, ht.TY_PTR, c0, 0, 0)
-    tls_slot := ssa.emit_inst(&mut fm, bb0, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
-    arena_ctx := ssa.emit_inst(&mut fm, bb0, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0, 0, 0))
+    tls_slot := ssa.emit_inst(&mut fm, bb0, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
+    arena_ctx := ssa.emit_inst(&mut fm, bb0, ssa.make_inst(.AllocHeap, ht.TY_PTR, c32, -1, -1, 0, -1, 1, -1, 0, 0))
     ssa.emit_store(&mut fm, bb0, ht.TY_PTR, tls_slot, null_p, 0, -1, 0, 0)
     eargs: []i32 = [tls_slot, arena_ctx]
     _ := add_call(&mut fm, bb0, fx.reg.fn_cb_trampoline_enter, sig_enter, &eargs, ht.TY_PTR, bb1)
@@ -860,4 +866,288 @@ fn ssa_fragments_rodata_strings_callee_sig_and_disk_corruption_recovery() {
     out_sig := exec_native_image(&sig_res.executable, "frag_sig_live")
     assert(out_sig.code == 0)
     assert(out_sig.stdout == "alpha\nbeta\ngamma\n42\n")
+}
+
+// =========================================================================
+// Test 6: Read-Only `SealedTypeTable` Synthesis & Strict Reachability Filtering
+// =========================================================================
+
+@test
+fn ssa_runtime_readonly_typetable_and_reachability_filtering() {
+    mut hir := hb.new_program(0)
+    mut tb := ht.unseal(move hir.types)
+
+    used_fields: []ht.FieldEntry = [
+        ht.FieldEntry { name: "name", ty: ht.TY_STRING, offset: 0, is_pub: true, origin_slot: -1 },
+    ]
+    ty_used := ht.add_struct(&mut tb, "UsedBox", 0, 0, &used_fields)
+
+    unused_fields: []ht.FieldEntry = [
+        ht.FieldEntry { name: "label", ty: ht.TY_STRING, offset: 0, is_pub: true, origin_slot: -1 },
+    ]
+    ty_unused := ht.add_struct(&mut tb, "UnusedBox", 0, 0, &unused_fields)
+    ty_unused_arr := ht.add_fixed_array(&mut tb, ht.TY_STRING, 4)
+
+    empty_ps: []ht.ParamEntry = []
+    empty_from: []ht.FromEdge = []
+    main_sig := ht.add_fn_ptr(&mut tb, &empty_ps, ht.TY_I32, &empty_from)
+    hir.types = ht.seal(move tb)
+
+    entries_before := hir.types.entries.len
+    extra_disp_before := hir.types.extra_dispose.len()
+
+    mut prog1 := ssa.new_program(1, 0)
+    mut f_main := ssa.new_func(0, 0, "main", "reach.ddr", main_sig, ht.TY_I32, 0, true)
+    bb0 := ssa.add_block(&mut f_main)
+    sl := ssa.add_slot(&mut f_main, ty_used, 8, 8, true, false, false, "u")
+    sp := ssa.emit_slot_addr(&mut f_main, bb0, ht.TY_PTR, sl, 0, 0, 0)
+    _ := ssa.emit_inst(&mut f_main, bb0, ssa.make_inst(.MemZero, ht.TY_UNIT, sp, -1, -1, 0, -1, 8, -1, 0, 0))
+    uv := ssa.emit_load(&mut f_main, bb0, ty_used, sp, 0, sl, 0, 0)
+    bb1 := ssa.add_block(&mut f_main)
+    mut dtm := ssa.make_term(.IntrinsicCall)
+    dtm.callee = hb.INTRINSIC_DROP
+    dtm.arg_start = ssa.push_val_args(&mut f_main, &[uv])
+    dtm.arg_len = 1
+    dtm.target_a = bb1
+    _ := ssa.set_term(&mut f_main, bb0, dtm)
+    c0 := ssa.emit_const_int(&mut f_main, bb1, ht.TY_I32, 0, 0, 0)
+    _ := ssa.set_return(&mut f_main, bb1, c0, 0, 0)
+    ssa.compute_preds(&mut f_main)
+    _ := ssa.add_program_func(&mut prog1, move f_main)
+
+    // Clone SsaProgram manually via second build for ssa_expand test
+    mut prog2 := ssa.new_program(1, 0)
+    mut f_main2 := ssa.clone_func_data(&prog1.funcs[0])
+    _ := ssa.add_program_func(&mut prog2, move f_main2)
+
+    // 1. Read-only `synthesize_runtime(&hir.types, ...)` never mutates TypeTable and omits unused types
+    reg1 := rt.synthesize_runtime(&hir.types, &mut prog1, 1)
+    assert(hir.types.entries.len == entries_before)
+    assert(hir.types.extra_dispose.len() == extra_disp_before)
+    assert(reg1.drop_fns[ty_used] >= 0)
+    assert(reg1.drop_fns[ty_unused] == -1)
+    assert(reg1.drop_fns[ty_unused_arr] == -1)
+    assert(reg1.type_desc_ids[ty_used] >= 0)
+    assert(reg1.type_desc_ids[ty_unused] == -1)
+    assert(reg1.type_desc_ids[ty_unused_arr] == -1)
+    mut d1: []diag.Diagnostic = []
+    assert(rt.verify_runtime(&hir.types, &prog1, &reg1, &mut d1) && d1.len == 0)
+    assert(ssa_verify.verify_program(&hir.types, &prog1, &mut d1) && d1.len == 0)
+
+    // 2. `ssa_expand.expand_program(&hir.types, ...)` filters `exp_drop_fns` by reachability & leaves unused out
+    reg2 := ssa_expand.expand_program(&hir.types, &mut prog2, 1)
+    assert(hir.types.entries.len == entries_before)
+    assert(reg2.exp_drop_fns[ty_used] >= 0)
+    assert(reg2.exp_drop_fns[ty_unused] == -1)
+    assert(reg2.exp_drop_fns[ty_unused_arr] == -1)
+    mut d2: []diag.Diagnostic = []
+    assert(ssa_verify.verify_program(&hir.types, &prog2, &mut d2) && d2.len == 0)
+}
+
+// =========================================================================
+// Test 7: `ssa_expand` + SwissTable Map (`&str` Zero-Alloc, `clear()` Cap,
+//         Collisions/Tombstones, Single-Hash `entry_or_*`) Live Execution
+// =========================================================================
+
+@test
+fn ssa_expand_swisstable_clear_str_lookup_and_single_hash_e2e() {
+    target := host_arm64_target()
+    ml := rt.map_layout_for_platform(obj.target_to_platform(target))
+    src := "capability unsafe\n" +
+        "struct CountKey {\n" +
+        "    id: i32,\n" +
+        "    counter: *mut i32,\n" +
+        "}\n" +
+        "impl Eq for CountKey {\n" +
+        "    fn eq(&self, other: &Self) -> bool { self.id == other.id }\n" +
+        "}\n" +
+        "impl Hash for CountKey {\n" +
+        "    fn hash(&self) -> u64 {\n" +
+        "        unsafe { self.counter.write(self.counter.read() + 1) }\n" +
+        "        7\n" +
+        "    }\n" +
+        "}\n" +
+        "fn lookup_str_slice(m: &Map<string, i64>, s: &str) -> i64 {\n" +
+        "    m.get_or(s, -999)\n" +
+        "}\n" +
+        "fn main() -> i32 {\n" +
+        "    // 1. SwissTable clear() capacity & buffer retention\n" +
+        "    mut m := Map<string, i64>::new()\n" +
+        "    for i in 0..50 { m.put(\"key_\" + i.str(), i64(i * 10)) }\n" +
+        "    mut cap_before: i32 = 0\n" +
+        "    mut ctrl_before: usize = 0\n" +
+        "    unsafe {\n" +
+        "        hdr := addr_of(&m).cast<*const *const u8>().read()\n" +
+        "        cap_before = hdr.byte_add(" + ml.off_cap_buckets.str() + ").cast<i32>().read()\n" +
+        "        ctrl_before = hdr.byte_add(" + ml.off_ctrl.str() + ").cast<usize>().read()\n" +
+        "    }\n" +
+        "    if cap_before < 64 { return 1 }\n" +
+        "    m.clear()\n" +
+        "    if m.len() != 0 || !m.is_empty() { return 2 }\n" +
+        "    mut cap_after: i32 = 0\n" +
+        "    mut ctrl_after: usize = 0\n" +
+        "    unsafe {\n" +
+        "        hdr := addr_of(&m).cast<*const *const u8>().read()\n" +
+        "        cap_after = hdr.byte_add(" + ml.off_cap_buckets.str() + ").cast<i32>().read()\n" +
+        "        ctrl_after = hdr.byte_add(" + ml.off_ctrl.str() + ").cast<usize>().read()\n" +
+        "    }\n" +
+        "    if cap_after != cap_before || ctrl_after != ctrl_before { return 3 }\n" +
+        "    for i in 0..20 { m.put(\"re_\" + i.str(), i64(i + 1)) }\n" +
+        "    unsafe {\n" +
+        "        hdr := addr_of(&m).cast<*const *const u8>().read()\n" +
+        "        cap_re := hdr.byte_add(" + ml.off_cap_buckets.str() + ").cast<i32>().read()\n" +
+        "        ctrl_re := hdr.byte_add(" + ml.off_ctrl.str() + ").cast<usize>().read()\n" +
+        "        if cap_re != cap_before || ctrl_re != ctrl_before || m.len() != 20 { return 4 }\n" +
+        "    }\n" +
+        "    // 2. Zero-alloc &str slice lookups & remove across Map & Set\n" +
+        "    m.clear()\n" +
+        "    m.put(\"alpha\", 11)\n" +
+        "    m.put(\"beta\", 22)\n" +
+        "    m.put(\"gamma\", 33)\n" +
+        "    text := \"xx:alpha:beta:gamma:yy\"\n" +
+        "    if lookup_str_slice(&m, &text[3..8]) != 11 { return 5 }\n" +
+        "    if !m.contains(&text[9..13]) || m.contains(&text[0..2]) { return 6 }\n" +
+        "    if m.index_of(&text[14..19]) < 0 || !m.remove(&text[9..13]) { return 7 }\n" +
+        "    if m.contains(&text[9..13]) { return 8 }\n" +
+        "    mut ss := Set<string>::new()\n" +
+        "    ss.insert(\"alpha\")\n" +
+        "    ss.insert(\"gamma\")\n" +
+        "    if !ss.contains(&text[3..8]) || !ss.remove(&text[3..8]) || ss.contains(&text[3..8]) { return 9 }\n" +
+        "    // 3. Single-hash entry_or_* + collision/tombstone proof (hash_calls == 1 per call)\n" +
+        "    mut hashes: i32 = 0\n" +
+        "    mut cm := Map<CountKey, i32>::new()\n" +
+        "    unsafe {\n" +
+        "        p := addr_of(&mut hashes)\n" +
+        "        // Insert (miss) -> 1 hash each\n" +
+        "        r1 := cm.entry_or_insert(CountKey { id: 1, counter: p }, 10)\n" +
+        "        if hashes != 1 || r1 != 10 { return 10 }\n" +
+        "        r2 := cm.entry_or_default(CountKey { id: 2, counter: p })\n" +
+        "        if hashes != 2 || r2 != 0 { return 11 }\n" +
+        "        r3 := cm.entry_or_insert_with(CountKey { id: 3, counter: p }, fn() -> i32 { 30 })\n" +
+        "        if hashes != 3 || r3 != 30 { return 12 }\n" +
+        "        r4 := cm.entry_modify_or_insert(CountKey { id: 4, counter: p }, fn(v: &mut i32) { v += 1 }, 40)\n" +
+        "        if hashes != 4 || r4 != 40 { return 13 }\n" +
+        "        // Hit (present) -> 1 hash each!\n" +
+        "        h1 := cm.entry_or_insert(CountKey { id: 1, counter: p }, 99)\n" +
+        "        if hashes != 5 || h1 != 10 { return 14 }\n" +
+        "        h2 := cm.entry_or_default(CountKey { id: 3, counter: p })\n" +
+        "        if hashes != 6 || h2 != 30 { return 15 }\n" +
+        "        mut called := false\n" +
+        "        h3 := cm.entry_or_insert_with(CountKey { id: 4, counter: p }, fn[&mut called]() -> i32 { called = true; 999 })\n" +
+        "        if hashes != 7 || h3 != 40 || called { return 16 }\n" +
+        "        h4 := cm.entry_modify_or_insert(CountKey { id: 4, counter: p }, fn(v: &mut i32) { v += 5 }, 999)\n" +
+        "        if hashes != 8 || h4 != 45 { return 17 }\n" +
+        "        // Tombstone stress with forced collision (hash == 7)\n" +
+        "        for i in 10..34 { cm.put(CountKey { id: i, counter: p }, i * 2) }\n" +
+        "        for i in 10..26 { if i % 2 == 0 { assert(cm.remove(CountKey { id: i, counter: p })) } }\n" +
+        "        for i in 10..34 {\n" +
+        "            got := cm.get(CountKey { id: i, counter: p })\n" +
+        "            if i < 26 && i % 2 == 0 { if got.is_some() { return 18 } }\n" +
+        "            else { if got.unwrap_or(-1) != i * 2 { return 19 } }\n" +
+        "        }\n" +
+        "    }\n" +
+        "    print(\"ok:\" + hashes.str())\n" +
+        "    0\n" +
+        "}\n"
+
+    hir := parse_and_lower_hir(src, target)
+    chk := mir_check.check_program(&hir)
+    assert(chk.ok)
+    mp := driver.new_mir_program_with_sources(move hir, move chk.bodies, sources.new_store())
+    mut opts := driver.default_options(target)
+    opts.run_opt = true
+    opts.verify_ssa = true
+    out := driver.compile_mir_program_ssa_detailed(&mp, &mp.hir.types, &opts)
+    assert(out.ok)
+
+    // Verify `lookup_str_slice` lowered directly to `__dunder_rt_map_find_str` (zero TO_STR!)
+    mut saw_find_str := false
+    for fi in 0..out.ssa_prog.funcs.len {
+        sf := &out.ssa_prog.funcs[fi]
+        if sf.name == "lookup_str_slice" {
+            for ti in 0..sf.terms.len {
+                tm := sf.terms[ti]
+                assert(!(tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_TO_STR))
+                if tm.kind == .Call && tm.callee >= 0 && tm.callee < out.ssa_prog.fn_id_to_idx.len {
+                    cidx := out.ssa_prog.fn_id_to_idx[tm.callee]
+                    if cidx >= 0 && cidx < out.ssa_prog.funcs.len &&
+                        out.ssa_prog.funcs[cidx].name == "__dunder_rt_map_find_str" {
+                        saw_find_str = true
+                    }
+                }
+            }
+        }
+    }
+    assert(saw_find_str)
+
+    res := exec_native_image(&out.image, "swisstable_m4a")
+    assert(res.code == 0)
+    assert(res.stdout.len >= 3 && res.stdout[0..3] == "ok:")
+}
+
+@test
+fn ssa_expand_map_eq_and_key_at_no_uaf_e2e() {
+    target := host_arm64_target()
+    src := "fn main() -> i32 {\n" +
+        "    mut m1 := Map<string, i64>::new()\n" +
+        "    m1.put(\"k_\" + 1.str(), 10)\n" +
+        "    m1.put(\"k_\" + 2.str(), 20)\n" +
+        "    mut m2 := Map<string, i64>::new()\n" +
+        "    m2.put(\"k_\" + 2.str(), 20)\n" +
+        "    m2.put(\"k_\" + 1.str(), 10)\n" +
+        "    mut m3 := Map<string, i64>::new()\n" +
+        "    m3.put(\"k_\" + 1.str(), 10)\n" +
+        "    m3.put(\"k_\" + 2.str(), 99)\n" +
+        "    if !(m1 == m2) || (m1 != m2) || !m1.eq(&m2) { return 1 }\n" +
+        "    if !(m1 != m3) || (m1 == m3) || m1.eq(&m3) { return 2 }\n" +
+        "    mut mi1 := Map<i64, i64>::new()\n" +
+        "    mi1.put(1, 100)\n" +
+        "    mut mi2 := Map<i64, i64>::new()\n" +
+        "    mi2.put(1, 100)\n" +
+        "    mut mi3 := Map<i64, i64>::new()\n" +
+        "    mi3.put(1, 200)\n" +
+        "    if !(mi1 == mi2) || !(mi1 != mi3) { return 3 }\n" +
+        "    arr1 := [m1.clone(), m2.clone()]\n" +
+        "    arr2 := [m2.clone(), m1.clone()]\n" +
+        "    arr3 := [m1.clone(), m3.clone()]\n" +
+        "    if !(arr1 == arr2) || !(arr1 != arr3) { return 4 }\n" +
+        "    mut s1 := Set<string>::new()\n" +
+        "    s1.insert(\"s_\" + 1.str())\n" +
+        "    s1.insert(\"s_\" + 2.str())\n" +
+        "    mut s2 := Set<string>::new()\n" +
+        "    s2.insert(\"s_\" + 2.str())\n" +
+        "    s2.insert(\"s_\" + 1.str())\n" +
+        "    mut s3 := Set<string>::new()\n" +
+        "    s3.insert(\"s_\" + 1.str())\n" +
+        "    if !(s1 == s2) || !s1.eq(&s2) || !(s1 != s3) { return 5 }\n" +
+        "    k0 := m1.key_at(0)\n" +
+        "    m1.clear()\n" +
+        "    sa0 := s1.at(0)\n" +
+        "    s1.clear()\n" +
+        "    tk := m2.take_key(\"k_1\").unwrap()\n" +
+        "    tka := m2.take_key_at(0).unwrap()\n" +
+        "    for i in 0..40 {\n" +
+        "        m1.put(\"churn_\" + i.str(), i64(i))\n" +
+        "    }\n" +
+        "    if k0 != \"k_1\" && k0 != \"k_2\" { return 6 }\n" +
+        "    if sa0 != \"s_1\" && sa0 != \"s_2\" { return 7 }\n" +
+        "    if tk != \"k_1\" || tka != \"k_2\" { return 8 }\n" +
+        "    print(\"r3_ok\")\n" +
+        "    0\n" +
+        "}\n"
+
+    hir := parse_and_lower_hir(src, target)
+    chk := mir_check.check_program(&hir)
+    assert(chk.ok)
+    mp := driver.new_mir_program_with_sources(move hir, move chk.bodies, sources.new_store())
+    mut opts := driver.default_options(target)
+    opts.run_opt = true
+    opts.verify_ssa = true
+    out := driver.compile_mir_program_ssa_detailed(&mp, &mp.hir.types, &opts)
+    assert(out.ok)
+    assert(out.image.len > 0)
+
+    res := exec_native_image(&out.image, "r3_map_eq_no_uaf")
+    assert(res.code == 0)
+    assert(res.stdout.len >= 5 && res.stdout[0..5] == "r3_ok")
 }

@@ -57,6 +57,9 @@ fn invalid_modules() -> [](string, string) {
         ("fn take_copy<T: Copy>(x: T) {}\nfn main() { a := 1; f := fn[a]() -> i32 { a }; take_copy<Fn() -> i32>(f) }\n", "Copy"),
         ("fn take_once(move cb: FnOnce() -> i32) -> i32 { cb() }\nfn main() { a := 1; f := fn[a]() -> i32 { a }; _ := take_once(f) }\n", "consuming parameter requires 'move value'"),
         ("@resource(dispose)\nstruct Tok { id: i32 }\nimpl Tok { fn dispose(&self) {} }\nfn main() { t := Tok { id: 1 }; c := fn[t]() -> i32 { t.id }; _ := c.clone() }\n", "Fn closures cannot capture non-cloneable"),
+        ("@resource(dispose)\nstruct Tok { id: i32 }\nimpl Tok { fn dispose(&mut self) {} }\nfn main() { mut toks: []Tok = [Tok { id: 1 }]; for t in move toks { _ := t.id; f := fn() { mut v: []Tok = []; a := 0; b := 0; t2 := Tok { id: 2 }; v.push(t2) }; _ := f } }\n", "push requires 'move value'"),
+        ("fn ok_fn() -> Result<i32, string> { .Ok(1) }\nfn main() -> Result<i32, string> { defer { f := fn() {}; _ := f; x := ok_fn()?; _ := x }; .Ok(0) }\n", "'?' is not allowed inside defer"),
+        ("capability unsafe\n@repr(C, packed(1))\nstruct Pk { a: u8, b: i32 }\nfn main() { pk := Pk { a: u8(1), b: 2 }; unsafe { _ := addr_of(&({ f := fn[pk]() -> i32 { _ := &pk.b; 1 }; f() })) } }\n", "cannot take a reference to a field of a packed struct"),
     ]
 }
 
@@ -339,6 +342,121 @@ fn run_suite(cli: &harness.BaseCli, work: string) -> bool {
     zfresh := zprof.get_i64(zcounters, "fresh_allocations")
     if result.stdout_text() != "42\n" || zfresh.is_none() || zfresh.unwrap_or(99) >= 32 {
         return harness.fail(f"expected near-zero heap allocations for raw fn and borrowed closures: {result.stderr_text()}")
+    }
+
+    isolation := work + "/closure_ctx_isolation.ddr"
+    isolation_src := "@resource(dispose)\n" +
+    "struct Tok { id: i32 }\n" +
+    "impl Tok { fn dispose(&mut self) {} }\n" +
+    "fn fallible(v: i32) -> Result<i32, string> { .Ok(v) }\n" +
+    "fn check_defer() -> i32 {\n" +
+    "    mut out := 0\n" +
+    "    defer {\n" +
+    "        cb := fn() -> Result<i32, string> {\n" +
+    "            s := \"hi\".clone()\n" +
+    "            t := move s\n" +
+    "            v := fallible(40)?\n" +
+    "            .Ok(v + t.len)\n" +
+    "        }\n" +
+    "        out = cb().unwrap_or(0)\n" +
+    "    }\n" +
+    "    out\n" +
+    "}\n" +
+    "fn check_region_isolation() {\n" +
+    "    region scratch(256) {\n" +
+    "        mut rbuf: []i32 = scratch.alloc(2)\n" +
+    "        rbuf[0] = 7\n" +
+    "        rbuf[1] = 8\n" +
+    "        rfn := fn() -> []i32 {\n" +
+    "            local_arr: []i32 = [1, 2, 3]\n" +
+    "            local_arr\n" +
+    "        }\n" +
+    "        got := rfn()\n" +
+    "        assert(got.len == 3 && rbuf[0] + rbuf[1] == 15)\n" +
+    "    }\n" +
+    "}\n" +
+    "fn check_iter_isolation() {\n" +
+    "    xs: []i32 = [42, 99]\n" +
+    "    it := xs.iter()\n" +
+    "    idx_cb := fn() -> i32 {\n" +
+    "        a: []i32 = [5, 6]\n" +
+    "        b: []i32 = [7, 8]\n" +
+    "        it_in := a.iter()\n" +
+    "        mut inner_sum := 0\n" +
+    "        for v in it_in { inner_sum += v }\n" +
+    "        a[0] + b[1] + inner_sum\n" +
+    "    }\n" +
+    "    mut outer_sum := 0\n" +
+    "    for v in it { outer_sum += v }\n" +
+    "    assert(idx_cb() == 24 && outer_sum == 141 && xs[1] == 99)\n" +
+    "}\n" +
+    "fn main() {\n" +
+    "    // 1. defer context isolation (in_defer / defer_scope_depth)\n" +
+    "    _ := check_defer()\n" +
+    "    // 2. for_move_locals isolation (both outer->closure and closure->outer local ID collision)\n" +
+    "    mut toks: []Tok = [Tok { id: 10 }, Tok { id: 20 }]\n" +
+    "    mut sum := 0\n" +
+    "    for tok in move toks {\n" +
+    "        sum += tok.id\n" +
+    "        inner := fn() -> i32 {\n" +
+    "            mut inner_toks: []Tok = [Tok { id: 1 }]\n" +
+    "            mut acc := 0\n" +
+    "            for itok in move inner_toks { acc += itok.id }\n" +
+    "            acc\n" +
+    "        }\n" +
+    "        sum += inner()\n" +
+    "    }\n" +
+    "    assert(sum == 32)\n" +
+    "    // 3. region_buf_locals isolation (closure locals at 0,1,2 do not collide with outer region allocs)\n" +
+    "    check_region_isolation()\n" +
+    "    // 4. iter_locals isolation (outer iter local IDs do not poison closure indexing & vice versa)\n" +
+    "    check_iter_isolation()\n" +
+    "    print(42)\n" +
+    "}\n"
+    if !sys.write_text(isolation, isolation_src).ok { return harness.fail(f"cannot write {isolation}") }
+    for target in extra_targets {
+        for optimized in [true, false] {
+            workers := if optimized { "4" } else { "1" }
+            mut args: []string = ["build", isolation.clone(), "--target", target.clone(), "-o", image.clone(), "--jobs", workers]
+            if !optimized {
+                args.push("--mir=off")
+                args.push("--scalar-opt=off")
+            }
+            if !harness.run_checked(cli.compiler, args, work, 0, false, &mut result) ||
+            !harness.run_target_image(target, image, work, &mut result) ||
+            result.stdout_text() != "42\n" {
+                return harness.fail(f"{target} (opt={optimized}) closure context isolation checks failed: {result.stdout_text()}")
+            }
+        }
+    }
+
+    task_isolation := work + "/closure_task_scope_isolation.ddr"
+    task_isolation_src := "fn worker(x: i32) -> i32 { x * 2 }\n" +
+    "fn main() {\n" +
+    "    task scope outer_sc(1) {\n" +
+    "        ts_cb := fn() -> i32 {\n" +
+    "            task scope inner_sc(1) {\n" +
+    "                h := inner_sc.spawn(worker, 21)\n" +
+    "                h.join()\n" +
+    "            }\n" +
+    "        }\n" +
+    "        assert(ts_cb() == 42)\n" +
+    "    }\n" +
+    "    print(42)\n" +
+    "}\n"
+    if !sys.write_text(task_isolation, task_isolation_src).ok { return harness.fail(f"cannot write {task_isolation}") }
+    for optimized in [true, false] {
+        workers := if optimized { "4" } else { "1" }
+        mut args: []string = ["build", task_isolation.clone(), "--target", host.clone(), "-o", image.clone(), "--jobs", workers]
+        if !optimized {
+            args.push("--mir=off")
+            args.push("--scalar-opt=off")
+        }
+        if !harness.run_checked(cli.compiler, args, work, 0, false, &mut result) ||
+        !harness.run_target_image(host, image, work, &mut result) ||
+        result.stdout_text() != "42\n" {
+            return harness.fail(f"{host} (opt={optimized}) closure task scope isolation check failed: {result.stdout_text()}")
+        }
     }
 
     print("Closure calls, ownership, target builds and diagnostics passed.")

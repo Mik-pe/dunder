@@ -1,390 +1,68 @@
 // Direct HIR Monomorphizer & Post-Mono Finalizer (`hir_mono.ddr`).
-// Instantiates reachable generic HirFn templates directly on HIR (zero token rewriting),
-// resolves ParamMode::BorrowOrCopy -> CopyVal (if TF_COPY) or SharedBorrow (if Move),
-// derives ClosureEnv flags, and seals prog.types via ht.seal().
+// Instantiates reachable generic HirFn templates directly on flat HirProgram arenas,
+// uses shared `hir_subst.ddr` type unification/substitution + `SemanticTag` + `HirFn` metadata,
+// resolves ParamMode::BorrowOrCopy -> CopyVal (if TF_COPY) or SharedBorrow / MoveVal,
+// and performs a single `ht.unseal` -> mutate -> `ht.compute_layouts` -> `ht.seal` cycle.
 
-import hir_types as ht
-import hir_body as hb
 import ..frontend.scalar_rules as rules
 import ..frontend.diagnostics as diag
-import ..target as targets
+import hir_types as ht
+import hir_body as hb
+import hir_subst as hs
 
-fn mono_emit_err(prog: &mut hb.HirProgram, mod_id: i32, code: string, s: i32, e: i32, msg: string) {
-    path := if mod_id >= 0 && mod_id < prog.mod_paths.len { prog.mod_paths[mod_id].clone() } else { "" }
-    prog.diagnostics.push(diag.Diagnostic {
-        severity: .Error, code: code.clone(), path: move path,
-        start: s, end: e, message: msg.clone(),
-        note_path: "", note_start: -1, note_end: -1, note_message: "", help: "",
-    })
+fn mono_emit_err(prog: &mut hb.HirProgram, mod_id: i32, code: diag.ErrorCode, s: i32, e: i32, msg: string) {
+    hb.push_error(&mut prog.diagnostics, code, mod_id, s, e, msg.clone())
     prog.ok = false
 }
 
-fn type_nesting_depth(t: &ht.TypeTable, ty: i32, depth: i32) -> i32 {
-    if depth > 40 || ty < 0 || ty >= t.entries.len { return depth }
-    k := t.entries[ty].kind
-    if k == .Array || k == .FixedArr || k == .FatSlice || k == .RegionSlice ||
-        k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut || k == .Task {
-        return type_nesting_depth(&t, t.entries[ty].inner_a, depth + 1)
-    }
-    if k == .Struct || k == .Enum {
-        gi := ht.find_gen_inst(&t, ty)
-        if gi >= 0 {
-            mut mx := depth + 1
-            for ai in 0..t.gen_insts[gi].arg_count {
-                d := type_nesting_depth(&t, t.gen_inst_args[t.gen_insts[gi].arg_start + ai], depth + 1)
-                if d > mx { mx = d }
-            }
-            return mx
-        }
-    }
-    depth
-}
-
-struct SubstPair {
-    param_ty: i32,
-    concrete_ty: i32,
-}
-
-fn find_subst(subst: &[]SubstPair, ty: i32) -> i32 {
-    for i in 0..subst.len {
-        if subst[i].param_ty == ty { return subst[i].concrete_ty }
-    }
-    -1
-}
-
-fn unify_types(t: &ht.TypeTable, pattern_ty: i32, actual_ty: i32, subst: &mut []SubstPair) {
-    if pattern_ty < 0 || pattern_ty >= t.entries.len || actual_ty < 0 || actual_ty >= t.entries.len {
-        return
-    }
-    pe := &t.entries[pattern_ty]
-    ae := &t.entries[actual_ty]
-    if pe.kind == .TypeParam {
-        if ae.kind != .TypeParam && find_subst(&subst, pattern_ty) < 0 {
-            subst.push(SubstPair { param_ty: pattern_ty, concrete_ty: actual_ty })
-        }
-        return
-    }
-    if (pe.kind == .Ref || pe.kind == .MutRef) && ae.kind != pe.kind {
-        unify_types(&t, pe.inner_a, actual_ty, &mut subst)
-        return
-    }
-    if pe.kind == ae.kind {
-        if pe.kind == .Ref || pe.kind == .MutRef || pe.kind == .RawConst || pe.kind == .RawMut ||
-            pe.kind == .Array || pe.kind == .FixedArr || pe.kind == .FatSlice || pe.kind == .RegionSlice || pe.kind == .Task {
-            unify_types(&t, pe.inner_a, ae.inner_a, &mut subst)
-            if pe.kind == .FixedArr && pe.count == 0 && find_subst(&subst, -100) < 0 {
-                subst.push(SubstPair { param_ty: -100, concrete_ty: ae.count })
-            }
-        } else if pe.kind == .Tuple && pe.count == ae.count {
-            for i in 0..pe.count {
-                unify_types(&t, t.fields[pe.inner_a + i].ty, t.fields[ae.inner_a + i].ty, &mut subst)
-            }
-        } else if (pe.kind == .FnPtr || pe.kind == .ExternFn) && pe.count == ae.count {
-            unify_types(&t, pe.inner_a, ae.inner_a, &mut subst)
-            for i in 0..pe.count {
-                unify_types(&t, t.params[pe.inner_b + i].ty, t.params[ae.inner_b + i].ty, &mut subst)
-            }
-        } else if pe.kind == .ClosureEnv && pe.inner_b >= 0 && ae.inner_b >= 0 {
-            unify_types(&t, pe.inner_b, ae.inner_b, &mut subst)
-        } else if pe.kind == .Struct {
-            pm := ht.find_map_inst(&t, pattern_ty)
-            am := ht.find_map_inst(&t, actual_ty)
-            if pm >= 0 && am >= 0 && t.map_insts[pm].is_set == t.map_insts[am].is_set {
-                unify_types(&t, t.map_insts[pm].key_ty, t.map_insts[am].key_ty, &mut subst)
-                if !t.map_insts[pm].is_set {
-                    unify_types(&t, t.map_insts[pm].val_ty, t.map_insts[am].val_ty, &mut subst)
-                }
-            }
-            pg := ht.find_gen_inst(&t, pattern_ty)
-            ag := ht.find_gen_inst(&t, actual_ty)
-            if pg >= 0 && ag >= 0 && t.gen_insts[pg].def_id == t.gen_insts[ag].def_id &&
-                t.gen_insts[pg].arg_count == t.gen_insts[ag].arg_count {
-                for i in 0..t.gen_insts[pg].arg_count {
-                    unify_types(&t, t.gen_inst_args[t.gen_insts[pg].arg_start + i],
-                        t.gen_inst_args[t.gen_insts[ag].arg_start + i], &mut subst)
-                }
-            }
-        } else if pe.kind == .Enum && pe.count == ae.count {
-            pg := ht.find_gen_inst(&t, pattern_ty)
-            ag := ht.find_gen_inst(&t, actual_ty)
-            if pg >= 0 && ag >= 0 && t.gen_insts[pg].def_id == t.gen_insts[ag].def_id &&
-                t.gen_insts[pg].arg_count == t.gen_insts[ag].arg_count {
-                for i in 0..t.gen_insts[pg].arg_count {
-                    unify_types(&t, t.gen_inst_args[t.gen_insts[pg].arg_start + i],
-                        t.gen_inst_args[t.gen_insts[ag].arg_start + i], &mut subst)
-                }
-            }
-            for vi in 0..pe.count {
-                pv := &t.variants[pe.inner_a + vi]
-                av := &t.variants[ae.inner_a + vi]
-                if pv.payload_count == av.payload_count {
-                    for pi in 0..pv.payload_count {
-                        unify_types(&t, t.fields[pv.payload_start + pi].ty, t.fields[av.payload_start + pi].ty, &mut subst)
-                    }
-                }
-            }
-        }
+fn copy_expr(prog: &hb.HirProgram, fn_id: i32, id: i32) -> hb.HirExpr {
+    e := hb.fn_expr(&prog, fn_id, id)
+    hb.HirExpr {
+        kind: e.kind, ty: e.ty, a: e.a, b: e.b, c: e.c,
+        arg_start: e.arg_start, arg_len: e.arg_len, int_val: e.int_val,
+        text: e.text.clone(), in_unsafe: e.in_unsafe,
+        span_start: e.span_start, span_end: e.span_end,
     }
 }
 
-fn substitute_type(t: &mut ht.TypeTable, ty: i32, subst: &[]SubstPair) -> i32 {
-    if ty < 0 || ty >= t.entries.len { return ty }
-    mapped := find_subst(&subst, ty)
-    if mapped >= 0 { return mapped }
-
-    k := t.entries[ty].kind
-    inner_a := t.entries[ty].inner_a
-    inner_b := t.entries[ty].inner_b
-    cnt := t.entries[ty].count
-
-    if k == .Ref {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_ref(&mut t, ni) }
-    } else if k == .MutRef {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_mut_ref(&mut t, ni) }
-    } else if k == .RawConst {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_raw_ptr(&mut t, ni, false) }
-    } else if k == .RawMut {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_raw_ptr(&mut t, ni, true) }
-    } else if k == .Array {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_array(&mut t, ni) }
-    } else if k == .FixedArr {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        n_sub := if cnt == 0 { find_subst(&subst, -100) } else { -1 }
-        nc := if n_sub >= 0 { n_sub } else { cnt }
-        if ni != inner_a || nc != cnt { return ht.add_fixed_array(&mut t, ni, nc) }
-    } else if k == .FatSlice {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_fat_slice(&mut t, ni) }
-    } else if k == .RegionSlice {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_region_slice(&mut t, ni) }
-    } else if k == .Task {
-        ni := substitute_type(&mut t, inner_a, &subst)
-        if ni != inner_a { return ht.add_task(&mut t, ni) }
-    } else if k == .Tuple {
-        mut changed := false
-        mut elems: []i32 = []
-        for i in 0..cnt {
-            old_e := t.fields[inner_a + i].ty
-            new_e := substitute_type(&mut t, old_e, &subst)
-            if new_e != old_e { changed = true }
-            elems.push(new_e)
-        }
-        if changed { return ht.add_tuple(&mut t, &elems) }
-    } else if k == .FnPtr || k == .ExternFn {
-        mut changed := false
-        new_ret := substitute_type(&mut t, inner_a, &subst)
-        if new_ret != inner_a { changed = true }
-        mut new_params: []ht.ParamEntry = []
-        for i in 0..cnt {
-            old_p := t.params[inner_b + i].ty
-            pm := t.params[inner_b + i].mode
-            new_p := substitute_type(&mut t, old_p, &subst)
-            if new_p != old_p { changed = true }
-            new_params.push(ht.ParamEntry { ty: new_p, mode: pm })
-        }
-        if changed {
-            if k == .ExternFn { return ht.add_extern_fn(&mut t, &new_params, new_ret) }
-            mut new_from: []ht.FromEdge = []
-            f_start := t.entries[ty].from_start
-            f_len := t.entries[ty].from_len
-            for fi in 0..f_len { new_from.push(t.from_edges[f_start + fi]) }
-            if new_from.len == 0 && new_params.len == 1 {
-                ht.seal(&mut t)
-                if ht.origin_count(&t, new_ret) > 0 {
-                    new_from.push(ht.FromEdge { param_idx: 0, field_slot: -1, ret_slot: 0 })
-                }
-            }
-            return ht.add_fn_ptr(&mut t, &new_params, new_ret, &new_from)
-        }
-    } else if k == .ClosureEnv {
-        mut changed := false
-        mut new_caps: []ht.FieldEntry = []
-        for i in 0..cnt {
-            old_c := t.fields[inner_a + i].ty
-            new_c := substitute_type(&mut t, old_c, &subst)
-            if new_c != old_c { changed = true }
-            new_caps.push(ht.FieldEntry {
-                name: t.fields[inner_a + i].name.clone(),
-                ty: new_c,
-                offset: 0,
-                is_pub: t.fields[inner_a + i].is_pub,
-                origin_slot: -1,
-            })
-        }
-        old_sig := inner_b
-        new_sig := if old_sig >= 0 { substitute_type(&mut t, old_sig, &subst) } else { -1 }
-        if new_sig != old_sig { changed = true }
-        if changed && new_sig >= 0 {
-            new_ret := ht.callable_ret(&t, new_sig)
-            p_start := ht.callable_param_start(&t, new_sig)
-            p_cnt := ht.callable_param_count(&t, new_sig)
-            mut new_params: []ht.ParamEntry = []
-            for pi in 0..p_cnt { new_params.push(t.params[p_start + pi]) }
-            mut new_from: []ht.FromEdge = []
-            f_start := t.entries[ty].from_start
-            f_len := t.entries[ty].from_len
-            for fi in 0..f_len { new_from.push(t.from_edges[f_start + fi]) }
-            if new_from.len == 0 && new_params.len == 1 {
-                ht.seal(&mut t)
-                if ht.origin_count(&t, new_ret) > 0 {
-                    new_from.push(ht.FromEdge { param_idx: 0, field_slot: -1, ret_slot: 0 })
-                }
-            }
-            fl := t.entries[ty].flags
-            cname := t.entries[ty].name.clone()
-            omod := t.entries[ty].owner_mod
-            return ht.add_closure_env(&mut t, cname, omod,
-                fl.bit_and(ht.TF_CLOSURE_MUT) != 0,
-                fl.bit_and(ht.TF_CLOSURE_ONCE) != 0,
-                fl.bit_and(ht.TF_CLOSURE_BORROWED) != 0,
-                &new_caps, &new_params, new_ret, &new_from)
-        }
-    } else if k == .Struct {
-        mi := ht.find_map_inst(&t, ty)
-        if mi >= 0 {
-            ok := t.map_insts[mi].key_ty
-            ov := t.map_insts[mi].val_ty
-            is_s := t.map_insts[mi].is_set
-            nk := substitute_type(&mut t, ok, &subst)
-            nv := if is_s { nk } else { substitute_type(&mut t, ov, &subst) }
-            if nk != ok || nv != ov { return ht.add_map_or_set(&mut t, nk, nv, is_s) }
-        }
-        gi := ht.find_gen_inst(&t, ty)
-        if gi >= 0 {
-            def_id := t.gen_insts[gi].def_id
-            a_st := t.gen_insts[gi].arg_start
-            a_cnt := t.gen_insts[gi].arg_count
-            mut changed := false
-            mut new_args: []i32 = []
-            for ai in 0..a_cnt {
-                oa := t.gen_inst_args[a_st + ai]
-                na := substitute_type(&mut t, oa, &subst)
-                if na != oa { changed = true }
-                new_args.push(na)
-            }
-            if changed {
-                ex := ht.find_gen_inst_by_def_args(&t, def_id, &new_args)
-                if ex >= 0 { return ex }
-                mut new_fields: []ht.FieldEntry = []
-                for fi in 0..cnt {
-                    of := t.fields[inner_a + fi].ty
-                    nf := substitute_type(&mut t, of, &subst)
-                    new_fields.push(ht.FieldEntry {
-                        name: t.fields[inner_a + fi].name.clone(), ty: nf, offset: 0,
-                        is_pub: t.fields[inner_a + fi].is_pub, origin_slot: -1,
-                    })
-                }
-                base := t.entries[ty].name.clone()
-                mut cut := base.len
-                for bi in 0..base.len { if base[bi] == u8(60) { cut = bi; break } }
-                mut cname := base[0..cut] + "<"
-                for ai in 0..new_args.len {
-                    if ai > 0 { cname += ", " }
-                    cname += t.entries[new_args[ai]].name
-                }
-                cname += ">"
-                fl := t.entries[ty].flags
-                omod := t.entries[ty].owner_mod
-                nt := ht.add_struct(&mut t, cname, omod, fl, &new_fields)
-                ht.record_gen_inst(&mut t, nt, def_id, &new_args)
-                return nt
-            }
-        }
-    } else if k == .Enum {
-        ename := t.entries[ty].name.clone()
-        if ename.len >= 7 && ename[0..7] == "Option<" && cnt == 2 {
-            old_p := ht.variant_payload_type(&t, ty, 0, 0)
-            new_p := substitute_type(&mut t, old_p, &subst)
-            if new_p != old_p { return ht.add_option(&mut t, new_p) }
-        } else if ename.len >= 7 && ename[0..7] == "Result<" && cnt == 2 {
-            old_ok := ht.variant_payload_type(&t, ty, 0, 0)
-            old_err := ht.variant_payload_type(&t, ty, 1, 0)
-            new_ok := substitute_type(&mut t, old_ok, &subst)
-            new_err := substitute_type(&mut t, old_err, &subst)
-            if new_ok != old_ok || new_err != old_err { return ht.add_result(&mut t, new_ok, new_err) }
-        }
-        gi := ht.find_gen_inst(&t, ty)
-        if gi >= 0 {
-            def_id := t.gen_insts[gi].def_id
-            a_st := t.gen_insts[gi].arg_start
-            a_cnt := t.gen_insts[gi].arg_count
-            mut changed := false
-            mut new_args: []i32 = []
-            for ai in 0..a_cnt {
-                oa := t.gen_inst_args[a_st + ai]
-                na := substitute_type(&mut t, oa, &subst)
-                if na != oa { changed = true }
-                new_args.push(na)
-            }
-            if changed {
-                ex := ht.find_gen_inst_by_def_args(&t, def_id, &new_args)
-                if ex >= 0 { return ex }
-                mut vars: []ht.VariantEntry = []
-                mut payloads: []ht.FieldEntry = []
-                for vi in 0..cnt {
-                    v_name := t.variants[inner_a + vi].name.clone()
-                    v_tag := t.variants[inner_a + vi].tag_value
-                    v_ps := t.variants[inner_a + vi].payload_start
-                    v_pc := t.variants[inner_a + vi].payload_count
-                    ps := payloads.len
-                    for pi in 0..v_pc {
-                        op := t.fields[v_ps + pi].ty
-                        np := substitute_type(&mut t, op, &subst)
-                        payloads.push(ht.FieldEntry { name: pi.str(), ty: np, offset: 0, is_pub: true, origin_slot: -1 })
-                    }
-                    vars.push(ht.VariantEntry { name: move v_name, tag_value: v_tag, payload_start: ps, payload_count: v_pc })
-                }
-                mut cut := ename.len
-                for bi in 0..ename.len { if ename[bi] == u8(60) { cut = bi; break } }
-                mut cname := ename[0..cut] + "<"
-                for ai in 0..new_args.len {
-                    if ai > 0 { cname += ", " }
-                    cname += t.entries[new_args[ai]].name
-                }
-                cname += ">"
-                fl := t.entries[ty].flags
-                omod := t.entries[ty].owner_mod
-                nt := ht.add_enum(&mut t, cname, omod, fl, &vars, &payloads)
-                ht.record_gen_inst(&mut t, nt, def_id, &new_args)
-                return nt
-            }
-        }
-    }
-    ty
-}
-
-fn clone_and_substitute_fn(prog: &mut hb.HirProgram, template_id: i32, subst: &[]SubstPair, suffix: string) -> i32 {
-    // Copy metadata & build concrete sig_ty
+fn clone_and_substitute_fn(
+    prog: &mut hb.HirProgram,
+    tb: &mut ht.TypeTableBuilder,
+    template_id: i32,
+    from_tys: &[]i32,
+    to_tys: &[]i32,
+    suffix: &str,
+) -> i32 {
     old_sig := prog.fns[template_id].sig_ty
     old_ret := prog.fns[template_id].ret_ty
-    new_ret := substitute_type(&mut prog.types, old_ret, &subst)
+    new_ret := hs.substitute_type(&mut tb, old_ret, &from_tys, &to_tys)
+    old_owner_ty := prog.fns[template_id].owner_ty
+    new_owner_ty := if old_owner_ty >= 0 { hs.substitute_type(&mut tb, old_owner_ty, &from_tys, &to_tys) } else { old_owner_ty }
 
     mut new_params: []ht.ParamEntry = []
     mut new_from: []ht.FromEdge = []
-    if old_sig >= 0 && old_sig < prog.types.entries.len {
-        p_start := ht.callable_param_start(&prog.types, old_sig)
-        p_cnt := ht.callable_param_count(&prog.types, old_sig)
+    if old_sig >= 0 && old_sig < tb.entries.len {
+        p_start := ht.builder_callable_param_start(&tb, old_sig)
+        p_cnt := ht.builder_callable_param_count(&tb, old_sig)
         for i in 0..p_cnt {
-            p_ty := prog.types.params[p_start + i].ty
-            p_mode := prog.types.params[p_start + i].mode
-            new_params.push(ht.ParamEntry { ty: substitute_type(&mut prog.types, p_ty, &subst), mode: p_mode })
+            p_ty := tb.params[p_start + i].ty
+            p_mode := tb.params[p_start + i].mode
+            new_params.push(ht.ParamEntry { ty: hs.substitute_type(&mut tb, p_ty, &from_tys, &to_tys), mode: p_mode })
         }
-        f_start := prog.types.entries[old_sig].from_start
-        f_len := prog.types.entries[old_sig].from_len
-        for i in 0..f_len { new_from.push(prog.types.from_edges[f_start + i]) }
+        f_start := tb.entries[old_sig].from_start
+        f_len := tb.entries[old_sig].from_len
+        for i in 0..f_len { new_from.push(tb.from_edges[f_start + i]) }
     }
-    new_sig := ht.add_fn_ptr(&mut prog.types, &new_params, new_ret, &new_from)
+    new_sig := ht.add_fn_ptr(&mut tb, &new_params, new_ret, &new_from)
 
-    tname := prog.fns[template_id].name + "<" + suffix + ">"
+    tname := prog.fns[template_id].name + "<" + suffix.str() + ">"
     owner_mod := prog.fns[template_id].owner_mod
     pcnt := prog.fns[template_id].param_count
-    mut nf := hb.new_fn(0, tname, owner_mod, new_sig, new_ret, pcnt)
+    mut nf := hb.new_fn(0, move tname, owner_mod, new_sig, new_ret, pcnt)
+    nf.owner_ty = new_owner_ty
+    nf.owner_def = prog.fns[template_id].owner_def
+    nf.method_name = prog.fns[template_id].method_name.clone()
+    nf.trait_name = prog.fns[template_id].trait_name.clone()
     nf.is_pub = prog.fns[template_id].is_pub
     nf.is_unsafe = prog.fns[template_id].is_unsafe
     nf.is_extern = prog.fns[template_id].is_extern
@@ -394,6 +72,7 @@ fn clone_and_substitute_fn(prog: &mut hb.HirProgram, template_id: i32, subst: &[
     nf.requires_caps = prog.fns[template_id].requires_caps
     nf.extern_lib = prog.fns[template_id].extern_lib.clone()
     nf.extern_symbol = prog.fns[template_id].extern_symbol.clone()
+    nf.export_name = prog.fns[template_id].export_name.clone()
     nf.variadic_fixed = prog.fns[template_id].variadic_fixed
     nf.link_weak = prog.fns[template_id].link_weak
     nf.link_delay = prog.fns[template_id].link_delay
@@ -407,115 +86,179 @@ fn clone_and_substitute_fn(prog: &mut hb.HirProgram, template_id: i32, subst: &[
     nf.span_start = prog.fns[template_id].span_start
     nf.span_end = prog.fns[template_id].span_end
 
-    n_locs := prog.fns[template_id].locals.len
-    nf.locals.reserve(n_locs)
+    mut buf := hb.new_fn_arena()
+    n_locs := prog.fns[template_id].local_len
+    buf.locals.reserve(n_locs)
     for i in 0..n_locs {
-        l_name := prog.fns[template_id].locals[i].name.clone()
-        l_ty := prog.fns[template_id].locals[i].ty
-        l_mode := prog.fns[template_id].locals[i].mode
-        l_mut := prog.fns[template_id].locals[i].is_mut
-        l_param := prog.fns[template_id].locals[i].is_param
-        l_s := prog.fns[template_id].locals[i].span_start
-        l_e := prog.fns[template_id].locals[i].span_end
-        new_lty := substitute_type(&mut prog.types, l_ty, &subst)
-        _ := hb.add_local(&mut nf, l_name, new_lty, l_mode, l_mut, l_param, l_s, l_e)
+        hl := hb.fn_local(&prog, template_id, i)
+        new_lty := hs.substitute_type(&mut tb, hl.ty, &from_tys, &to_tys)
+        _ := hb.buf_add_local(&mut buf, hl.name.clone(), new_lty, hl.mode, hl.is_mut, hl.is_param, hl.span_start, hl.span_end)
     }
 
-    n_stmts := prog.fns[template_id].stmts.len
-    nf.stmts.reserve(n_stmts)
+    n_stmts := prog.fns[template_id].stmt_len
+    buf.stmts.reserve(n_stmts)
     for i in 0..n_stmts {
-        _ := hb.add_stmt(&mut nf, prog.fns[template_id].stmts[i])
+        _ := hb.buf_add_stmt(&mut buf, hb.fn_stmt(&prog, template_id, i))
     }
 
-    n_exprs := prog.fns[template_id].exprs.len
-    nf.exprs.reserve(n_exprs)
+    n_exprs := prog.fns[template_id].expr_len
+    buf.exprs.reserve(n_exprs)
     for i in 0..n_exprs {
-        ek := prog.fns[template_id].exprs[i].kind
-        ety := prog.fns[template_id].exprs[i].ty
-        ea := prog.fns[template_id].exprs[i].a
-        eb := prog.fns[template_id].exprs[i].b
-        ec := prog.fns[template_id].exprs[i].c
-        eas := prog.fns[template_id].exprs[i].arg_start
-        eal := prog.fns[template_id].exprs[i].arg_len
-        eiv := prog.fns[template_id].exprs[i].int_val
-        mut etxt := prog.fns[template_id].exprs[i].text.clone()
-        eu := prog.fns[template_id].exprs[i].in_unsafe
-        es := prog.fns[template_id].exprs[i].span_start
-        ee := prog.fns[template_id].exprs[i].span_end
-        new_ety := substitute_type(&mut prog.types, ety, &subst)
-        new_eb := if (ek == .Call && (ec == 1 || ec == 3 || ec == 4)) || ek == .MethodCall {
-            if eb >= 0 && eb < prog.types.entries.len { substitute_type(&mut prog.types, eb, &subst) } else { eb }
+        ex := hb.fn_expr(&prog, template_id, i)
+        ek := ex.kind
+        ety := ex.ty
+        ea := ex.a
+        eb := ex.b
+        ec := ex.c
+        eas := ex.arg_start
+        eal := ex.arg_len
+        eiv := ex.int_val
+        mut etxt := ex.text.clone()
+        eu := ex.in_unsafe
+        es := ex.span_start
+        ee := ex.span_end
+        new_ety := hs.substitute_type(&mut tb, ety, &from_tys, &to_tys)
+        new_eb := if (ek == .Call && (ec == 1 || (ec == 3 && ea != hb.INTRINSIC_EMBED_BYTES) || (ec == 4 && etxt != "__task_clause"))) ||
+            ek == .MethodCall || ek == .Cast {
+            if eb >= 0 && eb < tb.entries.len { hs.substitute_type(&mut tb, eb, &from_tys, &to_tys) } else { eb }
         } else { eb }
-        mut new_eiv := if ek == .Call && ec == 0 && eiv > 0 && i32(eiv - 1) < prog.types.entries.len {
-            i64(substitute_type(&mut prog.types, i32(eiv - 1), &subst)) + 1
+        mut new_eiv := if ek == .Call && (ec == 0 || ec == 2 || ec == 4) && eiv > 0 && i32(eiv - 1) < tb.entries.len {
+            i64(hs.substitute_type(&mut tb, i32(eiv - 1), &from_tys, &to_tys)) + 1
         } else if (ek == .LitInt || ek == .LitFloat) && (new_ety == ht.TY_F32 || new_ety == ht.TY_F64) && new_ety != ety {
-            rules.literal_float(etxt, new_ety == ht.TY_F32).bits
+            rules.literal_float(etxt.clone(), new_ety == ht.TY_F32).bits
         } else { eiv }
         if ek == .LitInt && etxt == "N" {
-            n_sub := find_subst(&subst, -100)
+            n_sub := hs.subst_find(&from_tys, &to_tys, -100)
             if n_sub >= 0 {
                 new_eiv = i64(n_sub)
                 etxt = n_sub.str()
             }
         }
-        _ := hb.add_expr(&mut nf, hb.make_expr(ek, new_ety, ea, new_eb, ec, eas, eal, new_eiv, etxt, eu, es, ee))
+        _ := hb.buf_add_expr(&mut buf, hb.make_expr(ek, new_ety, ea, new_eb, ec, eas, eal, new_eiv, move etxt, eu, es, ee))
     }
 
-    n_pats := prog.fns[template_id].pats.len
-    nf.pats.reserve(n_pats)
+    n_pats := prog.fns[template_id].pat_len
+    buf.pats.reserve(n_pats)
     for i in 0..n_pats {
-        pk := prog.fns[template_id].pats[i].kind
-        pty := prog.fns[template_id].pats[i].ty
-        plid := prog.fns[template_id].pats[i].local_id
-        ptag := prog.fns[template_id].pats[i].tag
-        pcs := prog.fns[template_id].pats[i].child_start
-        pcl := prog.fns[template_id].pats[i].child_len
-        pmv := prog.fns[template_id].pats[i].is_move_bind
-        ps := prog.fns[template_id].pats[i].span_start
-        pe := prog.fns[template_id].pats[i].span_end
-        new_pty := substitute_type(&mut prog.types, pty, &subst)
-        if pk == .Bind && new_pty >= 0 && new_pty < prog.types.entries.len {
-            _ := ht.add_ref(&mut prog.types, new_pty)
+        hp := hb.fn_pat(&prog, template_id, i)
+        new_pty := hs.substitute_type(&mut tb, hp.ty, &from_tys, &to_tys)
+        if hp.kind == .Bind && new_pty >= 0 && new_pty < tb.entries.len {
+            _ := ht.add_ref(&mut tb, new_pty)
         }
-        _ := hb.add_pat(&mut nf, hb.HirPat {
-            kind: pk, ty: new_pty, local_id: plid, tag: ptag,
-            child_start: pcs, child_len: pcl, is_move_bind: pmv, span_start: ps, span_end: pe,
+        _ := hb.buf_add_pat(&mut buf, hb.HirPat {
+            kind: hp.kind, ty: new_pty, local_id: hp.local_id, tag: hp.tag,
+            child_start: hp.child_start, child_len: hp.child_len, is_move_bind: hp.is_move_bind,
+            span_start: hp.span_start, span_end: hp.span_end,
         })
     }
 
-    nf.expr_list.reserve(prog.fns[template_id].expr_list.len)
-    for i in 0..prog.fns[template_id].expr_list.len { nf.expr_list.push(prog.fns[template_id].expr_list[i]) }
-    for ty in &prog.fns[template_id].fn_ref_type_args { nf.fn_ref_type_args.push(substitute_type(&mut prog.types, ty, &subst)) }
-    nf.stmt_list.reserve(prog.fns[template_id].stmt_list.len)
-    for i in 0..prog.fns[template_id].stmt_list.len { nf.stmt_list.push(prog.fns[template_id].stmt_list[i]) }
-    nf.pat_list.reserve(prog.fns[template_id].pat_list.len)
-    for i in 0..prog.fns[template_id].pat_list.len { nf.pat_list.push(prog.fns[template_id].pat_list[i]) }
+    el_st := prog.fns[template_id].expr_list_start
+    el_ln := prog.fns[template_id].expr_list_len
+    buf.expr_list.reserve(el_ln)
+    for i in 0..el_ln { buf.expr_list.push(prog.expr_list[el_st + i]) }
 
+    ta_st := prog.fns[template_id].fn_ref_ta_start
+    ta_ln := prog.fns[template_id].fn_ref_ta_len
+    buf.fn_ref_type_args.reserve(ta_ln)
+    for i in 0..ta_ln {
+        ty := prog.fn_ref_type_args[ta_st + i]
+        buf.fn_ref_type_args.push(hs.substitute_type(&mut tb, ty, &from_tys, &to_tys))
+    }
+
+    sl_st := prog.fns[template_id].stmt_list_start
+    sl_ln := prog.fns[template_id].stmt_list_len
+    buf.stmt_list.reserve(sl_ln)
+    for i in 0..sl_ln { buf.stmt_list.push(prog.stmt_list[sl_st + i]) }
+
+    pl_st := prog.fns[template_id].pat_list_start
+    pl_ln := prog.fns[template_id].pat_list_len
+    buf.pat_list.reserve(pl_ln)
+    for i in 0..pl_ln { buf.pat_list.push(prog.pat_list[pl_st + i]) }
+
+    hb.commit_fn_arena(&mut prog, &mut nf, move buf)
     hb.add_fn(&mut prog, move nf)
 }
 
-fn method_suffix_pos(name: &string) -> i32 {
-    mut i := name.len - 2
-    while i >= 0 {
-        if name[i] == 58 && name[i + 1] == 58 { return i }
-        i -= 1
+fn mono_cache_lookup(mono_cache: &Map<string, i64>, template_id: i32, key: &str) -> i32 {
+    i32(mono_cache.get_or(template_id.str() + ":" + key.str(), -1))
+}
+
+fn mono_cache_insert(mono_cache: &mut Map<string, i64>, template_id: i32, key: &str, concrete_id: i32) {
+    mono_cache.put(template_id.str() + ":" + key.str(), i64(concrete_id))
+}
+
+fn make_subst_key(from_tys: &[]i32, to_tys: &[]i32) -> string {
+    mut key := ""
+    for si in 0..from_tys.len {
+        if si > 0 { key += "," }
+        key += from_tys[si].str() + "=" + to_tys[si].str()
+    }
+    key
+}
+
+fn find_concrete_method(
+    prog: &hb.HirProgram,
+    owner_ty: i32,
+    mname: &str,
+    param_cnt: i32,
+    concrete_fn_map: &Map<string, i64>,
+    concrete_fn_next: &[]i32,
+) -> i32 {
+    want_key := owner_ty.str() + ":" + mname.str()
+    mut cand := i32(concrete_fn_map.get_or(want_key, -1))
+    while cand >= 0 {
+        if prog.fns[cand].param_count == param_cnt {
+            return cand
+        }
+        cand = concrete_fn_next[cand]
     }
     -1
 }
 
-fn mono_cache_lookup(mono_cache: &Map<string, i64>, template_id: i32, key: &string) -> i32 {
-    i32(mono_cache.get_or(template_id.str() + ":" + key, -1))
+fn template_matches_owner(
+    tb: &ht.TypeTableBuilder,
+    cand_fn: &hb.HirFn,
+    owner_ty: i32,
+) -> bool {
+    cand_owner_ty := cand_fn.owner_ty
+    cand_def := cand_fn.owner_def
+    ok_k := tb.entries[owner_ty].kind
+    o_tag := tb.entries[owner_ty].sem_tag
+
+    if cand_owner_ty >= 0 && cand_owner_ty < tb.entries.len {
+        ck := tb.entries[cand_owner_ty].kind
+        if ck == .TypeParam { return true }
+        c_tag := tb.entries[cand_owner_ty].sem_tag
+        if o_tag != .None && c_tag == o_tag { return true }
+        if ok_k == .Array && ck == .Array { return true }
+        if ok_k == .FixedArr && ck == .FixedArr { return true }
+        if ok_k == .Tuple && ck == .Tuple && tb.entries[cand_owner_ty].count == tb.entries[owner_ty].count { return true }
+        if ok_k == .Struct || ok_k == .Enum {
+            gi := ht.builder_find_gen_inst(&tb, owner_ty)
+            if gi >= 0 && cand_def >= 0 && tb.gen_insts[gi].def_id == cand_def { return true }
+        }
+    } else if cand_def >= 0 && (ok_k == .Struct || ok_k == .Enum) {
+        gi := ht.builder_find_gen_inst(&tb, owner_ty)
+        if gi >= 0 && tb.gen_insts[gi].def_id == cand_def { return true }
+    }
+    false
 }
 
-fn mono_cache_insert(mono_cache: &mut Map<string, i64>, template_id: i32, key: &string, concrete_id: i32) {
-    mono_cache.put(template_id.str() + ":" + key, i64(concrete_id))
-}
-
-fn build_mono_default_expr(prog: &mut hb.HirProgram, fid: i32, owner_ty: i32,
-    concrete_fn_map: &Map<string, i64>, concrete_fn_next: &[]i32,
-    eu: bool, es_s: i32, es_e: i32, target_ei: i32) -> i32 {
-    if owner_ty < 0 || owner_ty >= prog.types.entries.len { return -1 }
-    ok_k := prog.types.entries[owner_ty].kind
+fn build_mono_default_expr(
+    prog: &mut hb.HirProgram,
+    tb: &mut ht.TypeTableBuilder,
+    fid: i32,
+    owner_ty: i32,
+    concrete_fn_map: &Map<string, i64>,
+    concrete_fn_next: &[]i32,
+    eu: bool,
+    es_s: i32,
+    es_e: i32,
+    target_ei: i32,
+) -> i32 {
+    if owner_ty < 0 || owner_ty >= tb.entries.len { return -1 }
+    ok_k := tb.entries[owner_ty].kind
+    o_tag := tb.entries[owner_ty].sem_tag
     mut expr := hb.make_expr(.ConstRef, owner_ty, 0, 0, 0, 0, 0, 0, "", eu, es_s, es_e)
     mut resolved := false
     if ok_k == .Bool {
@@ -536,56 +279,203 @@ fn build_mono_default_expr(prog: &mut hb.HirProgram, fid: i32, owner_ty: i32,
     } else if ok_k == .Array {
         expr = hb.make_expr(.ArrayLit, owner_ty, 0, 0, 0, 0, 0, 0, "", eu, es_s, es_e)
         resolved = true
-    } else if ht.find_map_inst(&prog.types, owner_ty) >= 0 {
-        mi := ht.find_map_inst(&prog.types, owner_ty)
-        is_set := prog.types.map_insts[mi].is_set
-        iname := if is_set { "__set_new" } else { "__map_new" }
-        expr = hb.make_expr(.Call, owner_ty, -1, owner_ty, 3, 0, 0, 0, iname, eu, es_s, es_e)
+    } else if o_tag == .Map || o_tag == .Set {
+        iid := if o_tag == .Set { hb.INTRINSIC_SET_NEW } else { hb.INTRINSIC_MAP_NEW }
+        expr = hb.make_expr(.Call, owner_ty, iid, owner_ty, 3, 0, 0, 0, "", eu, es_s, es_e)
         resolved = true
-    } else if ok_k == .Enum && prog.types.entries[owner_ty].name.len >= 7 && prog.types.entries[owner_ty].name[0..7] == "Option<" {
+    } else if o_tag == .Option {
         expr = hb.make_expr(.EnumLit, owner_ty, 1, 0, 0, 0, 0, 0, "None", eu, es_s, es_e)
         resolved = true
     } else if ok_k == .Tuple {
-        fc := prog.types.entries[owner_ty].count
-        fs := prog.types.entries[owner_ty].inner_a
+        fc := tb.entries[owner_ty].count
+        fs := tb.entries[owner_ty].inner_a
         mut elems: []i32 = []
         for fi in 0..fc {
-            fty := prog.types.fields[fs + fi].ty
-            mut fe := build_mono_default_expr(&mut prog, fid, fty, &concrete_fn_map, &concrete_fn_next, eu, es_s, es_e, -1)
+            fty := tb.fields[fs + fi].ty
+            mut fe := build_mono_default_expr(&mut prog, &mut tb, fid, fty, &concrete_fn_map, &concrete_fn_next, eu, es_s, es_e, -1)
             if fe < 0 {
-                fe = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.LitInt, fty, 0, 0, 0, 0, 0, 0, "0", eu, es_s, es_e))
+                fe = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.LitInt, fty, 0, 0, 0, 0, 0, 0, "0", eu, es_s, es_e))
             }
             elems.push(fe)
         }
-        al := hb.push_expr_list(&mut prog.fns[fid], &elems)
+        al := hb.fn_push_expr_list(&mut prog, fid, &elems)
         expr = hb.make_expr(.TupleLit, owner_ty, 0, 0, 0, al, elems.len, 0, "", eu, es_s, es_e)
         resolved = true
     } else {
-        want_name := prog.types.entries[owner_ty].name + "::default"
-        mut cand := i32(concrete_fn_map.get_or(want_name, -1))
-        while cand >= 0 {
-            if prog.fns[cand].param_count == 0 {
-                msig := prog.fns[cand].sig_ty
-                expr = hb.make_expr(.Call, prog.fns[cand].ret_ty, cand, msig, 0, 0, 0, 0, "default", eu, es_s, es_e)
-                resolved = true
-                break
-            }
-            cand = concrete_fn_next[cand]
+        cand := find_concrete_method(&prog, owner_ty, "default", 0, &concrete_fn_map, &concrete_fn_next)
+        if cand >= 0 {
+            msig := prog.fns[cand].sig_ty
+            expr = hb.make_expr(.Call, prog.fns[cand].ret_ty, cand, msig, 0, 0, 0, 0, "default", eu, es_s, es_e)
+            resolved = true
         }
     }
     if !resolved { return -1 }
     if target_ei >= 0 {
-        prog.fns[fid].exprs[target_ei] = expr
+        prog.exprs[prog.fns[fid].expr_start + target_ei] = expr
         return target_ei
     }
-    hb.add_expr(&mut prog.fns[fid], expr)
+    hb.fn_add_expr(&mut prog, fid, move expr)
+}
+
+fn coerce_resolved_method_args(
+    prog: &mut hb.HirProgram,
+    tb: &ht.TypeTableBuilder,
+    fid: i32,
+    found_mf: i32,
+    arg_start0: i32,
+    arg_len0: i32,
+) {
+    msig := prog.fns[found_mf].sig_ty
+    if msig < 0 || msig >= tb.entries.len { return }
+    mp_start := ht.builder_callable_param_start(&tb, msig)
+    mp_cnt := ht.builder_callable_param_count(&tb, msig)
+    for ai in 0..arg_len0 {
+        if ai >= mp_cnt { break }
+        el_base := prog.fns[fid].expr_list_start
+        a_eid := prog.expr_list[el_base + arg_start0 + ai]
+        ax := hb.fn_expr(&prog, fid, a_eid)
+        aty := ax.ty
+        want_p := tb.params[mp_start + ai].ty
+        wpk := tb.entries[want_p].kind
+        if aty == want_p && wpk != .MutRef { continue }
+        ak := if aty >= 0 && aty < tb.entries.len { tb.entries[aty].kind } else { ht.TypeKind.Error }
+        es_s := ax.span_start
+        es_e := ax.span_end
+        eu := ax.in_unsafe
+        if wpk == .Ref || wpk == .MutRef {
+            w_in := tb.entries[want_p].inner_a
+            mut cur_e := a_eid
+            mut cur_t := aty
+            mut peel_g := 0
+            while cur_t >= 0 && cur_t < tb.entries.len && peel_g < 8 &&
+                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                cur_t = tb.entries[cur_t].inner_a
+                cur_e = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                peel_g += 1
+                if cur_t == w_in { break }
+            }
+            if wpk == .MutRef {
+                mr_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.MutRef, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = mr_e
+            } else {
+                r_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Ref, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = r_e
+            }
+        } else if wpk == .FatSlice {
+            mut cur_e := a_eid
+            mut cur_t := aty
+            mut peel_g := 0
+            while cur_t >= 0 && cur_t < tb.entries.len && peel_g < 8 &&
+                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                cur_x := hb.fn_expr(&prog, fid, cur_e)
+                if cur_x.kind == .Ref && cur_t == aty {
+                    cur_e = cur_x.a
+                    cur_t = hb.fn_expr(&prog, fid, cur_e).ty
+                } else {
+                    cur_t = tb.entries[cur_t].inner_a
+                    cur_e = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                }
+                peel_g += 1
+            }
+            if cur_t != want_p {
+                sl_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Slice, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = sl_e
+            } else {
+                prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = cur_e
+            }
+        } else if wpk == .FatStr {
+            mut cur_e := a_eid
+            mut cur_t := aty
+            mut peel_g := 0
+            while cur_t >= 0 && cur_t < tb.entries.len && peel_g < 8 &&
+                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                cur_t = tb.entries[cur_t].inner_a
+                cur_e = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                peel_g += 1
+            }
+            if cur_t != want_p {
+                bv_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.BytesView, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = bv_e
+            } else {
+                prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = cur_e
+            }
+        } else if ak == .Ref || ak == .MutRef {
+            mut cur_e := a_eid
+            mut cur_t := aty
+            mut peel_g := 0
+            while cur_t >= 0 && cur_t < tb.entries.len && peel_g < 8 &&
+                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                cur_t = tb.entries[cur_t].inner_a
+                cur_e = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                peel_g += 1
+                if cur_t == want_p { break }
+            }
+            prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + ai] = cur_e
+        } else if wpk == .FixedArr && ax.kind == .ArrayLit {
+            el_ty := tb.entries[want_p].inner_a
+            want_cnt := tb.entries[want_p].count
+            is_el_int := hs.is_int_ty(el_ty) || el_ty == ht.TY_RUNE
+            al_start := ax.arg_start
+            al_len := ax.arg_len
+            is_repeat_1 := ak == .FixedArr && tb.entries[aty].count == want_cnt && al_len == 1
+            if al_len == want_cnt || is_repeat_1 {
+                mut all_ok := true
+                for k in 0..al_len {
+                    el_e := prog.expr_list[prog.fns[fid].expr_list_start + al_start + k]
+                    ex_pos := prog.fns[fid].expr_start + el_e
+                    ek_l := prog.exprs[ex_pos].kind
+                    if (ek_l == .LitFloat || ek_l == .LitInt) && (el_ty == ht.TY_F32 || el_ty == ht.TY_F64) {
+                        prog.exprs[ex_pos].ty = el_ty
+                        prog.exprs[ex_pos].int_val = rules.literal_float(prog.exprs[ex_pos].text.clone(), el_ty == ht.TY_F32).bits
+                    } else if ek_l == .LitInt && is_el_int {
+                        prog.exprs[ex_pos].ty = el_ty
+                    }
+                    if prog.exprs[ex_pos].ty != el_ty { all_ok = false }
+                }
+                if all_ok { prog.exprs[prog.fns[fid].expr_start + a_eid].ty = want_p }
+            }
+        } else if wpk == .Enum && ax.kind == .EnumLit && ax.a < 0 {
+            vname := ax.text.clone()
+            mut vidx := -1
+            vcnt := tb.entries[want_p].count
+            vbase := tb.entries[want_p].inner_a
+            for vi in 0..vcnt {
+                if tb.variants[vbase + vi].name == vname { vidx = vi; break }
+            }
+            if vidx >= 0 {
+                ve := &tb.variants[vbase + vidx]
+                pcnt := ve.payload_count
+                pstart := ve.payload_start
+                ea_start := ax.arg_start
+                ea_len := ax.arg_len
+                for k in 0..ea_len {
+                    if k >= pcnt { break }
+                    pty := tb.fields[pstart + k].ty
+                    is_p_int := hs.is_int_ty(pty) || pty == ht.TY_RUNE
+                    pe := prog.expr_list[prog.fns[fid].expr_list_start + ea_start + k]
+                    pe_pos := prog.fns[fid].expr_start + pe
+                    pek := prog.exprs[pe_pos].kind
+                    if (pek == .LitFloat || pek == .LitInt) && (pty == ht.TY_F32 || pty == ht.TY_F64) {
+                        prog.exprs[pe_pos].ty = pty
+                        prog.exprs[pe_pos].int_val = rules.literal_float(prog.exprs[pe_pos].text.clone(), pty == ht.TY_F32).bits
+                    } else if pek == .LitInt && is_p_int {
+                        prog.exprs[pe_pos].ty = pty
+                    }
+                }
+                ae_pos := prog.fns[fid].expr_start + a_eid
+                prog.exprs[ae_pos].ty = want_p
+                prog.exprs[ae_pos].a = vidx
+            }
+        }
+    }
 }
 
 pub fn monomorphize(prog: &mut hb.HirProgram) {
-    // 1. Provisional seal so TF_COPY and layout are up to date for initial concrete types
-    ht.seal(&mut prog.types)
+    // 1. Single unseal + provisional layout computation
+    mut tb := ht.unseal(replace(&mut prog.types, ht.new_builder(0).seal()))
+    ht.compute_layouts(&mut tb)
 
-    // 1b. Build O(1) method lookup indexes (descending insertion -> ascending traversal order)
+    // 1b. Build O(1) method lookup indexes using HirFn metadata (owner_ty / method_name)
     n_init_fns := prog.fns.len
     mut concrete_fn_map := Map<string, i64>::new()
     mut concrete_mnames := Set<string>::new()
@@ -600,19 +490,18 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
     }
     mut fi_rev := n_init_fns - 1
     while fi_rev >= 0 {
-        fn_name := &prog.fns[fi_rev].name
-        spos := method_suffix_pos(&fn_name)
-        if spos >= 0 && spos + 2 < fn_name.len {
-            mname_s := fn_name[(spos + 2)..fn_name.len]
-            if prog.fns[fi_rev].is_generic_template {
-                prev := i32(gen_mname_map.get_or(mname_s, -1))
+        f := &prog.fns[fi_rev]
+        if f.method_name != "" && (f.owner_ty >= 0 || f.owner_def >= 0) {
+            if f.is_generic_template {
+                prev := i32(gen_mname_map.get_or(f.method_name, -1))
                 gen_fn_next[fi_rev] = prev
-                gen_mname_map.put(move mname_s, i64(fi_rev))
-            } else {
-                _ := concrete_mnames.insert(move mname_s)
-                prev := i32(concrete_fn_map.get_or(fn_name, -1))
+                gen_mname_map.put(f.method_name.clone(), i64(fi_rev))
+            } else if f.owner_ty >= 0 {
+                _ := concrete_mnames.insert(f.method_name.clone())
+                key := f.owner_ty.str() + ":" + f.method_name
+                prev := i32(concrete_fn_map.get_or(key, -1))
                 concrete_fn_next[fi_rev] = prev
-                concrete_fn_map.put(fn_name.clone(), i64(fi_rev))
+                concrete_fn_map.put(move key, i64(fi_rev))
             }
         }
         fi_rev -= 1
@@ -633,173 +522,154 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
     while head < work.len {
         fid := work[head]
         head += 1
-        // Resolve generic or deferred `ForIter` statements (e.g. `sum_iter<Counter>` or `Repeat<string>`)
-        for si_f in 0..prog.fns[fid].stmts.len {
-            if prog.fns[fid].stmts[si_f].kind != .ForIter { continue }
-            iter_eid := prog.fns[fid].stmts[si_f].expr_a
-            if iter_eid < 0 || iter_eid >= prog.fns[fid].exprs.len { continue }
-            mut it_ty := prog.fns[fid].exprs[iter_eid].ty
-            while it_ty >= 0 && it_ty < prog.types.entries.len &&
-                (prog.types.entries[it_ty].kind == .Ref || prog.types.entries[it_ty].kind == .MutRef) {
-                it_ty = prog.types.entries[it_ty].inner_a
+
+        // Resolve generic or deferred `ForIter` statements
+        for si_f in 0..prog.fns[fid].stmt_len {
+            st := hb.fn_stmt(&prog, fid, si_f)
+            if st.kind != .ForIter { continue }
+            iter_eid := st.expr_a
+            if iter_eid < 0 || iter_eid >= prog.fns[fid].expr_len { continue }
+            mut it_ty := hb.fn_expr(&prog, fid, iter_eid).ty
+            while it_ty >= 0 && it_ty < tb.entries.len &&
+                (tb.entries[it_ty].kind == .Ref || tb.entries[it_ty].kind == .MutRef) {
+                it_ty = tb.entries[it_ty].inner_a
             }
-            if it_ty < 0 || it_ty >= prog.types.entries.len || prog.types.entries[it_ty].kind == .TypeParam { continue }
-            cur_nf := prog.fns[fid].stmts[si_f].expr_b
+            if it_ty < 0 || it_ty >= tb.entries.len || tb.entries[it_ty].kind == .TypeParam { continue }
+            cur_nf := st.expr_b
             if cur_nf >= 0 && cur_nf < prog.fns.len && !prog.fns[cur_nf].is_generic_template { continue }
             mut resolved_nf := -1
             if cur_nf >= 0 && cur_nf < prog.fns.len && prog.fns[cur_nf].is_generic_template {
-                // Monomorphize generic struct's `next` template (e.g. `Repeat<string>::next`)
                 csig := prog.fns[cur_nf].sig_ty
-                mut p0 := prog.types.params[ht.callable_param_start(&prog.types, csig)].ty
-                if p0 >= 0 && p0 < prog.types.entries.len &&
-                    (prog.types.entries[p0].kind == .Ref || prog.types.entries[p0].kind == .MutRef) {
-                    p0 = prog.types.entries[p0].inner_a
+                mut p0 := tb.params[ht.builder_callable_param_start(&tb, csig)].ty
+                if p0 >= 0 && p0 < tb.entries.len &&
+                    (tb.entries[p0].kind == .Ref || tb.entries[p0].kind == .MutRef) {
+                    p0 = tb.entries[p0].inner_a
                 }
-                mut subst: []SubstPair = []
-                unify_types(&prog.types, p0, it_ty, &mut subst)
-                if subst.len > 0 {
-                    mut key := ""
-                    for si in 0..subst.len {
-                        if si > 0 { key += "," }
-                        key += subst[si].param_ty.str() + "=" + subst[si].concrete_ty.str()
-                    }
-                    resolved_nf = mono_cache_lookup(&mono_cache, cur_nf, &key)
+                mut from_tys: []i32 = []
+                mut to_tys: []i32 = []
+                hs.unify_types(&tb, p0, it_ty, &mut from_tys, &mut to_tys)
+                if from_tys.len > 0 {
+                    key := make_subst_key(&from_tys, &to_tys)
+                    resolved_nf = mono_cache_lookup(&mono_cache, cur_nf, key.as_str())
                     if resolved_nf < 0 {
-                        resolved_nf = clone_and_substitute_fn(&mut prog, cur_nf, &subst, key)
-                        mono_cache_insert(&mut mono_cache, cur_nf, &key, resolved_nf)
+                        resolved_nf = clone_and_substitute_fn(&mut prog, &mut tb, cur_nf, &from_tys, &to_tys, key.as_str())
+                        mono_cache_insert(&mut mono_cache, cur_nf, key.as_str(), resolved_nf)
                         work.push(resolved_nf)
                     }
                 }
             } else {
-                want_next := prog.types.entries[it_ty].name + "::next"
-                mut cand := i32(concrete_fn_map.get_or(want_next, -1))
-                while cand >= 0 {
-                    if prog.fns[cand].param_count == 1 {
-                        resolved_nf = cand
-                        break
-                    }
-                    cand = concrete_fn_next[cand]
-                }
+                resolved_nf = find_concrete_method(&prog, it_ty, "next", 1, &concrete_fn_map, &concrete_fn_next)
             }
             if resolved_nf >= 0 {
-                prog.fns[fid].stmts[si_f].expr_b = resolved_nf
+                prog.stmts[prog.fns[fid].stmt_start + si_f].expr_b = resolved_nf
             }
         }
-        n_exprs := prog.fns[fid].exprs.len
+
+        n_exprs := prog.fns[fid].expr_len
         for ei in 0..n_exprs {
-            ek := prog.fns[fid].exprs[ei].kind
-            ec := prog.fns[fid].exprs[ei].c
-            if ek == .Call && ec == 3 && prog.fns[fid].exprs[ei].text == "static_bytes" {
+            ex0 := copy_expr(&prog, fid, ei)
+            ek := ex0.kind
+            ec := ex0.c
+            if ek == .Call && ec == 3 && ex0.a == hb.INTRINSIC_STATIC_BYTES {
                 has_static_bytes = true
             }
-            if ek == .Field && prog.fns[fid].exprs[ei].b == -1 && prog.fns[fid].exprs[ei].text == "len" {
-                base_eid := prog.fns[fid].exprs[ei].a
-                if base_eid >= 0 && base_eid < prog.fns[fid].exprs.len {
-                    mut bty := prog.fns[fid].exprs[base_eid].ty
+            if ek == .Field && ex0.b == -1 && ex0.text == "len" {
+                base_eid := ex0.a
+                if base_eid >= 0 && base_eid < prog.fns[fid].expr_len {
+                    mut bty := hb.fn_expr(&prog, fid, base_eid).ty
                     mut pd := 0
-                    while bty >= 0 && bty < prog.types.entries.len && pd < 8 &&
-                        (prog.types.entries[bty].kind == .Ref || prog.types.entries[bty].kind == .MutRef) {
-                        bty = prog.types.entries[bty].inner_a
+                    while bty >= 0 && bty < tb.entries.len && pd < 8 &&
+                        (tb.entries[bty].kind == .Ref || tb.entries[bty].kind == .MutRef) {
+                        bty = tb.entries[bty].inner_a
                         pd += 1
                     }
-                    if bty >= 0 && bty < prog.types.entries.len && bty != ht.TY_ERROR {
-                        bk := prog.types.entries[bty].kind
+                    if bty >= 0 && bty < tb.entries.len && bty != ht.TY_ERROR {
+                        bk := tb.entries[bty].kind
                         if bk != .Array && bk != .FixedArr && bk != .FatSlice && bk != .RegionSlice &&
                             bk != .String && bk != .FatStr && bk != .TypeParam {
-                            bname := prog.types.entries[bty].name.clone()
-                            es := prog.fns[fid].exprs[ei].span_start
-                            ee := prog.fns[fid].exprs[ei].span_end
-                            mono_emit_err(&mut prog, prog.fns[fid].owner_mod, "E3001", es, ee,
+                            bname := ht.builder_type_name(&tb, bty)
+                            mono_emit_err(&mut prog, prog.fns[fid].owner_mod, .E3001, ex0.span_start, ex0.span_end,
                                 "unknown member 'len' on " + bname)
                         }
                     }
                 }
             }
+
             // Resolve deferred TypeParam associated calls (`T::make()`, `T::default()`, `T::decode_json(...)`, etc.)
-            if ek == .Call && ec == 4 && prog.fns[fid].exprs[ei].a == -1 {
-                mname := prog.fns[fid].exprs[ei].text.clone()
-                owner_ty := prog.fns[fid].exprs[ei].b
-                arg_start0 := prog.fns[fid].exprs[ei].arg_start
-                arg_len0 := prog.fns[fid].exprs[ei].arg_len
-                if mname != "" && owner_ty >= 0 && owner_ty < prog.types.entries.len &&
-                    prog.types.entries[owner_ty].kind != .TypeParam {
+            if ek == .Call && ec == 4 && ex0.a == -1 && ex0.text != "__task_clause" {
+                mname := ex0.text.clone()
+                owner_ty := ex0.b
+                arg_start0 := ex0.arg_start
+                arg_len0 := ex0.arg_len
+                if mname != "" && owner_ty >= 0 && owner_ty < tb.entries.len &&
+                    tb.entries[owner_ty].kind != .TypeParam {
                     mut found_mf := -1
                     if concrete_mnames.contains(mname) {
-                        want_name := prog.types.entries[owner_ty].name + "::" + mname
-                        mut cand := i32(concrete_fn_map.get_or(want_name, -1))
-                        while cand >= 0 {
-                            if prog.fns[cand].param_count == arg_len0 {
-                                found_mf = cand
-                                break
-                            }
-                            cand = concrete_fn_next[cand]
-                        }
+                        found_mf = find_concrete_method(&prog, owner_ty, mname.as_str(), arg_len0, &concrete_fn_map, &concrete_fn_next)
                     }
                     if found_mf < 0 {
-                        // Also check generic impl templates (e.g. `impl Decode for []T`, `Option<T>`, `(A, B)`)
-                        // by matching owner_ty kind / suffix `::mname` and unifying template ret_ty with call ty!
-                        suffix_m := "::" + mname
-                        ok_k := prog.types.entries[owner_ty].kind
-                        call_ret_ty := prog.fns[fid].exprs[ei].ty
+                        ok_k := tb.entries[owner_ty].kind
+                        call_ret_ty := ex0.ty
                         mut cand := i32(gen_mname_map.get_or(mname, -1))
                         while cand >= 0 {
                             next_c := gen_fn_next[cand]
                             if prog.fns[cand].param_count != arg_len0 { cand = next_c; continue }
-                            cn := &prog.fns[cand].name
-                            if cn.len <= suffix_m.len { cand = next_c; continue }
-                            // Match container kind / generic base name prefix (e.g. `[]T`, `Option`/`Option<T>`, `(A, B)`, `Boxed`, `Choice`)
-                            pfx := cn[0..cn.len - suffix_m.len]
-                            own_n := &prog.types.entries[owner_ty].name
-                            mut pfx_cut := pfx.len
-                            for pi2 in 0..pfx.len { if pfx[pi2] == 60 { pfx_cut = pi2; break } }
-                            mut own_cut := -1
-                            for oi2 in 0..own_n.len { if own_n[oi2] == 60 { own_cut = oi2; break } }
-                            kind_ok := if ok_k == .Array { pfx.len >= 2 && pfx[0] == 91 && pfx[1] == 93 }
-                                else if ok_k == .FixedArr { pfx.len >= 2 && pfx[0] == 91 && pfx[1] != 93 }
-                                else if ok_k == .Tuple { pfx.len >= 1 && pfx[0] == 40 }
-                                else if own_cut > 0 && pfx_cut == own_cut && pfx[0..pfx_cut] == own_n[0..own_cut] { true }
-                                else { false }
-                            if !kind_ok { cand = next_c; continue }
-                            mut subst: []SubstPair = []
-                            unify_types(&prog.types, prog.fns[cand].ret_ty, call_ret_ty, &mut subst)
-                            if subst.len == 0 && ok_k == .Array && prog.fns[cand].gen_tps.len == 1 {
-                                subst.push(SubstPair { param_ty: prog.fns[cand].gen_tps[0], concrete_ty: prog.types.entries[owner_ty].inner_a })
-                            } else if ok_k == .FixedArr && prog.fns[cand].gen_tps.len >= 1 {
-                                if find_subst(&subst, prog.fns[cand].gen_tps[0]) < 0 {
-                                    subst.push(SubstPair { param_ty: prog.fns[cand].gen_tps[0], concrete_ty: prog.types.entries[owner_ty].inner_a })
+                            if !template_matches_owner(&tb, &prog.fns[cand], owner_ty) { cand = next_c; continue }
+                            mut from_tys: []i32 = []
+                            mut to_tys: []i32 = []
+                            hs.unify_types(&tb, prog.fns[cand].ret_ty, call_ret_ty, &mut from_tys, &mut to_tys)
+                            c_gtp_st := prog.fns[cand].gen_tp_start
+                            c_gtp_ln := prog.fns[cand].gen_tp_len
+                            if from_tys.len == 0 && ok_k == .Array && c_gtp_ln == 1 {
+                                from_tys.push(prog.gen_tps[c_gtp_st])
+                                to_tys.push(tb.entries[owner_ty].inner_a)
+                            } else if ok_k == .FixedArr && c_gtp_ln >= 1 {
+                                g0 := prog.gen_tps[c_gtp_st]
+                                if hs.subst_find(&from_tys, &to_tys, g0) < 0 {
+                                    from_tys.push(g0)
+                                    to_tys.push(tb.entries[owner_ty].inner_a)
                                 }
-                                if find_subst(&subst, -100) < 0 {
-                                    subst.push(SubstPair { param_ty: -100, concrete_ty: prog.types.entries[owner_ty].count })
+                                if hs.subst_find(&from_tys, &to_tys, -100) < 0 {
+                                    from_tys.push(-100)
+                                    to_tys.push(tb.entries[owner_ty].count)
                                 }
-                            } else if subst.len == 0 && ok_k == .Tuple && prog.fns[cand].gen_tps.len == prog.types.entries[owner_ty].count {
-                                fs := prog.types.entries[owner_ty].inner_a
-                                for fi in 0..prog.fns[cand].gen_tps.len {
-                                    subst.push(SubstPair { param_ty: prog.fns[cand].gen_tps[fi], concrete_ty: prog.types.fields[fs + fi].ty })
+                            } else if from_tys.len == 0 && ok_k == .Tuple && c_gtp_ln == tb.entries[owner_ty].count {
+                                fs := tb.entries[owner_ty].inner_a
+                                for fi in 0..c_gtp_ln {
+                                    from_tys.push(prog.gen_tps[c_gtp_st + fi])
+                                    to_tys.push(tb.fields[fs + fi].ty)
                                 }
-                            } else if subst.len == 0 {
-                                gi := ht.find_gen_inst(&prog.types, owner_ty)
-                                if gi >= 0 && prog.types.gen_insts[gi].arg_count == prog.fns[cand].gen_tps.len {
-                                    a_st := prog.types.gen_insts[gi].arg_start
-                                    for gi2 in 0..prog.fns[cand].gen_tps.len {
-                                        subst.push(SubstPair { param_ty: prog.fns[cand].gen_tps[gi2], concrete_ty: prog.types.gen_inst_args[a_st + gi2] })
+                            } else if from_tys.len == 0 {
+                                gi := ht.builder_find_gen_inst(&tb, owner_ty)
+                                if gi >= 0 && tb.gen_insts[gi].arg_count == c_gtp_ln {
+                                    a_st := tb.gen_insts[gi].arg_start
+                                    for gi2 in 0..c_gtp_ln {
+                                        from_tys.push(prog.gen_tps[c_gtp_st + gi2])
+                                        to_tys.push(tb.gen_inst_args[a_st + gi2])
                                     }
-                                } else if ok_k == .Enum && prog.fns[cand].gen_tps.len == 1 && prog.types.entries[owner_ty].count >= 1 {
-                                    pty := ht.variant_payload_type(&prog.types, owner_ty, 0, 0)
+                                } else if tb.entries[owner_ty].sem_tag == .Option && c_gtp_ln == 1 {
+                                    pty := ht.builder_variant_payload_type(&tb, owner_ty, 0, 0)
                                     if pty >= 0 {
-                                        subst.push(SubstPair { param_ty: prog.fns[cand].gen_tps[0], concrete_ty: pty })
+                                        from_tys.push(prog.gen_tps[c_gtp_st])
+                                        to_tys.push(pty)
+                                    }
+                                } else if tb.entries[owner_ty].sem_tag == .Result && c_gtp_ln == 2 {
+                                    ok_p := ht.builder_variant_payload_type(&tb, owner_ty, 0, 0)
+                                    er_p := ht.builder_variant_payload_type(&tb, owner_ty, 1, 0)
+                                    if ok_p >= 0 && er_p >= 0 {
+                                        from_tys.push(prog.gen_tps[c_gtp_st])
+                                        to_tys.push(ok_p)
+                                        from_tys.push(prog.gen_tps[c_gtp_st + 1])
+                                        to_tys.push(er_p)
                                     }
                                 }
                             }
-                            if subst.len > 0 {
-                                mut key := ""
-                                for si in 0..subst.len {
-                                    if si > 0 { key += "," }
-                                    key += subst[si].param_ty.str() + "=" + subst[si].concrete_ty.str()
-                                }
-                                mut conc_id := mono_cache_lookup(&mono_cache, cand, &key)
+                            if from_tys.len > 0 {
+                                key := make_subst_key(&from_tys, &to_tys)
+                                mut conc_id := mono_cache_lookup(&mono_cache, cand, key.as_str())
                                 if conc_id < 0 {
-                                    conc_id = clone_and_substitute_fn(&mut prog, cand, &subst, key)
-                                    mono_cache_insert(&mut mono_cache, cand, &key, conc_id)
+                                    conc_id = clone_and_substitute_fn(&mut prog, &mut tb, cand, &from_tys, &to_tys, key.as_str())
+                                    mono_cache_insert(&mut mono_cache, cand, key.as_str(), conc_id)
                                     work.push(conc_id)
                                 }
                                 found_mf = conc_id
@@ -809,190 +679,126 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                         }
                     }
                     if found_mf >= 0 {
-                        msig := prog.fns[found_mf].sig_ty
-                        mp_start := ht.callable_param_start(&prog.types, msig)
-                        mp_cnt := ht.callable_param_count(&prog.types, msig)
-                        for ai in 0..arg_len0 {
-                            if ai >= mp_cnt { break }
-                            a_eid := prog.fns[fid].expr_list[arg_start0 + ai]
-                            aty := prog.fns[fid].exprs[a_eid].ty
-                            want_p := prog.types.params[mp_start + ai].ty
-                            wpk := prog.types.entries[want_p].kind
-                            if aty == want_p && wpk != .MutRef { continue }
-                            ak := if aty >= 0 && aty < prog.types.entries.len { prog.types.entries[aty].kind } else { .Error }
-                            es_s := prog.fns[fid].exprs[a_eid].span_start
-                            es_e := prog.fns[fid].exprs[a_eid].span_end
-                            eu := prog.fns[fid].exprs[a_eid].in_unsafe
-                            if wpk == .Ref || wpk == .MutRef {
-                                w_in := prog.types.entries[want_p].inner_a
-                                mut cur_e := a_eid
-                                mut cur_t := aty
-                                mut peel_g := 0
-                                while cur_t >= 0 && cur_t < prog.types.entries.len && peel_g < 8 &&
-                                    (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                    cur_t = prog.types.entries[cur_t].inner_a
-                                    cur_e = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                    peel_g += 1
-                                    if cur_t == w_in { break }
-                                }
-                                if wpk == .MutRef {
-                                    mr_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.MutRef, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                    prog.fns[fid].expr_list[arg_start0 + ai] = mr_e
-                                } else {
-                                    r_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Ref, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                    prog.fns[fid].expr_list[arg_start0 + ai] = r_e
-                                }
-                            } else if ak == .Ref || ak == .MutRef {
-                                mut cur_e := a_eid
-                                mut cur_t := aty
-                                mut peel_g := 0
-                                while cur_t >= 0 && cur_t < prog.types.entries.len && peel_g < 8 &&
-                                    (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                    cur_t = prog.types.entries[cur_t].inner_a
-                                    cur_e = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                    peel_g += 1
-                                    if cur_t == want_p { break }
-                                }
-                                prog.fns[fid].expr_list[arg_start0 + ai] = cur_e
-                            }
-                        }
-                        prog.fns[fid].exprs[ei].c = 0
-                        prog.fns[fid].exprs[ei].a = found_mf
-                        prog.fns[fid].exprs[ei].b = msig
-                        prog.fns[fid].exprs[ei].ty = prog.fns[found_mf].ret_ty
+                        coerce_resolved_method_args(&mut prog, &tb, fid, found_mf, arg_start0, arg_len0)
+                        ep := prog.fns[fid].expr_start + ei
+                        prog.exprs[ep].c = 0
+                        prog.exprs[ep].a = found_mf
+                        prog.exprs[ep].b = prog.fns[found_mf].sig_ty
+                        prog.exprs[ep].ty = prog.fns[found_mf].ret_ty
                         continue
                     }
-                    // Builtin `Default::default()` for primitive scalars, strings, maps, options, tuples, arrays
                     if mname == "default" && arg_len0 == 0 {
-                        es_s := prog.fns[fid].exprs[ei].span_start
-                        es_e := prog.fns[fid].exprs[ei].span_end
-                        eu := prog.fns[fid].exprs[ei].in_unsafe
-                        if build_mono_default_expr(&mut prog, fid, owner_ty, &concrete_fn_map, &concrete_fn_next, eu, es_s, es_e, ei) >= 0 {
+                        if build_mono_default_expr(&mut prog, &mut tb, fid, owner_ty, &concrete_fn_map, &concrete_fn_next,
+                            ex0.in_unsafe, ex0.span_start, ex0.span_end, ei) >= 0 {
                             continue
                         }
                     }
-                    // Fallback: avoid leaving `ec == 4` with `eb = owner_ty` as a bogus sig_ty
-                    prog.fns[fid].exprs[ei].c = 3
-                    prog.fns[fid].exprs[ei].b = -1
+                    ep := prog.fns[fid].expr_start + ei
+                    prog.exprs[ep].c = 3
+                    prog.exprs[ep].a = hb.INTRINSIC_UNKNOWN
+                    prog.exprs[ep].b = -1
                 }
             }
-            // Rewrite concrete `__fixed_from_array(vals)` -> pop N elements from back of `[]T` into `[T; N]` ArrayLit!
-            if ek == .Call && ec == 3 && prog.fns[fid].exprs[ei].a == -1 &&
-                prog.fns[fid].exprs[ei].text == "__fixed_from_array" && prog.fns[fid].exprs[ei].arg_len == 1 {
-                fa_ty := prog.fns[fid].exprs[ei].ty
-                if fa_ty >= 0 && fa_ty < prog.types.entries.len && prog.types.entries[fa_ty].kind == .FixedArr {
-                    n_len := prog.types.entries[fa_ty].count
-                    el_ty := prog.types.entries[fa_ty].inner_a
-                    arr_ty := ht.add_array(&mut prog.types, el_ty)
-                    mut_arr_ty := ht.add_mut_ref(&mut prog.types, arr_ty)
-                    vals_eid := prog.fns[fid].expr_list[prog.fns[fid].exprs[ei].arg_start]
-                    es_s := prog.fns[fid].exprs[ei].span_start
-                    es_e := prog.fns[fid].exprs[ei].span_end
-                    eu := prog.fns[fid].exprs[ei].in_unsafe
-                    src_l := hb.add_local(&mut prog.fns[fid], "_fa_src", arr_ty, .MoveVal, true, false, es_s, es_e)
-                    mut bstmts: []i32 = [hb.add_stmt(&mut prog.fns[fid], hb.make_stmt(.Let, src_l, vals_eid, -1, 0, 0, eu, es_s, es_e))]
+
+            // Rewrite concrete `__fixed_from_array(vals)` -> pop N elements from back of `[]T` into `[T; N]` ArrayLit
+            if ek == .Call && ec == 3 && ex0.a == hb.INTRINSIC_FIXED_FROM_ARRAY && ex0.arg_len == 1 {
+                fa_ty := ex0.ty
+                if fa_ty >= 0 && fa_ty < tb.entries.len && tb.entries[fa_ty].kind == .FixedArr {
+                    n_len := tb.entries[fa_ty].count
+                    el_ty := tb.entries[fa_ty].inner_a
+                    arr_ty := ht.add_array(&mut tb, el_ty)
+                    mut_arr_ty := ht.add_mut_ref(&mut tb, arr_ty)
+                    vals_eid := prog.expr_list[prog.fns[fid].expr_list_start + ex0.arg_start]
+                    es_s := ex0.span_start
+                    es_e := ex0.span_end
+                    eu := ex0.in_unsafe
+                    src_l := hb.fn_add_local(&mut prog, fid, "_fa_src", arr_ty, .MoveVal, true, false, es_s, es_e)
+                    mut bstmts: []i32 = [hb.fn_add_stmt(&mut prog, fid, hb.make_stmt(.Let, src_l, vals_eid, -1, 0, 0, eu, es_s, es_e))]
                     mut elem_lids: []i32 = []
                     for _ in 0..n_len { elem_lids.push(-1) }
                     mut k_rev := n_len - 1
                     while k_rev >= 0 {
-                        src_r := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.LocalRef, arr_ty, src_l, 0, 0, 0, 0, 0, "_fa_src", eu, es_s, es_e))
-                        m_ref := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.MutRef, mut_arr_ty, src_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                        pop_al := hb.push_expr_list(&mut prog.fns[fid], &[m_ref])
-                        pop_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Call, el_ty, -1, -1, 3, pop_al, 1, 0, "pop", eu, es_s, es_e))
-                        el_l := hb.add_local(&mut prog.fns[fid], "_fa_e" + k_rev.str(), el_ty, .MoveVal, false, false, es_s, es_e)
-                        bstmts.push(hb.add_stmt(&mut prog.fns[fid], hb.make_stmt(.Let, el_l, pop_e, -1, 0, 0, eu, es_s, es_e)))
+                        src_r := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.LocalRef, arr_ty, src_l, 0, 0, 0, 0, 0, "_fa_src", eu, es_s, es_e))
+                        m_ref := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.MutRef, mut_arr_ty, src_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                        pop_al := hb.fn_push_expr_list(&mut prog, fid, &[m_ref])
+                        pop_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Call, el_ty, hb.INTRINSIC_ARR_POP, -1, 3, pop_al, 1, 0, "", eu, es_s, es_e))
+                        el_l := hb.fn_add_local(&mut prog, fid, "_fa_e" + k_rev.str(), el_ty, .MoveVal, false, false, es_s, es_e)
+                        bstmts.push(hb.fn_add_stmt(&mut prog, fid, hb.make_stmt(.Let, el_l, pop_e, -1, 0, 0, eu, es_s, es_e)))
                         elem_lids[k_rev] = el_l
                         k_rev -= 1
                     }
                     mut lit_elems: []i32 = []
                     for ki in 0..n_len {
-                        lr := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.LocalRef, el_ty, elem_lids[ki], 0, 0, 0, 0, 0, "_fa_e" + ki.str(), eu, es_s, es_e))
+                        lr := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.LocalRef, el_ty, elem_lids[ki], 0, 0, 0, 0, 0, "_fa_e" + ki.str(), eu, es_s, es_e))
                         lit_elems.push(lr)
                     }
-                    lit_al := hb.push_expr_list(&mut prog.fns[fid], &lit_elems)
-                    tail_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.ArrayLit, fa_ty, 0, 0, 0, lit_al, lit_elems.len, 0, "", eu, es_s, es_e))
-                    sl := hb.push_stmt_list(&mut prog.fns[fid], &bstmts)
-                    blk := hb.add_stmt(&mut prog.fns[fid], hb.make_stmt(.Block, -1, -1, -1, sl, bstmts.len, eu, es_s, es_e))
-                    prog.fns[fid].exprs[ei].kind = .Block
-                    prog.fns[fid].exprs[ei].a = blk
-                    prog.fns[fid].exprs[ei].b = tail_e
-                    prog.fns[fid].exprs[ei].c = 0
-                    prog.fns[fid].exprs[ei].arg_start = 0
-                    prog.fns[fid].exprs[ei].arg_len = 0
-                    prog.fns[fid].exprs[ei].text = ""
+                    lit_al := hb.fn_push_expr_list(&mut prog, fid, &lit_elems)
+                    tail_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.ArrayLit, fa_ty, 0, 0, 0, lit_al, lit_elems.len, 0, "", eu, es_s, es_e))
+                    sl := hb.fn_push_stmt_list(&mut prog, fid, &bstmts)
+                    blk := hb.fn_add_stmt(&mut prog, fid, hb.make_stmt(.Block, -1, -1, -1, sl, bstmts.len, eu, es_s, es_e))
+                    ep := prog.fns[fid].expr_start + ei
+                    prog.exprs[ep].kind = .Block
+                    prog.exprs[ep].a = blk
+                    prog.exprs[ep].b = tail_e
+                    prog.exprs[ep].c = 0
+                    prog.exprs[ep].arg_start = 0
+                    prog.exprs[ep].arg_len = 0
+                    prog.exprs[ep].text = ""
                     continue
                 }
             }
+
             // Resolve deferred trait/method calls on TypeParam receivers now that receiver is concrete!
-            if ek == .Call && ec == 3 && prog.fns[fid].exprs[ei].a == -1 && prog.fns[fid].exprs[ei].arg_len >= 1 {
-                mname_len := prog.fns[fid].exprs[ei].text.len
-                arg_start0 := prog.fns[fid].exprs[ei].arg_start
-                arg_len0 := prog.fns[fid].exprs[ei].arg_len
-                if mname_len > 0 && arg_start0 >= 0 && arg_start0 < prog.fns[fid].expr_list.len {
-                    has_conc_m := concrete_mnames.contains(prog.fns[fid].exprs[ei].text)
-                    gen_head := i32(gen_mname_map.get_or(prog.fns[fid].exprs[ei].text, -1))
-                    is_special_m := prog.fns[fid].exprs[ei].text == "clone" || prog.fns[fid].exprs[ei].text == "hash" ||
-                        prog.fns[fid].exprs[ei].text == "str" || prog.fns[fid].exprs[ei].text == "eq"
+            if ek == .Call && ec == 3 && (ex0.a == hb.INTRINSIC_UNKNOWN || ex0.a == -1) && ex0.arg_len >= 1 {
+                mname := ex0.text.clone()
+                arg_start0 := ex0.arg_start
+                arg_len0 := ex0.arg_len
+                if mname.len > 0 && arg_start0 >= 0 && arg_start0 < prog.fns[fid].expr_list_len {
+                    has_conc_m := concrete_mnames.contains(mname)
+                    gen_head := i32(gen_mname_map.get_or(mname, -1))
+                    is_special_m := mname == "clone" || mname == "hash" ||
+                        mname == "str" || mname == "to_string" || mname == "eq"
                     if !has_conc_m && gen_head < 0 && !is_special_m { continue }
-                    mname := prog.fns[fid].exprs[ei].text.clone()
-                    recv_eid := prog.fns[fid].expr_list[arg_start0]
-                    mut rty := prog.fns[fid].exprs[recv_eid].ty
+                    recv_eid := prog.expr_list[prog.fns[fid].expr_list_start + arg_start0]
+                    recv_ex := copy_expr(&prog, fid, recv_eid)
+                    rty := recv_ex.ty
                     mut base_ty := rty
                     mut d_cnt := 0
-                    while base_ty >= 0 && base_ty < prog.types.entries.len && d_cnt < 8 &&
-                        (prog.types.entries[base_ty].kind == .Ref || prog.types.entries[base_ty].kind == .MutRef) {
-                        base_ty = prog.types.entries[base_ty].inner_a
+                    while base_ty >= 0 && base_ty < tb.entries.len && d_cnt < 8 &&
+                        (tb.entries[base_ty].kind == .Ref || tb.entries[base_ty].kind == .MutRef) {
+                        base_ty = tb.entries[base_ty].inner_a
                         d_cnt += 1
                     }
-                    if base_ty >= 0 && base_ty < prog.types.entries.len &&
-                        prog.types.entries[base_ty].kind != .TypeParam {
-                        bk := prog.types.entries[base_ty].kind
+                    if base_ty >= 0 && base_ty < tb.entries.len &&
+                        tb.entries[base_ty].kind != .TypeParam {
+                        bk := tb.entries[base_ty].kind
                         skip_prim_intrinsic := (bk != .Struct && bk != .Enum) &&
-                            (mname == "str" || mname == "hash" || mname == "clone")
+                            (mname == "str" || mname == "to_string" || mname == "hash" || mname == "clone")
                         mut found_mf := -1
                         if !skip_prim_intrinsic && has_conc_m {
-                            want_name := prog.types.entries[base_ty].name + "::" + mname
-                            mut cand := i32(concrete_fn_map.get_or(want_name, -1))
-                            while cand >= 0 {
-                                if prog.fns[cand].param_count == arg_len0 {
-                                    csig := prog.fns[cand].sig_ty
-                                    if csig >= 0 && csig < prog.types.entries.len && ht.callable_param_count(&prog.types, csig) >= 1 {
-                                        mut p0 := prog.types.params[ht.callable_param_start(&prog.types, csig)].ty
-                                        if p0 >= 0 && p0 < prog.types.entries.len &&
-                                            (prog.types.entries[p0].kind == .Ref || prog.types.entries[p0].kind == .MutRef) {
-                                            p0 = prog.types.entries[p0].inner_a
-                                        }
-                                        if p0 == base_ty { found_mf = cand; break }
-                                    }
-                                }
-                                cand = concrete_fn_next[cand]
-                            }
+                            found_mf = find_concrete_method(&prog, base_ty, mname.as_str(), arg_len0, &concrete_fn_map, &concrete_fn_next)
                         }
                         if !skip_prim_intrinsic && found_mf < 0 && gen_head >= 0 {
-                            // Also resolve generic impl templates (`impl Trait for Holder<T>`, `Option<T>`, `[]T`)
                             mut cand := gen_head
                             while cand >= 0 {
                                 next_c := gen_fn_next[cand]
                                 if prog.fns[cand].param_count != arg_len0 { cand = next_c; continue }
                                 csig := prog.fns[cand].sig_ty
-                                if csig < 0 || csig >= prog.types.entries.len || ht.callable_param_count(&prog.types, csig) < 1 { cand = next_c; continue }
-                                mut p0 := prog.types.params[ht.callable_param_start(&prog.types, csig)].ty
-                                if p0 >= 0 && p0 < prog.types.entries.len &&
-                                    (prog.types.entries[p0].kind == .Ref || prog.types.entries[p0].kind == .MutRef) {
-                                    p0 = prog.types.entries[p0].inner_a
+                                if csig < 0 || csig >= tb.entries.len || ht.builder_callable_param_count(&tb, csig) < 1 { cand = next_c; continue }
+                                mut p0 := tb.params[ht.builder_callable_param_start(&tb, csig)].ty
+                                if p0 >= 0 && p0 < tb.entries.len &&
+                                    (tb.entries[p0].kind == .Ref || tb.entries[p0].kind == .MutRef) {
+                                    p0 = tb.entries[p0].inner_a
                                 }
-                                mut subst: []SubstPair = []
-                                unify_types(&prog.types, p0, base_ty, &mut subst)
-                                if subst.len > 0 {
-                                    mut key := ""
-                                    for si in 0..subst.len {
-                                        if si > 0 { key += "," }
-                                        key += subst[si].param_ty.str() + "=" + subst[si].concrete_ty.str()
-                                    }
-                                    mut conc_id := mono_cache_lookup(&mono_cache, cand, &key)
+                                mut from_tys: []i32 = []
+                                mut to_tys: []i32 = []
+                                hs.unify_types(&tb, p0, base_ty, &mut from_tys, &mut to_tys)
+                                if from_tys.len > 0 {
+                                    key := make_subst_key(&from_tys, &to_tys)
+                                    mut conc_id := mono_cache_lookup(&mono_cache, cand, key.as_str())
                                     if conc_id < 0 {
-                                        conc_id = clone_and_substitute_fn(&mut prog, cand, &subst, key)
-                                        mono_cache_insert(&mut mono_cache, cand, &key, conc_id)
+                                        conc_id = clone_and_substitute_fn(&mut prog, &mut tb, cand, &from_tys, &to_tys, key.as_str())
+                                        mono_cache_insert(&mut mono_cache, cand, key.as_str(), conc_id)
                                         work.push(conc_id)
                                     }
                                     found_mf = conc_id
@@ -1002,663 +808,363 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                             }
                         }
                         if found_mf >= 0 {
-                            // Auto-borrow / reborrow receiver AND arguments to match concrete method parameters!
-                            msig := prog.fns[found_mf].sig_ty
-                            mp_start := ht.callable_param_start(&prog.types, msig)
-                            mp_cnt := ht.callable_param_count(&prog.types, msig)
-                            for ai in 0..arg_len0 {
-                                if ai >= mp_cnt { break }
-                                a_eid := prog.fns[fid].expr_list[arg_start0 + ai]
-                                aty := prog.fns[fid].exprs[a_eid].ty
-                                want_p := prog.types.params[mp_start + ai].ty
-                                wpk := prog.types.entries[want_p].kind
-                                if aty == want_p && wpk != .MutRef { continue }
-                                ak := if aty >= 0 && aty < prog.types.entries.len { prog.types.entries[aty].kind } else { .Error }
-                                es_s := prog.fns[fid].exprs[a_eid].span_start
-                                es_e := prog.fns[fid].exprs[a_eid].span_end
-                                eu := prog.fns[fid].exprs[a_eid].in_unsafe
-                                if wpk == .MutRef || wpk == .Ref {
-                                    w_in := prog.types.entries[want_p].inner_a
-                                    mut cur_e := a_eid
-                                    mut cur_t := aty
-                                    mut peel_g := 0
-                                    while cur_t >= 0 && cur_t < prog.types.entries.len && peel_g < 8 &&
-                                        (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                        cur_t = prog.types.entries[cur_t].inner_a
-                                        cur_e = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        peel_g += 1
-                                        if cur_t == w_in { break }
-                                    }
-                                    if wpk == .MutRef {
-                                        mr_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.MutRef, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        prog.fns[fid].expr_list[arg_start0 + ai] = mr_e
-                                    } else {
-                                        r_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Ref, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        prog.fns[fid].expr_list[arg_start0 + ai] = r_e
-                                    }
-                                } else if wpk == .FatSlice {
-                                    mut cur_e := a_eid
-                                    mut cur_t := aty
-                                    mut peel_g := 0
-                                    while cur_t >= 0 && cur_t < prog.types.entries.len && peel_g < 8 &&
-                                        (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                        if prog.fns[fid].exprs[cur_e].kind == .Ref && cur_t == aty {
-                                            cur_e = prog.fns[fid].exprs[cur_e].a
-                                            cur_t = prog.fns[fid].exprs[cur_e].ty
-                                        } else {
-                                            cur_t = prog.types.entries[cur_t].inner_a
-                                            cur_e = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        }
-                                        peel_g += 1
-                                    }
-                                    if cur_t != want_p {
-                                        sl_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Slice, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        prog.fns[fid].expr_list[arg_start0 + ai] = sl_e
-                                    } else {
-                                        prog.fns[fid].expr_list[arg_start0 + ai] = cur_e
-                                    }
-                                } else if wpk == .FatStr {
-                                    mut cur_e := a_eid
-                                    mut cur_t := aty
-                                    mut peel_g := 0
-                                    while cur_t >= 0 && cur_t < prog.types.entries.len && peel_g < 8 &&
-                                        (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                        cur_t = prog.types.entries[cur_t].inner_a
-                                        cur_e = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        peel_g += 1
-                                    }
-                                    if cur_t != want_p {
-                                        bv_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.BytesView, want_p, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        prog.fns[fid].expr_list[arg_start0 + ai] = bv_e
-                                    } else {
-                                        prog.fns[fid].expr_list[arg_start0 + ai] = cur_e
-                                    }
-                                } else if ak == .Ref || ak == .MutRef {
-                                    mut cur_e := a_eid
-                                    mut cur_t := aty
-                                    mut peel_g := 0
-                                    while cur_t >= 0 && cur_t < prog.types.entries.len && peel_g < 8 &&
-                                        (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                        cur_t = prog.types.entries[cur_t].inner_a
-                                        cur_e = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_e, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
-                                        peel_g += 1
-                                        if cur_t == want_p { break }
-                                    }
-                                    prog.fns[fid].expr_list[arg_start0 + ai] = cur_e
-                                } else if wpk == .FixedArr && prog.fns[fid].exprs[a_eid].kind == .ArrayLit {
-                                    el_ty := prog.types.entries[want_p].inner_a
-                                    want_cnt := prog.types.entries[want_p].count
-                                    el_k := prog.types.entries[el_ty].kind
-                                    is_el_int := el_k == .I8 || el_k == .I16 || el_k == .I32 || el_k == .I64 || el_k == .Isize ||
-                                        el_k == .U8 || el_k == .U16 || el_k == .U32 || el_k == .U64 || el_k == .Usize || el_k == .Rune
-                                    al_start := prog.fns[fid].exprs[a_eid].arg_start
-                                    al_len := prog.fns[fid].exprs[a_eid].arg_len
-                                    is_repeat_1 := ak == .FixedArr && prog.types.entries[aty].count == want_cnt && al_len == 1
-                                    if al_len == want_cnt || is_repeat_1 {
-                                        mut all_ok := true
-                                        for k in 0..al_len {
-                                            el_e := prog.fns[fid].expr_list[al_start + k]
-                                            ek_l := prog.fns[fid].exprs[el_e].kind
-                                            if (ek_l == .LitFloat || ek_l == .LitInt) && (el_ty == ht.TY_F32 || el_ty == ht.TY_F64) {
-                                                prog.fns[fid].exprs[el_e].ty = el_ty
-                                                prog.fns[fid].exprs[el_e].int_val = rules.literal_float(prog.fns[fid].exprs[el_e].text, el_ty == ht.TY_F32).bits
-                                            } else if ek_l == .LitInt && is_el_int {
-                                                prog.fns[fid].exprs[el_e].ty = el_ty
-                                            }
-                                            if prog.fns[fid].exprs[el_e].ty != el_ty { all_ok = false }
-                                        }
-                                        if all_ok { prog.fns[fid].exprs[a_eid].ty = want_p }
-                                    }
-                                } else if wpk == .Enum && prog.fns[fid].exprs[a_eid].kind == .EnumLit && prog.fns[fid].exprs[a_eid].a < 0 {
-                                    vname := prog.fns[fid].exprs[a_eid].text.clone()
-                                    mut vidx := -1
-                                    vcnt := prog.types.entries[want_p].count
-                                    vbase := prog.types.entries[want_p].inner_a
-                                    for vi in 0..vcnt {
-                                        if prog.types.variants[vbase + vi].name == vname { vidx = vi; break }
-                                    }
-                                    if vidx >= 0 {
-                                        ve := &prog.types.variants[vbase + vidx]
-                                        pcnt := ve.payload_count
-                                        pstart := ve.payload_start
-                                        ea_start := prog.fns[fid].exprs[a_eid].arg_start
-                                        ea_len := prog.fns[fid].exprs[a_eid].arg_len
-                                        for k in 0..ea_len {
-                                            if k >= pcnt { break }
-                                            pty := prog.types.fields[pstart + k].ty
-                                            pk := prog.types.entries[pty].kind
-                                            is_p_int := pk == .I8 || pk == .I16 || pk == .I32 || pk == .I64 || pk == .Isize ||
-                                                pk == .U8 || pk == .U16 || pk == .U32 || pk == .U64 || pk == .Usize || pk == .Rune
-                                            pe := prog.fns[fid].expr_list[ea_start + k]
-                                            pek := prog.fns[fid].exprs[pe].kind
-                                            if (pek == .LitFloat || pek == .LitInt) && (pty == ht.TY_F32 || pty == ht.TY_F64) {
-                                                prog.fns[fid].exprs[pe].ty = pty
-                                                prog.fns[fid].exprs[pe].int_val = rules.literal_float(prog.fns[fid].exprs[pe].text, pty == ht.TY_F32).bits
-                                            } else if pek == .LitInt && is_p_int {
-                                                prog.fns[fid].exprs[pe].ty = pty
-                                            }
-                                        }
-                                        prog.fns[fid].exprs[a_eid].ty = want_p
-                                        prog.fns[fid].exprs[a_eid].a = vidx
-                                    }
-                                }
-                            }
-                            prog.fns[fid].exprs[ei].c = 0
-                            prog.fns[fid].exprs[ei].a = found_mf
-                            prog.fns[fid].exprs[ei].b = msig
-                            prog.fns[fid].exprs[ei].ty = prog.fns[found_mf].ret_ty
+                            coerce_resolved_method_args(&mut prog, &tb, fid, found_mf, arg_start0, arg_len0)
+                            ep := prog.fns[fid].expr_start + ei
+                            prog.exprs[ep].c = 0
+                            prog.exprs[ep].a = found_mf
+                            prog.exprs[ep].b = prog.fns[found_mf].sig_ty
+                            prog.exprs[ep].ty = prog.fns[found_mf].ret_ty
                             continue
                         }
-                        // Copy types don't need INTRINSIC_CLONE: rewrite `.clone(&x)` directly to `x` (avoiding dangling borrow of `x`!)
-                        if mname == "clone" && ht.is_copy(&prog.types, base_ty) && base_ty == prog.fns[fid].exprs[ei].ty {
+                        if mname == "clone" && ht.builder_is_copy(&tb, base_ty) && base_ty == ex0.ty {
                             mut cur_r := recv_eid
                             mut cur_t := rty
-                            es_s := prog.fns[fid].exprs[ei].span_start
-                            es_e := prog.fns[fid].exprs[ei].span_end
-                            eu := prog.fns[fid].exprs[ei].in_unsafe
-                            while cur_t >= 0 && cur_t < prog.types.entries.len &&
-                                (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                if prog.fns[fid].exprs[cur_r].kind == .Ref || prog.fns[fid].exprs[cur_r].kind == .MutRef {
-                                    cur_r = prog.fns[fid].exprs[cur_r].a
-                                    cur_t = prog.fns[fid].exprs[cur_r].ty
+                            es_s := ex0.span_start
+                            es_e := ex0.span_end
+                            eu := ex0.in_unsafe
+                            while cur_t >= 0 && cur_t < tb.entries.len &&
+                                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                                rx := hb.fn_expr(&prog, fid, cur_r)
+                                if rx.kind == .Ref || rx.kind == .MutRef {
+                                    cur_r = rx.a
+                                    cur_t = hb.fn_expr(&prog, fid, cur_r).ty
                                 } else {
-                                    cur_t = prog.types.entries[cur_t].inner_a
-                                    cur_r = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                                    cur_t = tb.entries[cur_t].inner_a
+                                    cur_r = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
                                 }
                             }
-                            prog.fns[fid].exprs[ei].kind = prog.fns[fid].exprs[cur_r].kind
-                            prog.fns[fid].exprs[ei].ty = prog.fns[fid].exprs[cur_r].ty
-                            prog.fns[fid].exprs[ei].a = prog.fns[fid].exprs[cur_r].a
-                            prog.fns[fid].exprs[ei].b = prog.fns[fid].exprs[cur_r].b
-                            prog.fns[fid].exprs[ei].c = prog.fns[fid].exprs[cur_r].c
-                            prog.fns[fid].exprs[ei].arg_start = prog.fns[fid].exprs[cur_r].arg_start
-                            prog.fns[fid].exprs[ei].arg_len = prog.fns[fid].exprs[cur_r].arg_len
-                            prog.fns[fid].exprs[ei].int_val = prog.fns[fid].exprs[cur_r].int_val
-                            prog.fns[fid].exprs[ei].text = prog.fns[fid].exprs[cur_r].text.clone()
+                            src_x := copy_expr(&prog, fid, cur_r)
+                            ep := prog.fns[fid].expr_start + ei
+                            prog.exprs[ep].kind = src_x.kind
+                            prog.exprs[ep].ty = src_x.ty
+                            prog.exprs[ep].a = src_x.a
+                            prog.exprs[ep].b = src_x.b
+                            prog.exprs[ep].c = src_x.c
+                            prog.exprs[ep].arg_start = src_x.arg_start
+                            prog.exprs[ep].arg_len = src_x.arg_len
+                            prog.exprs[ep].int_val = src_x.int_val
+                            prog.exprs[ep].text = src_x.text.clone()
                             continue
                         }
-                        // Dereference `&T`/`&mut T` receiver for builtin primitive intrinsics (`hash`, `str`)
-                        // Note: `clone` expects a single `&T` argument, so only peel extra ref layers (`&&T` -> `&T`).
-                        if d_cnt > 0 && (mname == "hash" || mname == "str") {
+                        if d_cnt > 0 && (mname == "hash" || mname == "str" || mname == "to_string") {
                             mut cur_r := recv_eid
                             mut cur_t := rty
-                            es_s := prog.fns[fid].exprs[ei].span_start
-                            es_e := prog.fns[fid].exprs[ei].span_end
-                            eu := prog.fns[fid].exprs[ei].in_unsafe
-                            while cur_t >= 0 && cur_t < prog.types.entries.len &&
-                                (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                cur_t = prog.types.entries[cur_t].inner_a
-                                cur_r = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                            es_s := ex0.span_start
+                            es_e := ex0.span_end
+                            eu := ex0.in_unsafe
+                            while cur_t >= 0 && cur_t < tb.entries.len &&
+                                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                                cur_t = tb.entries[cur_t].inner_a
+                                cur_r = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
                             }
-                            prog.fns[fid].expr_list[arg_start0] = cur_r
+                            prog.expr_list[prog.fns[fid].expr_list_start + arg_start0] = cur_r
                         } else if d_cnt > 1 && mname == "clone" {
                             mut cur_r := recv_eid
                             mut cur_t := rty
-                            es_s := prog.fns[fid].exprs[ei].span_start
-                            es_e := prog.fns[fid].exprs[ei].span_end
-                            eu := prog.fns[fid].exprs[ei].in_unsafe
+                            es_s := ex0.span_start
+                            es_e := ex0.span_end
+                            eu := ex0.in_unsafe
                             mut rem := d_cnt - 1
-                            while rem > 0 && cur_t >= 0 && cur_t < prog.types.entries.len &&
-                                (prog.types.entries[cur_t].kind == .Ref || prog.types.entries[cur_t].kind == .MutRef) {
-                                cur_t = prog.types.entries[cur_t].inner_a
-                                cur_r = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, cur_t, cur_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                            while rem > 0 && cur_t >= 0 && cur_t < tb.entries.len &&
+                                (tb.entries[cur_t].kind == .Ref || tb.entries[cur_t].kind == .MutRef) {
+                                cur_t = tb.entries[cur_t].inner_a
+                                cur_r = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, cur_t, cur_r, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
                                 rem -= 1
                             }
-                            prog.fns[fid].expr_list[arg_start0] = cur_r
+                            prog.expr_list[prog.fns[fid].expr_list_start + arg_start0] = cur_r
                         }
-                        // Fallback structural/primitive `.eq(&other)` on concrete type with no explicit `impl Eq` method
+                        if mname == "clone" {
+                            ep := prog.fns[fid].expr_start + ei
+                            prog.exprs[ep].a = hb.INTRINSIC_CLONE
+                            prog.exprs[ep].text = ""
+                            continue
+                        }
+                        if mname == "hash" {
+                            ep := prog.fns[fid].expr_start + ei
+                            prog.exprs[ep].a = hb.INTRINSIC_HASH
+                            prog.exprs[ep].text = ""
+                            continue
+                        }
+                        if mname == "str" || mname == "to_string" {
+                            ep := prog.fns[fid].expr_start + ei
+                            prog.exprs[ep].a = hb.INTRINSIC_TO_STR
+                            prog.exprs[ep].text = ""
+                            continue
+                        }
                         if mname == "eq" && arg_len0 == 2 {
-                            mut a0 := prog.fns[fid].expr_list[arg_start0]
-                            mut a1 := prog.fns[fid].expr_list[arg_start0 + 1]
-                            es_s := prog.fns[fid].exprs[ei].span_start
-                            es_e := prog.fns[fid].exprs[ei].span_end
-                            eu := prog.fns[fid].exprs[ei].in_unsafe
-                            mut t0 := prog.fns[fid].exprs[a0].ty
-                            while t0 >= 0 && t0 < prog.types.entries.len &&
-                                (prog.types.entries[t0].kind == .Ref || prog.types.entries[t0].kind == .MutRef) {
-                                t0 = prog.types.entries[t0].inner_a
-                                a0 = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, t0, a0, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                            mut a0 := prog.expr_list[prog.fns[fid].expr_list_start + arg_start0]
+                            mut a1 := prog.expr_list[prog.fns[fid].expr_list_start + arg_start0 + 1]
+                            es_s := ex0.span_start
+                            es_e := ex0.span_end
+                            eu := ex0.in_unsafe
+                            mut t0 := hb.fn_expr(&prog, fid, a0).ty
+                            while t0 >= 0 && t0 < tb.entries.len &&
+                                (tb.entries[t0].kind == .Ref || tb.entries[t0].kind == .MutRef) {
+                                t0 = tb.entries[t0].inner_a
+                                a0 = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, t0, a0, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
                             }
-                            mut t1 := prog.fns[fid].exprs[a1].ty
-                            while t1 >= 0 && t1 < prog.types.entries.len &&
-                                (prog.types.entries[t1].kind == .Ref || prog.types.entries[t1].kind == .MutRef) {
-                                t1 = prog.types.entries[t1].inner_a
-                                a1 = hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Deref, t1, a1, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
+                            mut t1 := hb.fn_expr(&prog, fid, a1).ty
+                            while t1 >= 0 && t1 < tb.entries.len &&
+                                (tb.entries[t1].kind == .Ref || tb.entries[t1].kind == .MutRef) {
+                                t1 = tb.entries[t1].inner_a
+                                a1 = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Deref, t1, a1, 0, 0, 0, 0, 0, "", eu, es_s, es_e))
                             }
-                            prog.fns[fid].exprs[ei].kind = .Binary
-                            prog.fns[fid].exprs[ei].a = a0
-                            prog.fns[fid].exprs[ei].b = a1
-                            prog.fns[fid].exprs[ei].c = hb.BINOP_EQ
-                            prog.fns[fid].exprs[ei].ty = ht.TY_BOOL
-                            prog.fns[fid].exprs[ei].text = "=="
+                            ep := prog.fns[fid].expr_start + ei
+                            prog.exprs[ep].kind = .Binary
+                            prog.exprs[ep].a = a0
+                            prog.exprs[ep].b = a1
+                            prog.exprs[ep].c = hb.BINOP_EQ
+                            prog.exprs[ep].ty = ht.TY_BOOL
+                            prog.exprs[ep].text = "=="
                             continue
                         }
                     }
                 }
             }
+
             if ek == .FnRef {
-                target := prog.fns[fid].exprs[ei].a
+                cur_ex := copy_expr(&prog, fid, ei)
+                target := cur_ex.a
                 if target >= 0 && target < prog.fns.len && prog.fns[target].is_generic_template {
                     t_sig := prog.fns[target].sig_ty
-                    act_sig := prog.fns[fid].exprs[ei].ty
-                    explicit_start := prog.fns[fid].exprs[ei].b
-                    explicit_count := prog.fns[fid].exprs[ei].c
-                    mut subst: []SubstPair = []
+                    act_sig := cur_ex.ty
+                    explicit_start := cur_ex.b
+                    explicit_count := cur_ex.c
+                    mut from_tys: []i32 = []
+                    mut to_tys: []i32 = []
+                    t_gtp_st := prog.fns[target].gen_tp_start
+                    ta_st := prog.fns[fid].fn_ref_ta_start
                     for i in 0..explicit_count {
-                        subst.push(SubstPair {
-                            param_ty: prog.fns[target].gen_tps[i],
-                            concrete_ty: prog.fns[fid].fn_ref_type_args[explicit_start + i],
-                        })
+                        from_tys.push(prog.gen_tps[t_gtp_st + i])
+                        to_tys.push(prog.fn_ref_type_args[ta_st + explicit_start + i])
                     }
-                    if act_sig != t_sig { unify_types(&prog.types, t_sig, act_sig, &mut subst) }
+                    if act_sig != t_sig { hs.unify_types(&tb, t_sig, act_sig, &mut from_tys, &mut to_tys) }
                     mut unresolved := false
-                    for tp in &prog.fns[target].gen_tps {
-                        ty := find_subst(&subst, tp)
-                        if ty < 0 || contains_type_param(&prog.types, ty, 0) || type_nesting_depth(&prog.types, ty, 0) > 32 {
+                    for gi in 0..prog.fns[target].gen_tp_len {
+                        tp := prog.gen_tps[t_gtp_st + gi]
+                        ty := hs.subst_find(&from_tys, &to_tys, tp)
+                        if ty < 0 || hs.contains_type_param(&tb, ty, 0) || hs.type_nesting_depth(&tb, ty, 0) > 32 {
                             unresolved = true
                             break
                         }
                     }
-                    if unresolved || subst.len == 0 {
-                        es := prog.fns[fid].exprs[ei].span_start
-                        ee := prog.fns[fid].exprs[ei].span_end
-                        mono_emit_err(&mut prog, prog.fns[fid].owner_mod, "E3002", es, ee,
+                    if unresolved || from_tys.len == 0 {
+                        mono_emit_err(&mut prog, prog.fns[fid].owner_mod, .E3002, cur_ex.span_start, cur_ex.span_end,
                             "cannot resolve type arguments for function value '" + prog.fns[target].name + "'")
                         continue
                     }
-                    mut key := ""
-                    for si in 0..subst.len {
-                        if si > 0 { key += "," }
-                        key += subst[si].param_ty.str() + "=" + subst[si].concrete_ty.str()
-                    }
-                    mut conc_id := mono_cache_lookup(&mono_cache, target, &key)
+                    key := make_subst_key(&from_tys, &to_tys)
+                    mut conc_id := mono_cache_lookup(&mono_cache, target, key.as_str())
                     if conc_id < 0 {
-                        conc_id = clone_and_substitute_fn(&mut prog, target, &subst, key)
-                        mono_cache_insert(&mut mono_cache, target, &key, conc_id)
+                        conc_id = clone_and_substitute_fn(&mut prog, &mut tb, target, &from_tys, &to_tys, key.as_str())
+                        mono_cache_insert(&mut mono_cache, target, key.as_str(), conc_id)
                         work.push(conc_id)
                     }
-                    prog.fns[fid].exprs[ei].a = conc_id
-                    prog.fns[fid].exprs[ei].ty = prog.fns[conc_id].sig_ty
+                    ep := prog.fns[fid].expr_start + ei
+                    prog.exprs[ep].a = conc_id
+                    prog.exprs[ep].ty = prog.fns[conc_id].sig_ty
                 }
             }
+
             if (ek == .Call && ec == 0) || ek == .MethodCall {
-                target := prog.fns[fid].exprs[ei].a
+                cur_ex := copy_expr(&prog, fid, ei)
+                target := cur_ex.a
                 if target < 0 || target >= prog.fns.len || !prog.fns[target].is_generic_template {
                     continue
                 }
-                // Unify template signature param types + ret_ty against concrete call arg types + expr ty
                 t_sig := prog.fns[target].sig_ty
-                p_start := ht.callable_param_start(&prog.types, t_sig)
-                p_cnt := ht.callable_param_count(&prog.types, t_sig)
-                arg_start := prog.fns[fid].exprs[ei].arg_start
-                arg_len := prog.fns[fid].exprs[ei].arg_len
-                mut subst: []SubstPair = []
+                p_start := ht.builder_callable_param_start(&tb, t_sig)
+                p_cnt := ht.builder_callable_param_count(&tb, t_sig)
+                arg_start := cur_ex.arg_start
+                arg_len := cur_ex.arg_len
+                mut from_tys: []i32 = []
+                mut to_tys: []i32 = []
                 limit := if p_cnt < arg_len { p_cnt } else { arg_len }
+                el_st := prog.fns[fid].expr_list_start
                 for ai in 0..limit {
-                    pat_ty := prog.types.params[p_start + ai].ty
-                    arg_eid := prog.fns[fid].expr_list[arg_start + ai]
-                    act_ty := prog.fns[fid].exprs[arg_eid].ty
-                    unify_types(&prog.types, pat_ty, act_ty, &mut subst)
+                    pat_ty := tb.params[p_start + ai].ty
+                    arg_eid := prog.expr_list[el_st + arg_start + ai]
+                    act_ty := hb.fn_expr(&prog, fid, arg_eid).ty
+                    hs.unify_types(&tb, pat_ty, act_ty, &mut from_tys, &mut to_tys)
                 }
-                unify_types(&prog.types, prog.fns[target].ret_ty, prog.fns[fid].exprs[ei].ty, &mut subst)
-                // Also apply explicit `<T>` type arg stored in `int_val - 1` (e.g. `snap_release_typed<T>(ptr)` or `contextual<i64>(true)`)
-                exp_iv := prog.fns[fid].exprs[ei].int_val
-                if ((ek == .Call && ec == 0) || ek == .MethodCall) && exp_iv > 0 {
+                hs.unify_types(&tb, prog.fns[target].ret_ty, cur_ex.ty, &mut from_tys, &mut to_tys)
+                exp_iv := cur_ex.int_val
+                if exp_iv > 0 {
                     conc_t := i32(exp_iv - 1)
-                    if conc_t >= 0 && conc_t < prog.types.entries.len && prog.types.entries[conc_t].kind != .TypeParam {
-                        mut first_tp := if prog.fns[target].gen_tps.len > 0 { prog.fns[target].gen_tps[0] } else { -1 }
+                    if conc_t >= 0 && conc_t < tb.entries.len && tb.entries[conc_t].kind != .TypeParam {
+                        mut first_tp := if prog.fns[target].gen_tp_len > 0 { prog.gen_tps[prog.fns[target].gen_tp_start] } else { -1 }
                         if first_tp < 0 {
-                            for tei in 0..prog.fns[target].exprs.len {
-                                te := &prog.fns[target].exprs[tei]
-                                if te.kind == .Call && te.c == 3 && te.b >= 0 && te.b < prog.types.entries.len &&
-                                    prog.types.entries[te.b].kind == .TypeParam {
+                            for tei in 0..prog.fns[target].expr_len {
+                                te := hb.fn_expr(&prog, target, tei)
+                                if te.kind == .Call && te.c == 3 && te.b >= 0 && te.b < tb.entries.len &&
+                                    tb.entries[te.b].kind == .TypeParam {
                                     first_tp = te.b
                                     break
                                 }
                             }
                         }
-                        if first_tp >= 0 && find_subst(&subst, first_tp) < 0 {
-                            subst.push(SubstPair { param_ty: first_tp, concrete_ty: conc_t })
+                        if first_tp >= 0 && hs.subst_find(&from_tys, &to_tys, first_tp) < 0 {
+                            from_tys.push(first_tp)
+                            to_tys.push(conc_t)
                         }
                     }
                 }
 
-                mut key := ""
-                for si in 0..subst.len {
-                    if si > 0 { key += "," }
-                    key += subst[si].param_ty.str() + "=" + subst[si].concrete_ty.str()
-                }
-                mut conc_id := mono_cache_lookup(&mono_cache, target, &key)
+                key := make_subst_key(&from_tys, &to_tys)
+                mut conc_id := mono_cache_lookup(&mono_cache, target, key.as_str())
                 if conc_id < 0 {
                     mut too_deep := false
-                    for si_d in 0..subst.len {
-                        if type_nesting_depth(&prog.types, subst[si_d].concrete_ty, 0) > 32 {
+                    for si_d in 0..to_tys.len {
+                        if hs.type_nesting_depth(&tb, to_tys[si_d], 0) > 32 {
                             too_deep = true
                             break
                         }
                     }
                     if too_deep {
-                        es_d := prog.fns[fid].exprs[ei].span_start
-                        ee_d := prog.fns[fid].exprs[ei].span_end
-                        mono_emit_err(&mut prog, prog.fns[fid].owner_mod, "E3099", es_d, ee_d,
+                        mono_emit_err(&mut prog, prog.fns[fid].owner_mod, .E3099, cur_ex.span_start, cur_ex.span_end,
                             "specialization nesting limit exceeded")
                         continue
                     }
-                    conc_id = clone_and_substitute_fn(&mut prog, target, &subst, key)
+                    conc_id = clone_and_substitute_fn(&mut prog, &mut tb, target, &from_tys, &to_tys, key.as_str())
                     prog.fns[conc_id].mono_call_mod = prog.fns[fid].owner_mod
-                    prog.fns[conc_id].mono_call_start = prog.fns[fid].exprs[ei].span_start
-                    prog.fns[conc_id].mono_call_end = prog.fns[fid].exprs[ei].span_end
-                    mono_cache_insert(&mut mono_cache, target, &key, conc_id)
+                    prog.fns[conc_id].mono_call_start = cur_ex.span_start
+                    prog.fns[conc_id].mono_call_end = cur_ex.span_end
+                    mono_cache_insert(&mut mono_cache, target, key.as_str(), conc_id)
                     work.push(conc_id)
                 }
-                prog.fns[fid].exprs[ei].a = conc_id
-                prog.fns[fid].exprs[ei].b = prog.fns[conc_id].sig_ty
-                prog.fns[fid].exprs[ei].ty = prog.fns[conc_id].ret_ty
-                // Update any ClosureEnv / FnPtr call arguments to match the specialized parameter types
+                ep := prog.fns[fid].expr_start + ei
+                prog.exprs[ep].a = conc_id
+                prog.exprs[ep].b = prog.fns[conc_id].sig_ty
+                prog.exprs[ep].ty = prog.fns[conc_id].ret_ty
+
                 c_sig := prog.fns[conc_id].sig_ty
-                if c_sig >= 0 && c_sig < prog.types.entries.len {
-                    cp_st := ht.callable_param_start(&prog.types, c_sig)
-                    cp_cnt := ht.callable_param_count(&prog.types, c_sig)
-                    a_st_c := prog.fns[fid].exprs[ei].arg_start
-                    a_len_c := prog.fns[fid].exprs[ei].arg_len
+                if c_sig >= 0 && c_sig < tb.entries.len {
+                    cp_st := ht.builder_callable_param_start(&tb, c_sig)
+                    cp_cnt := ht.builder_callable_param_count(&tb, c_sig)
+                    a_st_c := cur_ex.arg_start
+                    a_len_c := cur_ex.arg_len
                     for ai_c in 0..a_len_c {
                         if ai_c >= cp_cnt { break }
-                        want_pt := prog.types.params[cp_st + ai_c].ty
-                        arg_eid := prog.fns[fid].expr_list[a_st_c + ai_c]
-                        got_pt := prog.fns[fid].exprs[arg_eid].ty
-                        if got_pt != want_pt && want_pt >= 0 && want_pt < prog.types.entries.len &&
-                            prog.types.entries[want_pt].kind == .ClosureEnv {
-                            if prog.fns[fid].exprs[arg_eid].kind == .Cast {
-                                prog.fns[fid].exprs[arg_eid].ty = want_pt
-                                prog.fns[fid].exprs[arg_eid].b = want_pt
-                            } else if got_pt >= 0 && got_pt < prog.types.entries.len &&
-                                (prog.types.entries[got_pt].kind == .FnPtr || prog.types.entries[got_pt].kind == .ClosureEnv) {
-                                es_s_c := prog.fns[fid].exprs[arg_eid].span_start
-                                es_e_c := prog.fns[fid].exprs[arg_eid].span_end
-                                eu_c := prog.fns[fid].exprs[arg_eid].in_unsafe
-                                cast_e := hb.add_expr(&mut prog.fns[fid], hb.make_expr(.Cast, want_pt, arg_eid, want_pt, 0, 0, 0, 0, "", eu_c, es_s_c, es_e_c))
-                                prog.fns[fid].expr_list[a_st_c + ai_c] = cast_e
+                        want_pt := tb.params[cp_st + ai_c].ty
+                        arg_eid := prog.expr_list[prog.fns[fid].expr_list_start + a_st_c + ai_c]
+                        arg_ex := copy_expr(&prog, fid, arg_eid)
+                        got_pt := arg_ex.ty
+                        if got_pt != want_pt && want_pt >= 0 && want_pt < tb.entries.len &&
+                            tb.entries[want_pt].kind == .ClosureEnv {
+                            if arg_ex.kind == .Cast {
+                                ae_p := prog.fns[fid].expr_start + arg_eid
+                                prog.exprs[ae_p].ty = want_pt
+                                prog.exprs[ae_p].b = want_pt
+                            } else if got_pt >= 0 && got_pt < tb.entries.len &&
+                                (tb.entries[got_pt].kind == .FnPtr || tb.entries[got_pt].kind == .ClosureEnv) {
+                                cast_e := hb.fn_add_expr(&mut prog, fid, hb.make_expr(.Cast, want_pt, arg_eid, want_pt, 0, 0, 0, 0, "",
+                                    arg_ex.in_unsafe, arg_ex.span_start, arg_ex.span_end))
+                                prog.expr_list[prog.fns[fid].expr_list_start + a_st_c + ai_c] = cast_e
                             }
                         }
                     }
                 }
             }
         }
-        // Instantiate generic `dispose` methods for any concrete generic structs/enums (e.g. Published<T>, Sender<T>, Receiver<T>, ReadGuard<T>)
+
+        // Instantiate generic `dispose` methods for concrete generic structs/enums
         if head >= work.len {
-            n_gi := prog.types.gen_insts.len
+            n_gi := tb.gen_insts.len
             mut def_disp_tpl := Map<i64, i64>::new()
             for ti in 0..n_gi {
-                tty := prog.types.gen_insts[ti].ty_id
-                dfid := prog.types.entries[tty].dispose_fn
+                tty := tb.gen_insts[ti].ty_id
+                dfid := ht.builder_dispose_fn(&tb, tty)
                 if dfid >= 0 && dfid < prog.fns.len && prog.fns[dfid].is_generic_template {
-                    tdef := i64(prog.types.gen_insts[ti].def_id)
+                    tdef := i64(tb.gen_insts[ti].def_id)
                     if !def_disp_tpl.contains(tdef) { def_disp_tpl.put(tdef, i64(tty)) }
                 }
             }
             if def_disp_tpl.len() > 0 {
                 for gi in 0..n_gi {
-                    cty := prog.types.gen_insts[gi].ty_id
-                    cdef := prog.types.gen_insts[gi].def_id
-                    if cty < 0 || cty >= prog.types.entries.len || prog.types.entries[cty].dispose_fn >= 0 { continue }
+                    cty := tb.gen_insts[gi].ty_id
+                    cdef := tb.gen_insts[gi].def_id
+                    if cty < 0 || cty >= tb.entries.len || ht.builder_dispose_fn(&tb, cty) >= 0 { continue }
                     tty := i32(def_disp_tpl.get_or(i64(cdef), -1))
                     if tty < 0 || tty == cty { continue }
                     mut has_tp := false
-                    for ai in 0..prog.types.gen_insts[gi].arg_count {
-                        at := prog.types.gen_inst_args[prog.types.gen_insts[gi].arg_start + ai]
-                        if contains_type_param(&prog.types, at, 0) { has_tp = true; break }
+                    for ai in 0..tb.gen_insts[gi].arg_count {
+                        at := tb.gen_inst_args[tb.gen_insts[gi].arg_start + ai]
+                        if hs.contains_type_param(&tb, at, 0) { has_tp = true; break }
                     }
                     if has_tp { continue }
-                    dfid := prog.types.entries[tty].dispose_fn
-                    mut dsubst: []SubstPair = []
-                    unify_types(&prog.types, tty, cty, &mut dsubst)
-                    mut dkey := ""
-                    for si in 0..dsubst.len {
-                        if si > 0 { dkey += "," }
-                        dkey += dsubst[si].param_ty.str() + "=" + dsubst[si].concrete_ty.str()
-                    }
-                    mut conc_d := mono_cache_lookup(&mono_cache, dfid, &dkey)
+                    dfid := ht.builder_dispose_fn(&tb, tty)
+                    mut from_tys: []i32 = []
+                    mut to_tys: []i32 = []
+                    hs.unify_types(&tb, tty, cty, &mut from_tys, &mut to_tys)
+                    dkey := make_subst_key(&from_tys, &to_tys)
+                    mut conc_d := mono_cache_lookup(&mono_cache, dfid, dkey.as_str())
                     if conc_d < 0 {
-                        conc_d = clone_and_substitute_fn(&mut prog, dfid, &dsubst, dkey)
-                        mono_cache_insert(&mut mono_cache, dfid, &dkey, conc_d)
+                        conc_d = clone_and_substitute_fn(&mut prog, &mut tb, dfid, &from_tys, &to_tys, dkey.as_str())
+                        mono_cache_insert(&mut mono_cache, dfid, dkey.as_str(), conc_d)
                         work.push(conc_d)
                     }
-                    prog.types.entries[cty].dispose_fn = conc_d
-                    prog.types.entries[cty].flags = prog.types.entries[cty].flags.bit_or(ht.TF_DISPOSE).bit_or(ht.TF_SELF_DISPOSE)
+                    ht.set_dispose_fn(&mut tb, cty, conc_d)
+                    tb.entries[cty].flags = tb.entries[cty].flags.bit_or(ht.TF_DISPOSE).bit_or(ht.TF_SELF_DISPOSE)
+                    ht.mark_dirty(&mut tb, 0)
                 }
             }
         }
     }
 
-    // 2b. Clear template `dispose_fn` references so codegen never emits calls to uninstantiated templates
-    for ti in 0..prog.types.entries.len {
-        df := prog.types.entries[ti].dispose_fn
+    // 2b. Clear template `dispose_fn` references
+    for ti in 0..tb.entries.len {
+        df := ht.builder_dispose_fn(&tb, ti)
         if df >= 0 && df < prog.fns.len && prog.fns[df].is_generic_template {
-            prog.types.entries[ti].dispose_fn = -1
+            ht.set_dispose_fn(&mut tb, ti, -1)
         }
     }
 
-    // 3. Seal TypeTable to compute transitive TF_COPY, TF_DISPOSE, TF_SENDABLE, TF_SYNC, ClosureEnv flags & sizes
-    ht.seal(&mut prog.types)
+    // 3. Recompute transitive TF_COPY, TF_DISPOSE, TF_SENDABLE, TF_SYNC, ClosureEnv flags & sizes
+    ht.compute_layouts(&mut tb)
 
-    // 4. Resolve ParamMode::BorrowOrCopy -> CopyVal (if TF_COPY) or SharedBorrow (if Move)
-    for pi in 0..prog.types.params.len {
-        if prog.types.params[pi].mode == .BorrowOrCopy {
-            pty := prog.types.params[pi].ty
-            if ht.is_copy(&prog.types, pty) {
-                prog.types.params[pi].mode = .CopyVal
-            } else if pty >= 0 && pty < prog.types.entries.len &&
-                prog.types.entries[pty].kind == .ClosureEnv &&
-                ht.has_flag(&prog.types, pty, ht.TF_CLOSURE_ONCE) {
-                prog.types.params[pi].mode = .MoveVal
+    // 4. Resolve ParamMode::BorrowOrCopy -> CopyVal (if TF_COPY) or SharedBorrow / MoveVal
+    for pi in 0..tb.params.len {
+        if tb.params[pi].mode == .BorrowOrCopy {
+            pty := tb.params[pi].ty
+            if ht.builder_is_copy(&tb, pty) {
+                tb.params[pi].mode = .CopyVal
+            } else if pty >= 0 && pty < tb.entries.len &&
+                tb.entries[pty].kind == .ClosureEnv &&
+                ht.builder_has_flag(&tb, pty, ht.TF_CLOSURE_ONCE) {
+                tb.params[pi].mode = .MoveVal
             } else {
-                prog.types.params[pi].mode = .SharedBorrow
+                tb.params[pi].mode = .SharedBorrow
             }
         }
     }
 
     for fid in 0..prog.fns.len {
         if prog.fns[fid].is_generic_template { continue }
-        for li in 0..prog.fns[fid].locals.len {
-            if prog.fns[fid].locals[li].mode == .BorrowOrCopy {
-                lty := prog.fns[fid].locals[li].ty
-                if ht.is_copy(&prog.types, lty) {
-                    prog.fns[fid].locals[li].mode = .CopyVal
-                } else if lty >= 0 && lty < prog.types.entries.len &&
-                    prog.types.entries[lty].kind == .ClosureEnv &&
-                    ht.has_flag(&prog.types, lty, ht.TF_CLOSURE_ONCE) {
-                    prog.fns[fid].locals[li].mode = .MoveVal
+        ls := prog.fns[fid].local_start
+        ln := prog.fns[fid].local_len
+        for li in 0..ln {
+            lp := ls + li
+            if prog.locals[lp].mode == .BorrowOrCopy {
+                lty := prog.locals[lp].ty
+                if ht.builder_is_copy(&tb, lty) {
+                    prog.locals[lp].mode = .CopyVal
+                } else if lty >= 0 && lty < tb.entries.len &&
+                    tb.entries[lty].kind == .ClosureEnv &&
+                    ht.builder_has_flag(&tb, lty, ht.TF_CLOSURE_ONCE) {
+                    prog.locals[lp].mode = .MoveVal
                 } else {
-                    prog.fns[fid].locals[li].mode = .SharedBorrow
+                    prog.locals[lp].mode = .SharedBorrow
                 }
             }
         }
     }
 
-    // 5. Post-monomorphization verification of safe generic `impl Sendable` / `impl Sync` (V2-S6)
-    verify_safe_send_sync_impls(&mut prog, has_static_bytes)
+    // 5. Post-monomorphization verification of safe generic `impl Sendable` / `impl Sync`
+    hs.verify_safe_send_sync_impls(&mut tb, &prog.safe_send_sync_checks, &mut prog.diagnostics, &mut prog.ok)
 
-    // 6. Final seal guarantee
-    ht.seal(&mut prog.types)
-}
+    // 6. Single seal back into SealedTypeTable
+    prog.types = ht.seal(move tb)
 
-fn contains_type_param(t: &ht.TypeTable, ty: i32, depth: i32) -> bool {
-    if depth > 8 || ty < 0 || ty >= t.entries.len { return false }
-    k := t.entries[ty].kind
-    if k == .TypeParam { return true }
-    if k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut ||
-        k == .Array || k == .FixedArr || k == .FatSlice || k == .RegionSlice || k == .Task {
-        return contains_type_param(&t, t.entries[ty].inner_a, depth + 1)
-    }
-    if k == .Struct || k == .Tuple || k == .Union {
-        s := t.entries[ty].inner_a
-        c := t.entries[ty].count
-        for i in 0..c {
-            if contains_type_param(&t, t.fields[s + i].ty, depth + 1) { return true }
-        }
-        mi := ht.find_map_inst(&t, ty)
-        if mi >= 0 {
-            if contains_type_param(&t, t.map_insts[mi].key_ty, depth + 1) { return true }
-            if !t.map_insts[mi].is_set && contains_type_param(&t, t.map_insts[mi].val_ty, depth + 1) { return true }
-        }
-    } else if k == .Enum {
-        s := t.entries[ty].inner_a
-        c := t.entries[ty].count
-        for vi in 0..c {
-            v := &t.variants[s + vi]
-            for pi in 0..v.payload_count {
-                if contains_type_param(&t, t.fields[v.payload_start + pi].ty, depth + 1) { return true }
-            }
-        }
-    }
-    false
-}
-
-fn verify_safe_send_sync_impls(prog: &mut hb.HirProgram, has_static_bytes: bool) {
-    mut any_stripped := false
-    for ci in 0..prog.safe_send_sync_checks.len {
-        chk := prog.safe_send_sync_checks[ci]
-        ty := chk.ty_id
-        if ty < 0 || ty >= prog.types.entries.len { continue }
-        if contains_type_param(&prog.types, ty, 0) { continue }
-
-        tname := if chk.is_sync { "Sync" } else { "Sendable" }
-        ek := prog.types.entries[ty].kind
-        e_start := prog.types.entries[ty].inner_a
-        e_cnt := prog.types.entries[ty].count
-        mut all_ok := true
-        mut bad_field := ""
-        if ek == .Struct || ek == .Tuple {
-            for fi in 0..e_cnt {
-                fty := prog.types.fields[e_start + fi].ty
-                f_ok := if chk.is_sync { ht.is_sync(&prog.types, fty) } else { ht.is_sendable(&prog.types, fty) }
-                if !f_ok || ht.origin_count(&prog.types, fty) > 0 {
-                    all_ok = false
-                    bad_field = prog.types.fields[e_start + fi].name.clone()
-                    break
-                }
-            }
-        } else if ek == .Enum {
-            for vi in 0..e_cnt {
-                p_start := prog.types.variants[e_start + vi].payload_start
-                p_cnt := prog.types.variants[e_start + vi].payload_count
-                for pi in 0..p_cnt {
-                    pty := prog.types.fields[p_start + pi].ty
-                    p_ok := if chk.is_sync { ht.is_sync(&prog.types, pty) } else { ht.is_sendable(&prog.types, pty) }
-                    if !p_ok || ht.origin_count(&prog.types, pty) > 0 {
-                        all_ok = false
-                        bad_field = prog.types.variants[e_start + vi].name.clone()
-                        break
-                    }
-                }
-                if !all_ok { break }
-            }
-        } else {
-            all_ok = false
-        }
-
-        if !all_ok {
-            path := if chk.mod_id >= 0 && chk.mod_id < prog.mod_paths.len { prog.mod_paths[chk.mod_id].clone() } else { "" }
-            hb.push_error(&mut prog.diagnostics, "E5004", path, chk.span_start, chk.span_end,
-                "cannot implement " + tname + " for '" + prog.types.entries[ty].name +
-                "': field '" + bad_field + "' does not satisfy " + tname)
-            prog.ok = false
-            if chk.is_sync {
-                prog.types.entries[ty].flags = prog.types.entries[ty].flags
-                    .bit_and(ht.TF_EXPLICIT_SYNC.bit_not())
-                    .bit_and(ht.TF_SYNC.bit_not())
-            } else {
-                prog.types.entries[ty].flags = prog.types.entries[ty].flags
-                    .bit_and(ht.TF_EXPLICIT_SENDABLE.bit_not())
-                    .bit_and(ht.TF_SENDABLE.bit_not())
-            }
-            any_stripped = true
-        } else {
-            if chk.is_sync {
-                prog.types.entries[ty].flags = prog.types.entries[ty].flags.bit_or(ht.TF_EXPLICIT_SYNC)
-            } else {
-                prog.types.entries[ty].flags = prog.types.entries[ty].flags.bit_or(ht.TF_EXPLICIT_SENDABLE)
-            }
-            ht.mark_dirty(&mut prog.types, 0)
-        }
-    }
-    if any_stripped {
-        ht.mark_dirty(&mut prog.types, 0)
-        ht.seal(&mut prog.types)
-    }
-
-    // Verify reachable extern functions have a valid @link binding and static_bytes matches target platform
-    mut has_missing_link := false
-    for fi in 0..prog.fns.len {
-        if prog.fns[fi].is_extern && prog.fns[fi].extern_lib == "__missing_link" {
-            has_missing_link = true
-            break
-        }
-    }
-    if (has_missing_link || has_static_bytes) && prog.fns.len > 0 {
-        mut reach: []bool = []
-        for _ in 0..prog.fns.len { reach.push(false) }
-        mut rq: []i32 = []
-        if prog.entry_fn >= 0 && prog.entry_fn < prog.fns.len {
-            reach[prog.entry_fn] = true
-            rq.push(prog.entry_fn)
-        } else {
-            for fi in 0..prog.fns.len {
-                if !prog.fns[fi].is_generic_template && prog.fns[fi].owner_mod == 0 && prog.fns[fi].is_pub {
-                    reach[fi] = true
-                    rq.push(fi)
-                }
-            }
-        }
-        if targets.is_android(prog.types.platform) {
-            for fi in 0..prog.fns.len {
-                if prog.fns[fi].export_name != "" && !reach[fi] {
-                    reach[fi] = true
-                    rq.push(fi)
-                }
-            }
-        }
-        mut rqi := 0
-        while rqi < rq.len {
-            cf := rq[rqi]
-            rqi += 1
-            for ei in 0..prog.fns[cf].exprs.len {
-                ex := &prog.fns[cf].exprs[ei]
-                if ex.kind == .Call && ex.c == 3 && ex.text == "static_bytes" && ex.arg_len >= 1 {
-                    a0 := prog.fns[cf].expr_list[ex.arg_start]
-                    if a0 >= 0 && a0 < prog.fns[cf].exprs.len && prog.fns[cf].exprs[a0].kind == .LitStr {
-                        plat_s := prog.fns[cf].exprs[a0].text.clone()
-                        p := prog.types.platform
-                        plat_ok := plat_s == "" || (if plat_s == "wasm32" { p == targets.WASM }
-                            else { (targets.is_native(p) || targets.is_wasm(p)) && targets.matches(p, plat_s) })
-                        if !plat_ok {
-                            path := if prog.fns[cf].owner_mod >= 0 && prog.fns[cf].owner_mod < prog.mod_paths.len {
-                                prog.mod_paths[prog.fns[cf].owner_mod].clone()
-                            } else { "" }
-                            hb.push_error(&mut prog.diagnostics, "E3099", path, ex.span_start, ex.span_end,
-                                "static_bytes(\"" + plat_s + "\") requires the selected native platform")
-                            prog.ok = false
-                        }
-                    }
-                }
-                mut tgt := -1
-                if (ex.kind == .Call && (ex.c == 0 || ex.c == 2)) || ex.kind == .MethodCall || ex.kind == .FnRef || ex.kind == .Closure {
-                    tgt = ex.a
-                }
-                if tgt >= 0 && tgt < prog.fns.len {
-                    if prog.fns[tgt].is_extern && prog.fns[tgt].extern_lib == "__missing_link" {
-                        path := if prog.fns[cf].owner_mod >= 0 && prog.fns[cf].owner_mod < prog.mod_paths.len {
-                            prog.mod_paths[prog.fns[cf].owner_mod].clone()
-                        } else { "" }
-                        hb.push_error(&mut prog.diagnostics, "E5003", path, ex.span_start, ex.span_end,
-                            "extern function '" + prog.fns[tgt].name + "' has no @link binding for this target")
-                        prog.ok = false
-                    } else if !reach[tgt] && !prog.fns[tgt].is_generic_template {
-                        reach[tgt] = true
-                        rq.push(tgt)
-                    }
-                }
-            }
-        }
-    }
+    // 7. Reachability-gated extern @link + static_bytes checks
+    hs.verify_reachable_extern_links_and_static_bytes(&mut prog, has_static_bytes)
 }

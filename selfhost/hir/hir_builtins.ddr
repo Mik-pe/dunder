@@ -1,0 +1,3033 @@
+// Per-function HIR lowering context, scope helpers, borrow/place checks,
+// direct INTRINSIC_* assignment, and built-in method lowering.
+
+import ...stdlib.bytes.utf8 as utf8
+import ..target as targets
+import ..frontend.sources as sources
+import ..frontend.diagnostics as diag
+import ..driver.modules as modules
+import hir_types as ht
+import hir_body as hb
+import hir_subst as hs
+import hir_resolve as hr
+
+// =========================================================================
+// Stack-owned per-function / per-closure lowering state & worker outputs
+// =========================================================================
+
+pub struct LocalScopeEntry {
+    name: string,
+    name_sym: i32,
+    local_id: i32,
+    ty: i32,
+    is_mut: bool,
+    is_region: bool,
+    is_task_scope: bool,
+    depth: i32,
+    prev_same: i32,
+}
+
+pub struct TaskScopeInfo {
+    local_id: i32,
+    grants_mask: i32,
+    has_ws: bool,
+    ws_ty: i32,
+    has_shared: bool,
+    shared_ty: i32,
+}
+
+pub struct TaskSpawnCheck {
+    worker_fn_id: i32,
+    grants_mask: i32,
+    is_ws_init: bool,
+    mod_id: i32,
+    span_start: i32,
+    span_end: i32,
+}
+
+pub struct PendingFn {
+    hf: hb.HirFn,
+    buf: hb.FnArenaBuf,
+    kind: i32, // 0=closure, 1=arr_cmp, 2=enum_ctor
+    key: i64,  // ty_id for arr_cmp; pack_pair(ety, vidx) for enum_ctor; -1 for closure
+}
+
+pub struct DeltaType {
+    kind: ht.TypeKind,
+    inner_a: i32,
+    inner_b: i32,
+    count: i32,
+    flags: i64,
+    tag: i32, // 0=plain, 1=option, 2=result, 3=map, 4=set, 5=gen_inst
+    gen_def: i32,
+    arg_start: i32,
+    arg_count: i32,
+    param_start: i32,
+    param_count: i32,
+    from_start: i32,
+    from_count: i32,
+}
+
+pub struct WorkerCtx {
+    ts: hr.TypeLowerState,
+    diags: []diag.Diagnostic,
+    ok: bool,
+    pending: []PendingFn,
+    closure_counter: i32,
+    n_fns_init: i32,
+    arr_cmp_fns: Map<i64, i32>,
+    enum_ctor_fns: Map<i64, i32>,
+    task_spawn_checks: []TaskSpawnCheck,
+    safe_send_sync_checks: []hb.SafeSendSyncCheck,
+    has_static_bytes: bool,
+    fn_refs: []i32,
+}
+
+pub struct FnLowerCtx {
+    cur_mod: i32,
+    cur_ret_ty: i32,
+    cur_in_unsafe: bool,
+    cur_fn_no_alloc: bool,
+    cur_fn_iram: bool,
+    in_addr_of: bool,
+    in_defer: bool,
+    defer_scope_depth: i32,
+    dead_target_depth: i32,
+    cur_scope_depth: i32,
+    self_ty: i32,
+    tp_stack: []hr.TypeParamBinding,
+    fn_gen_tps: []i32,
+    locals_env: []LocalScopeEntry,
+    locals_map: Map<i32, i32>,
+    locals_map_active: bool,
+    for_move_locals: []i32,
+    region_buf_locals: []i32,
+    iter_locals: []i32,
+    task_scopes: []TaskScopeInfo,
+}
+
+pub struct BuiltinMethodResult {
+    expr_id: i32,
+    prim_fdi: i32,
+}
+
+pub fn new_worker_ctx(move ts: hr.TypeLowerState, n_fns_init: i32, closure_counter: i32) -> WorkerCtx {
+    WorkerCtx {
+        ts: move ts,
+        diags: [],
+        ok: true,
+        pending: [],
+        closure_counter: closure_counter,
+        n_fns_init: n_fns_init,
+        arr_cmp_fns: Map<i64, i32>::new(),
+        enum_ctor_fns: Map<i64, i32>::new(),
+        task_spawn_checks: [],
+        safe_send_sync_checks: [],
+        has_static_bytes: false,
+        fn_refs: [],
+    }
+}
+
+pub fn new_fn_ctx(cur_mod: i32, ret_ty: i32, in_unsafe: bool, no_alloc: bool, is_iram: bool,
+    self_ty: i32, move tp_stack: []hr.TypeParamBinding, move fn_gen_tps: []i32) -> FnLowerCtx {
+    FnLowerCtx {
+        cur_mod: cur_mod,
+        cur_ret_ty: ret_ty,
+        cur_in_unsafe: in_unsafe,
+        cur_fn_no_alloc: no_alloc,
+        cur_fn_iram: is_iram,
+        in_addr_of: false,
+        in_defer: false,
+        defer_scope_depth: -1,
+        dead_target_depth: 0,
+        cur_scope_depth: 0,
+        self_ty: self_ty,
+        tp_stack: move tp_stack,
+        fn_gen_tps: move fn_gen_tps,
+        locals_env: [],
+        locals_map: Map<i32, i32>::new(),
+        locals_map_active: false,
+        for_move_locals: [],
+        region_buf_locals: [],
+        iter_locals: [],
+        task_scopes: [],
+    }
+}
+
+// =========================================================================
+// Diagnostics & help messages
+// =========================================================================
+
+pub fn emit_err_help(w: &mut WorkerCtx, mod_id: i32, code: diag.ErrorCode, start: i32, end: i32, msg: string, help: string) {
+    hb.push_error_help(&mut w.diags, code, mod_id, start, end, msg.clone(), help.clone())
+    w.ok = false
+}
+
+pub fn emit_err(w: &mut WorkerCtx, mod_id: i32, code: diag.ErrorCode, start: i32, end: i32, msg: string) {
+    hb.push_error(&mut w.diags, code, mod_id, start, end, msg.clone())
+    w.ok = false
+}
+
+pub fn emit_immut_assign_err(w: &mut WorkerCtx, mod_id: i32, buf: &hb.FnArenaBuf, lhs: i32, start: i32, end: i32, msg: string) {
+    mut np := -1
+    mut ns := -1
+    mut ne := -1
+    mut nm := ""
+    if lhs >= 0 && lhs < buf.exprs.len && buf.exprs[lhs].kind == .LocalRef {
+        lid := buf.exprs[lhs].a
+        if lid >= 0 && lid < buf.locals.len && !buf.locals[lid].is_mut && buf.locals[lid].span_start >= 0 && buf.locals[lid].name.len > 0 {
+            np = mod_id
+            ns = buf.locals[lid].span_start
+            ne = ns + buf.locals[lid].name.len
+            nm = diag.immutable_binding_note(buf.locals[lid].name)
+        }
+    }
+    w.diags.push(diag.Diagnostic {
+        severity: .Error,
+        code: .E4002,
+        file: mod_id,
+        start: start,
+        end: end,
+        message: msg.clone(),
+        note_file: np,
+        note_start: ns,
+        note_end: ne,
+        note_message: move nm,
+        help: "",
+    })
+    w.ok = false
+}
+
+pub fn type_mismatch_help(t: &ht.TypeTableBuilder, expected: i32, actual: i32) -> string {
+    if expected < 0 || actual < 0 || expected >= t.entries.len || actual >= t.entries.len || expected == actual {
+        return ""
+    }
+    ek := t.entries[expected].kind
+    ak := t.entries[actual].kind
+    if expected == ht.TY_STRING && (hs.is_int_ty(actual) || hs.is_float_ty(actual) || actual == ht.TY_BOOL || actual == ht.TY_RUNE) {
+        return "convert to string with '.str()' or format with 'f\"{value}\"'"
+    }
+    if ek == .FatStr && actual == ht.TY_STRING {
+        return "borrow the string as '&str' with '.as_str()'"
+    }
+    if expected == ht.TY_STRING && ak == .FatStr {
+        return "create an owned 'string' with '.to_string()' or '.str()'"
+    }
+    if ek == .Ref && t.entries[expected].inner_a == actual {
+        return "pass a shared borrow with '&...'"
+    }
+    if ek == .FatSlice && (ak == .Array || ak == .FixedArr) && t.entries[expected].inner_a == t.entries[actual].inner_a {
+        return "pass a shared borrow with '&...'"
+    }
+    if ek == .MutRef && (t.entries[expected].inner_a == actual || (ak == .Ref && t.entries[expected].inner_a == t.entries[actual].inner_a)) {
+        return "pass an exclusive mutable borrow with '&mut ...'"
+    }
+    if (ak == .Ref || ak == .MutRef) && t.entries[actual].inner_a == expected {
+        return "call '.clone()' if you need an owned copy"
+    }
+    if ek == .Enum {
+        et := t.entries[expected].sem_tag
+        if et == .Option && ht.builder_variant_payload_type(&t, expected, 0, 0) == actual {
+            return "wrap the value with '.Some(...)'"
+        }
+        if et == .Result && ht.builder_variant_payload_type(&t, expected, 0, 0) == actual {
+            return "wrap the value with '.Ok(...)'"
+        }
+    }
+    if ak == .Enum {
+        at := t.entries[actual].sem_tag
+        if at == .Option {
+            return "handle the 'Option' with 'match', '.unwrap_or(...)', or '?'"
+        }
+        if at == .Result {
+            return "handle the 'Result' with 'match', '?', or '.unwrap_or(...)'"
+        }
+    }
+    if (hs.is_int_ty(expected) || hs.is_float_ty(expected)) && (hs.is_int_ty(actual) || hs.is_float_ty(actual)) {
+        return "Dunder does not convert numeric types implicitly; convert explicitly with '" + ht.builder_type_name(&t, expected) + "(value)'"
+    }
+    if ek == .Array && ak == .FixedArr && t.entries[expected].inner_a == t.entries[actual].inner_a {
+        return "annotate the binding as '" + ht.builder_type_name(&t, expected) + "' for a dynamic array"
+    }
+    ""
+}
+
+pub fn unknown_local_help(world: &hr.ResolvedWorld, cur_mod: i32, buf: &hb.FnArenaBuf, name: string) -> string {
+    if name == "let" || name == "var" {
+        return "declare locals with 'name := value' or 'name: Type = value' (with 'mut' if reassigned)"
+    }
+    if name == "None" || name == "Some" || name == "Ok" || name == "Err" {
+        return "enum variants start with a dot in Dunder: '." + name + "'"
+    }
+    if name == "null" || name == "nil" || name == "nullptr" {
+        return "Dunder uses 'Option<T>' ('.None' / '.Some(v)') instead of null; for raw C pointers in unsafe code, use 'ptr(0)'"
+    }
+    if name == "elif" {
+        return "use 'else if' instead of 'elif'"
+    }
+    if name == "self" {
+        return "'self' is only in scope inside an 'impl' method that takes 'self', '&self', or '&mut self'"
+    }
+    mut cands: []string = []
+    for i in 0..buf.locals.len {
+        n := buf.locals[i].name.clone()
+        if n != "" && n[0] != 95 { cands.push(move n) }
+    }
+    for i in 0..world.fn_defs.len {
+        fd := &world.fn_defs[i]
+        if fd.owner_def < 0 && fd.mod_id == cur_mod && fd.name != "" {
+            cands.push(fd.name.clone())
+        }
+    }
+    for i in 0..world.const_defs.len {
+        cd := &world.const_defs[i]
+        if cd.mod_id == cur_mod && cd.name != "" {
+            cands.push(cd.name.clone())
+        }
+    }
+    best := diag.closest_match(name, &cands)
+    if best != "" { return "did you mean '" + best + "'?" }
+    ""
+}
+
+pub fn unknown_method_help(world: &hr.ResolvedWorld, ts: &hr.TypeLowerState, base_ty: i32, mname: string) -> string {
+    if base_ty < 0 || base_ty >= ts.tb.entries.len { return "" }
+    bk := ts.tb.entries[base_ty].kind
+    if (mname == "len" || mname == "length" || mname == "size") &&
+        (base_ty == ht.TY_STRING || bk == .FatStr || bk == .Array || bk == .FixedArr || bk == .FatSlice) {
+        return "use the '.len' field instead of calling a method"
+    }
+    if (mname == "append" || mname == "add") && bk == .Array {
+        return "use '.push(value)' to append an element"
+    }
+    if mname == "to_str" {
+        return "use '.str()' to format a value as a string"
+    }
+    mut cands: []string = []
+    bdef := hr.find_type_def_for_ty(&world, &ts, base_ty)
+    if bdef >= 0 {
+        for i in 0..world.fn_defs.len {
+            fd := &world.fn_defs[i]
+            if fd.owner_def == bdef && fd.recv_kind != .None && fd.name != "" {
+                cands.push(fd.name.clone())
+            }
+        }
+    }
+    mi := ht.builder_find_map_inst(&ts.tb, base_ty)
+    if bk == .Array {
+        cands.push("push"); cands.push("try_push"); cands.push("pop"); cands.push("clear"); cands.push("reserve")
+        cands.push("try_reserve"); cands.push("remove"); cands.push("truncate"); cands.push("swap")
+        cands.push("clone"); cands.push("iter")
+    } else if base_ty == ht.TY_STRING || bk == .FatStr {
+        cands.push("as_str"); cands.push("bytes"); cands.push("as_bytes"); cands.push("runes")
+        cands.push("str"); cands.push("clone")
+    } else if bk == .Enum {
+        stag := ts.tb.entries[base_ty].sem_tag
+        if stag == .Option {
+            cands.push("is_some"); cands.push("is_none"); cands.push("unwrap"); cands.push("unwrap_or"); cands.push("clone")
+        } else if stag == .Result {
+            cands.push("is_ok"); cands.push("is_err"); cands.push("unwrap"); cands.push("unwrap_or"); cands.push("clone")
+        }
+    } else if mi >= 0 {
+        cands.push("len"); cands.push("is_empty"); cands.push("contains"); cands.push("remove")
+        cands.push("take"); cands.push("take_at"); cands.push("clear"); cands.push("reserve"); cands.push("values")
+        if ts.tb.map_insts[mi].is_set {
+            cands.push("insert"); cands.push("at")
+        } else {
+            cands.push("put"); cands.push("put_new"); cands.push("get"); cands.push("get_ref"); cands.push("get_or")
+            cands.push("get_or_default"); cands.push("at"); cands.push("at_mut"); cands.push("get_mut")
+            cands.push("keys"); cands.push("key_at"); cands.push("value_at"); cands.push("value_at_mut")
+            cands.push("index_of"); cands.push("find_index"); cands.push("with_value"); cands.push("update")
+            cands.push("entry_or_insert"); cands.push("entry_or_default"); cands.push("entry_or_insert_with")
+            cands.push("entry_modify_or_insert"); cands.push("take_key"); cands.push("take_key_at")
+        }
+    }
+    best := diag.closest_match(mname, &cands)
+    if best != "" { return "did you mean '." + best + "()'?" }
+    ""
+}
+
+pub fn unknown_field_help(t: &ht.TypeTableBuilder, ty: i32, fname: string) -> string {
+    if ty < 0 || ty >= t.entries.len { return "" }
+    e := &t.entries[ty]
+    if e.kind != .Struct && e.kind != .Union { return "" }
+    mut cands: []string = []
+    for i in 0..e.count {
+        fn_s := t.fields[e.inner_a + i].name.clone()
+        if fn_s != "" { cands.push(move fn_s) }
+    }
+    best := diag.closest_match(fname, &cands)
+    if best != "" { return "did you mean '" + best + "'?" }
+    if cands.len > 0 && cands.len <= 6 {
+        mut joined := ""
+        for i in 0..cands.len {
+            if i > 0 { joined += ", " }
+            joined += "'" + cands[i] + "'"
+        }
+        return "available fields: " + joined
+    }
+    ""
+}
+
+pub fn unknown_variant_help(t: &ht.TypeTableBuilder, enum_ty: i32, vname: string) -> string {
+    if enum_ty < 0 || enum_ty >= t.entries.len { return "" }
+    e := &t.entries[enum_ty]
+    if e.kind != .Enum { return "" }
+    mut cands: []string = []
+    for i in 0..e.count {
+        vn := t.variants[e.inner_a + i].name.clone()
+        if vn != "" { cands.push(move vn) }
+    }
+    best := diag.closest_match(vname, &cands)
+    if best != "" { return "did you mean '." + best + "'?" }
+    if cands.len > 0 && cands.len <= 6 {
+        mut joined := ""
+        for i in 0..cands.len {
+            if i > 0 { joined += ", " }
+            joined += "'." + cands[i] + "'"
+        }
+        return "available variants: " + joined
+    }
+    ""
+}
+
+pub fn check_narrow_int_lit(w: &mut WorkerCtx, cur_mod: i32, buf: &hb.FnArenaBuf, val_e: i32, ann_ty: i32, sp_s: i32, sp_e: i32) {
+    if val_e < 0 || val_e >= buf.exprs.len || buf.exprs[val_e].kind != .LitInt || !hs.is_int_ty(ann_ty) { return }
+    iv := buf.exprs[val_e].int_val
+    if ann_ty == ht.TY_U8 && (iv < 0 || iv > 255) {
+        emit_err(&mut w, cur_mod, .E3003, sp_s, sp_e, "unsigned integer literal out of range for u8")
+    } else if ann_ty == ht.TY_U16 && (iv < 0 || iv > 65535) {
+        emit_err(&mut w, cur_mod, .E3003, sp_s, sp_e, "unsigned integer literal out of range for u16")
+    } else if ann_ty == ht.TY_U32 && (iv < 0 || iv > 4294967295) {
+        emit_err(&mut w, cur_mod, .E3003, sp_s, sp_e, "unsigned integer literal out of range for u32")
+    } else if ann_ty == ht.TY_I8 && (iv < -128 || iv > 127) {
+        emit_err(&mut w, cur_mod, .E3003, sp_s, sp_e, "integer literal out of range for i8")
+    } else if ann_ty == ht.TY_I16 && (iv < -32768 || iv > 32767) {
+        emit_err(&mut w, cur_mod, .E3003, sp_s, sp_e, "integer literal out of range for i16")
+    }
+}
+
+// =========================================================================
+// Scope / local lookup & place mutability
+// =========================================================================
+
+fn rebuild_locals_map(fctx: &mut FnLowerCtx) {
+    fctx.locals_map = Map<i32, i32>::new()
+    for i in 0..fctx.locals_env.len {
+        sym := fctx.locals_env[i].name_sym
+        if sym >= 0 {
+            prev := fctx.locals_map.get_or(sym, -1)
+            fctx.locals_env[i].prev_same = prev
+            fctx.locals_map.put(sym, i)
+        }
+    }
+}
+
+pub fn push_local_entry_sym(world: &hr.ResolvedWorld, fctx: &mut FnLowerCtx, name: string, name_sym_in: i32,
+    local_id: i32, ty: i32, is_mut: bool, is_region: bool, is_task_scope: bool, depth: i32) {
+    idx := fctx.locals_env.len
+    mut sym := name_sym_in
+    if sym < 0 && name != "" {
+        sym = world.interner.find(name.as_str())
+    }
+    if fctx.locals_map_active && sym >= 0 {
+        prev := fctx.locals_map.get_or(sym, -1)
+        fctx.locals_map.put(sym, idx)
+        fctx.locals_env.push(LocalScopeEntry {
+            name: name.clone(), name_sym: sym, local_id: local_id, ty: ty, is_mut: is_mut,
+            is_region: is_region, is_task_scope: is_task_scope, depth: depth, prev_same: prev,
+        })
+    } else {
+        fctx.locals_env.push(LocalScopeEntry {
+            name: name.clone(), name_sym: sym, local_id: local_id, ty: ty, is_mut: is_mut,
+            is_region: is_region, is_task_scope: is_task_scope, depth: depth, prev_same: -1,
+        })
+        if !fctx.locals_map_active && fctx.locals_env.len >= 24 {
+            fctx.locals_map_active = true
+            rebuild_locals_map(&mut fctx)
+        }
+    }
+}
+
+pub fn push_local_scope(fctx: &mut FnLowerCtx) {
+    fctx.cur_scope_depth += 1
+}
+
+pub fn pop_local_scope(fctx: &mut FnLowerCtx) {
+    if fctx.locals_map_active {
+        while fctx.locals_env.len > 0 && fctx.locals_env[fctx.locals_env.len - 1].depth >= fctx.cur_scope_depth {
+            top := fctx.locals_env.pop()
+            if top.name_sym >= 0 {
+                if top.prev_same >= 0 {
+                    fctx.locals_map.put(top.name_sym, top.prev_same)
+                } else {
+                    _ := fctx.locals_map.remove(top.name_sym)
+                }
+            }
+        }
+    } else {
+        while fctx.locals_env.len > 0 && fctx.locals_env[fctx.locals_env.len - 1].depth >= fctx.cur_scope_depth {
+            _ := fctx.locals_env.pop()
+        }
+    }
+    fctx.cur_scope_depth -= 1
+}
+
+pub fn lookup_local_sym(world: &hr.ResolvedWorld, fctx: &FnLowerCtx, sym: i32, name: &str) -> i32 {
+    if fctx.locals_map_active && sym >= 0 {
+        return fctx.locals_map.get_or(sym, -1)
+    }
+    mut i := fctx.locals_env.len - 1
+    if sym >= 0 {
+        while i >= 0 {
+            if fctx.locals_env[i].name_sym == sym { return i }
+            i -= 1
+        }
+        return -1
+    }
+    if name.len == 0 { return -1 }
+    _ := world
+    b0 := name[0]
+    nl := name.len
+    while i >= 0 {
+        ln := &fctx.locals_env[i].name
+        if ln.len == nl && ln[0] == b0 && ln.as_str() == name { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn lookup_local(world: &hr.ResolvedWorld, fctx: &FnLowerCtx, name: &str) -> i32 {
+    if name.len == 0 { return -1 }
+    sym := world.interner.find(name)
+    lookup_local_sym(&world, &fctx, sym, name)
+}
+
+pub fn is_for_move_local(fctx: &FnLowerCtx, lid: i32) -> bool {
+    for i in 0..fctx.for_move_locals.len {
+        if fctx.for_move_locals[i] == lid { return true }
+    }
+    false
+}
+
+pub fn is_region_buf_local(fctx: &FnLowerCtx, lid: i32) -> bool {
+    for i in 0..fctx.region_buf_locals.len {
+        if fctx.region_buf_locals[i] == lid { return true }
+    }
+    false
+}
+
+pub fn is_iter_local(fctx: &FnLowerCtx, lid: i32) -> bool {
+    for i in 0..fctx.iter_locals.len {
+        if fctx.iter_locals[i] == lid { return true }
+    }
+    false
+}
+
+fn is_arr_mut_intrinsic(id: i32) -> bool {
+    id == hb.INTRINSIC_ARR_POP || id == hb.INTRINSIC_ARR_PUSH || id == hb.INTRINSIC_ARR_TRY_PUSH ||
+        id == hb.INTRINSIC_ARR_REMOVE || id == hb.INTRINSIC_ARR_CLEAR || id == hb.INTRINSIC_ARR_TRUNCATE ||
+        id == hb.INTRINSIC_ARR_RESERVE || id == hb.INTRINSIC_ARR_TRY_RESERVE || id == hb.INTRINSIC_ARR_SWAP
+}
+
+pub fn hir_root_local_id(buf: &hb.FnArenaBuf, eid: i32) -> i32 {
+    mut cur := eid
+    mut d := 0
+    while cur >= 0 && cur < buf.exprs.len && d < 16 {
+        k := buf.exprs[cur].kind
+        if k == .LocalRef { return buf.exprs[cur].a }
+        if k == .Field || k == .Index || k == .Deref || k == .Ref || k == .MutRef || k == .Move || k == .Slice || k == .Cast {
+            cur = buf.exprs[cur].a
+            d += 1
+        } else {
+            return -1
+        }
+    }
+    -1
+}
+
+pub fn hir_places_overlap(buf: &hb.FnArenaBuf, e1_in: i32, e2_in: i32) -> bool {
+    mut e1 := e1_in
+    mut d1 := 0
+    while e1 >= 0 && e1 < buf.exprs.len && d1 < 16 {
+        k := buf.exprs[e1].kind
+        if k == .Ref || k == .MutRef || k == .Move || k == .Slice || k == .Cast {
+            e1 = buf.exprs[e1].a
+            d1 += 1
+        } else { break }
+    }
+    mut e2 := e2_in
+    mut d2 := 0
+    while e2 >= 0 && e2 < buf.exprs.len && d2 < 16 {
+        k := buf.exprs[e2].kind
+        if k == .Ref || k == .MutRef || k == .Move || k == .Slice || k == .Cast {
+            e2 = buf.exprs[e2].a
+            d2 += 1
+        } else { break }
+    }
+    mut k1: []i32 = []
+    mut idx1: []i32 = []
+    mut r1 := -1
+    mut cur := e1
+    mut depth := 0
+    while cur >= 0 && cur < buf.exprs.len && depth < 16 {
+        k := buf.exprs[cur].kind
+        if k == .LocalRef { r1 = buf.exprs[cur].a; break }
+        if k == .Field { k1.push(1); idx1.push(buf.exprs[cur].b); cur = buf.exprs[cur].a }
+        else if k == .Deref { k1.push(2); idx1.push(0); cur = buf.exprs[cur].a }
+        else if k == .Index { k1.push(3); idx1.push(0); cur = buf.exprs[cur].a }
+        else { return false }
+        depth += 1
+    }
+    mut k2: []i32 = []
+    mut idx2: []i32 = []
+    mut r2 := -1
+    cur = e2
+    depth = 0
+    while cur >= 0 && cur < buf.exprs.len && depth < 16 {
+        k := buf.exprs[cur].kind
+        if k == .LocalRef { r2 = buf.exprs[cur].a; break }
+        if k == .Field { k2.push(1); idx2.push(buf.exprs[cur].b); cur = buf.exprs[cur].a }
+        else if k == .Deref { k2.push(2); idx2.push(0); cur = buf.exprs[cur].a }
+        else if k == .Index { k2.push(3); idx2.push(0); cur = buf.exprs[cur].a }
+        else { return false }
+        depth += 1
+    }
+    if r1 < 0 || r1 != r2 { return false }
+    min_len := if k1.len < k2.len { k1.len } else { k2.len }
+    for i in 0..min_len {
+        a_k := k1[k1.len - 1 - i]
+        b_k := k2[k2.len - 1 - i]
+        if a_k == 1 && b_k == 1 {
+            if idx1[idx1.len - 1 - i] != idx2[idx2.len - 1 - i] { return false }
+        } else if a_k == 3 || b_k == 3 {
+            return true
+        }
+    }
+    true
+}
+
+pub fn hir_expr_mutates_place(buf: &hb.FnArenaBuf, eid: i32, borrowed_e: i32, depth: i32) -> bool {
+    if eid < 0 || eid >= buf.exprs.len || depth > 32 { return false }
+    e := &buf.exprs[eid]
+    if e.kind == .MutRef {
+        if hir_places_overlap(&buf, borrowed_e, e.a) { return true }
+        return hir_expr_mutates_place(&buf, e.a, borrowed_e, depth + 1)
+    }
+    if e.kind == .Call || e.kind == .MethodCall || e.kind == .StructLit || e.kind == .TupleLit || e.kind == .ArrayLit || e.kind == .EnumLit {
+        if (e.kind == .Call || e.kind == .MethodCall) && is_arr_mut_intrinsic(e.a) {
+            if e.arg_len > 0 && hir_places_overlap(&buf, borrowed_e, buf.expr_list[e.arg_start]) { return true }
+        }
+        if e.a >= 0 && e.kind == .MethodCall && hir_expr_mutates_place(&buf, e.a, borrowed_e, depth + 1) { return true }
+        for i in 0..e.arg_len {
+            if hir_expr_mutates_place(&buf, buf.expr_list[e.arg_start + i], borrowed_e, depth + 1) { return true }
+        }
+        return false
+    }
+    if e.kind == .Binary || e.kind == .Index || e.kind == .Replace || e.kind == .Swap {
+        if (e.kind == .Replace || e.kind == .Swap) && hir_places_overlap(&buf, borrowed_e, e.a) { return true }
+        return hir_expr_mutates_place(&buf, e.a, borrowed_e, depth + 1) || hir_expr_mutates_place(&buf, e.b, borrowed_e, depth + 1)
+    }
+    if e.kind == .Unary || e.kind == .Field || e.kind == .Deref || e.kind == .Ref || e.kind == .Move || e.kind == .Cast || e.kind == .Try {
+        return hir_expr_mutates_place(&buf, e.a, borrowed_e, depth + 1)
+    }
+    if e.kind == .If {
+        return hir_expr_mutates_place(&buf, e.a, borrowed_e, depth + 1) ||
+            hir_expr_mutates_place(&buf, e.b, borrowed_e, depth + 1) ||
+            hir_expr_mutates_place(&buf, e.c, borrowed_e, depth + 1)
+    }
+    false
+}
+
+pub fn hir_expr_mutates_local(buf: &hb.FnArenaBuf, eid: i32, lid: i32, depth: i32) -> bool {
+    if eid < 0 || eid >= buf.exprs.len || depth > 32 { return false }
+    e := &buf.exprs[eid]
+    if e.kind == .MutRef {
+        if hir_root_local_id(&buf, e.a) == lid { return true }
+        return hir_expr_mutates_local(&buf, e.a, lid, depth + 1)
+    }
+    if e.kind == .Call || e.kind == .MethodCall || e.kind == .StructLit || e.kind == .TupleLit || e.kind == .ArrayLit || e.kind == .EnumLit {
+        if (e.kind == .Call || e.kind == .MethodCall) && is_arr_mut_intrinsic(e.a) {
+            if e.arg_len > 0 && hir_root_local_id(&buf, buf.expr_list[e.arg_start]) == lid { return true }
+        }
+        if e.a >= 0 && e.kind == .MethodCall && hir_expr_mutates_local(&buf, e.a, lid, depth + 1) { return true }
+        for i in 0..e.arg_len {
+            if hir_expr_mutates_local(&buf, buf.expr_list[e.arg_start + i], lid, depth + 1) { return true }
+        }
+        return false
+    }
+    if e.kind == .Binary || e.kind == .Index || e.kind == .Replace || e.kind == .Swap {
+        if (e.kind == .Replace || e.kind == .Swap) && hir_root_local_id(&buf, e.a) == lid { return true }
+        return hir_expr_mutates_local(&buf, e.a, lid, depth + 1) || hir_expr_mutates_local(&buf, e.b, lid, depth + 1)
+    }
+    if e.kind == .Unary || e.kind == .Field || e.kind == .Deref || e.kind == .Ref || e.kind == .Move || e.kind == .Cast || e.kind == .Try {
+        return hir_expr_mutates_local(&buf, e.a, lid, depth + 1)
+    }
+    if e.kind == .If {
+        return hir_expr_mutates_local(&buf, e.a, lid, depth + 1) ||
+            hir_expr_mutates_local(&buf, e.b, lid, depth + 1) ||
+            hir_expr_mutates_local(&buf, e.c, lid, depth + 1)
+    }
+    false
+}
+
+pub fn has_immut_indirection(t: &ht.TypeTableBuilder, buf: &hb.FnArenaBuf, expr_id: i32) -> bool {
+    mut cur := expr_id
+    mut depth := 0
+    while cur >= 0 && cur < buf.exprs.len && depth < 64 {
+        depth += 1
+        e := &buf.exprs[cur]
+        if e.kind == .Deref {
+            bt := buf.exprs[e.a].ty
+            if bt >= 0 && bt < t.entries.len {
+                bk := t.entries[bt].kind
+                if bk == .Ref || bk == .RawConst { return true }
+            }
+            cur = e.a
+        } else if e.kind == .Index {
+            bt := buf.exprs[e.a].ty
+            if bt >= 0 && bt < t.entries.len {
+                bk := t.entries[bt].kind
+                if bk == .FatSlice || bk == .FatStr || bk == .Ref { return true }
+            }
+            cur = e.a
+        } else if e.kind == .Field {
+            cur = e.a
+        } else {
+            break
+        }
+    }
+    false
+}
+
+pub fn has_any_deref(buf: &hb.FnArenaBuf, expr_id: i32) -> bool {
+    mut cur := expr_id
+    mut depth := 0
+    while cur >= 0 && cur < buf.exprs.len && depth < 64 {
+        depth += 1
+        e := &buf.exprs[cur]
+        if e.kind == .Deref { return true }
+        if e.kind == .Field || e.kind == .Index { cur = e.a }
+        else { break }
+    }
+    false
+}
+
+pub fn root_local_is_mut(fctx: &FnLowerCtx, buf: &hb.FnArenaBuf, expr_id: i32) -> bool {
+    mut cur := expr_id
+    mut depth := 0
+    while cur >= 0 && cur < buf.exprs.len && depth < 64 {
+        depth += 1
+        e := &buf.exprs[cur]
+        if e.kind == .LocalRef {
+            lid := e.a
+            mut i := fctx.locals_env.len - 1
+            while i >= 0 {
+                if fctx.locals_env[i].local_id == lid {
+                    return fctx.locals_env[i].is_mut
+                }
+                i -= 1
+            }
+            if lid >= 0 && lid < buf.locals.len { return buf.locals[lid].is_mut }
+            return false
+        }
+        if e.kind == .Field || e.kind == .Index { cur = e.a }
+        else { return false }
+    }
+    false
+}
+
+pub fn is_hir_place_mutable(t: &ht.TypeTableBuilder, fctx: &FnLowerCtx, buf: &hb.FnArenaBuf, expr_id: i32) -> bool {
+    if expr_id < 0 || expr_id >= buf.exprs.len { return false }
+    if has_immut_indirection(&t, &buf, expr_id) { return false }
+    if has_any_deref(&buf, expr_id) { return true }
+    root_local_is_mut(&fctx, &buf, expr_id)
+}
+
+// =========================================================================
+// Expression construction / divergence / safety / assert helpers
+// =========================================================================
+
+pub fn def_resolved_ty(world: &hr.ResolvedWorld, def_id: i32) -> i32 {
+    if def_id < 0 || def_id >= world.type_defs.len { return -1 }
+    if world.type_defs[def_id].kind == .TypeAlias && world.type_defs[def_id].alias_target_ty >= 0 {
+        return world.type_defs[def_id].alias_target_ty
+    }
+    world.type_defs[def_id].concrete_ty
+}
+
+pub fn make_zero_expr(in_unsafe: bool, buf: &mut hb.FnArenaBuf, ty: i32, start: i32, end: i32) -> i32 {
+    if ty == ht.TY_BOOL {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.LitBool, ht.TY_BOOL, 0, 0, 0, 0, 0, 0, "false", in_unsafe, start, end))
+    }
+    if ty == ht.TY_STRING {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.LitStr, ht.TY_STRING, 0, 0, 0, 0, 0, 0, "", in_unsafe, start, end))
+    }
+    if hs.is_float_ty(ty) {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.LitFloat, ty, 0, 0, 0, 0, 0, 0, "0.0", in_unsafe, start, end))
+    }
+    if ty == ht.TY_UNIT {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.ConstRef, ht.TY_UNIT, 0, 0, 0, 0, 0, 0, "", in_unsafe, start, end))
+    }
+    if hs.is_int_ty(ty) || ty == ht.TY_RUNE || ty == ht.TY_PTR {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ty, 0, 0, 0, 0, 0, 0, "0", in_unsafe, start, end))
+    }
+    hb.buf_add_expr(&mut buf, hb.make_expr(.ConstRef, ty, 0, 0, 0, 0, 0, 0, "", in_unsafe, start, end))
+}
+
+pub fn make_default_expr(ws: &modules.ParsedWorkspace, world: &hr.ResolvedWorld, wctx: &mut WorkerCtx,
+    fctx: &FnLowerCtx, buf: &mut hb.FnArenaBuf, ty: i32, span_s: i32, span_e: i32) -> i32 {
+    in_u := fctx.cur_in_unsafe
+    if ty < 0 || ty >= wctx.ts.tb.entries.len || ty == ht.TY_ERROR {
+        return make_zero_expr(in_u, &mut buf, ty, span_s, span_e)
+    }
+    if ty == ht.TY_UNIT || ty == ht.TY_BOOL || ty == ht.TY_STRING ||
+        hs.is_float_ty(ty) || hs.is_int_ty(ty) || ty == ht.TY_RUNE || ty == ht.TY_PTR {
+        return make_zero_expr(in_u, &mut buf, ty, span_s, span_e)
+    }
+    te_kind := wctx.ts.tb.entries[ty].kind
+    empty_a: []i32 = []
+    empty_al := hb.buf_push_expr_list(&mut buf, &empty_a)
+    if te_kind == .TypeParam || hs.contains_type_param(&wctx.ts.tb, ty, 0) {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ty, -1, ty, 4, empty_al, 0, 0, "default", in_u, span_s, span_e))
+    }
+    if te_kind == .Array {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.ArrayLit, ty, 0, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+    }
+    mi := ht.builder_find_map_inst(&wctx.ts.tb, ty)
+    if mi >= 0 {
+        is_set := wctx.ts.tb.map_insts[mi].is_set
+        iname := if is_set { hb.INTRINSIC_SET_NEW } else { hb.INTRINSIC_MAP_NEW }
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ty, iname, ty, 3, empty_al, 0, 0, "", in_u, span_s, span_e))
+    }
+    if te_kind == .Enum && wctx.ts.tb.entries[ty].sem_tag == .Option {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, ty, 1, 0, 0, empty_al, 0, 0, "None", in_u, span_s, span_e))
+    }
+    if te_kind == .Tuple {
+        fs := wctx.ts.tb.entries[ty].inner_a
+        fc := wctx.ts.tb.entries[ty].count
+        mut elems: []i32 = []
+        for fi in 0..fc {
+            ft := wctx.ts.tb.fields[fs + fi].ty
+            elems.push(make_default_expr(&ws, &world, &mut wctx, &fctx, &mut buf, ft, span_s, span_e))
+        }
+        al := hb.buf_push_expr_list(&mut buf, &elems)
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.TupleLit, ty, 0, 0, 0, al, elems.len, 0, "", in_u, span_s, span_e))
+    }
+    if hr.type_satisfies_trait(&ws, &world, &wctx.ts, ty, "Default", 0) {
+        return hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ty, -1, ty, 4, empty_al, 0, 0, "default", in_u, span_s, span_e))
+    }
+    emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+        "type '" + ht.builder_type_name(&wctx.ts.tb, ty) + "' does not implement 'Default'")
+    make_zero_expr(in_u, &mut buf, ty, span_s, span_e)
+}
+
+pub fn assert_location_prefix(ws: &modules.ParsedWorkspace, world: &hr.ResolvedWorld, mod_id: i32, sp_s: i32) -> string {
+    if mod_id < 0 || mod_id >= world.n_mods || sp_s < 0 { return "assertion failed" }
+    src := if mod_id < world.n_ws_mods { hr.mod_src_ws(&ws, mod_id) } else { hr.mod_src_ex(&world, mod_id) }
+    if src.len == 0 { return "assertion failed" }
+    lim := if sp_s < src.len { sp_s } else { src.len }
+    mut line := 1
+    for i in 0..lim {
+        if src[i] == 10 { line += 1 }
+    }
+    fpath := if mod_id < world.mod_paths.len && world.mod_paths[mod_id] != "" { world.mod_paths[mod_id].clone() } else { "<source>" }
+    fpath + ":" + line.str() + ": assertion failed"
+}
+
+pub fn assert_cond_snippet(ws: &modules.ParsedWorkspace, world: &hr.ResolvedWorld, mod_id: i32, sp_s: i32, sp_e: i32) -> string {
+    if mod_id < 0 || mod_id >= world.n_mods || sp_s < 0 || sp_e <= sp_s { return "" }
+    src := if mod_id < world.n_ws_mods { hr.mod_src_ws(&ws, mod_id) } else { hr.mod_src_ex(&world, mod_id) }
+    if sp_s >= src.len { return "" }
+    end := if sp_e <= src.len { sp_e } else { src.len }
+    mut buf: []u8 = []
+    mut prev_ws := true
+    mut truncated := false
+    for i in sp_s..end {
+        b := src[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if !prev_ws {
+                buf.push(32)
+                prev_ws = true
+            }
+        } else {
+            if buf.len >= 160 && b.bit_and(192) != 128 {
+                truncated = true
+                break
+            }
+            buf.push(b)
+            prev_ws = false
+        }
+    }
+    while buf.len > 0 && buf[buf.len - 1] == 32 { _ := buf.pop() }
+    if truncated {
+        buf.push(46); buf.push(46); buf.push(46)
+    }
+    if buf.len == 0 { return "" }
+    match utf8.decode(&buf) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn build_assert_expr(buf: &mut hb.FnArenaBuf, cond_e: i32, msg_prefix: string, user_msg_e: i32, in_unsafe: bool, sp_s: i32, sp_e: i32) -> i32 {
+    not_cond := hb.buf_add_expr(&mut buf, hb.make_expr(.Unary, ht.TY_BOOL, cond_e, hb.UNOP_NOT, 0, 0, 0, 0, "!", in_unsafe, sp_s, sp_e))
+    false_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitBool, ht.TY_BOOL, 0, 0, 0, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+    pref_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitStr, ht.TY_STRING, 0, 0, 0, 0, 0, 0, msg_prefix.clone(), in_unsafe, sp_s, sp_e))
+    mut fail_args: []i32 = [false_e, pref_e]
+    if user_msg_e >= 0 { fail_args.push(user_msg_e) }
+    al := hb.buf_push_expr_list(&mut buf, &fail_args)
+    fail_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_UNIT, hb.INTRINSIC_ASSERT, -1, 3, al, fail_args.len, 0, "", in_unsafe, sp_s, sp_e))
+    hb.buf_add_expr(&mut buf, hb.make_expr(.If, ht.TY_UNIT, not_cond, fail_e, -1, 0, 0, 0, "", in_unsafe, sp_s, sp_e))
+}
+
+pub fn check_fn_ref_caps(world: &hr.ResolvedWorld, wctx: &mut WorkerCtx, fctx: &FnLowerCtx, fdi: i32, start: i32, end: i32) {
+    if fdi < 0 || fdi >= world.fn_defs.len { return }
+    req_caps := world.fn_defs[fdi].requires_caps
+    if req_caps == 0 { return }
+    caller_caps := if fctx.cur_mod >= 0 && fctx.cur_mod < world.mod_caps.len { world.mod_caps[fctx.cur_mod] } else { 0 }
+    missing := req_caps.bit_and(caller_caps.bit_not())
+    if missing != 0 {
+        emit_err(&mut wctx, fctx.cur_mod, .E5002, start, end,
+            "cannot take reference to function requiring capability " + hr.cap_names_for_mask(missing) +
+            " from module without that capability")
+    }
+}
+
+pub fn check_call_safety(world: &hr.ResolvedWorld, wctx: &mut WorkerCtx, fctx: &FnLowerCtx,
+    callee_mod: i32, is_unsafe: bool, req_caps: i32, start: i32, end: i32) {
+    _ := callee_mod
+    if is_unsafe && !fctx.cur_in_unsafe {
+        emit_err(&mut wctx, fctx.cur_mod, .E5001, start, end,
+            "call to unsafe function requires unsafe block")
+    }
+    if req_caps != 0 {
+        caller_caps := if fctx.cur_mod >= 0 && fctx.cur_mod < world.mod_caps.len { world.mod_caps[fctx.cur_mod] } else { 0 }
+        missing := req_caps.bit_and(caller_caps.bit_not())
+        if missing != 0 {
+            emit_err(&mut wctx, fctx.cur_mod, .E5002, start, end,
+                "call requires capability " + hr.cap_names_for_mask(missing) + " declared at module top")
+        }
+    }
+}
+
+pub fn type_implements_eq(world: &hr.ResolvedWorld, ts: &hr.TypeLowerState, ty: i32) -> bool {
+    base := hs.peel_ref_builder(&ts.tb, ty)
+    if base < 0 || base >= ts.tb.entries.len { return true }
+    k := ts.tb.entries[base].kind
+    if k == .Unit || k == .Bool || hs.is_int_ty(base) || k == .Rune || k == .String || k == .FatStr || k == .TypeParam || k == .Error {
+        return true
+    }
+    if k == .Array || k == .FixedArr || k == .FatSlice || k == .RegionSlice {
+        return type_implements_eq(&world, &ts, ts.tb.entries[base].inner_a)
+    }
+    if k == .Tuple {
+        te := &ts.tb.entries[base]
+        for fi in 0..te.count {
+            if !type_implements_eq(&world, &ts, ts.tb.fields[te.inner_a + fi].ty) { return false }
+        }
+        return true
+    }
+    if k == .Struct || k == .Enum {
+        te := &ts.tb.entries[base]
+        if te.sem_tag == .Option || te.sem_tag == .Result {
+            for vi in 0..te.count {
+                v := &ts.tb.variants[te.inner_a + vi]
+                for pi in 0..v.payload_count {
+                    if !type_implements_eq(&world, &ts, ts.tb.fields[v.payload_start + pi].ty) { return false }
+                }
+            }
+            return true
+        }
+        def_id := hr.find_type_def_for_ty(&world, &ts, base)
+        return hr.find_trait_method_on_def(&world, def_id, "Eq", "eq") >= 0
+    }
+    false
+}
+
+pub fn hir_stmt_diverges(buf: &hb.FnArenaBuf, sid: i32, depth: i32) -> bool {
+    if sid < 0 || sid >= buf.stmts.len || depth > 48 { return false }
+    st := &buf.stmts[sid]
+    if st.kind == .Return || st.kind == .Break || st.kind == .Continue { return true }
+    if st.kind == .Expr { return hir_expr_diverges(&buf, st.expr_a, depth + 1) }
+    if st.kind == .Block || st.kind == .UnsafeBlock || st.kind == .RegionBlock || st.kind == .TaskScope {
+        for i in 0..st.stmt_len {
+            if hir_stmt_diverges(&buf, buf.stmt_list[st.stmt_start + i], depth + 1) { return true }
+        }
+        return false
+    }
+    false
+}
+
+pub fn hir_expr_diverges(buf: &hb.FnArenaBuf, eid: i32, depth: i32) -> bool {
+    if eid < 0 || eid >= buf.exprs.len || depth > 48 { return false }
+    ex := &buf.exprs[eid]
+    if ex.kind == .Call && ex.c == 3 &&
+        (ex.a == hb.INTRINSIC_PANIC || ex.a == hb.INTRINSIC_UNREACHABLE || ex.a == hb.INTRINSIC_SYS_EXIT || ex.text == "abort") {
+        return true
+    }
+    if ex.kind == .If {
+        return ex.c >= 0 && hir_expr_diverges(&buf, ex.b, depth + 1) && hir_expr_diverges(&buf, ex.c, depth + 1)
+    }
+    if ex.kind == .Block {
+        if ex.a >= 0 && hir_stmt_diverges(&buf, ex.a, depth + 1) { return true }
+        if ex.b >= 0 && hir_expr_diverges(&buf, ex.b, depth + 1) { return true }
+        return false
+    }
+    if ex.kind == .Match {
+        if ex.arg_len < 3 { return false }
+        mut all_div := ex.arg_len >= 3
+        mut i := 0
+        while i + 2 < ex.arg_len {
+            if !hir_expr_diverges(&buf, buf.expr_list[ex.arg_start + i + 2], depth + 1) {
+                all_div = false
+                break
+            }
+            i += 3
+        }
+        return all_div
+    }
+    false
+}
+
+// =========================================================================
+// Direct INTRINSIC_* resolution (zero linear scan in MIR/downstream)
+// =========================================================================
+
+pub fn map_or_set_method_arity(is_set: bool, mname: &str) -> i32 {
+    if mname == "len" || mname == "is_empty" || mname == "clear" || mname == "values" { return 0 }
+    if mname == "reserve" || mname == "contains" || mname == "has" || mname == "index_of" ||
+        mname == "find_index" || mname == "key_at" || mname == "item_at" || mname == "at" ||
+        mname == "remove" || mname == "take" || mname == "take_at" || mname == "eq" {
+        return 1
+    }
+    if is_set {
+        if mname == "insert" || mname == "add" { return 1 }
+        return -1
+    }
+    if mname == "keys" { return 0 }
+    if mname == "get" || mname == "get_ref" || mname == "get_or_default" || mname == "at_mut" ||
+        mname == "get_mut" || mname == "value_at" || mname == "value_at_mut" ||
+        mname == "entry_or_default" || mname == "take_key" || mname == "take_key_at" {
+        return 1
+    }
+    if mname == "put" || mname == "put_new" || mname == "set" || mname == "get_or" ||
+        mname == "with_value" || mname == "update" || mname == "entry_or_insert" ||
+        mname == "entry_or_insert_with" {
+        return 2
+    }
+    if mname == "entry_modify_or_insert" { return 3 }
+    -1
+}
+
+pub fn map_method_intrinsic_id(is_set: bool, mname: &str) -> i32 {
+    if mname == "len" { return hb.INTRINSIC_MAP_LEN }
+    if mname == "is_empty" { return hb.INTRINSIC_MAP_IS_EMPTY }
+    if mname == "clear" { return hb.INTRINSIC_MAP_CLEAR }
+    if mname == "reserve" { return hb.INTRINSIC_MAP_RESERVE }
+    if mname == "contains" || mname == "has" { return hb.INTRINSIC_MAP_CONTAINS }
+    if mname == "index_of" { return hb.INTRINSIC_MAP_INDEX_OF }
+    if mname == "find_index" { return hb.INTRINSIC_MAP_FIND_INDEX }
+    if mname == "key_at" || mname == "item_at" || (is_set && mname == "at") { return hb.INTRINSIC_MAP_KEY_AT }
+    if mname == "remove" { return hb.INTRINSIC_MAP_REMOVE }
+    if mname == "take" { return hb.INTRINSIC_MAP_TAKE }
+    if mname == "take_at" { return hb.INTRINSIC_MAP_TAKE_AT }
+    if mname == "insert" || mname == "add" { return hb.INTRINSIC_SET_INSERT }
+    if mname == "keys" || (is_set && mname == "values") { return hb.INTRINSIC_MAP_KEYS }
+    if mname == "values" { return hb.INTRINSIC_MAP_VALUES }
+    if mname == "get" { return hb.INTRINSIC_MAP_GET }
+    if mname == "get_ref" { return hb.INTRINSIC_MAP_GET_REF }
+    if mname == "get_or_default" { return hb.INTRINSIC_MAP_GET_OR_DEFAULT }
+    if mname == "get_or" { return hb.INTRINSIC_MAP_GET_OR }
+    if mname == "at" || mname == "at_mut" || mname == "get_mut" { return hb.INTRINSIC_MAP_AT_MUT }
+    if mname == "value_at" { return hb.INTRINSIC_MAP_VAL_AT_REF }
+    if mname == "value_at_mut" { return hb.INTRINSIC_MAP_VAL_AT_MUT }
+    if mname == "put" || mname == "set" { return hb.INTRINSIC_MAP_PUT }
+    if mname == "put_new" { return hb.INTRINSIC_MAP_PUT_NEW }
+    hb.INTRINSIC_UNKNOWN
+}
+
+pub fn intrinsic_id_for_sys_name(name: &str) -> i32 {
+    if name == "__sys_arg_count" { return hb.INTRINSIC_SYS_ARG_COUNT }
+    if name == "__sys_arg" { return hb.INTRINSIC_SYS_ARG }
+    if name == "__sys_envp" { return hb.INTRINSIC_SYS_ENVP }
+    if name == "__sys_linux_syscall" { return hb.INTRINSIC_SYS_LINUX_SYSCALL }
+    if name == "__sys_pid" { return hb.INTRINSIC_SYS_PID }
+    if name == "__sys_now_ms" { return hb.INTRINSIC_SYS_NOW_MS }
+    if name == "__sys_read_text" { return hb.INTRINSIC_SYS_READ_TEXT }
+    if name == "__sys_read_u8" { return hb.INTRINSIC_SYS_READ_U8 }
+    if name == "__sys_metadata" { return hb.INTRINSIC_SYS_METADATA }
+    if name == "__sys_same_file" { return hb.INTRINSIC_SYS_SAME_FILE }
+    if name == "__sys_write_bytes" || name == "__sys_write_u8" { return hb.INTRINSIC_SYS_WRITE_BYTES }
+    if name == "__sys_make_executable" { return hb.INTRINSIC_SYS_MAKE_EXECUTABLE }
+    if name == "__sys_rename" { return hb.INTRINSIC_SYS_RENAME }
+    if name == "__sys_remove_file" { return hb.INTRINSIC_SYS_REMOVE_FILE }
+    if name == "__sys_decode_utf8" || name == "__sys_decode_u8" { return hb.INTRINSIC_SYS_DECODE_UTF8 }
+    if name == "__sys_decode_u8_range" { return hb.INTRINSIC_SYS_DECODE_U8_RANGE }
+    if name == "__sys_write_stderr" { return hb.INTRINSIC_SYS_WRITE_STDERR }
+    if name == "__sys_write_text" { return hb.INTRINSIC_SYS_WRITE_TEXT }
+    if name == "__sys_append_text" { return hb.INTRINSIC_SYS_APPEND_TEXT }
+    if name == "__sys_mkdir" { return hb.INTRINSIC_SYS_MKDIR }
+    if name == "__sys_remove_dir" { return hb.INTRINSIC_SYS_REMOVE_DIR }
+    if name == "__sys_memory_copy" { return hb.INTRINSIC_SYS_MEM_COPY }
+    if name == "__sys_memory_equal" { return hb.INTRINSIC_SYS_MEM_EQUAL }
+    if name == "__sys_memory_zero" { return hb.INTRINSIC_SYS_MEM_ZERO }
+    if name == "__sys_atomic_load_i64" { return hb.INTRINSIC_SYS_ATOMIC_LOAD }
+    if name == "__sys_atomic_store_i64" { return hb.INTRINSIC_SYS_ATOMIC_STORE }
+    if name == "__sys_atomic_cas_i64" { return hb.INTRINSIC_SYS_ATOMIC_CAS }
+    if name == "__sys_atomic_fetch_add_i64" { return hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD }
+    if name == "__sys_atomic_load_u32" { return hb.INTRINSIC_SYS_ATOMIC_LOAD_U32 }
+    if name == "__sys_atomic_store_u32" { return hb.INTRINSIC_SYS_ATOMIC_STORE_U32 }
+    if name == "__sys_atomic_cas_u32" { return hb.INTRINSIC_SYS_ATOMIC_CAS_U32 }
+    if name == "__sys_atomic_fetch_add_u32" { return hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD_U32 }
+    if name == "__sys_atomic_fence" { return hb.INTRINSIC_SYS_ATOMIC_FENCE }
+    if name == "__sys_icache_invalidate" { return hb.INTRINSIC_SYS_ICACHE_INVALIDATE }
+    if name == "__sys_fp_get_control" { return hb.INTRINSIC_SYS_FP_GET_CONTROL }
+    if name == "__sys_fp_set_control" { return hb.INTRINSIC_SYS_FP_SET_CONTROL }
+    if name == "__sys_pool_alloc_try" { return hb.INTRINSIC_SYS_POOL_ALLOC_TRY }
+    if name == "__sys_pool_free" { return hb.INTRINSIC_SYS_POOL_FREE }
+    if name == "__sys_bytes_equal" { return hb.INTRINSIC_SYS_BYTES_EQUAL }
+    if name == "__sys_bytes_extend" { return hb.INTRINSIC_SYS_BYTES_EXTEND }
+    if name == "__sys_bytes_append_text" { return hb.INTRINSIC_SYS_BYTES_APPEND_TEXT }
+    if name == "__sys_copy_valid_utf8" { return hb.INTRINSIC_SYS_COPY_VALID_UTF8 }
+    if name == "__sys_net_listen" { return hb.INTRINSIC_SYS_NET_LISTEN }
+    if name == "__sys_net_accept" { return hb.INTRINSIC_SYS_NET_ACCEPT }
+    if name == "__sys_net_connect" { return hb.INTRINSIC_SYS_NET_CONNECT }
+    if name == "__sys_net_read" { return hb.INTRINSIC_SYS_NET_READ }
+    if name == "__sys_net_peek" { return hb.INTRINSIC_SYS_NET_PEEK }
+    if name == "__sys_net_write" { return hb.INTRINSIC_SYS_NET_WRITE }
+    if name == "__sys_fd_write" { return hb.INTRINSIC_SYS_FD_WRITE }
+    if name == "__sys_net_poll" { return hb.INTRINSIC_SYS_NET_POLL }
+    if name == "__sys_net_set_nonblocking" { return hb.INTRINSIC_SYS_NET_SET_NONBLOCKING }
+    if name == "__sys_net_set_nodelay" { return hb.INTRINSIC_SYS_NET_SET_NODELAY }
+    if name == "__sys_net_local_port" { return hb.INTRINSIC_SYS_NET_LOCAL_PORT }
+    if name == "__sys_net_shutdown_write" { return hb.INTRINSIC_SYS_NET_SHUTDOWN_WRITE }
+    if name == "__sys_net_close" { return hb.INTRINSIC_SYS_NET_CLOSE }
+    hb.INTRINSIC_UNKNOWN
+}
+
+pub fn intrinsic_id_for_simd_name(name: &str) -> i32 {
+    if name == "__simd_f32x4_add" { return hb.INTRINSIC_SIMD_F32X4_ADD }
+    if name == "__simd_f32x4_sub" { return hb.INTRINSIC_SIMD_F32X4_SUB }
+    if name == "__simd_f32x4_mul" { return hb.INTRINSIC_SIMD_F32X4_MUL }
+    if name == "__simd_f32x4_div" { return hb.INTRINSIC_SIMD_F32X4_DIV }
+    if name == "__simd_f32x4_fma" { return hb.INTRINSIC_SIMD_F32X4_FMA }
+    if name == "__simd_f32x4_sqrt" { return hb.INTRINSIC_SIMD_F32X4_SQRT }
+    if name == "__simd_f32x4_abs" { return hb.INTRINSIC_SIMD_F32X4_ABS }
+    if name == "__simd_f32x4_neg" { return hb.INTRINSIC_SIMD_F32X4_NEG }
+    if name == "__simd_f32x4_min" { return hb.INTRINSIC_SIMD_F32X4_MIN }
+    if name == "__simd_f32x4_max" { return hb.INTRINSIC_SIMD_F32X4_MAX }
+    if name == "__simd_f64x2_add" { return hb.INTRINSIC_SIMD_F64X2_ADD }
+    if name == "__simd_f64x2_sub" { return hb.INTRINSIC_SIMD_F64X2_SUB }
+    if name == "__simd_f64x2_mul" { return hb.INTRINSIC_SIMD_F64X2_MUL }
+    if name == "__simd_f64x2_div" { return hb.INTRINSIC_SIMD_F64X2_DIV }
+    if name == "__simd_f64x2_fma" { return hb.INTRINSIC_SIMD_F64X2_FMA }
+    if name == "__simd_f64x2_sqrt" { return hb.INTRINSIC_SIMD_F64X2_SQRT }
+    if name == "__simd_f64x2_abs" { return hb.INTRINSIC_SIMD_F64X2_ABS }
+    if name == "__simd_f64x2_neg" { return hb.INTRINSIC_SIMD_F64X2_NEG }
+    if name == "__simd_f64x2_min" { return hb.INTRINSIC_SIMD_F64X2_MIN }
+    if name == "__simd_f64x2_max" { return hb.INTRINSIC_SIMD_F64X2_MAX }
+    if name == "__simd_f64x2_round_f32" { return hb.INTRINSIC_SIMD_F64X2_ROUND_F32 }
+    if name == "__simd_i32x4_add" { return hb.INTRINSIC_SIMD_I32X4_ADD }
+    if name == "__simd_i32x4_sub" { return hb.INTRINSIC_SIMD_I32X4_SUB }
+    if name == "__simd_i32x4_mul" { return hb.INTRINSIC_SIMD_I32X4_MUL }
+    if name == "__simd_i32x4_min" { return hb.INTRINSIC_SIMD_I32X4_MIN }
+    if name == "__simd_i32x4_max" { return hb.INTRINSIC_SIMD_I32X4_MAX }
+    if name == "__simd_u32x4_min" { return hb.INTRINSIC_SIMD_U32X4_MIN }
+    if name == "__simd_u32x4_max" { return hb.INTRINSIC_SIMD_U32X4_MAX }
+    if name == "__simd_u32x4_swap_bytes" { return hb.INTRINSIC_SIMD_U32X4_SWAP_BYTES }
+    if name == "__simd_u16x8_swap_bytes" { return hb.INTRINSIC_SIMD_U16X8_SWAP_BYTES }
+    if name == "__simd_u8x16_add" { return hb.INTRINSIC_SIMD_U8X16_ADD }
+    if name == "__simd_u8x16_sub" { return hb.INTRINSIC_SIMD_U8X16_SUB }
+    if name == "__simd_u8x16_sat_add" { return hb.INTRINSIC_SIMD_U8X16_SAT_ADD }
+    if name == "__simd_u8x16_sat_sub" { return hb.INTRINSIC_SIMD_U8X16_SAT_SUB }
+    if name == "__simd_u8x16_swizzle" { return hb.INTRINSIC_SIMD_U8X16_SWIZZLE }
+    if name == "__simd_v128_and" { return hb.INTRINSIC_SIMD_V128_AND }
+    if name == "__simd_v128_or" { return hb.INTRINSIC_SIMD_V128_OR }
+    if name == "__simd_v128_xor" { return hb.INTRINSIC_SIMD_V128_XOR }
+    if name == "__simd_v128_not" { return hb.INTRINSIC_SIMD_V128_NOT }
+    hb.INTRINSIC_UNKNOWN
+}
+
+pub fn intrinsic_id_for_free_name(name: &str) -> i32 {
+    if name.len >= 6 && name[0..6] == "__sys_" {
+        return intrinsic_id_for_sys_name(name)
+    }
+    if name.len >= 7 && name[0..7] == "__simd_" {
+        return intrinsic_id_for_simd_name(name)
+    }
+    if name.len >= 7 && name[0..7] == "__sync_" {
+        if name == "__sync_needs_pool" { return hb.INTRINSIC_SYNC_NEEDS_POOL }
+        if name == "__sync_pack" { return hb.INTRINSIC_SYNC_PACK }
+        if name == "__sync_freeze" { return hb.INTRINSIC_SYNC_FREEZE }
+        if name == "__sync_unpack" { return hb.INTRINSIC_SYNC_UNPACK }
+        if name == "__sync_drop_packed" { return hb.INTRINSIC_SYNC_DROP_PACKED }
+        if name == "__sync_borrow_ref" { return hb.INTRINSIC_SYNC_BORROW_REF }
+        if name == "__sync_thread_token" { return hb.INTRINSIC_SYNC_THREAD_TOKEN }
+        if name == "__sync_iso_clone" { return hb.INTRINSIC_SYNC_ISO_CLONE }
+        if name == "__sync_shell_drop" { return hb.INTRINSIC_SYNC_SHELL_DROP }
+        return hb.INTRINSIC_UNKNOWN
+    }
+    if name.len >= 5 && name[0..5] == "load_" {
+        if name == "load_ptr" { return hb.INTRINSIC_LOAD_PTR }
+        if name == "load_i8" { return hb.INTRINSIC_LOAD_I8 }
+        if name == "load_i16" { return hb.INTRINSIC_LOAD_I16 }
+        if name == "load_i32" { return hb.INTRINSIC_LOAD_I32 }
+        if name == "load_i64" { return hb.INTRINSIC_LOAD_I64 }
+        if name == "load_u8" { return hb.INTRINSIC_LOAD_U8 }
+        if name == "load_u16" { return hb.INTRINSIC_LOAD_U16 }
+        if name == "load_u32" { return hb.INTRINSIC_LOAD_U32 }
+        if name == "load_u64" { return hb.INTRINSIC_LOAD_U64 }
+        return hb.INTRINSIC_UNKNOWN
+    }
+    if name.len >= 6 && name[0..6] == "store_" {
+        if name == "store_ptr" { return hb.INTRINSIC_STORE_PTR }
+        if name == "store_i8" { return hb.INTRINSIC_STORE_I8 }
+        if name == "store_i16" { return hb.INTRINSIC_STORE_I16 }
+        if name == "store_i32" { return hb.INTRINSIC_STORE_I32 }
+        if name == "store_i64" { return hb.INTRINSIC_STORE_I64 }
+        if name == "store_u8" { return hb.INTRINSIC_STORE_U8 }
+        if name == "store_u16" { return hb.INTRINSIC_STORE_U16 }
+        if name == "store_u32" { return hb.INTRINSIC_STORE_U32 }
+        if name == "store_u64" { return hb.INTRINSIC_STORE_U64 }
+        return hb.INTRINSIC_UNKNOWN
+    }
+    if name.len >= 4 && name[0..4] == "sys." {
+        if name == "sys.exit" { return hb.INTRINSIC_SYS_EXIT }
+        if name == "sys.args" { return hb.INTRINSIC_SYS_ARGS }
+        if name == "sys.env" { return hb.INTRINSIC_SYS_ENV }
+        if name == "sys.read_file" { return hb.INTRINSIC_SYS_READ_FILE }
+        if name == "sys.write_file" { return hb.INTRINSIC_SYS_WRITE_FILE }
+        if name == "sys.clock" || name == "sys.monotonic_ns" { return hb.INTRINSIC_SYS_CLOCK }
+        if name == "sys.alloc" { return hb.INTRINSIC_SYS_ALLOC }
+        if name == "sys.free" { return hb.INTRINSIC_SYS_FREE }
+        if name == "sys.stderr" { return hb.INTRINSIC_SYS_STDERR }
+        return hb.INTRINSIC_SYS_OTHER
+    }
+    if name == "print" { return hb.INTRINSIC_PRINT }
+    if name == "eprint" { return hb.INTRINSIC_EPRINT }
+    if name == "assert" { return hb.INTRINSIC_ASSERT }
+    if name == "panic" { return hb.INTRINSIC_PANIC }
+    if name == "unreachable" { return hb.INTRINSIC_UNREACHABLE }
+    if name == "target_is" { return hb.INTRINSIC_TARGET_IS }
+    if name == "size_of" { return hb.INTRINSIC_SIZE_OF }
+    if name == "align_of" { return hb.INTRINSIC_ALIGN_OF }
+    if name == "offset_of" { return hb.INTRINSIC_OFFSET_OF }
+    if name == "zeroed" { return hb.INTRINSIC_ZEROED }
+    if name == "static_bytes" { return hb.INTRINSIC_STATIC_BYTES }
+    if name == "bytes_view" { return hb.INTRINSIC_BYTES_VIEW }
+    if name == "from_bits" { return hb.INTRINSIC_FLOAT_FROM_BITS }
+    if name == "from_u32_bits" || name == "from_u64_bits" { return hb.INTRINSIC_FLOAT_FROM_U_BITS }
+    if name == "null" { return hb.INTRINSIC_PTR_NULL }
+    if name == "null_mut" { return hb.INTRINSIC_PTR_NULL_MUT }
+    if name == "__fixed_from_array" { return hb.INTRINSIC_FIXED_FROM_ARRAY }
+    hb.INTRINSIC_UNKNOWN
+}
+
+fn arr_mut_intrinsic_id(mname: &str) -> i32 {
+    if mname == "push" { return hb.INTRINSIC_ARR_PUSH }
+    if mname == "try_push" { return hb.INTRINSIC_ARR_TRY_PUSH }
+    if mname == "pop" { return hb.INTRINSIC_ARR_POP }
+    if mname == "clear" { return hb.INTRINSIC_ARR_CLEAR }
+    if mname == "reserve" { return hb.INTRINSIC_ARR_RESERVE }
+    if mname == "try_reserve" { return hb.INTRINSIC_ARR_TRY_RESERVE }
+    if mname == "remove" { return hb.INTRINSIC_ARR_REMOVE }
+    if mname == "truncate" { return hb.INTRINSIC_ARR_TRUNCATE }
+    if mname == "swap" { return hb.INTRINSIC_ARR_SWAP }
+    hb.INTRINSIC_UNKNOWN
+}
+
+fn float_method_intrinsic_id(mname: &str) -> i32 {
+    if mname == "to_bits" { return hb.INTRINSIC_FLOAT_TO_BITS }
+    if mname == "to_u32_bits" || mname == "to_u64_bits" { return hb.INTRINSIC_FLOAT_TO_U_BITS }
+    if mname == "mul_add" { return hb.INTRINSIC_FLOAT_MUL_ADD }
+    if mname == "is_nan" { return hb.INTRINSIC_FLOAT_IS_NAN }
+    if mname == "is_finite" { return hb.INTRINSIC_FLOAT_IS_FINITE }
+    if mname == "is_infinite" { return hb.INTRINSIC_FLOAT_IS_INFINITE }
+    if mname == "is_sign_negative" { return hb.INTRINSIC_FLOAT_IS_SIGN_NEG }
+    if mname == "abs" { return hb.INTRINSIC_MATH_ABS }
+    if mname == "sqrt" { return hb.INTRINSIC_FLOAT_SQRT }
+    if mname == "floor" { return hb.INTRINSIC_FLOAT_FLOOR }
+    if mname == "ceil" { return hb.INTRINSIC_FLOAT_CEIL }
+    if mname == "round" { return hb.INTRINSIC_FLOAT_ROUND }
+    if mname == "round_ties_even" { return hb.INTRINSIC_FLOAT_ROUND_EVEN }
+    if mname == "trunc" { return hb.INTRINSIC_FLOAT_TRUNC }
+    hb.INTRINSIC_UNKNOWN
+}
+
+fn int_method_intrinsic_id(mname: &str) -> i32 {
+    if mname == "bit_or" { return hb.INTRINSIC_INT_BIT_OR }
+    if mname == "bit_and" { return hb.INTRINSIC_INT_BIT_AND }
+    if mname == "bit_xor" { return hb.INTRINSIC_INT_BIT_XOR }
+    if mname == "bit_not" { return hb.INTRINSIC_INT_BIT_NOT }
+    if mname == "shl" { return hb.INTRINSIC_INT_SHL }
+    if mname == "shr" { return hb.INTRINSIC_INT_SHR }
+    if mname == "wrapping_add" { return hb.INTRINSIC_INT_WRAPPING_ADD }
+    if mname == "wrapping_sub" { return hb.INTRINSIC_INT_WRAPPING_SUB }
+    if mname == "wrapping_mul" { return hb.INTRINSIC_INT_WRAPPING_MUL }
+    if mname == "saturating_add" { return hb.INTRINSIC_INT_SAT_ADD }
+    if mname == "saturating_sub" { return hb.INTRINSIC_INT_SAT_SUB }
+    if mname == "saturating_mul" { return hb.INTRINSIC_INT_SAT_MUL }
+    if mname == "abs" { return hb.INTRINSIC_MATH_ABS }
+    if mname == "min" { return hb.INTRINSIC_INT_MIN }
+    if mname == "max" { return hb.INTRINSIC_INT_MAX }
+    if mname == "clamp" { return hb.INTRINSIC_INT_CLAMP }
+    if mname == "rotate_left" { return hb.INTRINSIC_INT_ROT_L }
+    if mname == "rotate_right" { return hb.INTRINSIC_INT_ROT_R }
+    if mname == "swap_bytes" { return hb.INTRINSIC_INT_SWAP_BYTES }
+    if mname == "reverse_bits" { return hb.INTRINSIC_INT_REV_BITS }
+    if mname == "leading_zeros" { return hb.INTRINSIC_INT_CLZ }
+    if mname == "trailing_zeros" { return hb.INTRINSIC_INT_CTZ }
+    if mname == "count_ones" { return hb.INTRINSIC_INT_POPCNT }
+    if mname == "count_zeros" { return hb.INTRINSIC_INT_COUNT_ZEROS }
+    if mname == "cast_unsigned" || mname == "cast_signed" { return hb.INTRINSIC_INT_CAST_SIGN }
+    hb.INTRINSIC_UNKNOWN
+}
+
+// =========================================================================
+// Extracted lower_builtin_method
+// =========================================================================
+
+pub struct BuiltinArgPlan {
+    prim_fdi: i32,
+    arg_hints: []i32,
+}
+
+pub fn task_spawn_arg_hint(tb: &ht.TypeTableBuilder, w_sig_id: i32, ai: i32) -> i32 {
+    if ai <= 0 || w_sig_id < 0 { return -1 }
+    wp_cnt := ht.builder_callable_param_count(&tb, w_sig_id)
+    wp_st := ht.builder_callable_param_start(&tb, w_sig_id)
+    if ai - 1 >= wp_cnt { return -1 }
+    cand_ty := tb.params[wp_st + ai - 1].ty
+    if cand_ty >= 0 && cand_ty < tb.entries.len {
+        ck := tb.entries[cand_ty].kind
+        if ck == .Ref { return tb.entries[cand_ty].inner_a }
+        if ck != .MutRef && ck != .FatSlice && ck != .FatStr { return cand_ty }
+    }
+    -1
+}
+
+fn fill_hints(n: i32, val: i32) -> []i32 {
+    mut out: []i32 = []
+    for _ in 0..n { out.push(val) }
+    out
+}
+
+pub fn plan_builtin_method(
+    world: &hr.ResolvedWorld,
+    tb: &mut ht.TypeTableBuilder,
+    cur_mod: i32,
+    recv_ty: i32,
+    mname_in: string,
+    arg_count: i32,
+) -> BuiltinArgPlan {
+    mname := mname_in.as_str()
+    mut base_ty := if recv_ty >= 0 && recv_ty < tb.entries.len { recv_ty } else { ht.TY_ERROR }
+    mut d := 0
+    while base_ty >= 0 && base_ty < tb.entries.len && d < 16 {
+        ck := tb.entries[base_ty].kind
+        if ck == .MutRef || ck == .Ref {
+            base_ty = tb.entries[base_ty].inner_a
+            d += 1
+        } else { break }
+    }
+    if base_ty < 0 || base_ty >= tb.entries.len { base_ty = ht.TY_ERROR }
+    bk := tb.entries[base_ty].kind
+    btag := tb.entries[base_ty].sem_tag
+    if base_ty == world.region_handle_ty && mname == "alloc" {
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, ht.TY_I32) }
+    }
+    if base_ty == world.task_scope_handle_ty && mname == "wait_any" {
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, -1) }
+    }
+    if mname == "__dunder_module_format_integer" || mname == "__dunder_module_format_string" || mname == "__dunder_module_format_fixed" {
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, ht.TY_STRING) }
+    }
+    if bk == .RawConst || bk == .RawMut {
+        if (mname == "write" || mname == "write_unaligned") && arg_count == 1 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [tb.entries[base_ty].inner_a] }
+        }
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, -1) }
+    }
+    if (bk == .Array && (mname == "push" || mname == "try_push" || mname == "reserve" || mname == "try_reserve" ||
+        mname == "remove" || mname == "truncate" || mname == "swap" || mname == "pop" || mname == "clear")) ||
+        (bk == .FixedArr && mname == "swap") {
+        hint := if mname == "push" || mname == "try_push" { tb.entries[base_ty].inner_a } else { ht.TY_I32 }
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, hint) }
+    }
+    if hs.is_float_ty(base_ty) {
+        if float_method_intrinsic_id(mname) != hb.INTRINSIC_UNKNOWN {
+            hints := if mname == "mul_add" { fill_hints(arg_count, base_ty) } else { [] }
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: move hints }
+        }
+    }
+    if hs.is_int_ty(base_ty) {
+        if int_method_intrinsic_id(mname) != hb.INTRINSIC_UNKNOWN {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, base_ty) }
+        }
+    }
+    map_mi := ht.builder_find_map_inst(&tb, base_ty)
+    if map_mi >= 0 {
+        k_ty := tb.map_insts[map_mi].key_ty
+        v_ty := tb.map_insts[map_mi].val_ty
+        is_set := tb.map_insts[map_mi].is_set
+        if !is_set && (mname == "with_value" || mname == "update") && arg_count == 2 {
+            is_upd := mname == "update"
+            val_ref_ty := if is_upd { ht.add_mut_ref(&mut tb, v_ty) } else { ht.add_ref(&mut tb, v_ty) }
+            empty_c: []ht.FieldEntry = []
+            c_params: []ht.ParamEntry = [ht.ParamEntry { ty: val_ref_ty, mode: if is_upd { .MutBorrow } else { .SharedBorrow } }]
+            empty_fr: []ht.FromEdge = []
+            exp_cb_ty := ht.add_closure_env(&mut tb, "FnMut", cur_mod, true, false, true, &empty_c, &c_params, ht.TY_UNIT, &empty_fr)
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [k_ty, exp_cb_ty] }
+        }
+        if !is_set && mname == "entry_or_insert" && arg_count == 2 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [k_ty, v_ty] }
+        }
+        if !is_set && mname == "entry_or_default" && arg_count == 1 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [k_ty] }
+        }
+        if !is_set && mname == "entry_or_insert_with" && arg_count == 2 {
+            empty_c: []ht.FieldEntry = []
+            empty_p: []ht.ParamEntry = []
+            empty_fr: []ht.FromEdge = []
+            exp_cb := ht.add_closure_env(&mut tb, "FnOnce", cur_mod, true, false, false, &empty_c, &empty_p, v_ty, &empty_fr)
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [k_ty, exp_cb] }
+        }
+        if !is_set && mname == "entry_modify_or_insert" && arg_count == 3 {
+            val_ref_t := ht.add_mut_ref(&mut tb, v_ty)
+            empty_c: []ht.FieldEntry = []
+            c_params: []ht.ParamEntry = [ht.ParamEntry { ty: val_ref_t, mode: .MutBorrow }]
+            empty_fr: []ht.FromEdge = []
+            exp_cb := ht.add_closure_env(&mut tb, "FnMut", cur_mod, true, false, true, &empty_c, &c_params, ht.TY_UNIT, &empty_fr)
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [k_ty, exp_cb, v_ty] }
+        }
+        if !is_set && mname == "take_key" && arg_count == 1 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [k_ty] }
+        }
+        if !is_set && mname == "take_key_at" && arg_count == 1 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [ht.TY_I32] }
+        }
+        mut out: []i32 = []
+        for ai in 0..arg_count {
+            exp_a := if (mname == "put" || mname == "put_new" || mname == "set") && ai == 0 { k_ty }
+                else if (mname == "put" || mname == "put_new" || mname == "set") && ai == 1 { v_ty }
+                else if (mname == "get" || mname == "get_ref" || mname == "get_or_default" || mname == "contains" || mname == "has" ||
+                    mname == "index_of" || mname == "find_index" || mname == "remove" || mname == "take" ||
+                    mname == "insert" || mname == "add" || mname == "at_mut" || mname == "get_mut" ||
+                    (!is_set && mname == "at")) && ai == 0 { k_ty }
+                else if mname == "get_or" && ai == 0 { k_ty }
+                else if mname == "get_or" && ai == 1 { v_ty }
+                else if mname == "key_at" || mname == "value_at" || mname == "value_at_mut" || (is_set && mname == "at") ||
+                    mname == "item_at" || mname == "reserve" || mname == "take_at" { ht.TY_I32 }
+                else { -1 }
+            out.push(exp_a)
+        }
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: move out }
+    }
+    if bk == .Enum && (btag == .Option || btag == .Result) {
+        if mname == "unwrap_or" && arg_count == 1 {
+            inner := ht.builder_variant_payload_type(&tb, base_ty, 0, 0)
+            rty := if inner >= 0 { inner } else { ht.TY_UNIT }
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [rty] }
+        }
+        if mname == "expect" && arg_count == 1 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [ht.TY_STRING] }
+        }
+        if (mname == "map" || mname == "map_err" || mname == "and_then" || mname == "unwrap_or_else" || mname == "ok_or" || mname == "ok_or_else") && arg_count == 1 {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [-1] }
+        }
+    }
+    is_opt_res_eq := bk == .Enum && (btag == .Option || btag == .Result)
+    if mname == "eq" && arg_count == 1 && (hs.is_int_ty(base_ty) || hs.is_float_ty(base_ty) ||
+        base_ty == ht.TY_BOOL || base_ty == ht.TY_RUNE || base_ty == ht.TY_PTR || base_ty == ht.TY_STRING ||
+        bk == .FatStr || bk == .Array || bk == .FixedArr || bk == .FatSlice || bk == .RegionSlice ||
+        bk == .Tuple || is_opt_res_eq || map_mi >= 0) {
+        return BuiltinArgPlan { prim_fdi: -1, arg_hints: [base_ty] }
+    }
+    if base_ty >= 0 && base_ty < tb.entries.len && bk != .TypeParam &&
+        mname != "str" && mname != "hash" && mname != "clone" &&
+        world.prim_method_tys.contains(i64(base_ty)) {
+        msym := world.interner.find(mname)
+        if msym >= 0 {
+            found_prim_fd := world.prim_method_index.get_or(hr.pack_pair(base_ty, msym), -1)
+            if found_prim_fd >= 0 {
+                return BuiltinArgPlan { prim_fdi: found_prim_fd, arg_hints: [] }
+            }
+        }
+    }
+    if base_ty >= 0 && base_ty < tb.entries.len && bk != .Error && bk != .TypeParam &&
+        !hs.contains_type_param(&tb, base_ty, 0) &&
+        ht.builder_find_map_inst(&tb, base_ty) < 0 {
+        is_enc_builtin := mname == "encode_json" && (bk == .Array || bk == .FixedArr || bk == .Tuple ||
+            (bk == .Enum && (btag == .Option || btag == .Result)))
+        is_known_trait_m := is_enc_builtin || mname == "cmp" || mname == "hash" ||
+            mname == "str" || mname == "eq" || mname == "clone" || mname == "next"
+        if !is_known_trait_m {
+            return BuiltinArgPlan { prim_fdi: -1, arg_hints: [] }
+        }
+    }
+    BuiltinArgPlan { prim_fdi: -1, arg_hints: fill_hints(arg_count, -1) }
+}
+
+pub fn lower_builtin_method(
+    ws: &modules.ParsedWorkspace,
+    world: &hr.ResolvedWorld,
+    wctx: &mut WorkerCtx,
+    fctx: &mut FnLowerCtx,
+    buf: &mut hb.FnArenaBuf,
+    recv_expr: i32,
+    recv_ty: i32,
+    mname_in: string,
+    arg_start: i32,
+    arg_count: i32,
+    ta_start: i32,
+    ta_count: i32,
+    expected_ty: i32,
+    span_s: i32,
+    span_e: i32,
+    pre_args: &[]i32,
+) -> BuiltinMethodResult {
+    mname := mname_in.as_str()
+    m := if fctx.cur_mod < world.n_ws_mods { hr.mod_ast_ws(&ws, fctx.cur_mod) } else { hr.mod_ast_ex(&world, fctx.cur_mod) }
+    safe_recv_ty := if recv_ty >= 0 && recv_ty < wctx.ts.tb.entries.len { recv_ty } else { ht.TY_ERROR }
+    in_u := fctx.cur_in_unsafe
+
+    // Auto-deref `&mut T` / `&T` receiver layers for builtin methods
+    mut base_expr := recv_expr
+    mut base_ty := safe_recv_ty
+    mut is_mut_ref_recv := false
+    mut deref_depth := 0
+    while base_ty >= 0 && base_ty < wctx.ts.tb.entries.len && deref_depth < 16 {
+        ck := wctx.ts.tb.entries[base_ty].kind
+        if ck == .MutRef {
+            base_ty = wctx.ts.tb.entries[base_ty].inner_a
+            base_expr = hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, base_ty, base_expr, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            is_mut_ref_recv = true
+            deref_depth += 1
+        } else if ck == .Ref {
+            base_ty = wctx.ts.tb.entries[base_ty].inner_a
+            base_expr = hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, base_ty, base_expr, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            deref_depth += 1
+        } else {
+            break
+        }
+    }
+    if base_ty < 0 || base_ty >= wctx.ts.tb.entries.len { base_ty = ht.TY_ERROR }
+    bk := wctx.ts.tb.entries[base_ty].kind
+    btag := wctx.ts.tb.entries[base_ty].sem_tag
+
+    // Region allocator `scratch.alloc(n)` -> RegionSlice<elem>
+    if base_ty == world.region_handle_ty && mname == "alloc" {
+        mut elem_ty := ht.TY_I32
+        if expected_ty >= 0 && expected_ty < wctx.ts.tb.entries.len {
+            ek := wctx.ts.tb.entries[expected_ty].kind
+            if ek == .Array || ek == .FatSlice || ek == .RegionSlice {
+                elem_ty = wctx.ts.tb.entries[expected_ty].inner_a
+            }
+        }
+        if elem_ty >= 0 && elem_ty < wctx.ts.tb.entries.len &&
+            (ht.builder_has_flag(&wctx.ts.tb, elem_ty, ht.TF_RESOURCE) || ht.builder_has_flag(&wctx.ts.tb, elem_ty, ht.TF_SELF_DISPOSE)) {
+            emit_err(&mut wctx, fctx.cur_mod, .E3099, span_s, span_e,
+                "scratch elements must be numeric, bool, rune or plain value records")
+        }
+        rslice_ty := ht.add_region_slice(&mut wctx.ts.tb, elem_ty)
+        mut args: []i32 = []
+        for ai in 0..arg_count {
+            args.push(pre_args[ai])
+        }
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Slice, rslice_ty, base_expr, 0, 0, alist, args.len, 0, "alloc", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // TaskScope `s.spawn(worker, args...)` -> Task<ret>
+    if base_ty == world.task_scope_handle_ty && mname == "spawn" {
+        ht.compute_layouts(&mut wctx.ts.tb)
+        mut sc_idx := -1
+        if buf.exprs[base_expr].kind == .LocalRef {
+            sc_lid := buf.exprs[base_expr].a
+            mut si_k := fctx.task_scopes.len - 1
+            while si_k >= 0 {
+                if fctx.task_scopes[si_k].local_id == sc_lid { sc_idx = si_k; break }
+                si_k -= 1
+            }
+        }
+        sc_grants := if sc_idx >= 0 { fctx.task_scopes[sc_idx].grants_mask } else { 0 }
+        sc_has_ws := sc_idx >= 0 && fctx.task_scopes[sc_idx].has_ws
+        sc_ws_ty := if sc_idx >= 0 { fctx.task_scopes[sc_idx].ws_ty } else { -1 }
+        sc_has_sh := sc_idx >= 0 && fctx.task_scopes[sc_idx].has_shared
+        sc_sh_ty := if sc_idx >= 0 { fctx.task_scopes[sc_idx].shared_ty } else { -1 }
+
+        mut args: []i32 = [base_expr]
+        mut ret_inner := ht.TY_I32
+        mut w_sig_id := -1
+        mut w_fid := -1
+        for ai in 0..arg_count {
+            ca := &m.call_args[arg_start + ai]
+            mut exp_arg := -1
+            if ai > 0 && w_sig_id >= 0 {
+                wp_cnt := ht.builder_callable_param_count(&wctx.ts.tb, w_sig_id)
+                wp_st := ht.builder_callable_param_start(&wctx.ts.tb, w_sig_id)
+                if ai - 1 < wp_cnt {
+                    cand_ty := wctx.ts.tb.params[wp_st + ai - 1].ty
+                    if cand_ty >= 0 && cand_ty < wctx.ts.tb.entries.len {
+                        ck := wctx.ts.tb.entries[cand_ty].kind
+                        if ck == .Ref {
+                            exp_arg = wctx.ts.tb.entries[cand_ty].inner_a
+                        } else if ck != .MutRef && ck != .FatSlice && ck != .FatStr {
+                            exp_arg = cand_ty
+                        }
+                    }
+                }
+            }
+            mut ae := pre_args[ai]
+            if exp_arg >= 0 { ae = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, ae, exp_arg, in_u) }
+            if ai == 0 {
+                if buf.exprs[ae].kind != .FnRef {
+                    emit_err(&mut wctx, fctx.cur_mod, .E3001, ca.span.start, ca.span.end,
+                        "task worker must be a named Dunder function")
+                } else {
+                    w_sig := buf.exprs[ae].ty
+                    w_sig_id = w_sig
+                    w_fid = buf.exprs[ae].a
+                    if w_fid >= 0 && w_fid < world.fn_skels.len && world.fn_skels[w_fid].is_unsafe {
+                        emit_err(&mut wctx, fctx.cur_mod, .E5001, ca.span.start, ca.span.end,
+                            "task worker must take one safe by-value parameter")
+                    }
+                    wp_cnt := ht.builder_callable_param_count(&wctx.ts.tb, w_sig)
+                    wp_st := ht.builder_callable_param_start(&wctx.ts.tb, w_sig)
+                    user_args := arg_count - 1
+                    mut next_p := user_args
+                    mut sig_err := false
+                    if sc_has_ws {
+                        mut ws_ok := false
+                        if next_p < wp_cnt {
+                            wpt := wctx.ts.tb.params[wp_st + next_p].ty
+                            if wpt >= 0 && wpt < wctx.ts.tb.entries.len &&
+                                wctx.ts.tb.entries[wpt].kind == .MutRef &&
+                                wctx.ts.tb.entries[wpt].inner_a == sc_ws_ty {
+                                ws_ok = true
+                            }
+                        }
+                        if !ws_ok {
+                            emit_err(&mut wctx, fctx.cur_mod, .E3001, ca.span.start, ca.span.end,
+                                "task worker requires a '&mut' mutable parameter for this workspace")
+                            sig_err = true
+                        }
+                        next_p += 1
+                    }
+                    if sc_has_sh {
+                        mut sh_ok := false
+                        if next_p < wp_cnt {
+                            spt := wctx.ts.tb.params[wp_st + next_p].ty
+                            if spt >= 0 && spt < wctx.ts.tb.entries.len &&
+                                wctx.ts.tb.entries[spt].kind == .Ref &&
+                                wctx.ts.tb.entries[spt].inner_a == sc_sh_ty {
+                                sh_ok = true
+                            }
+                        }
+                        if !sh_ok {
+                            emit_err(&mut wctx, fctx.cur_mod, .E3001, ca.span.start, ca.span.end,
+                                "task worker requires a '&' read-only parameter for this shared input")
+                            sig_err = true
+                        }
+                        next_p += 1
+                    }
+                    if !sig_err && wp_cnt != next_p {
+                        emit_err(&mut wctx, fctx.cur_mod, .E3002, ca.span.start, ca.span.end,
+                            "task worker must take one safe by-value parameter")
+                    }
+                    if user_args >= 1 && wp_cnt >= 1 {
+                        p0_ty := wctx.ts.tb.params[wp_st].ty
+                        if p0_ty >= 0 && p0_ty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[p0_ty].kind == .MutRef {
+                            emit_err(&mut wctx, fctx.cur_mod, .E4002, ca.span.start, ca.span.end,
+                                "task input cannot borrow mutable parent storage")
+                        }
+                    }
+                    w_ret := ht.builder_callable_ret(&wctx.ts.tb, w_sig)
+                    if w_ret >= 0 {
+                        ret_inner = w_ret
+                        if ht.builder_origin_count(&wctx.ts.tb, w_ret) > 0 {
+                            emit_err(&mut wctx, fctx.cur_mod, .E4003, ca.span.start, ca.span.end,
+                                "task worker cannot have a returned borrow")
+                        } else if w_ret != ht.TY_UNIT && (hs.is_non_isolated_task_ty(&wctx.ts.tb, w_ret, false, 0) || hs.has_non_sendable_resource(&wctx.ts.tb, w_ret, 0)) {
+                            emit_err(&mut wctx, fctx.cur_mod, .E5004, ca.span.start, ca.span.end,
+                                "task result must be isolated Data (requires Sendable)")
+                        }
+                    }
+                    if w_fid >= 0 {
+                        wctx.task_spawn_checks.push(TaskSpawnCheck {
+                            worker_fn_id: w_fid, grants_mask: sc_grants, is_ws_init: false,
+                            mod_id: fctx.cur_mod, span_start: span_s, span_end: span_e,
+                        })
+                    }
+                }
+            } else if ai > 0 {
+                aty := buf.exprs[ae].ty
+                if aty >= 0 && aty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[aty].kind == .MutRef {
+                    emit_err(&mut wctx, fctx.cur_mod, .E4002, ca.span.start, ca.span.end,
+                        "task input cannot borrow mutable parent storage")
+                }
+                mut chk_ty := aty
+                if chk_ty >= 0 && chk_ty < wctx.ts.tb.entries.len &&
+                    (wctx.ts.tb.entries[chk_ty].kind == .Ref || wctx.ts.tb.entries[chk_ty].kind == .MutRef) {
+                    chk_ty = wctx.ts.tb.entries[chk_ty].inner_a
+                }
+                if chk_ty >= 0 && chk_ty < wctx.ts.tb.entries.len &&
+                    (hs.is_non_isolated_task_ty(&wctx.ts.tb, chk_ty, false, 0) || hs.has_non_sendable_resource(&wctx.ts.tb, chk_ty, 0)) {
+                    emit_err(&mut wctx, fctx.cur_mod, .E5004, ca.span.start, ca.span.end,
+                        "task input must be isolated Data (requires Sendable)")
+                } else if chk_ty >= 0 && chk_ty < wctx.ts.tb.entries.len && !ca.is_move &&
+                    (ht.builder_has_flag(&wctx.ts.tb, chk_ty, ht.TF_RESOURCE) || ht.builder_has_flag(&wctx.ts.tb, chk_ty, ht.TF_SELF_DISPOSE)) &&
+                    ca.expr >= 0 && ca.expr < m.exprs.len && m.exprs[ca.expr].kind == .Ident {
+                    emit_err(&mut wctx, fctx.cur_mod, .E4001, ca.span.start, ca.span.end,
+                        "@resource task input must be passed by move")
+                }
+            }
+            if ca.is_move {
+                args.push(hb.buf_add_expr(&mut buf, hb.make_expr(.Move, buf.exprs[ae].ty, ae, 0, 0, 0, 0, 0, "", in_u, ca.span.start, ca.span.end)))
+            } else {
+                args.push(ae)
+            }
+        }
+        task_ty := ht.add_task(&mut wctx.ts.tb, ret_inner)
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, task_ty, hb.INTRINSIC_TASK_SPAWN, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // TaskScope `s.wait_any(&tasks)` -> i32
+    if base_ty == world.task_scope_handle_ty && mname == "wait_any" {
+        mut args: []i32 = [base_expr]
+        for ai in 0..arg_count {
+            ca := &m.call_args[arg_start + ai]
+            ae := pre_args[ai]
+            if ai == 0 {
+                a0_base := hs.peel_ref_builder(&wctx.ts.tb, buf.exprs[ae].ty)
+                mut ok_wa := false
+                if a0_base >= 0 && a0_base < wctx.ts.tb.entries.len {
+                    ak_w := wctx.ts.tb.entries[a0_base].kind
+                    if ak_w == .Array || ak_w == .FatSlice || ak_w == .FixedArr {
+                        el_w := wctx.ts.tb.entries[a0_base].inner_a
+                        if el_w >= 0 && el_w < wctx.ts.tb.entries.len && wctx.ts.tb.entries[el_w].kind == .Task {
+                            ok_wa = true
+                        }
+                    }
+                }
+                if !ok_wa {
+                    emit_err(&mut wctx, fctx.cur_mod, .E3001, ca.span.start, ca.span.end,
+                        "wait_any requires an array or slice of Task handles")
+                }
+            }
+            args.push(ae)
+        }
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_TASK_WAIT_ANY, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+    if base_ty == world.task_scope_handle_ty {
+        emit_err(&mut wctx, fctx.cur_mod, .E2002, span_s, span_e,
+            "unknown task scope method '" + mname_in + "'")
+        return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_ERROR, span_s, span_e), prim_fdi: -1 }
+    }
+
+    // Task<T> methods
+    if bk == .Task {
+        if mname == "join" {
+            if deref_depth > 0 {
+                emit_err(&mut wctx, fctx.cur_mod, .E4003, span_s, span_e,
+                    "cannot move out of a borrowed value")
+            } else if buf.exprs[base_expr].kind == .Index {
+                emit_err(&mut wctx, fctx.cur_mod, .E4003, span_s, span_e,
+                    "cannot move out of an indexed element")
+            }
+            inner := wctx.ts.tb.entries[base_ty].inner_a
+            mv_task := hb.buf_add_expr(&mut buf, hb.make_expr(.Move, base_ty, base_expr, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            args: []i32 = [mv_task]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, inner, hb.INTRINSIC_TASK_JOIN, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "clone" {
+            emit_err(&mut wctx, fctx.cur_mod, .E3099, span_s, span_e,
+                "Task handles cannot be cloned")
+            return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, base_ty, span_s, span_e), prim_fdi: -1 }
+        }
+        emit_err_help(&mut wctx, fctx.cur_mod, .E2003, span_s, span_e,
+            "unknown method '" + mname_in + "' on Task",
+            "Task handles support '.join()' to await and retrieve the task result")
+        return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_ERROR, span_s, span_e), prim_fdi: -1 }
+    }
+
+    // `s.as_str()`
+    if mname == "as_str" && (base_ty == ht.TY_STRING || bk == .FatStr) {
+        fstr := ht.add_fat_str(&mut wctx.ts.tb)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.BytesView, fstr, base_expr, 0, 0, 0, 0, 0, "as_str", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `s.bytes()` -> `[]u8`
+    if mname == "bytes" && (base_ty == ht.TY_STRING || bk == .FatStr) {
+        u8_arr := ht.add_array(&mut wctx.ts.tb, ht.TY_U8)
+        args: []i32 = [base_expr]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, u8_arr, hb.INTRINSIC_STR_BYTES, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `s.as_bytes()` -> `&[]u8`
+    if mname == "as_bytes" && (base_ty == ht.TY_STRING || bk == .FatStr) {
+        u8_sl := ht.add_fat_slice(&mut wctx.ts.tb, ht.TY_U8)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.BytesView, u8_sl, base_expr, 0, 0, 0, 0, 0, "as_bytes", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // Compiler f-string format specifiers (`__dunder_module_format_*`)
+    if mname == "__dunder_module_format_integer" || mname == "__dunder_module_format_string" || mname == "__dunder_module_format_fixed" {
+        mut is_user_written := false
+        msrc_fmt := if fctx.cur_mod < world.n_ws_mods { hr.mod_src_ws(&ws, fctx.cur_mod) } else { hr.mod_src_ex(&world, fctx.cur_mod) }
+        if span_s >= 0 && span_e > span_s && span_e <= msrc_fmt.len {
+            src_slice := msrc_fmt[span_s..span_e]
+            needle := "__dunder_module_format_"
+            if src_slice.len >= needle.len {
+                for si in 0..(src_slice.len - needle.len + 1) {
+                    if src_slice[si..si + needle.len] == needle { is_user_written = true; break }
+                }
+            }
+        }
+        if is_user_written {
+            emit_err(&mut wctx, fctx.cur_mod, .E1001, span_s, span_e,
+                "reserved compiler identifier '" + mname_in + "'")
+        }
+        mut args: []i32 = [base_expr]
+        mut fmt_s := ""
+        mut has_fmt := false
+        for ai in 0..arg_count {
+            ae_f := pre_args[ai]
+            if ai == 0 && buf.exprs[ae_f].kind == .LitStr {
+                fmt_s = buf.exprs[ae_f].text.clone()
+                has_fmt = true
+            }
+            args.push(ae_f)
+        }
+        if !is_user_written && has_fmt && base_ty >= 0 && base_ty < wctx.ts.tb.entries.len && bk != .TypeParam && base_ty != ht.TY_ERROR {
+            if mname == "__dunder_module_format_integer" {
+                if !hs.is_int_ty(base_ty) {
+                    emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                        "integer interpolation format requires an integer")
+                } else {
+                    mut valid_int_fmt := fmt_s.len >= 1
+                    if valid_int_fmt {
+                        mut end_digits := fmt_s.len
+                        last_ch := fmt_s[fmt_s.len - 1]
+                        if last_ch == b'x' || last_ch == b'X' || last_ch == b'd' {
+                            end_digits = fmt_s.len - 1
+                        }
+                        mut idx := 0
+                        if idx < end_digits && fmt_s[0] == b'0' { idx = 1 }
+                        mut wval: i64 = 0
+                        for di in idx..end_digits {
+                            ch := fmt_s[di]
+                            if ch < b'0' || ch > b'9' { valid_int_fmt = false; break }
+                            wval = wval * 10 + i64(ch - b'0')
+                            if wval > 2147483647 { valid_int_fmt = false; break }
+                        }
+                    }
+                    if !valid_int_fmt {
+                        emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                            "invalid integer interpolation format")
+                    }
+                }
+            } else if mname == "__dunder_module_format_fixed" {
+                if !hs.is_float_ty(base_ty) {
+                    emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                        "fixed precision format requires an f32 or f64")
+                } else {
+                    mut valid_fix_fmt := fmt_s.len >= 3 && fmt_s[0] == b'.' && fmt_s[fmt_s.len - 1] == b'f'
+                    if valid_fix_fmt {
+                        mut pval: i64 = 0
+                        for di in 1..(fmt_s.len - 1) {
+                            ch := fmt_s[di]
+                            if ch < b'0' || ch > b'9' { valid_fix_fmt = false; break }
+                            pval = pval * 10 + i64(ch - b'0')
+                            if pval > 1074 { valid_fix_fmt = false; break }
+                        }
+                    }
+                    if !valid_fix_fmt {
+                        emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                            "invalid fixed precision format")
+                    }
+                }
+            } else if mname == "__dunder_module_format_string" {
+                if base_ty != ht.TY_STRING && bk != .FatStr {
+                    emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                        "string interpolation format requires a string")
+                } else {
+                    mut valid_str_fmt := fmt_s.len >= 2 && (fmt_s[0] == b'<' || fmt_s[0] == b'>')
+                    if valid_str_fmt {
+                        mut wval: i64 = 0
+                        for di in 1..fmt_s.len {
+                            ch := fmt_s[di]
+                            if ch < b'0' || ch > b'9' { valid_str_fmt = false; break }
+                            wval = wval * 10 + i64(ch - b'0')
+                            if wval > 2147483647 { valid_str_fmt = false; break }
+                        }
+                    }
+                    if !valid_str_fmt {
+                        emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                            "invalid string interpolation format")
+                    }
+                }
+            }
+        }
+        fmt_id := if mname == "__dunder_module_format_integer" { hb.INTRINSIC_FORMAT_INT }
+            else if mname == "__dunder_module_format_string" { hb.INTRINSIC_FORMAT_STR }
+            else { hb.INTRINSIC_FORMAT_FIXED }
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_STRING, fmt_id, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `s.runes()` -> `[]rune`
+    if mname == "runes" && (base_ty == ht.TY_STRING || bk == .FatStr) {
+        r_arr := ht.add_array(&mut wctx.ts.tb, ht.TY_RUNE)
+        args: []i32 = [base_expr]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, r_arr, hb.INTRINSIC_RUNES, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // Reject mutating array methods on FixedArr / FatSlice / FatStr
+    if bk == .FixedArr &&
+        (mname == "push" || mname == "try_push" || mname == "pop" || mname == "clear" || mname == "reserve" || mname == "try_reserve" || mname == "remove" || mname == "truncate") {
+        emit_err_help(&mut wctx, fctx.cur_mod, .E2003, span_s, span_e,
+            "unknown method '" + mname_in + "' on fixed array '" + ht.builder_type_name(&wctx.ts.tb, base_ty) + "'",
+            "fixed-length arrays '[T; N]' cannot grow or shrink; use a dynamic array '[]T' if you need '." + mname_in + "'")
+        return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e), prim_fdi: -1 }
+    }
+    if (bk == .FatSlice || bk == .FatStr) &&
+        (mname == "push" || mname == "try_push" || mname == "pop" || mname == "clear" || mname == "reserve" || mname == "try_reserve" || mname == "remove" || mname == "truncate" || mname == "swap") {
+        emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+            "cannot call mutating method '" + mname_in + "' on immutable slice or view")
+        rty := if (mname == "pop" || mname == "remove") && bk == .FatSlice { wctx.ts.tb.entries[base_ty].inner_a } else { ht.TY_UNIT }
+        return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, rty, span_s, span_e), prim_fdi: -1 }
+    }
+
+    // `[]T` mutating methods (& `[T; N].swap`) -> TwoPhaseMut on `&mut []T`
+    if (bk == .Array && (mname == "push" || mname == "try_push" || mname == "pop" || mname == "clear" || mname == "reserve" || mname == "try_reserve" || mname == "remove" || mname == "truncate" || mname == "swap")) ||
+        (bk == .FixedArr && mname == "swap") {
+        if !is_hir_place_mutable(&wctx.ts.tb, &fctx, &buf, base_expr) {
+            bk_e := buf.exprs[base_expr].kind
+            if bk_e != .LocalRef && bk_e != .Field && bk_e != .Index && bk_e != .Deref {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "array mutation requires a stored place")
+            } else {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "array mutation requires mut or &mut (cannot call mutating method '" + mname_in + "' on immutable binding or shared borrow)")
+            }
+        }
+        elem_ty := wctx.ts.tb.entries[base_ty].inner_a
+        mut_arr_ty := ht.add_mut_ref(&mut wctx.ts.tb, base_ty)
+        no_from: []ht.FromEdge = []
+        mut p_entries: []ht.ParamEntry = [ht.ParamEntry { ty: mut_arr_ty, mode: .MutBorrow }]
+        mut rty := ht.TY_UNIT
+        if mname == "push" || mname == "try_push" {
+            p_entries.push(ht.ParamEntry { ty: elem_ty, mode: .BorrowOrCopy })
+            if mname == "try_push" { rty = ht.TY_BOOL }
+            ht.compute_layouts(&mut wctx.ts.tb)
+            if arg_count == 1 && !ht.builder_is_copy(&wctx.ts.tb, elem_ty) && !m.call_args[arg_start].is_move {
+                a0_ast := m.call_args[arg_start].expr
+                if a0_ast >= 0 && a0_ast < m.exprs.len && m.exprs[a0_ast].kind == .Ident {
+                    a0_str := world.interner.get_str(m.exprs[a0_ast].sym)
+                    li_p := lookup_local_sym(&world, &fctx, m.exprs[a0_ast].sym, a0_str)
+                    is_fm_loc := li_p >= 0 && is_for_move_local(&fctx, fctx.locals_env[li_p].local_id)
+                    if !is_fm_loc {
+                        pmsg := if hr.is_type_cloneable(&world, &wctx.ts, elem_ty) {
+                            mname_in + " requires 'move value', .clone(), or a fresh owned expression"
+                        } else {
+                            mname_in + " requires 'move value' or a fresh owned expression"
+                        }
+                        emit_err(&mut wctx, fctx.cur_mod, .E4001, span_s, span_e, pmsg)
+                    }
+                }
+            }
+        } else if mname == "reserve" || mname == "try_reserve" || mname == "truncate" {
+            p_entries.push(ht.ParamEntry { ty: ht.TY_I32, mode: .CopyVal })
+            if mname == "try_reserve" {
+                rs_di := hr.find_type_def_by_name(&ws, &world, fctx.cur_mod, "ReserveStatus")
+                if rs_di >= 0 && def_resolved_ty(&world, rs_di) >= 0 {
+                    rty = def_resolved_ty(&world, rs_di)
+                }
+            }
+        } else if mname == "remove" {
+            p_entries.push(ht.ParamEntry { ty: ht.TY_I32, mode: .CopyVal })
+            rty = elem_ty
+        } else if mname == "swap" {
+            p_entries.push(ht.ParamEntry { ty: ht.TY_I32, mode: .CopyVal })
+            p_entries.push(ht.ParamEntry { ty: ht.TY_I32, mode: .CopyVal })
+        } else if mname == "pop" {
+            rty = elem_ty
+        }
+        sig := ht.add_fn_ptr(&mut wctx.ts.tb, &p_entries, rty, &no_from)
+        mut args: []i32 = [base_expr]
+        for ai in 0..arg_count {
+            ca := &m.call_args[arg_start + ai]
+            exp_a := if mname == "push" || mname == "try_push" { elem_ty } else { ht.TY_I32 }
+            mut ae := pre_args[ai]
+            if ca.is_move {
+                ae = hb.buf_add_expr(&mut buf, hb.make_expr(.Move, buf.exprs[ae].ty, ae, 0, 0, 0, 0, 0, "", in_u, ca.span.start, ca.span.end))
+            }
+            ae = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, ae, exp_a, in_u)
+            if (mname == "push" || mname == "try_push") && exp_a >= 0 && exp_a < wctx.ts.tb.entries.len &&
+                buf.exprs[ae].ty >= 0 && buf.exprs[ae].ty < wctx.ts.tb.entries.len &&
+                wctx.ts.tb.entries[exp_a].kind == .ClosureEnv &&
+                wctx.ts.tb.entries[buf.exprs[ae].ty].kind == .ClosureEnv &&
+                ht.builder_has_flag(&wctx.ts.tb, buf.exprs[ae].ty, ht.TF_CLOSURE_BORROWED) &&
+                !ht.builder_has_flag(&wctx.ts.tb, exp_a, ht.TF_CLOSURE_BORROWED) {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, ca.span.start, ca.span.end,
+                    "type mismatch: borrowed closure cannot escape into array")
+            }
+            if exp_a == ht.TY_I32 && buf.exprs[ae].ty != ht.TY_I32 && buf.exprs[ae].ty != ht.TY_ERROR &&
+                !hs.contains_type_param(&wctx.ts.tb, buf.exprs[ae].ty, 0) {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, buf.exprs[ae].span_start, buf.exprs[ae].span_end,
+                    "type mismatch: expected i32, got " + ht.builder_type_name(&wctx.ts.tb, buf.exprs[ae].ty))
+            }
+            args.push(ae)
+        }
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        _ := is_mut_ref_recv
+        arr_id := arr_mut_intrinsic_id(mname)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.MethodCall, rty, arr_id, sig, 1, alist, args.len, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `.clone()` on any value or closure
+    if mname == "clone" {
+        if !hr.is_type_cloneable(&world, &wctx.ts, base_ty) {
+            msg := if bk == .ClosureEnv {
+                if ht.builder_has_flag(&wctx.ts.tb, base_ty, ht.TF_CLOSURE_BORROWED) {
+                    "borrowed closure cannot be cloned"
+                } else if ht.builder_has_flag(&wctx.ts.tb, base_ty, ht.TF_CLOSURE_MUT) || ht.builder_has_flag(&wctx.ts.tb, base_ty, ht.TF_CLOSURE_ONCE) {
+                    "FnMut/FnOnce closures cannot be cloned"
+                } else {
+                    "cannot clone closure capturing non-cloneable '@resource' value"
+                }
+            } else if bk == .Task {
+                "Task handles cannot be cloned"
+            } else {
+                "resource values cannot be cloned"
+            }
+            emit_err(&mut wctx, fctx.cur_mod, .E3099, span_s, span_e, move msg)
+        }
+        clone_ret_ty := if bk == .FatSlice || bk == .RegionSlice {
+            ht.add_array(&mut wctx.ts.tb, wctx.ts.tb.entries[base_ty].inner_a)
+        } else if bk == .FatStr {
+            ht.TY_STRING
+        } else {
+            base_ty
+        }
+        ht.compute_layouts(&mut wctx.ts.tb)
+        if ht.builder_is_copy(&wctx.ts.tb, base_ty) && bk != .FatSlice && bk != .RegionSlice && bk != .FatStr {
+            cl_lid := hb.buf_add_local(&mut buf, "_cl_copy", base_ty, .CopyVal, false, false, span_s, span_e)
+            s_cl := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, cl_lid, base_expr, -1, 0, 0, in_u, span_s, span_e))
+            s_sl := hb.buf_push_stmt_list(&mut buf, &[s_cl])
+            s_blk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, s_sl, 1, in_u, span_s, span_e))
+            cl_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, base_ty, cl_lid, 0, 0, 0, 0, 0, "_cl_copy", in_u, span_s, span_e))
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, base_ty, s_blk, cl_ref, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        ref_ty := ht.add_ref(&mut wctx.ts.tb, base_ty)
+        r_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, ref_ty, base_expr, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+        args: []i32 = [r_e]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        is_def := bk == .TypeParam || hs.contains_type_param(&wctx.ts.tb, base_ty, 0)
+        cal_a := if is_def { -1 } else { hb.INTRINSIC_CLONE }
+        cal_t := if is_def { "clone" } else { "" }
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, clone_ret_ty, cal_a, -1, 3, alist, 1, 0, move cal_t, in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `.str()` / `.to_string()` -> string
+    if mname == "str" || mname == "to_string" {
+        if mname == "str" && arg_count == 0 && base_ty >= 0 && base_ty < wctx.ts.tb.entries.len &&
+            bk != .TypeParam && base_ty != ht.TY_ERROR {
+            is_builtin_str := hs.is_int_ty(base_ty) || hs.is_float_ty(base_ty) ||
+                base_ty == ht.TY_BOOL || base_ty == ht.TY_RUNE ||
+                base_ty == ht.TY_STRING || bk == .FatStr ||
+                base_ty == ht.TY_PTR || bk == .RawConst || bk == .RawMut ||
+                (bk == .Enum && (btag == .Option || btag == .Result || base_ty == world.ordering_ty))
+            if !is_builtin_str {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                    "type '" + ht.builder_type_name(&wctx.ts.tb, base_ty) + "' has no 'str' method")
+                return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_STRING, span_s, span_e), prim_fdi: -1 }
+            }
+        }
+        args: []i32 = [base_expr]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        is_def := bk == .TypeParam || hs.contains_type_param(&wctx.ts.tb, base_ty, 0)
+        cal_a := if is_def { -1 } else { hb.INTRINSIC_TO_STR }
+        cal_t := if is_def { mname_in.clone() } else { "" }
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_STRING, cal_a, -1, 3, alist, 1, 0, move cal_t, in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `.hash()` -> u64
+    if mname == "hash" && arg_count == 0 {
+        args: []i32 = [base_expr]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        is_def := bk == .TypeParam || hs.contains_type_param(&wctx.ts.tb, base_ty, 0)
+        cal_a := if is_def { -1 } else { hb.INTRINSIC_HASH }
+        cal_t := if is_def { "hash" } else { "" }
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_U64, cal_a, -1, 3, alist, 1, 0, move cal_t, in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `[]T.cap()` / `&[]T.cap()` -> i32
+    if mname == "cap" && arg_count == 0 {
+        if bk == .Array {
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_CAP, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if bk == .FatSlice || bk == .RegionSlice {
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Field, ht.TY_I32, base_expr, -1, 0, 0, 0, 0, "len", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // `.iter()` -> `&[]T`
+    if mname == "iter" && (bk == .Array || bk == .FixedArr || bk == .FatSlice || bk == .RegionSlice) {
+        elem_ty := wctx.ts.tb.entries[base_ty].inner_a
+        sl_ty := ht.add_fat_slice(&mut wctx.ts.tb, elem_ty)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Slice, sl_ty, base_expr, 0, 0, 0, 0, 0, "iter", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // Raw pointer `.as_ref(&owner)` / `.as_mut(&mut owner)`
+    if (mname == "as_ref" || mname == "as_mut") && (bk == .RawConst || bk == .RawMut) && arg_count == 1 {
+        is_mut_ref := mname == "as_mut"
+        if !in_u {
+            emit_err(&mut wctx, fctx.cur_mod, .E5001, span_s, span_e,
+                "method '" + mname_in + "' requires unsafe block")
+        }
+        if is_mut_ref && bk != .RawMut {
+            emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                "as_mut requires '*mut' pointer")
+        }
+        pointee := wctx.ts.tb.entries[base_ty].inner_a
+        owner_e := pre_args[0]
+        ref_ty := if is_mut_ref { ht.add_mut_ref(&mut wctx.ts.tb, pointee) } else { ht.add_ref(&mut wctx.ts.tb, pointee) }
+        opt_ty := ht.add_option(&mut wctx.ts.tb, ref_ty)
+        p_as: []ht.ParamEntry = [
+            ht.ParamEntry { ty: base_ty, mode: .CopyVal },
+            ht.ParamEntry { ty: buf.exprs[owner_e].ty, mode: if is_mut_ref { .MutBorrow } else { .SharedBorrow } },
+        ]
+        f_as: []ht.FromEdge = [ht.FromEdge { param_idx: 1, field_slot: -1, ret_slot: 0 }]
+        sig_as := ht.add_fn_ptr(&mut wctx.ts.tb, &p_as, opt_ty, &f_as)
+        args: []i32 = [base_expr, owner_e]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, opt_ty, hb.INTRINSIC_PTR_AS_REF, sig_as, 3, alist, 2, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // `.as_ptr()` / `.as_mut_ptr()`
+    if (mname == "as_ptr" || mname == "as_mut_ptr") && (bk == .Array || bk == .FixedArr || bk == .FatSlice || bk == .RegionSlice) {
+        if mname == "as_mut_ptr" {
+            if bk == .FatSlice {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "cannot call 'as_mut_ptr' on immutable slice")
+            } else if !is_hir_place_mutable(&wctx.ts.tb, &fctx, &buf, base_expr) {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "cannot call 'as_mut_ptr' on immutable binding or shared borrow")
+            }
+        }
+        elem_ty := wctx.ts.tb.entries[base_ty].inner_a
+        pt_ty := ht.add_raw_ptr(&mut wctx.ts.tb, elem_ty, mname == "as_mut_ptr")
+        args: []i32 = [base_expr]
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        pid := if mname == "as_mut_ptr" { hb.INTRINSIC_AS_MUT_PTR } else { hb.INTRINSIC_AS_PTR }
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, pt_ty, pid, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // CStr / WStr methods
+    if bk == .CStr || bk == .WStr {
+        if mname == "as_ptr" {
+            c_ch := if world.platform == targets.ARM64_LINUX || targets.is_android(world.platform) { ht.TY_U8 } else { ht.TY_I8 }
+            pt_ty := ht.add_raw_ptr(&mut wctx.ts.tb, if bk == .CStr { c_ch } else { ht.TY_U16 }, false)
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, pt_ty, hb.INTRINSIC_AS_PTR, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "len" {
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            iid := if bk == .CStr { hb.INTRINSIC_CSTR_LEN } else { hb.INTRINSIC_WSTR_LEN }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_USIZE, iid, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "is_empty" {
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            iid := if bk == .CStr { hb.INTRINSIC_CSTR_LEN } else { hb.INTRINSIC_WSTR_LEN }
+            len_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_USIZE, iid, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            z_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ht.TY_USIZE, 0, 0, 0, 0, 0, 0, "0", in_u, span_s, span_e))
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, len_e, z_e, hb.BINOP_EQ, 0, 0, 0, "==", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if bk == .CStr && (mname == "as_bytes" || mname == "as_bytes_with_nul") {
+            sl_ty := ht.add_fat_slice(&mut wctx.ts.tb, ht.TY_U8)
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            iid := if mname == "as_bytes" { hb.INTRINSIC_CSTR_AS_BYTES } else { hb.INTRINSIC_CSTR_AS_BYTES_WITH_NUL }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, sl_ty, iid, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if bk == .WStr && (mname == "as_units" || mname == "as_units_with_nul") {
+            sl_ty := ht.add_fat_slice(&mut wctx.ts.tb, ht.TY_U16)
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            iid := if mname == "as_units" { hb.INTRINSIC_WSTR_AS_UNITS } else { hb.INTRINSIC_WSTR_AS_UNITS_WITH_NUL }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, sl_ty, iid, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // Raw pointers `*const T` / `*mut T` / `ptr`
+    if bk == .RawConst || bk == .RawMut || bk == .Ptr {
+        if (mname == "write" || mname == "write_unaligned") && bk != .Ptr {
+            if bk == .RawConst {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e, "cannot write through '*const' pointer")
+                return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e), prim_fdi: -1 }
+            }
+            if arg_count != 1 {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e, mname_in + " requires exactly one value")
+                return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e), prim_fdi: -1 }
+            }
+            elem_ty := wctx.ts.tb.entries[base_ty].inner_a
+            if ht.builder_has_flag(&wctx.ts.tb, elem_ty, ht.TF_EXTERN) {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                    "cannot write opaque extern type '" + ht.builder_type_name(&wctx.ts.tb, elem_ty) + "'")
+                return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e), prim_fdi: -1 }
+            }
+            value := pre_args[0]
+            coerced := hs.coerce_expr(&mut wctx.ts.tb, &mut buf, value, elem_ty, in_u)
+            actual_ty := buf.exprs[coerced].ty
+            if actual_ty != elem_ty && actual_ty >= 0 && actual_ty != ht.TY_ERROR && elem_ty != ht.TY_ERROR {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, buf.exprs[coerced].span_start, buf.exprs[coerced].span_end,
+                    "type mismatch: expected " + ht.builder_type_name(&wctx.ts.tb, elem_ty) +
+                    ", got " + ht.builder_type_name(&wctx.ts.tb, actual_ty))
+            }
+            write_args: []i32 = [base_expr, coerced]
+            write_list := hb.buf_push_expr_list(&mut buf, &write_args)
+            wiid := if mname == "write_unaligned" { hb.INTRINSIC_PTR_WRITE_UNALIGNED } else { hb.INTRINSIC_PTR_WRITE }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_UNIT, wiid, -1, 3, write_list, write_args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        mut args: []i32 = [base_expr]
+        for ai in 0..arg_count {
+            args.push(pre_args[ai])
+        }
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        if mname == "addr" {
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_USIZE, hb.INTRINSIC_PTR_ADDR, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "is_null" {
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_BOOL, hb.INTRINSIC_PTR_IS_NULL, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "cast" {
+            mut dst_ty := base_ty
+            if ta_count > 0 {
+                targ := hr.lower_type_node(&ws, &world, &mut wctx.ts, &mut fctx.tp_stack, fctx.self_ty,
+                    &mut wctx.diags, &mut wctx.ok, fctx.cur_mod, m.id_lists[ta_start])
+                dst_ty = ht.add_raw_ptr(&mut wctx.ts.tb, targ, bk == .RawMut)
+            } else if expected_ty >= 0 {
+                dst_ty = expected_ty
+            }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, dst_ty, base_expr, dst_ty, 0, 0, 0, 0, "cast", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "cast_const" || mname == "cast_mut" {
+            mut pointee := if bk == .RawConst || bk == .RawMut { wctx.ts.tb.entries[base_ty].inner_a } else { ht.TY_U8 }
+            if ta_count > 0 {
+                pointee = hr.lower_type_node(&ws, &world, &mut wctx.ts, &mut fctx.tp_stack, fctx.self_ty,
+                    &mut wctx.diags, &mut wctx.ok, fctx.cur_mod, m.id_lists[ta_start])
+            }
+            dst_ty := ht.add_raw_ptr(&mut wctx.ts.tb, pointee, mname == "cast_mut")
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, dst_ty, base_expr, dst_ty, 0, 0, 0, 0, mname_in.clone(), in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "add" || mname == "sub" || mname == "offset" || mname == "byte_add" || mname == "byte_sub" || mname == "byte_offset" {
+            piid := if mname == "add" { hb.INTRINSIC_PTR_ADD }
+                else if mname == "sub" { hb.INTRINSIC_PTR_SUB }
+                else if mname == "offset" { hb.INTRINSIC_PTR_OFFSET }
+                else if mname == "byte_add" { hb.INTRINSIC_PTR_BYTE_ADD }
+                else if mname == "byte_sub" { hb.INTRINSIC_PTR_BYTE_SUB }
+                else { hb.INTRINSIC_PTR_BYTE_OFFSET }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, base_ty, piid, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if (mname == "read" || mname == "read_unaligned") && (bk == .RawConst || bk == .RawMut) {
+            elem_ty := wctx.ts.tb.entries[base_ty].inner_a
+            if ht.builder_has_flag(&wctx.ts.tb, elem_ty, ht.TF_EXTERN) {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e,
+                    "cannot read opaque extern type '" + ht.builder_type_name(&wctx.ts.tb, elem_ty) + "'")
+            }
+            riid := if mname == "read_unaligned" { hb.INTRINSIC_PTR_READ_UNALIGNED } else { hb.INTRINSIC_PTR_READ }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, elem_ty, riid, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // Float builtin methods (`f32` / `f64`)
+    if hs.is_float_ty(base_ty) {
+        fiid := float_method_intrinsic_id(mname)
+        if fiid != hb.INTRINSIC_UNKNOWN {
+            if mname == "to_u32_bits" && base_ty != ht.TY_F32 {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e, "to_u32_bits() requires f32")
+            } else if mname == "to_u64_bits" && base_ty != ht.TY_F64 {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e, "to_u64_bits() requires f64")
+            } else if mname == "mul_add" && arg_count != 2 {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e, "mul_add(a, b) expects 2 arguments")
+            }
+            mut args: []i32 = [base_expr]
+            if mname == "mul_add" {
+                for ai in 0..arg_count {
+                    ae := pre_args[ai]
+                    args.push(hs.coerce_expr(&mut wctx.ts.tb, &mut buf, ae, base_ty, in_u))
+                }
+            }
+            rty := if mname == "to_bits" {
+                if base_ty == ht.TY_F64 { ht.TY_I64 } else { ht.TY_I32 }
+            } else if mname == "to_u32_bits" {
+                ht.TY_U32
+            } else if mname == "to_u64_bits" {
+                ht.TY_U64
+            } else if mname == "is_nan" || mname == "is_finite" || mname == "is_infinite" || mname == "is_sign_negative" {
+                ht.TY_BOOL
+            } else {
+                base_ty
+            }
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, fiid, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // Integer bitwise & arithmetic methods
+    if hs.is_int_ty(base_ty) {
+        iiid := int_method_intrinsic_id(mname)
+        if iiid != hb.INTRINSIC_UNKNOWN {
+            if (mname == "cast_unsigned" || mname == "cast_signed" || mname == "bit_not" || mname == "abs" ||
+                mname == "swap_bytes" || mname == "reverse_bits" || mname == "leading_zeros" ||
+                mname == "trailing_zeros" || mname == "count_ones" || mname == "count_zeros") && arg_count != 0 {
+                emit_err(&mut wctx, fctx.cur_mod, .E3001, span_s, span_e, mname_in + "() takes no arguments")
+            }
+            mut args: []i32 = [base_expr]
+            for ai in 0..arg_count {
+                ae := pre_args[ai]
+                args.push(hs.coerce_expr(&mut wctx.ts.tb, &mut buf, ae, base_ty, in_u))
+            }
+            rty := if mname == "leading_zeros" || mname == "trailing_zeros" || mname == "count_ones" || mname == "count_zeros" { ht.TY_I32 }
+                else if mname == "cast_unsigned" {
+                    if base_ty == ht.TY_I8 { ht.TY_U8 }
+                    else if base_ty == ht.TY_I16 { ht.TY_U16 }
+                    else if base_ty == ht.TY_I32 { ht.TY_U32 }
+                    else if base_ty == ht.TY_I64 { ht.TY_U64 }
+                    else if base_ty == ht.TY_ISIZE { ht.TY_USIZE }
+                    else { base_ty }
+                } else if mname == "cast_signed" {
+                    if base_ty == ht.TY_U8 { ht.TY_I8 }
+                    else if base_ty == ht.TY_U16 { ht.TY_I16 }
+                    else if base_ty == ht.TY_U32 { ht.TY_I32 }
+                    else if base_ty == ht.TY_U64 { ht.TY_I64 }
+                    else if base_ty == ht.TY_USIZE { ht.TY_ISIZE }
+                    else { base_ty }
+                } else { base_ty }
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, iiid, -1, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // Map<K, V> / Set<T> builtin methods
+    map_mi := ht.builder_find_map_inst(&wctx.ts.tb, base_ty)
+    if map_mi >= 0 && (mname != "eq" || arg_count != 1) {
+        k_ty := wctx.ts.tb.map_insts[map_mi].key_ty
+        v_ty := wctx.ts.tb.map_insts[map_mi].val_ty
+        is_set := wctx.ts.tb.map_insts[map_mi].is_set
+        exp_argc := map_or_set_method_arity(is_set, mname)
+        if exp_argc < 0 {
+            if !is_set && (mname == "insert" || mname == "add") {
+                emit_err_help(&mut wctx, fctx.cur_mod, .E2003, span_s, span_e,
+                    "Map has no method '" + mname_in + "'; use 'put' or 'put_new'",
+                    "use '.put(key, value)' to insert or overwrite, or '.put_new(key, value)' to insert if absent")
+            } else if is_set && (mname == "put" || mname == "put_new" || mname == "set") {
+                emit_err_help(&mut wctx, fctx.cur_mod, .E2003, span_s, span_e,
+                    "Set has no method '" + mname_in + "'; use 'insert'",
+                    "use '.insert(key)' to add an element to a Set")
+            } else {
+                emit_err_help(&mut wctx, fctx.cur_mod, .E2003, span_s, span_e,
+                    "unknown method '" + mname_in + "' on type '" + ht.builder_type_name(&wctx.ts.tb, base_ty) + "'",
+                    unknown_method_help(&world, &wctx.ts, base_ty, mname_in))
+            }
+            return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_ERROR, span_s, span_e), prim_fdi: -1 }
+        }
+        if arg_count != exp_argc {
+            msg := if arg_count > exp_argc {
+                "too many arguments for '" + mname_in + "': expected " + exp_argc.str() + ", got " + arg_count.str()
+            } else {
+                "wrong argument count for '" + mname_in + "': expected " + exp_argc.str() + ", got " + arg_count.str()
+            }
+            emit_err(&mut wctx, fctx.cur_mod, .E3002, span_s, span_e, move msg)
+            return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_ERROR, span_s, span_e), prim_fdi: -1 }
+        }
+        // Inline `map.with_value(key, f)` / `map.update(key, f)`
+        if !is_set && (mname == "with_value" || mname == "update") && arg_count == 2 {
+            is_upd := mname == "update"
+            if is_upd && !is_hir_place_mutable(&wctx.ts.tb, &fctx, &buf, base_expr) {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "cannot call mutating method '" + mname_in + "' on immutable binding or shared borrow")
+            }
+            mut k_e := pre_args[0]
+            k_e = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, k_e, k_ty, in_u)
+            k_e = hs.map_lookup_key(&wctx.ts.tb, &mut buf, k_e, k_ty, in_u)
+            val_ref_ty := if is_upd { ht.add_mut_ref(&mut wctx.ts.tb, v_ty) } else { ht.add_ref(&mut wctx.ts.tb, v_ty) }
+            f_e := pre_args[1]
+            idx_args: []i32 = [base_expr, k_e]
+            idx_al := hb.buf_push_expr_list(&mut buf, &idx_args)
+            idx_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_MAP_INDEX_OF, base_ty, 3, idx_al, 2, 0, "", in_u, span_s, span_e))
+            idx_lid := hb.buf_add_local(&mut buf, "_mv_idx", ht.TY_I32, .CopyVal, false, false, span_s, span_e)
+            s_let_idx := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, idx_lid, idx_call, -1, 0, 0, in_u, span_s, span_e))
+            f_ty := buf.exprs[f_e].ty
+            f_lid := hb.buf_add_local(&mut buf, "_mv_cb", f_ty, .MoveVal, true, false, span_s, span_e)
+            s_let_f := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, f_lid, f_e, -1, 0, 0, in_u, span_s, span_e))
+            idx_r1 := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_mv_idx", in_u, span_s, span_e))
+            z0 := hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", in_u, span_s, span_e))
+            cond_lt := hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, idx_r1, z0, hb.BINOP_LT, 0, 0, 0, "<", in_u, span_s, span_e))
+            false_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitBool, ht.TY_BOOL, 0, 0, 0, 0, 0, 0, "false", in_u, span_s, span_e))
+            idx_r2 := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_mv_idx", in_u, span_s, span_e))
+            vr_args: []i32 = [base_expr, idx_r2]
+            vr_al := hb.buf_push_expr_list(&mut buf, &vr_args)
+            vr_iid := if is_upd { hb.INTRINSIC_MAP_VAL_AT_MUT } else { hb.INTRINSIC_MAP_VAL_AT_REF }
+            vr_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, val_ref_ty, vr_iid, base_ty, 3, vr_al, 2, 0, "", in_u, span_s, span_e))
+            f_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, f_ty, f_lid, 0, 0, 0, 0, 0, "_mv_cb", in_u, span_s, span_e))
+            cb_sig := if f_ty >= 0 && f_ty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[f_ty].kind == .ClosureEnv {
+                wctx.ts.tb.entries[f_ty].inner_b
+            } else { f_ty }
+            cb_al := hb.buf_push_expr_list(&mut buf, &[vr_call])
+            cb_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_UNIT, f_ref, cb_sig, 1, cb_al, 1, 0, "", in_u, span_s, span_e))
+            cb_stmt := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Expr, -1, cb_call, -1, 0, 0, in_u, span_s, span_e))
+            true_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitBool, ht.TY_BOOL, 1, 0, 0, 0, 0, 1, "true", in_u, span_s, span_e))
+            else_sl := hb.buf_push_stmt_list(&mut buf, &[cb_stmt])
+            else_blk_s := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, else_sl, 1, in_u, span_s, span_e))
+            else_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, ht.TY_BOOL, else_blk_s, true_e, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            if_e := hb.buf_add_expr(&mut buf, hb.make_expr(.If, ht.TY_BOOL, cond_lt, false_e, else_e, 0, 0, 0, "", in_u, span_s, span_e))
+            outer_sl := hb.buf_push_stmt_list(&mut buf, &[s_let_idx, s_let_f])
+            outer_blk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, outer_sl, 2, in_u, span_s, span_e))
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, ht.TY_BOOL, outer_blk, if_e, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        // Desugar `entry_or_insert`, `entry_or_default`, `entry_or_insert_with`, `entry_modify_or_insert` (single-hash!)
+        if !is_set && ((mname == "entry_or_insert" && arg_count == 2) ||
+            (mname == "entry_or_default" && arg_count == 1) ||
+            (mname == "entry_or_insert_with" && arg_count == 2) ||
+            (mname == "entry_modify_or_insert" && arg_count == 3)) {
+            if !is_hir_place_mutable(&wctx.ts.tb, &fctx, &buf, base_expr) {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "cannot call mutating method '" + mname_in + "' on immutable binding or shared borrow")
+            }
+            mut k_e := pre_args[0]
+            k_e = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, k_e, k_ty, in_u)
+            val_mut_ty := ht.add_mut_ref(&mut wctx.ts.tb, v_ty)
+            if mname == "entry_or_insert" || mname == "entry_or_default" {
+                mut val_e := if mname == "entry_or_insert" {
+                    hs.coerce_expr(&mut wctx.ts.tb, &mut buf, pre_args[1], v_ty, in_u)
+                } else {
+                    make_default_expr(&ws, &world, &mut wctx, &fctx, &mut buf, v_ty, span_s, span_e)
+                }
+                ent_al := hb.buf_push_expr_list(&mut buf, &[base_expr, k_e, val_e])
+                ent_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_MAP_ENTRY_OR_INSERT, base_ty, 3, ent_al, 3, 0, "", in_u, span_s, span_e))
+                idx_lid := hb.buf_add_local(&mut buf, "_ei", ht.TY_I32, .CopyVal, false, false, span_s, span_e)
+                s_let_idx := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, idx_lid, ent_call, -1, 0, 0, in_u, span_s, span_e))
+                idx_rf := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_ei", in_u, span_s, span_e))
+                fin_al := hb.buf_push_expr_list(&mut buf, &[base_expr, idx_rf])
+                fin_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, val_mut_ty, hb.INTRINSIC_MAP_VAL_AT_MUT, base_ty, 3, fin_al, 2, 0, "", in_u, span_s, span_e))
+                osl := hb.buf_push_stmt_list(&mut buf, &[s_let_idx])
+                oblk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, osl, 1, in_u, span_s, span_e))
+                eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, val_mut_ty, oblk, fin_call, 0, 0, 0, 0, "", in_u, span_s, span_e))
+                return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+            }
+
+            // `entry_or_insert_with(k, f)` or `entry_modify_or_insert(k, mod_f, default_v)`:
+            // Probe once (`INTRINSIC_MAP_PROBE_SLOT`) borrowing `_ek`, then either insert at the returned hint
+            // (evaluating callback/default lazily with zero extra hash) or reuse the existing index.
+            k_lid := hb.buf_add_local(&mut buf, "_ek", k_ty, .MoveVal, false, false, span_s, span_e)
+            s_let_k := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, k_lid, k_e, -1, 0, 0, in_u, span_s, span_e))
+            mut pre_stmts: []i32 = [s_let_k]
+            mut val_e := -1
+            mut mod_cb_lid := -1
+            mut mod_cb_ty := -1
+            if mname == "entry_or_insert_with" {
+                f_e := pre_args[1]
+                f_ty := buf.exprs[f_e].ty
+                f_lid := hb.buf_add_local(&mut buf, "_ef", f_ty, .MoveVal, true, false, span_s, span_e)
+                pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, f_lid, f_e, -1, 0, 0, in_u, span_s, span_e)))
+                f_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, f_ty, f_lid, 0, 0, 0, 0, 0, "_ef", in_u, span_s, span_e))
+                f_sig := if f_ty >= 0 && f_ty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[f_ty].kind == .ClosureEnv {
+                    wctx.ts.tb.entries[f_ty].inner_b
+                } else { f_ty }
+                empty_a: []i32 = []
+                f_al := hb.buf_push_expr_list(&mut buf, &empty_a)
+                val_e = hb.buf_add_expr(&mut buf, hb.make_expr(.Call, v_ty, f_ref, f_sig, 1, f_al, 0, 0, "", in_u, span_s, span_e))
+            } else {
+                f_e := pre_args[1]
+                mod_cb_ty = buf.exprs[f_e].ty
+                mod_cb_lid = hb.buf_add_local(&mut buf, "_emf", mod_cb_ty, .MoveVal, true, false, span_s, span_e)
+                pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, mod_cb_lid, f_e, -1, 0, 0, in_u, span_s, span_e)))
+                val_e = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, pre_args[2], v_ty, in_u)
+            }
+            k_for_probe := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, k_ty, k_lid, 0, 0, 0, 0, 0, "_ek", in_u, span_s, span_e))
+            probe_al := hb.buf_push_expr_list(&mut buf, &[base_expr, k_for_probe])
+            probe_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I64, hb.INTRINSIC_MAP_PROBE_SLOT, base_ty, 3, probe_al, 2, 0, "", in_u, span_s, span_e))
+            probe_lid := hb.buf_add_local(&mut buf, "_ep", ht.TY_I64, .CopyVal, false, false, span_s, span_e)
+            pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, probe_lid, probe_call, -1, 0, 0, in_u, span_s, span_e)))
+            z0_i32 := hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", in_u, span_s, span_e))
+            idx_lid := hb.buf_add_local(&mut buf, "_ei", ht.TY_I32, .CopyVal, true, false, span_s, span_e)
+            pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, idx_lid, z0_i32, -1, 0, 0, in_u, span_s, span_e)))
+
+            // Absent branch (_ep < 0): bind/eval val lazily, insert directly at hint (_ep, _ek, val_e) -> _ei
+            ep_ins := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I64, probe_lid, 0, 0, 0, 0, 0, "_ep", in_u, span_s, span_e))
+            k_ins_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, k_ty, k_lid, 0, 0, 0, 0, 0, "_ek", in_u, span_s, span_e))
+            k_ins := if ht.builder_is_copy(&wctx.ts.tb, k_ty) { k_ins_ref } else {
+                hb.buf_add_expr(&mut buf, hb.make_expr(.Move, k_ty, k_ins_ref, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            }
+            ins_al := hb.buf_push_expr_list(&mut buf, &[base_expr, ep_ins, k_ins, val_e])
+            ins_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_MAP_INSERT_SLOT, base_ty, 3, ins_al, 4, 0, "", in_u, span_s, span_e))
+            then_lhs := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_ei", in_u, span_s, span_e))
+            s_set_then := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Assign, -1, then_lhs, ins_call, 0, 0, in_u, span_s, span_e))
+            then_sl := hb.buf_push_stmt_list(&mut buf, &[s_set_then])
+            then_blk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, then_sl, 1, in_u, span_s, span_e))
+            then_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, ht.TY_UNIT, then_blk, -1, 0, 0, 0, 0, "", in_u, span_s, span_e))
+
+            // Present branch (_ep >= 0): _ei = i32(_ep), optional mod_f(&mut val_at_mut(_ei))
+            ep_cast_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I64, probe_lid, 0, 0, 0, 0, 0, "_ep", in_u, span_s, span_e))
+            ep_cast := hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, ht.TY_I32, ep_cast_ref, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            else_lhs := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_ei", in_u, span_s, span_e))
+            s_set_else := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Assign, -1, else_lhs, ep_cast, 0, 0, in_u, span_s, span_e))
+            mut else_stmts: []i32 = [s_set_else]
+            if mod_cb_lid >= 0 {
+                idx_r_m := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_ei", in_u, span_s, span_e))
+                vm_al := hb.buf_push_expr_list(&mut buf, &[base_expr, idx_r_m])
+                vm_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, val_mut_ty, hb.INTRINSIC_MAP_VAL_AT_MUT, base_ty, 3, vm_al, 2, 0, "", in_u, span_s, span_e))
+                f_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, mod_cb_ty, mod_cb_lid, 0, 0, 0, 0, 0, "_emf", in_u, span_s, span_e))
+                f_sig := if mod_cb_ty >= 0 && mod_cb_ty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[mod_cb_ty].kind == .ClosureEnv {
+                    wctx.ts.tb.entries[mod_cb_ty].inner_b
+                } else { mod_cb_ty }
+                cb_al := hb.buf_push_expr_list(&mut buf, &[vm_call])
+                cb_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_UNIT, f_ref, f_sig, 1, cb_al, 1, 0, "", in_u, span_s, span_e))
+                else_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Expr, -1, cb_call, -1, 0, 0, in_u, span_s, span_e)))
+            }
+            esl := hb.buf_push_stmt_list(&mut buf, &else_stmts)
+            eblk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, esl, else_stmts.len, in_u, span_s, span_e))
+            else_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, ht.TY_UNIT, eblk, -1, 0, 0, 0, 0, "", in_u, span_s, span_e))
+
+            ep_cond := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I64, probe_lid, 0, 0, 0, 0, 0, "_ep", in_u, span_s, span_e))
+            z0_i64 := hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ht.TY_I64, 0, 0, 0, 0, 0, 0, "0", in_u, span_s, span_e))
+            cond_lt := hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, ep_cond, z0_i64, hb.BINOP_LT, 0, 0, 0, "<", in_u, span_s, span_e))
+            if_e := hb.buf_add_expr(&mut buf, hb.make_expr(.If, ht.TY_UNIT, cond_lt, then_e, else_e, 0, 0, 0, "", in_u, span_s, span_e))
+            pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Expr, -1, if_e, -1, 0, 0, in_u, span_s, span_e)))
+            idx_rf := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_ei", in_u, span_s, span_e))
+            fin_al := hb.buf_push_expr_list(&mut buf, &[base_expr, idx_rf])
+            fin_call := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, val_mut_ty, hb.INTRINSIC_MAP_VAL_AT_MUT, base_ty, 3, fin_al, 2, 0, "", in_u, span_s, span_e))
+            osl := hb.buf_push_stmt_list(&mut buf, &pre_stmts)
+            oblk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, osl, pre_stmts.len, in_u, span_s, span_e))
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, val_mut_ty, oblk, fin_call, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        // Desugar `take_key(k)` / `take_key_at(idx)` -> `Option<K>`
+        if !is_set && ((mname == "take_key" && arg_count == 1) || (mname == "take_key_at" && arg_count == 1)) {
+            if !is_hir_place_mutable(&wctx.ts.tb, &fctx, &buf, base_expr) {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "cannot call mutating method '" + mname_in + "' on immutable binding or shared borrow")
+            }
+            opt_k := ht.add_option(&mut wctx.ts.tb, k_ty)
+            ht.compute_layouts(&mut wctx.ts.tb)
+            k_is_copy := ht.builder_is_copy(&wctx.ts.tb, k_ty)
+            mut pre_s: []i32 = []
+            idx_lid := hb.buf_add_local(&mut buf, "_tki", ht.TY_I32, .CopyVal, false, false, span_s, span_e)
+            mut cond_oob := -1
+            if mname == "take_key" {
+                mut k_e := pre_args[0]
+                k_e = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, k_e, k_ty, in_u)
+                k_e = hs.map_lookup_key(&wctx.ts.tb, &mut buf, k_e, k_ty, in_u)
+                idx_al := hb.buf_push_expr_list(&mut buf, &[base_expr, k_e])
+                idx_c := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_MAP_INDEX_OF, base_ty, 3, idx_al, 2, 0, "", in_u, span_s, span_e))
+                pre_s.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, idx_lid, idx_c, -1, 0, 0, in_u, span_s, span_e)))
+                ir := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_tki", in_u, span_s, span_e))
+                z0 := hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", in_u, span_s, span_e))
+                cond_oob = hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, ir, z0, hb.BINOP_LT, 0, 0, 0, "<", in_u, span_s, span_e))
+            } else {
+                mut i_e := pre_args[0]
+                i_e = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, i_e, ht.TY_I32, in_u)
+                pre_s.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, idx_lid, i_e, -1, 0, 0, in_u, span_s, span_e)))
+                len_al := hb.buf_push_expr_list(&mut buf, &[base_expr])
+                len_c := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_I32, hb.INTRINSIC_MAP_LEN, base_ty, 3, len_al, 1, 0, "", in_u, span_s, span_e))
+                ir1 := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_tki", in_u, span_s, span_e))
+                ir2 := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_tki", in_u, span_s, span_e))
+                z0 := hb.buf_add_expr(&mut buf, hb.make_expr(.LitInt, ht.TY_I32, 0, 0, 0, 0, 0, 0, "0", in_u, span_s, span_e))
+                c1 := hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, ir1, z0, hb.BINOP_LT, 0, 0, 0, "<", in_u, span_s, span_e))
+                c2 := hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, ir2, len_c, hb.BINOP_GE, 0, 0, 0, ">=", in_u, span_s, span_e))
+                cond_oob = hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, c1, c2, hb.BINOP_OR, 0, 0, 0, "||", in_u, span_s, span_e))
+            }
+            empty_a: []i32 = []
+            none_al := hb.buf_push_expr_list(&mut buf, &empty_a)
+            none_e := hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, opt_k, 1, 0, 0, none_al, 0, 0, "None", in_u, span_s, span_e))
+            ir3 := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ht.TY_I32, idx_lid, 0, 0, 0, 0, 0, "_tki", in_u, span_s, span_e))
+            ka_al := hb.buf_push_expr_list(&mut buf, &[base_expr, ir3])
+            ka_c := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, k_ty, hb.INTRINSIC_MAP_KEY_AT, base_ty, 3, ka_al, 2, 0, "", in_u, span_s, span_e))
+            tk_lid := hb.buf_add_local(&mut buf, "_tkv", k_ty, .MoveVal, false, false, span_s, span_e)
+            s_tk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, tk_lid, ka_c, -1, 0, 0, in_u, span_s, span_e))
+            mut tk_rem := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, k_ty, tk_lid, 0, 0, 0, 0, 0, "_tkv", in_u, span_s, span_e))
+            if !k_is_copy {
+                rk_t := ht.add_ref(&mut wctx.ts.tb, k_ty)
+                rk_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, rk_t, tk_rem, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+                cal_c := hb.buf_push_expr_list(&mut buf, &[rk_e])
+                tk_rem = hb.buf_add_expr(&mut buf, hb.make_expr(.Call, k_ty, hb.INTRINSIC_CLONE, -1, 3, cal_c, 1, 0, "", in_u, span_s, span_e))
+            }
+            rem_al := hb.buf_push_expr_list(&mut buf, &[base_expr, tk_rem])
+            rem_c := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_BOOL, hb.INTRINSIC_MAP_REMOVE, base_ty, 3, rem_al, 2, 0, "", in_u, span_s, span_e))
+            s_rem := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Expr, -1, rem_c, -1, 0, 0, in_u, span_s, span_e))
+            tk_ret := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, k_ty, tk_lid, 0, 0, 0, 0, 0, "_tkv", in_u, span_s, span_e))
+            some_al := hb.buf_push_expr_list(&mut buf, &[tk_ret])
+            some_e := hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, opt_k, 0, 0, 0, some_al, 1, 0, "Some", in_u, span_s, span_e))
+            esl := hb.buf_push_stmt_list(&mut buf, &[s_tk, s_rem])
+            eblk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, esl, 2, in_u, span_s, span_e))
+            else_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, opt_k, eblk, some_e, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            if_e := hb.buf_add_expr(&mut buf, hb.make_expr(.If, opt_k, cond_oob, none_e, else_e, 0, 0, 0, "", in_u, span_s, span_e))
+            osl := hb.buf_push_stmt_list(&mut buf, &pre_s)
+            oblk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, osl, pre_s.len, in_u, span_s, span_e))
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, opt_k, oblk, if_e, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "put" || mname == "put_new" || mname == "set" || mname == "remove" || mname == "take" || mname == "take_at" ||
+            mname == "clear" || mname == "insert" || mname == "add" || mname == "reserve" ||
+            mname == "at_mut" || mname == "get_mut" || mname == "value_at_mut" {
+            if !is_hir_place_mutable(&wctx.ts.tb, &fctx, &buf, base_expr) {
+                emit_err(&mut wctx, fctx.cur_mod, .E4002, span_s, span_e,
+                    "cannot call mutating method '" + mname_in + "' on immutable binding or shared borrow")
+            }
+        }
+        is_res_at := !is_set && mname == "at"
+        is_index_borrow := !is_set && mname == "value_at"
+        eff_iid := map_method_intrinsic_id(is_set, mname)
+        borrows_k := hb.map_borrows_key(eff_iid)
+        mut args: []i32 = [base_expr]
+        for ai in 0..arg_count {
+            ca := &m.call_args[arg_start + ai]
+            exp_a := if (mname == "put" || mname == "put_new" || mname == "set") && ai == 0 { k_ty }
+                else if (mname == "put" || mname == "put_new" || mname == "set") && ai == 1 { v_ty }
+                else if (mname == "get" || mname == "get_ref" || mname == "get_or_default" || mname == "contains" || mname == "has" ||
+                    mname == "index_of" || mname == "find_index" || mname == "remove" || mname == "take" ||
+                    mname == "insert" || mname == "add" || mname == "at_mut" || mname == "get_mut" ||
+                    (!is_set && mname == "at")) && ai == 0 { k_ty }
+                else if mname == "get_or" && ai == 0 { k_ty }
+                else if mname == "get_or" && ai == 1 { v_ty }
+                else if mname == "key_at" || mname == "value_at" || mname == "value_at_mut" || (is_set && mname == "at") ||
+                    mname == "item_at" || mname == "reserve" || mname == "take_at" { ht.TY_I32 }
+                else { -1 }
+            mut ae := pre_args[ai]
+            if (mname == "put" || mname == "put_new" || mname == "set" || mname == "insert" || mname == "add") &&
+                !ca.is_move && exp_a >= 0 && exp_a < wctx.ts.tb.entries.len &&
+                !hr.is_type_cloneable(&world, &wctx.ts, exp_a) && buf.exprs[ae].kind == .LocalRef {
+                alid := buf.exprs[ae].a
+                if !is_for_move_local(&fctx, alid) {
+                    emit_err(&mut wctx, fctx.cur_mod, .E4001, ca.span.start, ca.span.end,
+                        mname_in + " requires 'move value' for non-cloneable resource type")
+                }
+            }
+            if ca.is_move {
+                ae = hb.buf_add_expr(&mut buf, hb.make_expr(.Move, buf.exprs[ae].ty, ae, 0, 0, 0, 0, 0, "", in_u, ca.span.start, ca.span.end))
+            }
+            if exp_a >= 0 { ae = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, ae, exp_a, in_u) }
+            if ai == 0 && k_ty == ht.TY_STRING && buf.exprs[ae].ty != ht.TY_STRING && borrows_k {
+                ae = hs.map_lookup_key(&wctx.ts.tb, &mut buf, ae, k_ty, in_u)
+            }
+            args.push(ae)
+        }
+        rty := if mname == "len" || mname == "index_of" { ht.TY_I32 }
+            else if mname == "find_index" { ht.add_option(&mut wctx.ts.tb, ht.TY_I32) }
+            else if mname == "is_empty" || mname == "contains" || mname == "has" || mname == "remove" || mname == "insert" || mname == "add" || mname == "put_new" { ht.TY_BOOL }
+            else if mname == "key_at" || (is_set && mname == "at") || mname == "item_at" { k_ty }
+            else if is_res_at || is_index_borrow { ht.add_ref(&mut wctx.ts.tb, v_ty) }
+            else if mname == "get_or" || mname == "get_or_default" { v_ty }
+            else if mname == "at_mut" || mname == "get_mut" || mname == "value_at_mut" { ht.add_mut_ref(&mut wctx.ts.tb, v_ty) }
+            else if mname == "get" { ht.add_option(&mut wctx.ts.tb, v_ty) }
+            else if mname == "get_ref" {
+                v_ref := ht.add_ref(&mut wctx.ts.tb, v_ty)
+                ht.add_option(&mut wctx.ts.tb, v_ref)
+            }
+            else if mname == "take" || mname == "take_at" { ht.add_option(&mut wctx.ts.tb, if is_set { k_ty } else { v_ty }) }
+            else if mname == "keys" { ht.add_array(&mut wctx.ts.tb, k_ty) }
+            else if mname == "values" { ht.add_array(&mut wctx.ts.tb, if is_set { k_ty } else { v_ty }) }
+            else { ht.TY_UNIT }
+        alist := hb.buf_push_expr_list(&mut buf, &args)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, eff_iid, base_ty, 3, alist, args.len, 0, "", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // Option<T> / Result<T, E> helper methods via SemanticTag
+    if bk == .Enum && (btag == .Option || btag == .Result) {
+        is_opt := btag == .Option
+        is_res := btag == .Result
+        if mname == "is_some" || mname == "is_none" || mname == "is_ok" || mname == "is_err" {
+            args: []i32 = [base_expr]
+            alist := hb.buf_push_expr_list(&mut buf, &args)
+            oiid := if mname == "is_some" { hb.INTRINSIC_OPT_IS_SOME }
+                else if mname == "is_none" { hb.INTRINSIC_OPT_IS_NONE }
+                else if mname == "is_ok" { hb.INTRINSIC_RES_IS_OK }
+                else { hb.INTRINSIC_RES_IS_ERR }
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_BOOL, oiid, -1, 3, alist, 1, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "unwrap" && arg_count == 0 {
+            inner := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 0, 0)
+            rty := if inner >= 0 { inner } else { ht.TY_UNIT }
+            msg := if is_res { "called Result::unwrap() on Err" } else { "called Option::unwrap() on None" }
+            msg_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitStr, ht.TY_STRING, 0, 0, 0, 0, 0, 0, msg, in_u, span_s, span_e))
+            v_lid := hb.buf_add_local(&mut buf, "_unw_v", rty, .MoveVal, false, false, span_s, span_e)
+            v_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty, local_id: v_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            p0_list := hb.buf_push_pat_list(&mut buf, &[v_pat])
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 0, child_start: p0_list, child_len: if inner >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            ok_body := if inner >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty, v_lid, 0, 0, 0, 0, 0, "_unw_v", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 1, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            p_al := hb.buf_push_expr_list(&mut buf, &[msg_e])
+            panic_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, hb.INTRINSIC_PANIC, -1, 3, p_al, 1, 0, "", in_u, span_s, span_e))
+            arms := hb.buf_push_expr_list(&mut buf, &[ok_pat, -1, ok_body, err_pat, -1, panic_e])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "unwrap_or" && arg_count == 1 {
+            inner := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 0, 0)
+            rty := if inner >= 0 { inner } else { ht.TY_UNIT }
+            ca := &m.call_args[arg_start]
+            mut fb_e := pre_args[0]
+            if ca.is_move {
+                fb_e = hb.buf_add_expr(&mut buf, hb.make_expr(.Move, buf.exprs[fb_e].ty, fb_e, 0, 0, 0, 0, 0, "", in_u, ca.span.start, ca.span.end))
+            }
+            if rty >= 0 && rty < wctx.ts.tb.entries.len &&
+                wctx.ts.tb.entries[rty].kind != .Ref && wctx.ts.tb.entries[rty].kind != .MutRef {
+                fb_e = hs.auto_deref_copy(&wctx.ts.tb, &mut buf, fb_e, span_s, span_e, in_u)
+            }
+            fb_e = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, fb_e, rty, in_u)
+
+            ht.compute_layouts(&mut wctx.ts.tb)
+            base_k := buf.exprs[base_expr].kind
+            base_is_place := base_k == .LocalRef || base_k == .Deref || base_k == .Field || base_k == .Index
+            bind_scrut := !base_is_place || (!has_any_deref(&buf, base_expr) &&
+                (ht.builder_is_copy(&wctx.ts.tb, base_ty) ||
+                 (!hs.contains_type_param(&wctx.ts.tb, rty, 0) && !ht.builder_is_copy(&wctx.ts.tb, rty))))
+            mut pre_stmts: []i32 = []
+            mut scrut_e := base_expr
+            if bind_scrut {
+                s_lid := hb.buf_add_local(&mut buf, "_uor_s", base_ty, .MoveVal, false, false, span_s, span_e)
+                pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, s_lid, base_expr, -1, 0, 0, in_u, span_s, span_e)))
+                scrut_e = hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, base_ty, s_lid, 0, 0, 0, 0, 0, "_uor_s", in_u, span_s, span_e))
+            }
+            fb_lid := hb.buf_add_local(&mut buf, "_uor_fb", rty, .MoveVal, false, false, span_s, span_e)
+            pre_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, fb_lid, fb_e, -1, 0, 0, in_u, span_s, span_e)))
+            fb_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty, fb_lid, 0, 0, 0, 0, 0, "_uor_fb", in_u, span_s, span_e))
+
+            v_lid := hb.buf_add_local(&mut buf, "_uor_v", rty, .MoveVal, false, false, span_s, span_e)
+            v_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty, local_id: v_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            p0_list := hb.buf_push_pat_list(&mut buf, &[v_pat])
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 0, child_start: p0_list, child_len: if inner >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            ok_body := if inner >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty, v_lid, 0, 0, 0, 0, 0, "_uor_v", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 1, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            arms := hb.buf_push_expr_list(&mut buf, &[ok_pat, -1, ok_body, err_pat, -1, fb_ref])
+            match_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, scrut_e, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            osl := hb.buf_push_stmt_list(&mut buf, &pre_stmts)
+            oblk := hb.buf_add_stmt(&mut buf, hb.make_stmt(.Block, -1, -1, -1, osl, pre_stmts.len, in_u, span_s, span_e))
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Block, rty, oblk, match_e, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "unwrap_or_default" && arg_count == 0 {
+            inner := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 0, 0)
+            rty := if inner >= 0 { inner } else { ht.TY_UNIT }
+            def_e := make_default_expr(&ws, &world, &mut wctx, &fctx, &mut buf, rty, span_s, span_e)
+            v_lid := hb.buf_add_local(&mut buf, "_uod_v", rty, .MoveVal, false, false, span_s, span_e)
+            v_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty, local_id: v_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            p0_list := hb.buf_push_pat_list(&mut buf, &[v_pat])
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 0, child_start: p0_list, child_len: if inner >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            ok_body := if inner >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty, v_lid, 0, 0, 0, 0, 0, "_uod_v", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 1, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            arms := hb.buf_push_expr_list(&mut buf, &[ok_pat, -1, ok_body, err_pat, -1, def_e])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "unwrap_err" && is_res && arg_count == 0 {
+            err_t := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 1, 0)
+            rty := if err_t >= 0 { err_t } else { ht.TY_UNIT }
+            msg_e := hb.buf_add_expr(&mut buf, hb.make_expr(.LitStr, ht.TY_STRING, 0, 0, 0, 0, 0, 0, "called Result::unwrap_err() on Ok", in_u, span_s, span_e))
+            e_lid := hb.buf_add_local(&mut buf, "_unw_e", rty, .MoveVal, false, false, span_s, span_e)
+            e_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty, local_id: e_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            pe_list := hb.buf_push_pat_list(&mut buf, &[e_pat])
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 1, child_start: pe_list, child_len: if err_t >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            err_body := if err_t >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty, e_lid, 0, 0, 0, 0, 0, "_unw_e", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            p_al := hb.buf_push_expr_list(&mut buf, &[msg_e])
+            panic_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, hb.INTRINSIC_PANIC, -1, 3, p_al, 1, 0, "", in_u, span_s, span_e))
+            arms := hb.buf_push_expr_list(&mut buf, &[err_pat, -1, err_body, ok_pat, -1, panic_e])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "ok" && is_res && arg_count == 0 {
+            ok_t := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 0, 0)
+            rty_in := if ok_t >= 0 { ok_t } else { ht.TY_UNIT }
+            rty := ht.add_option(&mut wctx.ts.tb, rty_in)
+            v_lid := hb.buf_add_local(&mut buf, "_ok_v", rty_in, .MoveVal, false, false, span_s, span_e)
+            v_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty_in, local_id: v_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            p0_list := hb.buf_push_pat_list(&mut buf, &[v_pat])
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 0, child_start: p0_list, child_len: if ok_t >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            v_ref := if ok_t >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty_in, v_lid, 0, 0, 0, 0, 0, "_ok_v", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            some_al := hb.buf_push_expr_list(&mut buf, &[v_ref])
+            ok_body := hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, rty, 0, 0, 0, some_al, 1, 0, "Some", in_u, span_s, span_e))
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 1, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            empty_a: []i32 = []
+            none_al := hb.buf_push_expr_list(&mut buf, &empty_a)
+            err_body := hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, rty, 1, 0, 0, none_al, 0, 0, "None", in_u, span_s, span_e))
+            arms := hb.buf_push_expr_list(&mut buf, &[ok_pat, -1, ok_body, err_pat, -1, err_body])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "err" && is_res && arg_count == 0 {
+            err_t := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 1, 0)
+            rty_in := if err_t >= 0 { err_t } else { ht.TY_UNIT }
+            rty := ht.add_option(&mut wctx.ts.tb, rty_in)
+            e_lid := hb.buf_add_local(&mut buf, "_err_v", rty_in, .MoveVal, false, false, span_s, span_e)
+            e_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty_in, local_id: e_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            pe_list := hb.buf_push_pat_list(&mut buf, &[e_pat])
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 1, child_start: pe_list, child_len: if err_t >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            e_ref := if err_t >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty_in, e_lid, 0, 0, 0, 0, 0, "_err_v", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            some_al := hb.buf_push_expr_list(&mut buf, &[e_ref])
+            err_body := hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, rty, 0, 0, 0, some_al, 1, 0, "Some", in_u, span_s, span_e))
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            empty_a: []i32 = []
+            none_al := hb.buf_push_expr_list(&mut buf, &empty_a)
+            ok_body := hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, rty, 1, 0, 0, none_al, 0, 0, "None", in_u, span_s, span_e))
+            arms := hb.buf_push_expr_list(&mut buf, &[err_pat, -1, err_body, ok_pat, -1, ok_body])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if mname == "expect" && arg_count == 1 {
+            inner := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 0, 0)
+            rty := if inner >= 0 { inner } else { ht.TY_UNIT }
+            msg_e := pre_args[0]
+            v_lid := hb.buf_add_local(&mut buf, "_exp_v", rty, .MoveVal, false, false, span_s, span_e)
+            v_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: rty, local_id: v_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            p0_list := hb.buf_push_pat_list(&mut buf, &[v_pat])
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 0, child_start: p0_list, child_len: if inner >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            ok_body := if inner >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, rty, v_lid, 0, 0, 0, 0, 0, "_exp_v", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+            err_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: base_ty, local_id: -1, tag: 1, child_start: 0, child_len: 0, is_move_bind: false, span_start: span_s, span_end: span_e })
+            p_al := hb.buf_push_expr_list(&mut buf, &[msg_e])
+            panic_e := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, hb.INTRINSIC_PANIC, -1, 3, p_al, 1, 0, "", in_u, span_s, span_e))
+            arms := hb.buf_push_expr_list(&mut buf, &[ok_pat, -1, ok_body, err_pat, -1, panic_e])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, rty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+        if (mname == "map" || mname == "map_err" || mname == "and_then" || mname == "unwrap_or_else" || mname == "ok_or" || mname == "ok_or_else") && arg_count == 1 {
+            t_ty := ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 0, 0)
+            ok_t := if t_ty >= 0 { t_ty } else { ht.TY_UNIT }
+            e_ty := if is_res { ht.builder_variant_payload_type(&wctx.ts.tb, base_ty, 1, 0) } else { -1 }
+            err_t := if e_ty >= 0 { e_ty } else { ht.TY_UNIT }
+            arg_e := pre_args[0]
+            arg_ty := buf.exprs[arg_e].ty
+            arg_ret := if mname == "ok_or" { arg_ty } else if arg_ty >= 0 && arg_ty < wctx.ts.tb.entries.len {
+                cr := ht.builder_callable_ret(&wctx.ts.tb, arg_ty)
+                if cr >= 0 { cr } else { ht.TY_UNIT }
+            } else { ht.TY_UNIT }
+            res_ty := if mname == "map" {
+                if is_opt { ht.add_option(&mut wctx.ts.tb, arg_ret) } else { ht.add_result(&mut wctx.ts.tb, arg_ret, err_t) }
+            } else if mname == "map_err" {
+                ht.add_result(&mut wctx.ts.tb, ok_t, arg_ret)
+            } else if mname == "and_then" {
+                arg_ret
+            } else if mname == "unwrap_or_else" {
+                ok_t
+            } else {
+                ht.add_result(&mut wctx.ts.tb, ok_t, arg_ret)
+            }
+            v_lid := hb.buf_add_local(&mut buf, "_comb_v", ok_t, .MoveVal, false, false, span_s, span_e)
+            v_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: ok_t, local_id: v_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            p0_list := hb.buf_push_pat_list(&mut buf, &[v_pat])
+            ok_pat := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 0, child_start: p0_list, child_len: if t_ty >= 0 { 1 } else { 0 }, is_move_bind: true, span_start: span_s, span_end: span_e })
+            v_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, ok_t, v_lid, 0, 0, 0, 0, 0, "_comb_v", in_u, span_s, span_e))
+
+            mut e_lid := -1
+            mut err_pat := -1
+            if is_res && e_ty >= 0 {
+                e_lid = hb.buf_add_local(&mut buf, "_comb_e", err_t, .MoveVal, false, false, span_s, span_e)
+                ep := hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: err_t, local_id: e_lid, tag: 0, child_start: 0, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+                p1_list := hb.buf_push_pat_list(&mut buf, &[ep])
+                err_pat = hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 1, child_start: p1_list, child_len: 1, is_move_bind: true, span_start: span_s, span_end: span_e })
+            } else {
+                empty_p: []i32 = []
+                p1_list := hb.buf_push_pat_list(&mut buf, &empty_p)
+                err_pat = hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: base_ty, local_id: -1, tag: 1, child_start: p1_list, child_len: 0, is_move_bind: true, span_start: span_s, span_end: span_e })
+            }
+
+            mut ok_body := -1
+            mut err_body := -1
+            if mname == "map" || mname == "and_then" {
+                call_al := hb.buf_push_expr_list(&mut buf, &[v_ref])
+                called := if buf.exprs[arg_e].kind == .FnRef {
+                    hb.buf_add_expr(&mut buf, hb.make_expr(.Call, arg_ret, buf.exprs[arg_e].a, arg_ty, 0, call_al, 1, 0, "", in_u, span_s, span_e))
+                } else {
+                    hb.buf_add_expr(&mut buf, hb.make_expr(.Call, arg_ret, arg_e, arg_ty, 1, call_al, 1, 0, "", in_u, span_s, span_e))
+                }
+                if mname == "map" {
+                    ok_al := hb.buf_push_expr_list(&mut buf, &[called])
+                    ok_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 0, 0, 0, ok_al, 1, 0, "", in_u, span_s, span_e))
+                } else {
+                    ok_body = called
+                }
+                if is_res && e_lid >= 0 {
+                    e_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, err_t, e_lid, 0, 0, 0, 0, 0, "_comb_e", in_u, span_s, span_e))
+                    er_al := hb.buf_push_expr_list(&mut buf, &[e_ref])
+                    err_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 1, 0, 0, er_al, 1, 0, "", in_u, span_s, span_e))
+                } else {
+                    empty_ea: []i32 = []
+                    er_al := hb.buf_push_expr_list(&mut buf, &empty_ea)
+                    err_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 1, 0, 0, er_al, 0, 0, "", in_u, span_s, span_e))
+                }
+            } else if mname == "map_err" && is_res {
+                ok_al := hb.buf_push_expr_list(&mut buf, &[v_ref])
+                ok_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 0, 0, 0, ok_al, if t_ty >= 0 { 1 } else { 0 }, 0, "", in_u, span_s, span_e))
+                e_ref := if e_lid >= 0 { hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, err_t, e_lid, 0, 0, 0, 0, 0, "_comb_e", in_u, span_s, span_e)) } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+                call_al := hb.buf_push_expr_list(&mut buf, &[e_ref])
+                called := if buf.exprs[arg_e].kind == .FnRef {
+                    hb.buf_add_expr(&mut buf, hb.make_expr(.Call, arg_ret, buf.exprs[arg_e].a, arg_ty, 0, call_al, 1, 0, "", in_u, span_s, span_e))
+                } else {
+                    hb.buf_add_expr(&mut buf, hb.make_expr(.Call, arg_ret, arg_e, arg_ty, 1, call_al, 1, 0, "", in_u, span_s, span_e))
+                }
+                er_al := hb.buf_push_expr_list(&mut buf, &[called])
+                err_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 1, 0, 0, er_al, 1, 0, "", in_u, span_s, span_e))
+            } else if mname == "unwrap_or_else" {
+                ok_body = if t_ty >= 0 { v_ref } else { make_zero_expr(in_u, &mut buf, ht.TY_UNIT, span_s, span_e) }
+                if is_res && e_lid >= 0 {
+                    e_ref := hb.buf_add_expr(&mut buf, hb.make_expr(.LocalRef, err_t, e_lid, 0, 0, 0, 0, 0, "_comb_e", in_u, span_s, span_e))
+                    call_al := hb.buf_push_expr_list(&mut buf, &[e_ref])
+                    err_body = if buf.exprs[arg_e].kind == .FnRef {
+                        hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ok_t, buf.exprs[arg_e].a, arg_ty, 0, call_al, 1, 0, "", in_u, span_s, span_e))
+                    } else {
+                        hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ok_t, arg_e, arg_ty, 1, call_al, 1, 0, "", in_u, span_s, span_e))
+                    }
+                } else {
+                    empty_ea: []i32 = []
+                    call_al := hb.buf_push_expr_list(&mut buf, &empty_ea)
+                    err_body = if buf.exprs[arg_e].kind == .FnRef {
+                        hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ok_t, buf.exprs[arg_e].a, arg_ty, 0, call_al, 0, 0, "", in_u, span_s, span_e))
+                    } else {
+                        hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ok_t, arg_e, arg_ty, 1, call_al, 0, 0, "", in_u, span_s, span_e))
+                    }
+                }
+            } else {
+                ok_al := hb.buf_push_expr_list(&mut buf, &[v_ref])
+                ok_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 0, 0, 0, ok_al, if t_ty >= 0 { 1 } else { 0 }, 0, "", in_u, span_s, span_e))
+                err_val := if mname == "ok_or" {
+                    arg_e
+                } else {
+                    empty_ea: []i32 = []
+                    call_al := hb.buf_push_expr_list(&mut buf, &empty_ea)
+                    if buf.exprs[arg_e].kind == .FnRef {
+                        hb.buf_add_expr(&mut buf, hb.make_expr(.Call, arg_ret, buf.exprs[arg_e].a, arg_ty, 0, call_al, 0, 0, "", in_u, span_s, span_e))
+                    } else {
+                        hb.buf_add_expr(&mut buf, hb.make_expr(.Call, arg_ret, arg_e, arg_ty, 1, call_al, 0, 0, "", in_u, span_s, span_e))
+                    }
+                }
+                er_al := hb.buf_push_expr_list(&mut buf, &[err_val])
+                err_body = hb.buf_add_expr(&mut buf, hb.make_expr(.EnumLit, res_ty, 1, 0, 0, er_al, 1, 0, "", in_u, span_s, span_e))
+            }
+            arms := hb.buf_push_expr_list(&mut buf, &[ok_pat, -1, ok_body, err_pat, -1, err_body])
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Match, res_ty, base_expr, 1, 2, arms, 6, 0, "", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // `@repr(int)` enum `.to_raw()`
+    if bk == .Enum && mname == "to_raw" && arg_count == 0 {
+        rty := ht.builder_repr_ty(&wctx.ts.tb, base_ty)
+        if rty >= 0 {
+            eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Cast, rty, base_expr, rty, 0, 0, 0, 0, "to_raw", in_u, span_s, span_e))
+            return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+        }
+    }
+
+    // Builtin `.eq(other)`
+    is_opt_res_eq := bk == .Enum && (btag == .Option || btag == .Result)
+    if mname == "eq" && arg_count == 1 && (hs.is_int_ty(base_ty) || hs.is_float_ty(base_ty) ||
+        base_ty == ht.TY_BOOL || base_ty == ht.TY_RUNE || base_ty == ht.TY_PTR || base_ty == ht.TY_STRING ||
+        bk == .FatStr || bk == .Array || bk == .FixedArr || bk == .FatSlice || bk == .RegionSlice ||
+        bk == .Tuple || is_opt_res_eq || map_mi >= 0) {
+        mut rhs := pre_args[0]
+        rty_raw := buf.exprs[rhs].ty
+        if rty_raw >= 0 && rty_raw < wctx.ts.tb.entries.len {
+            rk := wctx.ts.tb.entries[rty_raw].kind
+            if rk == .Ref || rk == .MutRef {
+                r_in := wctx.ts.tb.entries[rty_raw].inner_a
+                rhs = hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, r_in, rhs, 0, 0, 0, 0, 0, "", in_u, span_s, span_e))
+            }
+        }
+        rhs = hs.coerce_expr(&mut wctx.ts.tb, &mut buf, rhs, base_ty, in_u)
+        eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Binary, ht.TY_BOOL, base_expr, rhs, hb.BINOP_EQ, 0, 0, 0, "==", in_u, span_s, span_e))
+        return BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+    }
+
+    // Concrete trait/inherent impl method on primitive/string/FatStr
+    if base_ty >= 0 && base_ty < wctx.ts.tb.entries.len && bk != .TypeParam &&
+        mname != "str" && mname != "hash" && mname != "clone" &&
+        world.prim_method_tys.contains(i64(base_ty)) {
+        msym := world.interner.find(mname)
+        if msym >= 0 {
+            found_prim_fd := world.prim_method_index.get_or(hr.pack_pair(base_ty, msym), -1)
+            if found_prim_fd >= 0 {
+                return BuiltinMethodResult { expr_id: -1, prim_fdi: found_prim_fd }
+            }
+        }
+    }
+
+    // Concrete non-Map/Set type with no matching user or builtin method: check trait method names else reject
+    if base_ty >= 0 && base_ty < wctx.ts.tb.entries.len && bk != .Error && bk != .TypeParam &&
+        !hs.contains_type_param(&wctx.ts.tb, base_ty, 0) &&
+        ht.builder_find_map_inst(&wctx.ts.tb, base_ty) < 0 {
+        is_enc_builtin := mname == "encode_json" && (bk == .Array || bk == .FixedArr || bk == .Tuple ||
+            (bk == .Enum && (btag == .Option || btag == .Result)))
+        is_known_trait_m := is_enc_builtin || mname == "cmp" || mname == "hash" ||
+            mname == "str" || mname == "eq" || mname == "clone" || mname == "next"
+        if !is_known_trait_m {
+            emit_err_help(&mut wctx, fctx.cur_mod, .E2003, span_s, span_e,
+                "unknown method '" + mname_in + "' on type '" + ht.builder_type_name(&wctx.ts.tb, base_ty) + "'",
+                unknown_method_help(&world, &wctx.ts, base_ty, mname_in))
+            return BuiltinMethodResult { expr_id: make_zero_expr(in_u, &mut buf, ht.TY_ERROR, span_s, span_e), prim_fdi: -1 }
+        }
+    }
+
+    // Fallback deferred/trait call (`cmp`, `encode_json`, `TypeParam` methods)
+    mut args: []i32 = [recv_expr]
+    for ai in 0..arg_count {
+        args.push(pre_args[ai])
+    }
+    mut rty := if expected_ty >= 0 { expected_ty } else if mname == "len" || mname == "index_of" { ht.TY_I32 }
+        else if mname == "contains" || mname == "eq" || mname == "ne" || mname == "lt" || mname == "le" || mname == "gt" || mname == "ge" || mname == "is_empty" { ht.TY_BOOL }
+        else { ht.TY_UNIT }
+    if mname == "cmp" && world.ordering_ty >= 0 {
+        rty = world.ordering_ty
+    }
+    alist := hb.buf_push_expr_list(&mut buf, &args)
+    eid := hb.buf_add_expr(&mut buf, hb.make_expr(.Call, rty, hb.INTRINSIC_UNKNOWN, -1, 3, alist, args.len, 0, mname_in.clone(), in_u, span_s, span_e))
+    BuiltinMethodResult { expr_id: eid, prim_fdi: -1 }
+}

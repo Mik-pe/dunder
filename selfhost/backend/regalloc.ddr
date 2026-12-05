@@ -1,0 +1,1532 @@
+// Shared Register Allocator (`selfhost/backend/regalloc.ddr`) for ARM64 and x86-64.
+// Implements target-parameterized:
+//   - Value representation classification (Void, Gp, Fp, Pair, Mem)
+//   - Sparse RPO + loop-depth estimation
+//   - Sparse per-value backward BFS liveness + call-crossing binary search
+//   - Constant & slot-address rematerialization (LOC_CONST_INT, LOC_SLOT_ADDR)
+//   - O(V + P) counting-sort linear-scan register allocation with loop-weighted spill eviction
+//   - Reusable per-worker RegAllocScratch (zero per-function bitset allocations)
+//   - Shared auto-expand detection for unexpanded test-seam SsaPrograms
+
+import ..hir.hir_types as ht
+import ..hir.hir_body as hb
+import ..ssa.ssa_ir as ssa
+import ..ssa.ssa_expand as ssa_expand
+import ..ssa.ssa_runtime as rt
+
+// =========================================================================
+// Representation & Location Constants
+// =========================================================================
+
+pub const REPR_VOID: i32 = 0
+pub const REPR_GP: i32   = 1
+pub const REPR_FP: i32   = 2
+pub const REPR_PAIR: i32 = 3
+pub const REPR_MEM: i32  = 4
+
+pub const LOC_NONE: i32       = 0
+pub const LOC_GP_REG: i32     = 1
+pub const LOC_GP_SPILL: i32   = 2
+pub const LOC_FP_REG: i32     = 3
+pub const LOC_FP_SPILL: i32   = 4
+pub const LOC_PAIR_REG: i32   = 5
+pub const LOC_PAIR_SPILL: i32 = 6
+pub const LOC_MEM_HOME: i32   = 7
+pub const LOC_CONST_INT: i32  = 8
+pub const LOC_SLOT_ADDR: i32  = 9
+
+pub const CLASSIFY_ARM64: i32     = 0
+pub const CLASSIFY_X86_SYSV: i32  = 1
+pub const CLASSIFY_X86_WIN64: i32 = 2
+
+const MAX_REGS: i32 = 64
+
+// =========================================================================
+// Public Config, Scratch, and Output Types
+// =========================================================================
+
+pub struct RegAllocTargetConfig {
+    classify_mode: i32,
+    gp_caller_regs: []i32,
+    gp_callee_regs: []i32,
+    fp_caller_regs: []i32,
+    fp_callee_regs: []i32,
+    use_loop_weights: bool,
+    remat_const_int: bool,
+    remat_slot_addr: bool,
+    treat_pure_intrinsics_as_nonclobber: bool,
+}
+
+pub struct RegAllocValLoc {
+    repr: i32,
+    kind: i32,
+    reg: i32,
+    reg2: i32,
+    spill_idx: i32,
+    is_f64: bool,
+}
+
+pub struct RegAllocOut {
+    rpo: []i32,
+    locs: []RegAllocValLoc,
+    used_callee_gp: []i32,
+    used_callee_fp: []i32,
+    spill_slot_bytes: []i32,
+    spill_word_count: i32,
+    gp_regs_assigned: i32,
+    fp_regs_assigned: i32,
+    spills_assigned: i32,
+    live_starts: []i32,
+    live_ends: []i32,
+    crosses_call: []bool,
+    val_is_const_int: []bool,
+    val_const_int: []i64,
+    val_remat_int: []i64,
+    val_slot_idx: []i32,
+    val_slot_off: []i32,
+    val_single_use: []bool,
+}
+
+pub struct RegAllocScratch {
+    visited: []bool,
+    post: []i32,
+    stack_bb: []i32,
+    stack_si: []i32,
+    rpo_pos: []i32,
+    bb_start: []i32,
+    bb_end: []i32,
+    bb_loop_depth: []i32,
+    call_pts: []i32,
+    def_pt_of_val: []i32,
+    kill_bb: []i32,
+    param_bb: []i32,
+    last_gen_bb: []i32,
+    gen_v: []i32,
+    gen_bb: []i32,
+    val_gen_cnt: []i32,
+    val_gen_start: []i32,
+    val_gen_cursor: []i32,
+    val_gen_bbs: []i32,
+    preds_cnt: []i32,
+    pred_start: []i32,
+    pred_cursor: []i32,
+    preds: []i32,
+    work_q: []i32,
+    bb_live_tag: []i32,
+    live_tag: i32,
+    val_weight: []i64,
+    val_uses: []i32,
+    val_remat_kind: []i32,
+    cnt_bins: []i32,
+    order: []i32,
+    active_gp_v: []i32,
+    active_gp_r0: []i32,
+    active_gp_r1: []i32,
+    active_gp_end: []i32,
+    active_fp_v: []i32,
+    active_fp_r: []i32,
+    active_fp_end: []i32,
+    gp_is_callee: []bool,
+    gp_is_free: []bool,
+    fp_is_callee: []bool,
+    fp_is_free: []bool,
+    callee_gp_seen: []bool,
+    callee_fp_seen: []bool,
+}
+
+pub fn new_scratch() -> RegAllocScratch {
+    mut gp_callee: []bool = []
+    mut gp_free: []bool = []
+    mut fp_callee: []bool = []
+    mut fp_free: []bool = []
+    mut seen_gp: []bool = []
+    mut seen_fp: []bool = []
+    gp_callee.reserve(MAX_REGS)
+    gp_free.reserve(MAX_REGS)
+    fp_callee.reserve(MAX_REGS)
+    fp_free.reserve(MAX_REGS)
+    seen_gp.reserve(MAX_REGS)
+    seen_fp.reserve(MAX_REGS)
+    for _ in 0..MAX_REGS {
+        gp_callee.push(false)
+        gp_free.push(false)
+        fp_callee.push(false)
+        fp_free.push(false)
+        seen_gp.push(false)
+        seen_fp.push(false)
+    }
+    RegAllocScratch {
+        visited: [],
+        post: [],
+        stack_bb: [],
+        stack_si: [],
+        rpo_pos: [],
+        bb_start: [],
+        bb_end: [],
+        bb_loop_depth: [],
+        call_pts: [],
+        def_pt_of_val: [],
+        kill_bb: [],
+        param_bb: [],
+        last_gen_bb: [],
+        gen_v: [],
+        gen_bb: [],
+        val_gen_cnt: [],
+        val_gen_start: [],
+        val_gen_cursor: [],
+        val_gen_bbs: [],
+        preds_cnt: [],
+        pred_start: [],
+        pred_cursor: [],
+        preds: [],
+        work_q: [],
+        bb_live_tag: [],
+        live_tag: 0,
+        val_weight: [],
+        val_uses: [],
+        val_remat_kind: [],
+        cnt_bins: [],
+        order: [],
+        active_gp_v: [],
+        active_gp_r0: [],
+        active_gp_r1: [],
+        active_gp_end: [],
+        active_fp_v: [],
+        active_fp_r: [],
+        active_fp_end: [],
+        gp_is_callee: move gp_callee,
+        gp_is_free: move gp_free,
+        fp_is_callee: move fp_callee,
+        fp_is_free: move fp_free,
+        callee_gp_seen: move seen_gp,
+        callee_fp_seen: move seen_fp,
+    }
+}
+
+pub fn new_out() -> RegAllocOut {
+    RegAllocOut {
+        rpo: [],
+        locs: [],
+        used_callee_gp: [],
+        used_callee_fp: [],
+        spill_slot_bytes: [],
+        spill_word_count: 0,
+        gp_regs_assigned: 0,
+        fp_regs_assigned: 0,
+        spills_assigned: 0,
+        live_starts: [],
+        live_ends: [],
+        crosses_call: [],
+        val_is_const_int: [],
+        val_const_int: [],
+        val_remat_int: [],
+        val_slot_idx: [],
+        val_slot_off: [],
+        val_single_use: [],
+    }
+}
+
+// =========================================================================
+// Classification & Helpers
+// =========================================================================
+
+fn is_agg_kind(k: ht.TypeKind) -> bool {
+    k == .Struct || k == .Tuple || k == .Union || k == .Enum || k == .FixedArr || k == .Range
+}
+
+pub fn classify_type(mode: i32, types: &ht.SealedTypeTable, ty: i32) -> i32 {
+    if ty < 0 || ty >= types.entries.len { return REPR_VOID }
+    te := &types.entries[ty]
+    k := te.kind
+    if k == .Unit || k == .Error || te.size == 0 { return REPR_VOID }
+    if k == .F32 || k == .F64 { return REPR_FP }
+    if k == .FatStr || k == .FatSlice || k == .RegionSlice { return REPR_PAIR }
+    if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return REPR_GP }
+    if mode == CLASSIFY_ARM64 {
+        if k == .Bool || k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize ||
+            k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize ||
+            k == .Rune || k == .Ptr || k == .String || k == .Array || k == .CStr || k == .WStr ||
+            k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut ||
+            k == .FnPtr || k == .ExternFn || k == .ClosureEnv || k == .Task {
+            return REPR_GP
+        }
+        if k == .Enum && (te.size <= 4 || ht.is_opt_extern_fn(&types, ty) || (ht.repr_ty(&types, ty) >= 0 && te.size <= 8)) {
+            return REPR_GP
+        }
+        return REPR_MEM
+    }
+    if k == .Enum && (ht.is_opt_extern_fn(&types, ty) || (ht.repr_ty(&types, ty) >= 0 && te.size <= 8)) {
+        return REPR_GP
+    }
+    if is_agg_kind(k) {
+        if te.size <= 8 { return REPR_GP }
+        if mode == CLASSIFY_X86_SYSV && te.size <= 16 { return REPR_PAIR }
+        return REPR_MEM
+    }
+    REPR_GP
+}
+
+pub fn canonicalize_const_i64(types: &ht.SealedTypeTable, ty: i32, raw: i64) -> i64 {
+    if raw >= -2147483648 && raw <= 4294967295 && ty >= 0 && ty < types.entries.len {
+        k := types.entries[ty].kind
+        if k == .I8 {
+            b := raw.bit_and(255)
+            return if b >= 128 { b - 256 } else { b }
+        }
+        if k == .U8 || k == .Bool { return raw.bit_and(255) }
+        if k == .I16 {
+            w := raw.bit_and(65535)
+            return if w >= 32768 { w - 65536 } else { w }
+        }
+        if k == .U16 { return raw.bit_and(65535) }
+    }
+    raw
+}
+
+fn intrinsic_is_pure_inline(id: i32) -> bool {
+    if id == hb.INTRINSIC_INT_BIT_OR || id == hb.INTRINSIC_INT_BIT_AND || id == hb.INTRINSIC_INT_BIT_XOR ||
+       id == hb.INTRINSIC_INT_BIT_NOT || id == hb.INTRINSIC_INT_WRAPPING_ADD ||
+       id == hb.INTRINSIC_INT_WRAPPING_SUB || id == hb.INTRINSIC_INT_WRAPPING_MUL ||
+       id == hb.INTRINSIC_INT_MIN || id == hb.INTRINSIC_INT_MAX ||
+       id == hb.INTRINSIC_INT_SHL || id == hb.INTRINSIC_INT_SHR ||
+       id == hb.INTRINSIC_INT_CAST_SIGN || id == hb.INTRINSIC_INT_SWAP_BYTES ||
+       id == hb.INTRINSIC_INT_CLZ || id == hb.INTRINSIC_INT_CTZ ||
+       id == hb.INTRINSIC_INT_ROT_L || id == hb.INTRINSIC_INT_ROT_R {
+        return true
+    }
+    if id == hb.INTRINSIC_FLOAT_TO_BITS || id == hb.INTRINSIC_FLOAT_TO_U_BITS ||
+       id == hb.INTRINSIC_FLOAT_FROM_BITS || id == hb.INTRINSIC_FLOAT_FROM_U_BITS ||
+       id == hb.INTRINSIC_FLOAT_SQRT || id == hb.INTRINSIC_FLOAT_IS_NAN ||
+       id == hb.INTRINSIC_FLOAT_IS_INFINITE || id == hb.INTRINSIC_FLOAT_IS_FINITE ||
+       id == hb.INTRINSIC_FLOAT_IS_SIGN_NEG || id == hb.INTRINSIC_FLOAT_FLOOR ||
+       id == hb.INTRINSIC_FLOAT_CEIL || id == hb.INTRINSIC_FLOAT_TRUNC ||
+       id == hb.INTRINSIC_FLOAT_ROUND_EVEN {
+        return true
+    }
+    if (id >= hb.INTRINSIC_LOAD_U64 && id <= hb.INTRINSIC_LOAD_PTR) ||
+       (id >= hb.INTRINSIC_STORE_U64 && id <= hb.INTRINSIC_STORE_PTR) {
+        return true
+    }
+    if id == hb.INTRINSIC_SYS_ATOMIC_LOAD || id == hb.INTRINSIC_SYS_ATOMIC_LOAD_U32 ||
+       id == hb.INTRINSIC_SYS_ATOMIC_STORE || id == hb.INTRINSIC_SYS_ATOMIC_STORE_U32 ||
+       id == hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD || id == hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD_U32 ||
+       id == hb.INTRINSIC_SYS_ATOMIC_FENCE ||
+       id == hb.INTRINSIC_SIZE_OF || id == hb.INTRINSIC_ALIGN_OF || id == hb.INTRINSIC_TARGET_IS {
+        return true
+    }
+    if id <= hb.INTRINSIC_SIMD_F32X4_ADD && id >= hb.INTRINSIC_SIMD_V128_NOT &&
+       id != hb.INTRINSIC_SIMD_F32X4_FMA && id != hb.INTRINSIC_SIMD_F64X2_FMA &&
+       id != hb.INTRINSIC_SIMD_U8X16_SWIZZLE {
+        return true
+    }
+    false
+}
+
+fn inst_clobbers_caller_saved(cfg: &RegAllocTargetConfig, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, ins: &ssa.SsaInst) -> bool {
+    k := ins.kind
+    if k == .AllocHeap || k == .ClosureMake { return true }
+    if (k == .MemCopy || k == .MemZero) && ssa.inst_imm(&ins) > 64 { return true }
+    if cfg.classify_mode == CLASSIFY_ARM64 {
+        if (k == .Load || k == .Store || k == .Copy || k == .Select) && ins.ty >= 0 && ins.ty < types.entries.len {
+            if classify_type(CLASSIFY_ARM64, &types, ins.ty) == REPR_MEM && types.entries[ins.ty].size > 64 {
+                return true
+            }
+        }
+        if k == .Binary && ins.op_a >= 0 && ins.ty == ht.TY_STRING { return true }
+    }
+    if k == .Binary && ins.op_a >= 0 && ins.op_a < f.vals.len {
+        aty := f.vals[ins.op_a].ty
+        if aty >= 0 && aty < types.entries.len {
+            ak := types.entries[aty].kind
+            if ak == .String || ak == .FatStr || (ak == .Struct && ht.find_map_inst(&types, aty) >= 0) {
+                return true
+            }
+        }
+    }
+    if k == .Cast && ins.op_a >= 0 && ins.op_a < f.vals.len && ins.ty >= 0 && ins.ty < types.entries.len {
+        aty := f.vals[ins.op_a].ty
+        if aty >= 0 && aty < types.entries.len {
+            sk := types.entries[aty].kind
+            dk := types.entries[ins.ty].kind
+            if (sk == .RegionSlice && dk == .Array) || (sk == .FnPtr && dk == .ClosureEnv) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn term_clobbers_caller_saved(cfg: &RegAllocTargetConfig, tm: &ssa.SsaTerm) -> bool {
+    tk := tm.kind
+    if tk == .Call || tk == .IndirectCall || tk == .ExternCall || tk == .TaskScopeEnter || tk == .TaskScopeJoin {
+        return true
+    }
+    if tk == .IntrinsicCall {
+        if cfg.treat_pure_intrinsics_as_nonclobber && intrinsic_is_pure_inline(tm.callee) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+// =========================================================================
+// Sparse RPO & Backward Liveness + Linear-Scan Allocator
+// =========================================================================
+
+pub fn compute_rpo_into(f: &ssa.SsaFunc, sc: &mut RegAllocScratch, rpo: &mut []i32) {
+    rpo.clear()
+    n := f.blocks.len
+    if n == 0 { return }
+    sc.visited.clear()
+    for _ in 0..n { sc.visited.push(false) }
+    sc.post.clear()
+    sc.stack_bb.clear()
+    sc.stack_si.clear()
+
+    sc.stack_bb.push(0)
+    sc.stack_si.push(0)
+    sc.visited[0] = true
+
+    while sc.stack_bb.len > 0 {
+        top := sc.stack_bb.len - 1
+        bb := sc.stack_bb[top]
+        si := sc.stack_si[top]
+        tid := f.blocks[bb].term_id
+        mut pushed := false
+        if tid >= 0 && tid < f.terms.len {
+            tm := &f.terms[tid]
+            tk := tm.kind
+            if tk == .Goto || tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+                tk == .IntrinsicCall || tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
+                tk == .RegionEnter || tk == .RegionExit {
+                if si == 0 {
+                    s := tm.target_a
+                    if s >= 0 && s < n && !sc.visited[s] {
+                        sc.visited[s] = true
+                        sc.stack_si[top] = 1
+                        sc.stack_bb.push(s)
+                        sc.stack_si.push(0)
+                        pushed = true
+                    }
+                }
+            } else if tk == .Branch {
+                if si == 0 {
+                    sa := tm.target_a
+                    if sa >= 0 && sa < n && !sc.visited[sa] {
+                        sc.visited[sa] = true
+                        sc.stack_si[top] = 1
+                        sc.stack_bb.push(sa)
+                        sc.stack_si.push(0)
+                        pushed = true
+                    } else {
+                        sb := tm.target_b
+                        if sb >= 0 && sb < n && !sc.visited[sb] {
+                            sc.visited[sb] = true
+                            sc.stack_si[top] = 2
+                            sc.stack_bb.push(sb)
+                            sc.stack_si.push(0)
+                            pushed = true
+                        }
+                    }
+                } else if si == 1 {
+                    sb := tm.target_b
+                    if sb >= 0 && sb < n && !sc.visited[sb] {
+                        sc.visited[sb] = true
+                        sc.stack_si[top] = 2
+                        sc.stack_bb.push(sb)
+                        sc.stack_si.push(0)
+                        pushed = true
+                    }
+                }
+            } else if tk == .Switch {
+                mut k := si
+                cl := tm.case_len
+                while k < cl {
+                    s := f.switch_bbs[tm.case_start + k]
+                    k += 1
+                    if s >= 0 && s < n && !sc.visited[s] {
+                        sc.visited[s] = true
+                        sc.stack_si[top] = k
+                        sc.stack_bb.push(s)
+                        sc.stack_si.push(0)
+                        pushed = true
+                        break
+                    }
+                }
+                if !pushed && k == cl {
+                    sd := tm.target_a
+                    if sd >= 0 && sd < n && !sc.visited[sd] {
+                        sc.visited[sd] = true
+                        sc.stack_si[top] = cl + 1
+                        sc.stack_bb.push(sd)
+                        sc.stack_si.push(0)
+                        pushed = true
+                    }
+                }
+            }
+        }
+        if !pushed {
+            _ := sc.stack_bb.pop()
+            _ := sc.stack_si.pop()
+            sc.post.push(bb)
+        }
+    }
+    rpo.reserve(sc.post.len)
+    mut pi := sc.post.len - 1
+    while pi >= 0 {
+        rpo.push(sc.post[pi])
+        pi -= 1
+    }
+}
+
+fn record_sparse_use(v: i32, bb: i32, bs: i32, pt: i32, bb_w: i64, sc: &mut RegAllocScratch, out: &mut RegAllocOut) {
+    if v < 0 || v >= out.locs.len { return }
+    sc.val_uses[v] += 1
+    sc.val_weight[v] += bb_w
+    rp := out.locs[v].repr
+    if rp == REPR_VOID || rp == REPR_MEM { return }
+    if out.live_starts[v] < 0 || pt < out.live_starts[v] { out.live_starts[v] = pt }
+    if pt > out.live_ends[v] { out.live_ends[v] = pt }
+    if sc.kill_bb[v] != bb && sc.last_gen_bb[v] != bb {
+        sc.last_gen_bb[v] = bb
+        if bs < out.live_starts[v] { out.live_starts[v] = bs }
+        if bs > out.live_ends[v] { out.live_ends[v] = bs }
+        if sc.param_bb[v] != bb {
+            sc.gen_v.push(v)
+            sc.gen_bb.push(bb)
+            sc.val_gen_cnt[v] += 1
+        }
+    }
+}
+
+fn value_crosses_call(pts: &[]i32, sv: i32, ev: i32) -> bool {
+    if pts.len == 0 || sv < 0 || ev <= sv { return false }
+    mut lo := 0
+    mut hi := pts.len
+    while lo < hi {
+        mid := lo + (hi - lo) / 2
+        if pts[mid] <= sv { lo = mid + 1 } else { hi = mid }
+    }
+    lo < pts.len && pts[lo] <= ev
+}
+
+fn spill_active_gp_at(ai: i32, sc: &mut RegAllocScratch, out: &mut RegAllocOut) -> i32 {
+    av := sc.active_gp_v[ai]
+    ar0 := sc.active_gp_r0[ai]
+    ar1 := sc.active_gp_r1[ai]
+    sidx := out.spill_slot_bytes.len
+    if ar1 >= 0 {
+        out.spill_slot_bytes.push(16)
+        out.locs[av].kind = LOC_PAIR_SPILL
+        out.locs[av].reg = -1
+        out.locs[av].reg2 = -1
+        out.locs[av].spill_idx = sidx
+        out.spill_word_count += 2
+        out.spills_assigned += 1
+        sc.gp_is_free[ar1] = true
+    } else {
+        out.spill_slot_bytes.push(8)
+        out.locs[av].kind = LOC_GP_SPILL
+        out.locs[av].reg = -1
+        out.locs[av].reg2 = -1
+        out.locs[av].spill_idx = sidx
+        out.spill_word_count += 1
+        out.spills_assigned += 1
+    }
+    last := sc.active_gp_v.len - 1
+    if ai != last {
+        sc.active_gp_v[ai] = sc.active_gp_v[last]
+        sc.active_gp_r0[ai] = sc.active_gp_r0[last]
+        sc.active_gp_r1[ai] = sc.active_gp_r1[last]
+        sc.active_gp_end[ai] = sc.active_gp_end[last]
+    }
+    _ := sc.active_gp_v.pop()
+    _ := sc.active_gp_r0.pop()
+    _ := sc.active_gp_r1.pop()
+    _ := sc.active_gp_end.pop()
+    ar0
+}
+
+fn spill_active_fp_at(ai: i32, sc: &mut RegAllocScratch, out: &mut RegAllocOut) -> i32 {
+    av := sc.active_fp_v[ai]
+    ar := sc.active_fp_r[ai]
+    sidx := out.spill_slot_bytes.len
+    out.spill_slot_bytes.push(8)
+    out.locs[av].kind = LOC_FP_SPILL
+    out.locs[av].reg = -1
+    out.locs[av].spill_idx = sidx
+    out.spill_word_count += 1
+    out.spills_assigned += 1
+    last := sc.active_fp_v.len - 1
+    if ai != last {
+        sc.active_fp_v[ai] = sc.active_fp_v[last]
+        sc.active_fp_r[ai] = sc.active_fp_r[last]
+        sc.active_fp_end[ai] = sc.active_fp_end[last]
+    }
+    _ := sc.active_fp_v.pop()
+    _ := sc.active_fp_r.pop()
+    _ := sc.active_fp_end.pop()
+    ar
+}
+
+fn record_used_callee_gp(r: i32, sc: &mut RegAllocScratch, out: &mut RegAllocOut) {
+    if r >= 0 && r < MAX_REGS && sc.gp_is_callee[r] && !sc.callee_gp_seen[r] {
+        sc.callee_gp_seen[r] = true
+        out.used_callee_gp.push(r)
+    }
+}
+
+fn record_used_callee_fp(r: i32, sc: &mut RegAllocScratch, out: &mut RegAllocOut) {
+    if r >= 0 && r < MAX_REGS && sc.fp_is_callee[r] && !sc.callee_fp_seen[r] {
+        sc.callee_fp_seen[r] = true
+        out.used_callee_fp.push(r)
+    }
+}
+
+fn find_free_gp(cfg: &RegAllocTargetConfig, xc: bool, excl: i32, sc: &RegAllocScratch) -> i32 {
+    if !xc {
+        for i in 0..cfg.gp_caller_regs.len {
+            r := cfg.gp_caller_regs[i]
+            if r != excl && r >= 0 && r < MAX_REGS && sc.gp_is_free[r] { return r }
+        }
+    }
+    for i in 0..cfg.gp_callee_regs.len {
+        r := cfg.gp_callee_regs[i]
+        if r != excl && r >= 0 && r < MAX_REGS && sc.gp_is_free[r] { return r }
+    }
+    -1
+}
+
+fn find_free_fp(cfg: &RegAllocTargetConfig, xc: bool, sc: &RegAllocScratch) -> i32 {
+    if !xc {
+        for i in 0..cfg.fp_caller_regs.len {
+            r := cfg.fp_caller_regs[i]
+            if r >= 0 && r < MAX_REGS && sc.fp_is_free[r] { return r }
+        }
+    }
+    for i in 0..cfg.fp_callee_regs.len {
+        r := cfg.fp_callee_regs[i]
+        if r >= 0 && r < MAX_REGS && sc.fp_is_free[r] { return r }
+    }
+    -1
+}
+
+fn is_better_victim(use_weights: bool, aw: i64, aend: i32, best_w: i64, best_end: i32) -> bool {
+    if use_weights {
+        return aw < best_w || (aw == best_w && aend > best_end)
+    }
+    aend > best_end
+}
+
+pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, sc: &mut RegAllocScratch, out: &mut RegAllocOut) {
+    n_bbs := f.blocks.len
+    n_vals := f.vals.len
+
+    out.rpo.clear()
+    out.locs.clear()
+    out.used_callee_gp.clear()
+    out.used_callee_fp.clear()
+    out.spill_slot_bytes.clear()
+    out.spill_word_count = 0
+    out.gp_regs_assigned = 0
+    out.fp_regs_assigned = 0
+    out.spills_assigned = 0
+    out.live_starts.clear()
+    out.live_ends.clear()
+    out.crosses_call.clear()
+    out.val_is_const_int.clear()
+    out.val_const_int.clear()
+    out.val_remat_int.clear()
+    out.val_slot_idx.clear()
+    out.val_slot_off.clear()
+    out.val_single_use.clear()
+
+    compute_rpo_into(&f, &mut sc, &mut out.rpo)
+    if out.rpo.len == 0 && n_bbs > 0 {
+        for bi in 0..n_bbs { out.rpo.push(bi) }
+    }
+
+    // 1. Initialize per-block & per-value metadata in scratch
+    sc.rpo_pos.clear()
+    sc.bb_start.clear()
+    sc.bb_end.clear()
+    sc.bb_loop_depth.clear()
+    sc.preds_cnt.clear()
+    sc.pred_start.clear()
+    sc.pred_cursor.clear()
+    sc.bb_live_tag.clear()
+    for _ in 0..n_bbs {
+        sc.rpo_pos.push(-1)
+        sc.bb_start.push(-1)
+        sc.bb_end.push(-1)
+        sc.bb_loop_depth.push(0)
+        sc.preds_cnt.push(0)
+        sc.pred_start.push(0)
+        sc.pred_cursor.push(0)
+        sc.bb_live_tag.push(0)
+    }
+    for ri in 0..out.rpo.len {
+        sc.rpo_pos[out.rpo[ri]] = ri
+    }
+
+    // Backedge loop-depth estimation
+    for ri in 0..out.rpo.len {
+        bb := out.rpo[ri]
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= f.terms.len { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Goto || tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+            tk == .IntrinsicCall || tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
+            tk == .RegionEnter || tk == .RegionExit {
+            s := tm.target_a
+            if s >= 0 && s < n_bbs && sc.rpo_pos[s] >= 0 && sc.rpo_pos[s] <= ri {
+                mut k := sc.rpo_pos[s]
+                while k <= ri {
+                    lbb := out.rpo[k]
+                    if sc.bb_loop_depth[lbb] < 4 { sc.bb_loop_depth[lbb] += 1 }
+                    k += 1
+                }
+            }
+        } else if tk == .Branch {
+            sa := tm.target_a
+            if sa >= 0 && sa < n_bbs && sc.rpo_pos[sa] >= 0 && sc.rpo_pos[sa] <= ri {
+                mut k := sc.rpo_pos[sa]
+                while k <= ri {
+                    lbb := out.rpo[k]
+                    if sc.bb_loop_depth[lbb] < 4 { sc.bb_loop_depth[lbb] += 1 }
+                    k += 1
+                }
+            }
+            sb := tm.target_b
+            if sb >= 0 && sb < n_bbs && sc.rpo_pos[sb] >= 0 && sc.rpo_pos[sb] <= ri {
+                mut k := sc.rpo_pos[sb]
+                while k <= ri {
+                    lbb := out.rpo[k]
+                    if sc.bb_loop_depth[lbb] < 4 { sc.bb_loop_depth[lbb] += 1 }
+                    k += 1
+                }
+            }
+        } else if tk == .Switch {
+            for ci in 0..tm.case_len {
+                s := f.switch_bbs[tm.case_start + ci]
+                if s >= 0 && s < n_bbs && sc.rpo_pos[s] >= 0 && sc.rpo_pos[s] <= ri {
+                    mut k := sc.rpo_pos[s]
+                    while k <= ri {
+                        lbb := out.rpo[k]
+                        if sc.bb_loop_depth[lbb] < 4 { sc.bb_loop_depth[lbb] += 1 }
+                        k += 1
+                    }
+                }
+            }
+            sd := tm.target_a
+            if sd >= 0 && sd < n_bbs && sc.rpo_pos[sd] >= 0 && sc.rpo_pos[sd] <= ri {
+                mut k := sc.rpo_pos[sd]
+                while k <= ri {
+                    lbb := out.rpo[k]
+                    if sc.bb_loop_depth[lbb] < 4 { sc.bb_loop_depth[lbb] += 1 }
+                    k += 1
+                }
+            }
+        }
+    }
+
+    // Predecessor CSR over reachable blocks
+    mut total_preds := 0
+    for ri in 0..out.rpo.len {
+        bb := out.rpo[ri]
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= f.terms.len { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Goto || tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+            tk == .IntrinsicCall || tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
+            tk == .RegionEnter || tk == .RegionExit {
+            s := tm.target_a
+            if s >= 0 && s < n_bbs { sc.preds_cnt[s] += 1; total_preds += 1 }
+        } else if tk == .Branch {
+            sa := tm.target_a
+            sb := tm.target_b
+            if sa >= 0 && sa < n_bbs { sc.preds_cnt[sa] += 1; total_preds += 1 }
+            if sb >= 0 && sb < n_bbs && sb != sa { sc.preds_cnt[sb] += 1; total_preds += 1 }
+        } else if tk == .Switch {
+            for ci in 0..tm.case_len {
+                s := f.switch_bbs[tm.case_start + ci]
+                if s >= 0 && s < n_bbs { sc.preds_cnt[s] += 1; total_preds += 1 }
+            }
+            sd := tm.target_a
+            if sd >= 0 && sd < n_bbs { sc.preds_cnt[sd] += 1; total_preds += 1 }
+        }
+    }
+    mut psum := 0
+    for bb in 0..n_bbs {
+        sc.pred_start[bb] = psum
+        sc.pred_cursor[bb] = psum
+        psum += sc.preds_cnt[bb]
+    }
+    sc.preds.clear()
+    for _ in 0..total_preds { sc.preds.push(0) }
+    for ri in 0..out.rpo.len {
+        bb := out.rpo[ri]
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= f.terms.len { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Goto || tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+            tk == .IntrinsicCall || tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
+            tk == .RegionEnter || tk == .RegionExit {
+            s := tm.target_a
+            if s >= 0 && s < n_bbs {
+                sc.preds[sc.pred_cursor[s]] = bb
+                sc.pred_cursor[s] += 1
+            }
+        } else if tk == .Branch {
+            sa := tm.target_a
+            sb := tm.target_b
+            if sa >= 0 && sa < n_bbs {
+                sc.preds[sc.pred_cursor[sa]] = bb
+                sc.pred_cursor[sa] += 1
+            }
+            if sb >= 0 && sb < n_bbs && sb != sa {
+                sc.preds[sc.pred_cursor[sb]] = bb
+                sc.pred_cursor[sb] += 1
+            }
+        } else if tk == .Switch {
+            for ci in 0..tm.case_len {
+                s := f.switch_bbs[tm.case_start + ci]
+                if s >= 0 && s < n_bbs {
+                    sc.preds[sc.pred_cursor[s]] = bb
+                    sc.pred_cursor[s] += 1
+                }
+            }
+            sd := tm.target_a
+            if sd >= 0 && sd < n_bbs {
+                sc.preds[sc.pred_cursor[sd]] = bb
+                sc.pred_cursor[sd] += 1
+            }
+        }
+    }
+
+    // Per-value arrays
+    out.locs.reserve(n_vals)
+    out.live_starts.reserve(n_vals)
+    out.live_ends.reserve(n_vals)
+    out.crosses_call.reserve(n_vals)
+    out.val_is_const_int.reserve(n_vals)
+    out.val_const_int.reserve(n_vals)
+    out.val_remat_int.reserve(n_vals)
+    out.val_slot_idx.reserve(n_vals)
+    out.val_slot_off.reserve(n_vals)
+    out.val_single_use.reserve(n_vals)
+
+    sc.def_pt_of_val.clear()
+    sc.kill_bb.clear()
+    sc.param_bb.clear()
+    sc.last_gen_bb.clear()
+    sc.val_gen_cnt.clear()
+    sc.val_weight.clear()
+    sc.val_uses.clear()
+    sc.val_remat_kind.clear()
+
+    for v in 0..n_vals {
+        vty := f.vals[v].ty
+        rp := classify_type(cfg.classify_mode, &types, vty)
+        is_f64 := vty >= 0 && vty < types.entries.len && types.entries[vty].kind == .F64
+        out.locs.push(RegAllocValLoc {
+            repr: rp,
+            kind: LOC_NONE,
+            reg: -1,
+            reg2: -1,
+            spill_idx: -1,
+            is_f64: is_f64,
+        })
+        out.live_starts.push(-1)
+        out.live_ends.push(-1)
+        out.crosses_call.push(false)
+        out.val_is_const_int.push(false)
+        out.val_const_int.push(0)
+        out.val_remat_int.push(0)
+        out.val_slot_idx.push(-1)
+        out.val_slot_off.push(0)
+        out.val_single_use.push(false)
+
+        sc.def_pt_of_val.push(-1)
+        sc.kill_bb.push(-1)
+        sc.param_bb.push(-1)
+        sc.last_gen_bb.push(-1)
+        sc.val_gen_cnt.push(0)
+        sc.val_weight.push(0)
+        sc.val_uses.push(0)
+        sc.val_remat_kind.push(LOC_NONE)
+    }
+
+    sc.call_pts.clear()
+    sc.gen_v.clear()
+    sc.gen_bb.clear()
+
+    // Entry function params are live from pt 0 if used
+    for pi in 0..f.param_vals.len {
+        pv := f.param_vals[pi]
+        if pv >= 0 && pv < n_vals {
+            sc.kill_bb[pv] = 0
+            sc.param_bb[pv] = 0
+            sc.def_pt_of_val[pv] = 0
+        }
+    }
+
+    // 2. Number program points in RPO & collect sparse local uses, defs, weights, and call points
+    mut cur_pt := 1
+    for ri in 0..out.rpo.len {
+        bb := out.rpo[ri]
+        blk := &f.blocks[bb]
+        bs := cur_pt
+        sc.bb_start[bb] = bs
+        cur_pt += 1
+        bb_w: i64 = i64(1).shl(i64(sc.bb_loop_depth[bb] * 3))
+
+        for pi in 0..blk.params_len {
+            pv := f.block_params[blk.params_start + pi]
+            if pv >= 0 && pv < n_vals {
+                sc.kill_bb[pv] = bb
+                sc.param_bb[pv] = bb
+                sc.def_pt_of_val[pv] = bs
+                sc.val_weight[pv] += bb_w
+            }
+        }
+
+        mut i := 0
+        while i < blk.inst_len {
+            iid := f.block_insts[blk.inst_start + i]
+            ins := &f.insts[iid]
+            if ins.kind == .Nop { i += 1; continue }
+            use_pt := cur_pt
+            def_pt := cur_pt + 1
+            cur_pt += 2
+            if inst_clobbers_caller_saved(cfg, &types, &f, &ins) {
+                sc.call_pts.push(use_pt)
+            }
+
+            arg_use_pt := if ins.kind == .ClosureMake { def_pt } else { use_pt }
+            if ins.op_a >= 0 { record_sparse_use(ins.op_a, bb, bs, use_pt, bb_w, &mut sc, &mut out) }
+            if ins.op_b >= 0 { record_sparse_use(ins.op_b, bb, bs, use_pt, bb_w, &mut sc, &mut out) }
+            opc := ssa.inst_op_c(&f, &ins)
+            if opc >= 0 { record_sparse_use(opc, bb, bs, use_pt, bb_w, &mut sc, &mut out) }
+            arg_st := ssa.inst_arg_start(&ins)
+            arg_ln := ssa.inst_arg_len(&ins)
+            for ai in 0..arg_ln {
+                av := f.val_args[arg_st + ai]
+                record_sparse_use(av, bb, bs, arg_use_pt, bb_w, &mut sc, &mut out)
+            }
+
+            if ins.res >= 0 && ins.res < n_vals && ssa.inst_produces_val(ins.kind) {
+                sc.kill_bb[ins.res] = bb
+                sc.def_pt_of_val[ins.res] = def_pt
+                sc.val_weight[ins.res] += bb_w
+
+                // Rematerializable ConstInt & SlotAddr metadata
+                if out.locs[ins.res].repr == REPR_GP {
+                    if ins.kind == .ConstInt {
+                        imm_c := ssa.inst_imm(&ins)
+                        out.val_is_const_int[ins.res] = true
+                        out.val_const_int[ins.res] = imm_c
+                        out.val_remat_int[ins.res] = canonicalize_const_i64(&types, ins.ty, imm_c)
+                        if cfg.remat_const_int {
+                            sc.val_remat_kind[ins.res] = LOC_CONST_INT
+                        }
+                    } else if cfg.remat_slot_addr && ins.kind == .SlotAddr && ins.aux >= 0 && ins.aux < f.slots.len {
+                        imm_c := ssa.inst_imm(&ins)
+                        if !f.slots[ins.aux].dead && imm_c >= -1073741824 && imm_c <= 1073741824 {
+                            sc.val_remat_kind[ins.res] = LOC_SLOT_ADDR
+                            out.val_slot_idx[ins.res] = ins.aux
+                            out.val_slot_off[ins.res] = i32(imm_c)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+
+        t_use_pt := cur_pt
+        t_def_pt := cur_pt + 1
+        cur_pt += 2
+        if blk.term_id >= 0 && blk.term_id < f.terms.len {
+            tm := &f.terms[blk.term_id]
+            if term_clobbers_caller_saved(cfg, &tm) {
+                sc.call_pts.push(t_use_pt)
+            }
+            if tm.cond_val >= 0 { record_sparse_use(tm.cond_val, bb, bs, t_use_pt, bb_w, &mut sc, &mut out) }
+            if tm.env_val >= 0 { record_sparse_use(tm.env_val, bb, bs, t_use_pt, bb_w, &mut sc, &mut out) }
+            for ai in 0..tm.arg_len {
+                av := f.val_args[tm.arg_start + ai]
+                record_sparse_use(av, bb, bs, t_use_pt, bb_w, &mut sc, &mut out)
+            }
+            if tm.kind == .Branch {
+                for ai in 0..tm.arg2_len {
+                    av := f.val_args[tm.arg2_start + ai]
+                    record_sparse_use(av, bb, bs, t_use_pt, bb_w, &mut sc, &mut out)
+                }
+            } else if tm.kind == .Switch {
+                for ci in 0..tm.case_len {
+                    cs := f.switch_arg_starts[tm.case_start + ci]
+                    cl := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..cl {
+                        av := f.val_args[cs + ai]
+                        record_sparse_use(av, bb, bs, t_use_pt, bb_w, &mut sc, &mut out)
+                    }
+                }
+            }
+            if tm.dest_val >= 0 && tm.dest_val < n_vals {
+                sc.kill_bb[tm.dest_val] = bb
+                sc.def_pt_of_val[tm.dest_val] = t_def_pt
+                sc.val_weight[tm.dest_val] += bb_w
+            }
+        }
+        sc.bb_end[bb] = cur_pt - 1
+    }
+
+    // 3. Backward sparse BFS liveness per value
+    sc.val_gen_start.clear()
+    sc.val_gen_cursor.clear()
+    mut gsum := 0
+    for v in 0..n_vals {
+        sc.val_gen_start.push(gsum)
+        sc.val_gen_cursor.push(gsum)
+        gsum += sc.val_gen_cnt[v]
+    }
+    sc.val_gen_bbs.clear()
+    for _ in 0..gsum { sc.val_gen_bbs.push(0) }
+    for gi in 0..sc.gen_v.len {
+        gv := sc.gen_v[gi]
+        sc.val_gen_bbs[sc.val_gen_cursor[gv]] = sc.gen_bb[gi]
+        sc.val_gen_cursor[gv] += 1
+    }
+
+    for v in 0..n_vals {
+        cnt := sc.val_gen_cnt[v]
+        if cnt == 0 { continue }
+        sc.live_tag += 1
+        tag := sc.live_tag
+        sc.work_q.clear()
+        gs := sc.val_gen_start[v]
+        for k in 0..cnt {
+            bb := sc.val_gen_bbs[gs + k]
+            p_start := sc.pred_start[bb]
+            p_cnt := sc.preds_cnt[bb]
+            for pi in 0..p_cnt {
+                p := sc.preds[p_start + pi]
+                if p >= 0 && sc.rpo_pos[p] >= 0 && sc.bb_live_tag[p] != tag {
+                    sc.bb_live_tag[p] = tag
+                    sc.work_q.push(p)
+                }
+            }
+        }
+        mut qhead := 0
+        while qhead < sc.work_q.len {
+            p := sc.work_q[qhead]
+            qhead += 1
+            ps := sc.bb_start[p]
+            pe := sc.bb_end[p]
+            if sc.kill_bb[v] == p {
+                if pe > out.live_ends[v] { out.live_ends[v] = pe }
+            } else {
+                if out.live_starts[v] < 0 || ps < out.live_starts[v] { out.live_starts[v] = ps }
+                if pe > out.live_ends[v] { out.live_ends[v] = pe }
+                p_start := sc.pred_start[p]
+                p_cnt := sc.preds_cnt[p]
+                for pi in 0..p_cnt {
+                    pp := sc.preds[p_start + pi]
+                    if pp >= 0 && sc.rpo_pos[pp] >= 0 && sc.bb_live_tag[pp] != tag {
+                        sc.bb_live_tag[pp] = tag
+                        sc.work_q.push(pp)
+                    }
+                }
+            }
+        }
+    }
+
+    // Bind live_starts[v] to def_pt when v is used (and for entry/block params when used),
+    // compute crosses_call via binary search on call_pts, and set val_single_use.
+    for v in 0..n_vals {
+        out.val_single_use[v] = (sc.val_uses[v] == 1)
+        rp := out.locs[v].repr
+        if rp == REPR_VOID || rp == REPR_MEM { continue }
+        if out.live_ends[v] >= 0 {
+            dp := sc.def_pt_of_val[v]
+            if dp >= 0 && (out.live_starts[v] < 0 || dp < out.live_starts[v]) {
+                out.live_starts[v] = dp
+            }
+            if value_crosses_call(&sc.call_pts, out.live_starts[v], out.live_ends[v]) {
+                out.crosses_call[v] = true
+            }
+        }
+    }
+
+    // 4. Counting-sort live intervals by live_starts[v] (assign MEM_HOME & remat first)
+    n_bins := cur_pt + 2
+    sc.cnt_bins.clear()
+    for _ in 0..n_bins { sc.cnt_bins.push(0) }
+
+    mut n_ord := 0
+    for v in 0..n_vals {
+        rp := out.locs[v].repr
+        if rp == REPR_VOID { continue }
+        if rp == REPR_MEM {
+            out.locs[v].kind = LOC_MEM_HOME
+            continue
+        }
+        rk := sc.val_remat_kind[v]
+        if rk == LOC_CONST_INT || rk == LOC_SLOT_ADDR {
+            out.locs[v].kind = rk
+            continue
+        }
+        st := out.live_starts[v]
+        if st >= 0 {
+            sc.cnt_bins[st + 1] += 1
+            n_ord += 1
+        }
+    }
+
+    for i in 1..n_bins {
+        sc.cnt_bins[i] += sc.cnt_bins[i - 1]
+    }
+    sc.order.clear()
+    for _ in 0..n_ord { sc.order.push(0) }
+    for v in 0..n_vals {
+        rp := out.locs[v].repr
+        rk := sc.val_remat_kind[v]
+        if rp == REPR_VOID || rp == REPR_MEM || rk == LOC_CONST_INT || rk == LOC_SLOT_ADDR { continue }
+        st := out.live_starts[v]
+        if st >= 0 {
+            pos := sc.cnt_bins[st]
+            sc.order[pos] = v
+            sc.cnt_bins[st] = pos + 1
+        }
+    }
+
+    // 5. Linear Scan Allocation
+    for r in 0..MAX_REGS {
+        sc.gp_is_callee[r] = false
+        sc.gp_is_free[r] = false
+        sc.fp_is_callee[r] = false
+        sc.fp_is_free[r] = false
+        sc.callee_gp_seen[r] = false
+        sc.callee_fp_seen[r] = false
+    }
+    for i in 0..cfg.gp_caller_regs.len {
+        r := cfg.gp_caller_regs[i]
+        if r >= 0 && r < MAX_REGS { sc.gp_is_free[r] = true }
+    }
+    for i in 0..cfg.gp_callee_regs.len {
+        r := cfg.gp_callee_regs[i]
+        if r >= 0 && r < MAX_REGS { sc.gp_is_callee[r] = true; sc.gp_is_free[r] = true }
+    }
+    for i in 0..cfg.fp_caller_regs.len {
+        r := cfg.fp_caller_regs[i]
+        if r >= 0 && r < MAX_REGS { sc.fp_is_free[r] = true }
+    }
+    for i in 0..cfg.fp_callee_regs.len {
+        r := cfg.fp_callee_regs[i]
+        if r >= 0 && r < MAX_REGS { sc.fp_is_callee[r] = true; sc.fp_is_free[r] = true }
+    }
+
+    sc.active_gp_v.clear()
+    sc.active_gp_r0.clear()
+    sc.active_gp_r1.clear()
+    sc.active_gp_end.clear()
+    sc.active_fp_v.clear()
+    sc.active_fp_r.clear()
+    sc.active_fp_end.clear()
+
+    for oi in 0..n_ord {
+        v := sc.order[oi]
+        st := out.live_starts[v]
+        en := out.live_ends[v]
+        rp := out.locs[v].repr
+        xc := out.crosses_call[v]
+
+        // Expire old GP active intervals
+        mut gi := 0
+        while gi < sc.active_gp_v.len {
+            if sc.active_gp_end[gi] < st {
+                r0 := sc.active_gp_r0[gi]
+                r1 := sc.active_gp_r1[gi]
+                if r0 >= 0 && r0 < MAX_REGS { sc.gp_is_free[r0] = true }
+                if r1 >= 0 && r1 < MAX_REGS { sc.gp_is_free[r1] = true }
+                last := sc.active_gp_v.len - 1
+                if gi != last {
+                    sc.active_gp_v[gi] = sc.active_gp_v[last]
+                    sc.active_gp_r0[gi] = sc.active_gp_r0[last]
+                    sc.active_gp_r1[gi] = sc.active_gp_r1[last]
+                    sc.active_gp_end[gi] = sc.active_gp_end[last]
+                }
+                _ := sc.active_gp_v.pop()
+                _ := sc.active_gp_r0.pop()
+                _ := sc.active_gp_r1.pop()
+                _ := sc.active_gp_end.pop()
+            } else {
+                gi += 1
+            }
+        }
+
+        // Expire old FP active intervals
+        mut fi := 0
+        while fi < sc.active_fp_v.len {
+            if sc.active_fp_end[fi] < st {
+                fr := sc.active_fp_r[fi]
+                if fr >= 0 && fr < MAX_REGS { sc.fp_is_free[fr] = true }
+                last := sc.active_fp_v.len - 1
+                if fi != last {
+                    sc.active_fp_v[fi] = sc.active_fp_v[last]
+                    sc.active_fp_r[fi] = sc.active_fp_r[last]
+                    sc.active_fp_end[fi] = sc.active_fp_end[last]
+                }
+                _ := sc.active_fp_v.pop()
+                _ := sc.active_fp_r.pop()
+                _ := sc.active_fp_end.pop()
+            } else {
+                fi += 1
+            }
+        }
+
+        if rp == REPR_FP {
+            fr := find_free_fp(cfg, xc, &sc)
+            if fr >= 0 {
+                sc.fp_is_free[fr] = false
+                out.locs[v].kind = LOC_FP_REG
+                out.locs[v].reg = fr
+                out.fp_regs_assigned += 1
+                record_used_callee_fp(fr, &mut sc, &mut out)
+                sc.active_fp_v.push(v)
+                sc.active_fp_r.push(fr)
+                sc.active_fp_end.push(en)
+            } else {
+                mut best_ai := -1
+                mut best_w := sc.val_weight[v]
+                mut best_end := en
+                for ai in 0..sc.active_fp_v.len {
+                    ar := sc.active_fp_r[ai]
+                    if xc && (ar < 0 || ar >= MAX_REGS || !sc.fp_is_callee[ar]) { continue }
+                    av := sc.active_fp_v[ai]
+                    aw := sc.val_weight[av]
+                    aend := sc.active_fp_end[ai]
+                    if is_better_victim(cfg.use_loop_weights, aw, aend, best_w, best_end) {
+                        best_ai = ai
+                        best_w = aw
+                        best_end = aend
+                    }
+                }
+                if best_ai >= 0 {
+                    stolen := spill_active_fp_at(best_ai, &mut sc, &mut out)
+                    out.locs[v].kind = LOC_FP_REG
+                    out.locs[v].reg = stolen
+                    out.fp_regs_assigned += 1
+                    record_used_callee_fp(stolen, &mut sc, &mut out)
+                    sc.active_fp_v.push(v)
+                    sc.active_fp_r.push(stolen)
+                    sc.active_fp_end.push(en)
+                } else {
+                    sidx := out.spill_slot_bytes.len
+                    out.spill_slot_bytes.push(8)
+                    out.locs[v].kind = LOC_FP_SPILL
+                    out.locs[v].spill_idx = sidx
+                    out.spill_word_count += 1
+                    out.spills_assigned += 1
+                }
+            }
+        } else if rp == REPR_PAIR {
+            r0 := find_free_gp(cfg, xc, -1, &sc)
+            r1 := if r0 >= 0 { find_free_gp(cfg, xc, r0, &sc) } else { -1 }
+            if r0 >= 0 && r1 >= 0 {
+                sc.gp_is_free[r0] = false
+                sc.gp_is_free[r1] = false
+                out.locs[v].kind = LOC_PAIR_REG
+                out.locs[v].reg = r0
+                out.locs[v].reg2 = r1
+                out.gp_regs_assigned += 2
+                record_used_callee_gp(r0, &mut sc, &mut out)
+                record_used_callee_gp(r1, &mut sc, &mut out)
+                sc.active_gp_v.push(v)
+                sc.active_gp_r0.push(r0)
+                sc.active_gp_r1.push(r1)
+                sc.active_gp_end.push(en)
+            } else if r0 >= 0 {
+                // One free GP reg: try evicting 1 compatible active GP interval for the second reg
+                mut best_ai := -1
+                mut best_w := sc.val_weight[v]
+                mut best_end := en
+                for ai in 0..sc.active_gp_v.len {
+                    ar0 := sc.active_gp_r0[ai]
+                    if xc && (ar0 < 0 || ar0 >= MAX_REGS || !sc.gp_is_callee[ar0]) { continue }
+                    av := sc.active_gp_v[ai]
+                    aw := sc.val_weight[av]
+                    aend := sc.active_gp_end[ai]
+                    if is_better_victim(cfg.use_loop_weights, aw, aend, best_w, best_end) {
+                        best_ai = ai
+                        best_w = aw
+                        best_end = aend
+                    }
+                }
+                if best_ai >= 0 {
+                    stolen := spill_active_gp_at(best_ai, &mut sc, &mut out)
+                    sc.gp_is_free[r0] = false
+                    out.locs[v].kind = LOC_PAIR_REG
+                    out.locs[v].reg = r0
+                    out.locs[v].reg2 = stolen
+                    out.gp_regs_assigned += 2
+                    record_used_callee_gp(r0, &mut sc, &mut out)
+                    record_used_callee_gp(stolen, &mut sc, &mut out)
+                    sc.active_gp_v.push(v)
+                    sc.active_gp_r0.push(r0)
+                    sc.active_gp_r1.push(stolen)
+                    sc.active_gp_end.push(en)
+                } else {
+                    sidx := out.spill_slot_bytes.len
+                    out.spill_slot_bytes.push(16)
+                    out.locs[v].kind = LOC_PAIR_SPILL
+                    out.locs[v].spill_idx = sidx
+                    out.spill_word_count += 2
+                    out.spills_assigned += 1
+                }
+            } else {
+                // Zero free GP regs: try evicting an active PAIR interval with worse weight/end
+                mut best_ai := -1
+                mut best_w := sc.val_weight[v]
+                mut best_end := en
+                for ai in 0..sc.active_gp_v.len {
+                    ar0 := sc.active_gp_r0[ai]
+                    ar1 := sc.active_gp_r1[ai]
+                    if ar1 < 0 { continue }
+                    if xc && (!sc.gp_is_callee[ar0] || !sc.gp_is_callee[ar1]) { continue }
+                    av := sc.active_gp_v[ai]
+                    aw := sc.val_weight[av]
+                    aend := sc.active_gp_end[ai]
+                    if is_better_victim(cfg.use_loop_weights, aw, aend, best_w, best_end) {
+                        best_ai = ai
+                        best_w = aw
+                        best_end = aend
+                    }
+                }
+                if best_ai >= 0 {
+                    ar0 := sc.active_gp_r0[best_ai]
+                    ar1 := sc.active_gp_r1[best_ai]
+                    _ := spill_active_gp_at(best_ai, &mut sc, &mut out)
+                    sc.gp_is_free[ar1] = false
+                    out.locs[v].kind = LOC_PAIR_REG
+                    out.locs[v].reg = ar0
+                    out.locs[v].reg2 = ar1
+                    out.gp_regs_assigned += 2
+                    record_used_callee_gp(ar0, &mut sc, &mut out)
+                    record_used_callee_gp(ar1, &mut sc, &mut out)
+                    sc.active_gp_v.push(v)
+                    sc.active_gp_r0.push(ar0)
+                    sc.active_gp_r1.push(ar1)
+                    sc.active_gp_end.push(en)
+                } else {
+                    sidx := out.spill_slot_bytes.len
+                    out.spill_slot_bytes.push(16)
+                    out.locs[v].kind = LOC_PAIR_SPILL
+                    out.locs[v].spill_idx = sidx
+                    out.spill_word_count += 2
+                    out.spills_assigned += 1
+                }
+            }
+        } else {
+            // REPR_GP
+            gr := find_free_gp(cfg, xc, -1, &sc)
+            if gr >= 0 {
+                sc.gp_is_free[gr] = false
+                out.locs[v].kind = LOC_GP_REG
+                out.locs[v].reg = gr
+                out.gp_regs_assigned += 1
+                record_used_callee_gp(gr, &mut sc, &mut out)
+                sc.active_gp_v.push(v)
+                sc.active_gp_r0.push(gr)
+                sc.active_gp_r1.push(-1)
+                sc.active_gp_end.push(en)
+            } else {
+                mut best_ai := -1
+                mut best_w := sc.val_weight[v]
+                mut best_end := en
+                for ai in 0..sc.active_gp_v.len {
+                    ar0 := sc.active_gp_r0[ai]
+                    if xc && (ar0 < 0 || ar0 >= MAX_REGS || !sc.gp_is_callee[ar0]) { continue }
+                    av := sc.active_gp_v[ai]
+                    aw := sc.val_weight[av]
+                    aend := sc.active_gp_end[ai]
+                    if is_better_victim(cfg.use_loop_weights, aw, aend, best_w, best_end) {
+                        best_ai = ai
+                        best_w = aw
+                        best_end = aend
+                    }
+                }
+                if best_ai >= 0 {
+                    stolen := spill_active_gp_at(best_ai, &mut sc, &mut out)
+                    out.locs[v].kind = LOC_GP_REG
+                    out.locs[v].reg = stolen
+                    out.gp_regs_assigned += 1
+                    record_used_callee_gp(stolen, &mut sc, &mut out)
+                    sc.active_gp_v.push(v)
+                    sc.active_gp_r0.push(stolen)
+                    sc.active_gp_r1.push(-1)
+                    sc.active_gp_end.push(en)
+                } else {
+                    sidx := out.spill_slot_bytes.len
+                    out.spill_slot_bytes.push(8)
+                    out.locs[v].kind = LOC_GP_SPILL
+                    out.locs[v].spill_idx = sidx
+                    out.spill_word_count += 1
+                    out.spills_assigned += 1
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Shared Auto-Expand Guard for Test-Seam SsaPrograms
+// =========================================================================
+
+fn ty_needs_elem_clone(types: &ht.SealedTypeTable, ty: i32, depth: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len || depth > 16 { return false }
+    te := &types.entries[ty]
+    k := te.kind
+    if k == .String || k == .Array { return true }
+    if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return true }
+    if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            if ty_needs_elem_clone(&types, types.fields[te.inner_a + fi].ty, depth + 1) { return true }
+        }
+        return false
+    }
+    if k == .Enum {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for pi in 0..v.payload_count {
+                if ty_needs_elem_clone(&types, types.fields[v.payload_start + pi].ty, depth + 1) { return true }
+            }
+        }
+        return false
+    }
+    if k == .FixedArr && te.count > 0 {
+        return ty_needs_elem_clone(&types, te.inner_a, depth + 1)
+    }
+    false
+}
+
+fn intrinsic_is_expand_only(types: &ht.SealedTypeTable, prog: &ssa.SsaProgram, tm: &ssa.SsaTerm) -> bool {
+    id := tm.callee
+    if (id >= hb.INTRINSIC_MAP_FIND_INDEX && id <= hb.INTRINSIC_MAP_NEW) ||
+       id == hb.INTRINSIC_MAP_TAKE || id == hb.INTRINSIC_MAP_RESERVE ||
+       id == hb.INTRINSIC_MAP_VAL_AT_MUT || id == hb.INTRINSIC_SET_NEW ||
+       id == hb.INTRINSIC_SET_INSERT || id == hb.INTRINSIC_MAP_VAL_AT_REF ||
+       id == hb.INTRINSIC_MAP_TAKE_AT || id == hb.INTRINSIC_MAP_ENTRY_OR_INSERT ||
+       id == hb.INTRINSIC_MAP_PROBE_SLOT || id == hb.INTRINSIC_MAP_INSERT_SLOT {
+        return true
+    }
+    if id == hb.INTRINSIC_HASH ||
+       id == hb.INTRINSIC_OPT_IS_SOME || id == hb.INTRINSIC_OPT_IS_NONE ||
+       id == hb.INTRINSIC_RES_IS_OK || id == hb.INTRINSIC_RES_IS_ERR ||
+       id == hb.INTRINSIC_PTR_IS_NULL || id == hb.INTRINSIC_PTR_ADDR ||
+       id == hb.INTRINSIC_PTR_NULL || id == hb.INTRINSIC_PTR_NULL_MUT ||
+       id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_SUB ||
+       id == hb.INTRINSIC_PTR_BYTE_OFFSET || id == hb.INTRINSIC_ZEROED ||
+       id == hb.INTRINSIC_REPLACE || id == hb.INTRINSIC_SWAP ||
+       id == hb.INTRINSIC_STR_BYTES {
+        return true
+    }
+    if id == hb.INTRINSIC_DROP {
+        ty := tm.aux_ty
+        if ty >= 0 && ty < types.entries.len {
+            te := &types.entries[ty]
+            inner := if te.kind == .MutRef || te.kind == .Ref || te.kind == .Ptr { te.inner_a } else { ty }
+            if inner >= 0 && inner < types.entries.len {
+                ik := types.entries[inner].kind
+                if ik == .Struct || ik == .Tuple || ik == .Enum || ik == .FixedArr {
+                    return true
+                }
+                if ik == .Array {
+                    ety := types.entries[inner].inner_a
+                    if ety >= 0 && rt.type_needs_exp_drop(&types, ety, 0) { return true }
+                }
+            }
+        }
+    }
+    if id == hb.INTRINSIC_CLONE {
+        ty := tm.aux_ty
+        if ty >= 0 && ty < types.entries.len {
+            k := types.entries[ty].kind
+            if k != .String {
+                if k != .Array { return true }
+                ety := types.entries[ty].inner_a
+                if ety >= 0 && ty_needs_elem_clone(&types, ety, 0) { return true }
+            }
+        }
+    }
+    if id == hb.INTRINSIC_ARR_CLEAR || id == hb.INTRINSIC_ARR_TRUNCATE {
+        ty := tm.aux_ty
+        if ty >= 0 && ty < types.entries.len && types.entries[ty].kind == .Array {
+            ety := types.entries[ty].inner_a
+            if ety >= 0 && rt.type_needs_exp_drop(&types, ety, 0) && (ety >= prog.exp_drop_fns.len || prog.exp_drop_fns[ety] < 0) {
+                return true
+            }
+        }
+    }
+    if id == hb.INTRINSIC_TASK_SPAWN && prog.exp_drop_fns.len < types.entries.len {
+        return true
+    }
+    false
+}
+
+pub fn program_needs_expand(types: &ht.SealedTypeTable, prog: &ssa.SsaProgram) -> bool {
+    if prog.exp_clone_fns.len == types.entries.len && prog.exp_drop_fns.len == types.entries.len {
+        return false
+    }
+    for fi in 0..prog.funcs.len {
+        f := &prog.funcs[fi]
+        for ii in 0..f.insts.len {
+            ins := &f.insts[ii]
+            if ins.kind == .Binary && ins.op_a >= 0 && ins.op_a < f.vals.len {
+                ty := f.vals[ins.op_a].ty
+                if ty >= 0 && ty < types.entries.len && ht.find_map_inst(&types, ty) >= 0 {
+                    return true
+                }
+            } else if ins.kind == .ClosureMake && prog.exp_drop_fns.len < types.entries.len {
+                return true
+            } else if ins.kind == .Cast && ins.op_a >= 0 && ins.op_a < f.vals.len && ins.ty >= 0 && ins.ty < types.entries.len {
+                sty := f.vals[ins.op_a].ty
+                if sty >= 0 && sty < types.entries.len {
+                    sk := types.entries[sty].kind
+                    dk := types.entries[ins.ty].kind
+                    if (sk == .FatSlice || sk == .RegionSlice) && dk == .Array {
+                        ety := types.entries[ins.ty].inner_a
+                        if ety >= 0 && ty_needs_elem_clone(&types, ety, 0) && (ety >= prog.exp_clone_fns.len || prog.exp_clone_fns[ety] < 0) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        for ti in 0..f.terms.len {
+            tm := &f.terms[ti]
+            if tm.kind == .TaskScopeEnter && prog.exp_clone_fns.len < types.entries.len {
+                return true
+            }
+            if tm.kind == .IntrinsicCall && intrinsic_is_expand_only(&types, &prog, &tm) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn clone_and_expand_program(hir: &hb.HirProgram, prog: &ssa.SsaProgram) -> ssa.SsaProgram {
+    mut out := ssa.new_program(prog.fn_id_to_idx.len, prog.entry_fn)
+    for i in 0..prog.funcs.len {
+        _ := ssa.add_program_func(&mut out, ssa.clone_func_data(&prog.funcs[i]))
+    }
+    out.exp_clone_fns = prog.exp_clone_fns.clone()
+    out.exp_drop_fns = prog.exp_drop_fns.clone()
+    _ := ssa_expand.expand_program(&hir.types, &mut out, hir.fns.len)
+    out
+}

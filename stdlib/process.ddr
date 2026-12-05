@@ -110,7 +110,7 @@ pub struct Output {
     stderr: []u8,
 }
 
-@resource
+@resource(dispose)
 pub opaque struct Child {
     pid: i32,
     pgid: i32,
@@ -121,13 +121,15 @@ pub opaque struct Child {
     reaped: bool,
     code: i32,
     signal: i32,
+    stdout_buf: []u8,
+    stdout_pos: i32,
 }
 
 @resource(dispose)
 pub opaque struct ChildStdin { fd: i32 }
 
 @resource(dispose)
-pub opaque struct ChildStdout { fd: i32 }
+pub opaque struct ChildStdout { fd: i32, buf: []u8, pos: i32 }
 
 @resource(dispose)
 pub opaque struct ChildStderr { fd: i32 }
@@ -164,6 +166,8 @@ impl ChildStdout {
     pub fn fd(&self) -> i32 { self.fd }
     pub fn set_nonblocking(&self, enabled: bool) -> Result<(), sys.IoError> { set_pipe_nonblocking(self.fd, enabled) }
     pub fn close(&mut self) -> Result<(), sys.IoError> {
+        self.buf.clear()
+        self.pos = 0
         if self.fd < 0 { return .Ok }
         fd := self.fd
         self.fd = -1
@@ -173,6 +177,8 @@ impl ChildStdout {
         .Ok
     }
     fn dispose(&mut self) {
+        self.buf.clear()
+        self.pos = 0
         if self.fd >= 0 {
             unsafe { _ := sys.fd_close(self.fd) }
             self.fd = -1
@@ -215,6 +221,15 @@ impl io.Write for ChildStdin {
 
 impl io.Read for ChildStdout {
     fn read(&mut self, out: &mut []u8, max_bytes: i32) -> Result<i32, sys.IoError> {
+        if self.pos < self.buf.len {
+            if max_bytes <= 0 { return .Ok(0) }
+            avail := self.buf.len - self.pos
+            take := if max_bytes < avail { max_bytes } else { avail }
+            bytes.extend_range(&mut out, &self.buf, self.pos, self.pos + take)
+            self.pos += take
+            if self.pos == self.buf.len { self.buf.clear(); self.pos = 0 }
+            return .Ok(take)
+        }
         if self.fd < 0 { return .Err(.BadDescriptor) }
         mut r: Result<i32, sys.IoError> = .Ok(0)
         unsafe { r = io.fd_read_chunk(self.fd, &mut out, max_bytes) }
@@ -1020,7 +1035,8 @@ fn spawn_handles(program: string, args: &[]string, cmd: &Command, stdin_mode: St
             child := win.start_with_handles(program, &args, cmd.cwd, &env_block, &streams, search, wide.path, &handles)
             if child.error != 0 { return .Err(sys.IoError::from_code(child.error)) }
             return .Ok(Child { pid: child.pid, pgid: -1, win_process: i64(usize(child.process)), win_job: i64(usize(child.job)),
-                               stdin_fd: child.input, stdout_fd: child.output, stderr_fd: child.error_output, reaped: false, code: 0, signal: 0 })
+                               stdin_fd: child.input, stdout_fd: child.output, stderr_fd: child.error_output, reaped: false, code: 0, signal: 0,
+                               stdout_buf: [], stdout_pos: 0 })
         }
     } else if target_is("macos") || target_is("linux") {
         mut copies: [i32; 3] = [-1; 3]
@@ -1336,6 +1352,8 @@ fn spawn_posix(program: string, args: &[]string, cmd: &Command, stdin_mode: Stdi
             reaped: false,
             code: 0,
             signal: 0,
+            stdout_buf: [],
+            stdout_pos: 0,
         })
     }
     .Err(.Unsupported)
@@ -1359,6 +1377,19 @@ fn append_poll_fd(out: &mut []u8, fd: i32, events: i64) {
     bytes.append_le(&mut out, 0, 2)
 }
 
+fn write_poll_fd(buf: &mut [u8; 8], fd: i32, events: i64) {
+    u := i64(fd).bit_and(0xffffffff)
+    buf[0] = u8(u.bit_and(0xff))
+    buf[1] = u8(u.shr(8).bit_and(0xff))
+    buf[2] = u8(u.shr(16).bit_and(0xff))
+    buf[3] = u8(u.shr(24).bit_and(0xff))
+    ev := events.bit_and(0xffff)
+    buf[4] = u8(ev.bit_and(0xff))
+    buf[5] = u8(ev.shr(8).bit_and(0xff))
+    buf[6] = 0
+    buf[7] = 0
+}
+
 impl Child {
     pub fn pid(&self) -> i32 { self.pid }
 
@@ -1373,6 +1404,8 @@ impl Child {
         self.close_stdin()
         if self.stdout_fd >= 0 { unsafe { _ := sys.fd_close(self.stdout_fd) }; self.stdout_fd = -1 }
         if self.stderr_fd >= 0 { unsafe { _ := sys.fd_close(self.stderr_fd) }; self.stderr_fd = -1 }
+        self.stdout_buf.clear()
+        self.stdout_pos = 0
     }
 
     pub fn take_stdin(&mut self) -> Result<ChildStdin, sys.IoError> {
@@ -1387,8 +1420,12 @@ impl Child {
         if self.stdout_fd < 0 { return .Err(.BadDescriptor) }
         fd := self.stdout_fd
         self.stdout_fd = -1
+        mut buf: []u8 = []
+        swap(&mut buf, &mut self.stdout_buf)
+        pos := self.stdout_pos
+        self.stdout_pos = 0
         unsafe { _ := sys.fd_set_nonblocking(fd, false) }
-        .Ok(ChildStdout { fd: fd })
+        .Ok(ChildStdout { fd: fd, buf: buf, pos: pos })
     }
 
     pub fn take_stderr(&mut self) -> Result<ChildStderr, sys.IoError> {
@@ -1489,6 +1526,18 @@ impl Child {
     }
 
     pub fn read_stdout(&mut self, out: &mut []u8, max_bytes: i64, timeout_ms: i64) -> Result<i64, sys.IoError> {
+        if self.stdout_pos < self.stdout_buf.len {
+            if max_bytes <= 0 { return .Ok(0) }
+            avail := i64(self.stdout_buf.len - self.stdout_pos)
+            take := if max_bytes < avail { i32(max_bytes) } else { i32(avail) }
+            bytes.extend_range(&mut out, &self.stdout_buf, self.stdout_pos, self.stdout_pos + take)
+            self.stdout_pos += take
+            if self.stdout_pos == self.stdout_buf.len {
+                self.stdout_buf.clear()
+                self.stdout_pos = 0
+            }
+            return .Ok(i64(take))
+        }
         read_pipe(&mut self.stdout_fd, &mut out, max_bytes, timeout_ms)
     }
 
@@ -1497,20 +1546,41 @@ impl Child {
     }
 
     pub fn read_stdout_line(&mut self, timeout_ms: i64) -> Result<Option<string>, sys.IoError> {
+        if self.stdout_pos < self.stdout_buf.len {
+            match bytes.find_byte(&self.stdout_buf, self.stdout_pos, self.stdout_buf.len, b'\n') {
+                .Some(nl) => {
+                    mut end := nl
+                    if end > self.stdout_pos && self.stdout_buf[end - 1] == b'\r' { end -= 1 }
+                    line := bytes.decode_range(&self.stdout_buf, self.stdout_pos, end)?
+                    self.stdout_pos = nl + 1
+                    if self.stdout_pos == self.stdout_buf.len {
+                        self.stdout_buf.clear()
+                        self.stdout_pos = 0
+                    }
+                    return .Ok(.Some(line))
+                },
+                .None => {},
+            }
+        }
+        if self.stdout_pos > 0 {
+            bytes.consume_prefix(&mut self.stdout_buf, self.stdout_pos)
+            self.stdout_pos = 0
+        }
         start := sys.now_ms()
-        mut line: []u8 = []
-        while line.len < 65536 {
+        while self.stdout_buf.len < 65536 {
             mut rem: i64 = -1
             if timeout_ms > 0 {
                 elapsed := sys.now_ms() - start
                 if elapsed >= timeout_ms { return .Err(.TimedOut) }
                 rem = timeout_ms - elapsed
             }
-            before := line.len
-            match self.read_stdout(&mut line, 1, rem) {
+            space := 65536 - self.stdout_buf.len
+            chunk := if space < 4096 { i64(space) } else { i64(4096) }
+            before := self.stdout_buf.len
+            match read_pipe(&mut self.stdout_fd, &mut self.stdout_buf, chunk, rem) {
                 .Ok(n) => {
                     if n == 0 {
-                        if line.len == 0 { return .Ok(.None) }
+                        if self.stdout_buf.len == 0 { return .Ok(.None) }
                         break
                     }
                 },
@@ -1519,14 +1589,28 @@ impl Child {
                     return .Err(e)
                 },
             }
-            if line.len > before && line[line.len - 1] == b'\n' {
-                break
+            match bytes.find_byte(&self.stdout_buf, before, self.stdout_buf.len, b'\n') {
+                .Some(nl) => {
+                    mut end := nl
+                    if end > 0 && self.stdout_buf[end - 1] == b'\r' { end -= 1 }
+                    line := bytes.decode_range(&self.stdout_buf, 0, end)?
+                    self.stdout_pos = nl + 1
+                    if self.stdout_pos == self.stdout_buf.len {
+                        self.stdout_buf.clear()
+                        self.stdout_pos = 0
+                    }
+                    return .Ok(.Some(line))
+                },
+                .None => {},
             }
         }
-        mut end := line.len
-        if end > 0 && line[end - 1] == b'\n' { end -= 1 }
-        if end > 0 && line[end - 1] == b'\r' { end -= 1 }
-        .Ok(.Some(bytes.decode_range(&line, 0, end)?))
+        mut end := self.stdout_buf.len
+        if end > 0 && self.stdout_buf[end - 1] == b'\n' { end -= 1 }
+        if end > 0 && self.stdout_buf[end - 1] == b'\r' { end -= 1 }
+        line := bytes.decode_range(&self.stdout_buf, 0, end)?
+        self.stdout_buf.clear()
+        self.stdout_pos = 0
+        .Ok(.Some(line))
     }
 
     pub fn write_stdin(&mut self, data: &[]u8) -> sys.Status {
@@ -1534,7 +1618,7 @@ impl Child {
         if data.len == 0 { return sys.Status { ok: true, error: 0 } }
         unsafe {
             mut off := 0
-            mut poll_buf: []u8 = []
+            mut pfd: [u8; 8] = [0; 8]
             while off < data.len {
                 p := ptr(usize(addr(&data[0])) + usize(off))
                 n := os_write(self.stdin_fd, p, usize(data.len - off))
@@ -1542,15 +1626,51 @@ impl Child {
                 e := i32(-n)
                 if e == 4 { continue }
                 if e == 35 {
-                    poll_buf.clear()
-                    append_poll_fd(&mut poll_buf, self.stdin_fd, 4)
-                    unsafe { _ := sys.fd_poll(&mut poll_buf, 1, 100) }
+                    write_poll_fd(&mut pfd, self.stdin_fd, 4)
+                    _ := sys.fd_poll_ptr(addr(&mut pfd[0]), 1, 100)
                     continue
                 }
                 return sys.Status { ok: false, error: e }
             }
         }
         sys.Status { ok: true, error: 0 }
+    }
+
+    fn dispose(&mut self) {
+        self.close_pipes()
+        if self.reaped { return }
+        if target_is("windows") {
+            unsafe {
+                handle := ptr(usize(self.win_process))
+                job := ptr(usize(self.win_job))
+                if self.win_job != 0 { _ := win.kill(job, 124) }
+                if self.win_process != 0 {
+                    mut code := 0
+                    _ := win.wait(handle, -1, &mut code)
+                    win.close(handle)
+                }
+                if self.win_job != 0 { win.close(job) }
+            }
+            self.win_process = 0
+            self.win_job = 0
+            self.reaped = true
+            return
+        }
+        if self.pid > 0 {
+            unsafe {
+                mut wstatus := 0
+                r := os_waitpid(self.pid, addr(&mut wstatus), 1)
+                if r == 0 {
+                    _ := self.kill()
+                    while os_waitpid(self.pid, addr(&mut wstatus), 0) < 0 {
+                        if os_kill(self.pid, 0) != 0 { break }
+                    }
+                }
+            }
+        }
+        self.pid = -1
+        self.pgid = -1
+        self.reaped = true
     }
 }
 
@@ -1588,8 +1708,6 @@ unsafe fn read_available(fd: i32, out: &mut []u8, max_bytes: i64) -> i64 {
 fn read_pipe(fd: &mut i32, out: &mut []u8, max_bytes: i64, timeout_ms: i64) -> Result<i64, sys.IoError> {
     if fd < 0 { return .Ok(0) }
     if max_bytes <= 0 { return .Ok(0) }
-    mut poll_buf: []u8 = []
-    append_poll_fd(&mut poll_buf, fd, 1)
     mut chunk := 65536
     if max_bytes < 65536 { chunk = i32(max_bytes) }
     out.reserve(out.len + chunk)
@@ -1599,8 +1717,10 @@ fn read_pipe(fd: &mut i32, out: &mut []u8, max_bytes: i64, timeout_ms: i64) -> R
     if n == 0 { unsafe { _ := sys.fd_close(fd) }; fd = -1; return .Ok(0) }
     if n != -35 { return .Err(sys.IoError::from_code(i32(-n))) }
     if timeout_ms == 0 { return .Err(.WouldBlock) }
+    mut pfd: [u8; 8] = [0; 8]
+    write_poll_fd(&mut pfd, fd, 1)
     mut pr: i64 = 0
-    unsafe { pr = sys.fd_poll(&mut poll_buf, 1, timeout_ms) }
+    unsafe { pr = sys.fd_poll_ptr(addr(&mut pfd[0]), 1, timeout_ms) }
     if pr < 0 { return .Err(sys.IoError::from_code(i32(-pr))) }
     if pr == 0 { return .Err(.WouldBlock) }
     mut n2: i64 = 0
@@ -1820,20 +1940,27 @@ fn replace_posix(program: string, argv0: string, args: &[]string) -> sys.Status 
     }
 }
 
-@resource
+struct ChildSlot {
+    active: bool,
+    pid: i32,
+    pgid: i32,
+    win_process: i64,
+    win_job: i64,
+    stdin_fd: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+    reaped: bool,
+    code: i32,
+    signal: i32,
+    stdout_buf: []u8,
+    stdout_pos: i32,
+}
+
+@resource(dispose)
 pub opaque struct ChildSet {
     cap: i32,
     count: i32,
-    active: []bool,
-    pids: []i32,
-    pgids: []i32,
-    win_processes: []i64, win_jobs: []i64,
-    stdin_fds: []i32,
-    stdout_fds: []i32,
-    stderr_fds: []i32,
-    reaped: []bool,
-    codes: []i32,
-    signals: []i32,
+    slots: []ChildSlot,
     poll_buf: []u8,
 }
 
@@ -1852,21 +1979,26 @@ impl ChildSet {
     pub fn new(capacity: i32) -> Self {
         assert(capacity > 0 && capacity <= 1024)
         mut s := Self {
-            cap: capacity, count: 0, active: [], pids: [], pgids: [], win_processes: [], win_jobs: [],
-            stdin_fds: [], stdout_fds: [], stderr_fds: [],
-            reaped: [], codes: [], signals: [], poll_buf: [],
+            cap: capacity, count: 0, slots: [], poll_buf: [],
         }
+        s.slots.reserve(capacity)
+        s.poll_buf.reserve(capacity * 16)
         for _ in 0..capacity {
-            s.active.push(false)
-            s.pids.push(-1)
-            s.pgids.push(-1)
-            if target_is("windows") { s.win_processes.push(0); s.win_jobs.push(0) }
-            s.stdin_fds.push(-1)
-            s.stdout_fds.push(-1)
-            s.stderr_fds.push(-1)
-            s.reaped.push(false)
-            s.codes.push(0)
-            s.signals.push(0)
+            s.slots.push(ChildSlot {
+                active: false,
+                pid: -1,
+                pgid: -1,
+                win_process: 0,
+                win_job: 0,
+                stdin_fd: -1,
+                stdout_fd: -1,
+                stderr_fd: -1,
+                reaped: false,
+                code: 0,
+                signal: 0,
+                stdout_buf: [],
+                stdout_pos: 0,
+            })
         }
         s
     }
@@ -1874,26 +2006,30 @@ impl ChildSet {
     pub fn len(&self) -> i32 { self.count }
 
     pub fn is_active(&self, slot: i32) -> bool {
-        slot >= 0 && slot < self.cap && self.active[slot]
+        slot >= 0 && slot < self.cap && self.slots[slot].active
     }
 
-    pub fn insert(&mut self, child: &mut Child) -> i32 {
+    fn insert_mut(&mut self, child: &mut Child) -> i32 {
         if child.pid <= 0 { return -1 }
         for slot in 0..self.cap {
-            if !self.active[slot] {
-                self.active[slot] = true
-                self.pids[slot] = child.pid
-                self.pgids[slot] = child.pgid
+            if !self.slots[slot].active {
+                cs := &mut self.slots[slot]
+                cs.active = true
+                cs.pid = child.pid
+                cs.pgid = child.pgid
                 if target_is("windows") {
-                    self.win_processes[slot] = child.win_process; self.win_jobs[slot] = child.win_job
+                    cs.win_process = child.win_process; cs.win_job = child.win_job
                     child.win_process = 0; child.win_job = 0
                 }
-                self.stdin_fds[slot] = child.stdin_fd
-                self.stdout_fds[slot] = child.stdout_fd
-                self.stderr_fds[slot] = child.stderr_fd
-                self.reaped[slot] = child.reaped
-                self.codes[slot] = child.code
-                self.signals[slot] = child.signal
+                cs.stdin_fd = child.stdin_fd
+                cs.stdout_fd = child.stdout_fd
+                cs.stderr_fd = child.stderr_fd
+                cs.reaped = child.reaped
+                cs.code = child.code
+                cs.signal = child.signal
+                cs.stdout_buf.clear()
+                swap(&mut cs.stdout_buf, &mut child.stdout_buf)
+                cs.stdout_pos = child.stdout_pos
                 self.count += 1
                 child.pid = -1
                 child.pgid = -1
@@ -1901,41 +2037,55 @@ impl ChildSet {
                 child.stdout_fd = -1
                 child.stderr_fd = -1
                 child.reaped = true
+                child.stdout_pos = 0
                 return slot
             }
         }
         -1
     }
 
+    pub fn insert(&mut self, move child: Child) -> i32 {
+        mut owner := child
+        self.insert_mut(&mut owner)
+    }
+
     pub fn try_insert(&mut self, move child: Child) -> Result<i32, Child> {
         mut owner := child
-        slot := self.insert(&mut owner)
+        slot := self.insert_mut(&mut owner)
         if slot < 0 { return .Err(owner) }
         .Ok(slot)
     }
 
     pub fn drain(&mut self, slot: i32, stdout_out: &mut []u8, stderr_out: &mut []u8) {
-        if slot < 0 || slot >= self.cap || !self.active[slot] { return }
-        mut out_fd := self.stdout_fds[slot]
+        if slot < 0 || slot >= self.cap || !self.slots[slot].active { return }
+        if self.slots[slot].stdout_pos < self.slots[slot].stdout_buf.len {
+            bytes.extend_range(&mut stdout_out, &self.slots[slot].stdout_buf, self.slots[slot].stdout_pos, self.slots[slot].stdout_buf.len)
+            self.slots[slot].stdout_buf.clear()
+            self.slots[slot].stdout_pos = 0
+        }
+        mut out_fd := self.slots[slot].stdout_fd
         drain_fd_all(&mut out_fd, &mut stdout_out)
-        self.stdout_fds[slot] = out_fd
-        mut err_fd := self.stderr_fds[slot]
+        self.slots[slot].stdout_fd = out_fd
+        mut err_fd := self.slots[slot].stderr_fd
         drain_fd_all(&mut err_fd, &mut stderr_out)
-        self.stderr_fds[slot] = err_fd
+        self.slots[slot].stderr_fd = err_fd
     }
 
     fn release_slot(&mut self, slot: i32) {
+        cs := &mut self.slots[slot]
         unsafe {
             if target_is("windows") {
-                win.close(ptr(usize(self.win_processes[slot]))); win.close(ptr(usize(self.win_jobs[slot])))
-                self.win_processes[slot] = 0; self.win_jobs[slot] = 0
+                win.close(ptr(usize(cs.win_process))); win.close(ptr(usize(cs.win_job)))
+                cs.win_process = 0; cs.win_job = 0
             }
-            if self.stdin_fds[slot] >= 0 { _ := sys.fd_close(self.stdin_fds[slot]); self.stdin_fds[slot] = -1 }
-            if self.stdout_fds[slot] >= 0 { _ := sys.fd_close(self.stdout_fds[slot]); self.stdout_fds[slot] = -1 }
-            if self.stderr_fds[slot] >= 0 { _ := sys.fd_close(self.stderr_fds[slot]); self.stderr_fds[slot] = -1 }
+            if cs.stdin_fd >= 0 { _ := sys.fd_close(cs.stdin_fd); cs.stdin_fd = -1 }
+            if cs.stdout_fd >= 0 { _ := sys.fd_close(cs.stdout_fd); cs.stdout_fd = -1 }
+            if cs.stderr_fd >= 0 { _ := sys.fd_close(cs.stderr_fd); cs.stderr_fd = -1 }
         }
-        self.active[slot] = false
-        self.pids[slot] = -1
+        cs.stdout_buf.clear()
+        cs.stdout_pos = 0
+        cs.active = false
+        cs.pid = -1
         self.count -= 1
     }
 
@@ -1945,18 +2095,17 @@ impl ChildSet {
         mut nfds := 0
         mut has_pipeless := false
         for slot in 0..self.cap {
-            if !self.active[slot] { continue }
-            out_fd := self.stdout_fds[slot]
-            err_fd := self.stderr_fds[slot]
-            if out_fd >= 0 {
-                append_poll_fd(&mut self.poll_buf, out_fd, 1)
+            cs := &self.slots[slot]
+            if !cs.active { continue }
+            if cs.stdout_fd >= 0 {
+                append_poll_fd(&mut self.poll_buf, cs.stdout_fd, 1)
                 nfds += 1
             }
-            if err_fd >= 0 {
-                append_poll_fd(&mut self.poll_buf, err_fd, 1)
+            if cs.stderr_fd >= 0 {
+                append_poll_fd(&mut self.poll_buf, cs.stderr_fd, 1)
                 nfds += 1
             }
-            if out_fd < 0 && err_fd < 0 { has_pipeless = true }
+            if cs.stdout_fd < 0 && cs.stderr_fd < 0 { has_pipeless = true }
         }
         mut wait_ms := timeout_ms
         if has_pipeless && (wait_ms < 0 || wait_ms > 1) { wait_ms = 1 }
@@ -1965,7 +2114,7 @@ impl ChildSet {
             return .Ok(0)
         }
         mut polled: i64 = 0
-        unsafe { polled = sys.fd_poll(&mut self.poll_buf, i64(nfds), wait_ms) }
+        unsafe { polled = sys.fd_poll_ptr(addr(&mut self.poll_buf[0]), i64(nfds), wait_ms) }
         if polled < 0 { return .Err(sys.IoError::from_code(i32(-polled))) }
         .Ok(i32(polled))
     }
@@ -1975,30 +2124,32 @@ impl ChildSet {
     }
 
     pub fn try_wait(&mut self, slot: i32, stdout_out: &mut []u8, stderr_out: &mut []u8) -> WaitResult {
-        if slot < 0 || slot >= self.cap || !self.active[slot] {
+        if slot < 0 || slot >= self.cap || !self.slots[slot].active {
             return WaitResult { ok: false, exited: false, timed_out: false, code: -1, signal: 0, error: 22 }
         }
         self.drain(slot, &mut stdout_out, &mut stderr_out)
         if target_is("windows") {
-            mut code := self.codes[slot]
+            mut code := self.slots[slot].code
             mut waited := 1
-            if !self.reaped[slot] { unsafe { waited = win.wait(ptr(usize(self.win_processes[slot])), 0, &mut code) } }
+            if !self.slots[slot].reaped {
+                unsafe { waited = win.wait(ptr(usize(self.slots[slot].win_process)), 0, &mut code) }
+            }
             if waited != 0 {
                 self.drain(slot, &mut stdout_out, &mut stderr_out); self.release_slot(slot)
             }
             return WaitResult { ok: waited >= 0, exited: waited == 1, timed_out: false, code: if waited == 1 { code } else { 0 }, signal: 0, error: if waited < 0 { 5 } else { 0 } }
         }
-        if self.reaped[slot] {
-            code := self.codes[slot]
-            sig := self.signals[slot]
+        if self.slots[slot].reaped {
+            code := self.slots[slot].code
+            sig := self.slots[slot].signal
             self.release_slot(slot)
             return WaitResult { ok: true, exited: true, timed_out: false, code: code, signal: sig, error: 0 }
         }
         unsafe {
-            pid := self.pids[slot]
+            pid := self.slots[slot].pid
             mut wstatus := 0
             mut r := os_waitpid(pid, addr(&mut wstatus), 1)
-            if r == 0 && self.stdout_fds[slot] < 0 && self.stderr_fds[slot] < 0 {
+            if r == 0 && self.slots[slot].stdout_fd < 0 && self.slots[slot].stderr_fd < 0 {
                 os_usleep_50()
                 r = os_waitpid(pid, addr(&mut wstatus), 1)
             }
@@ -2019,21 +2170,21 @@ impl ChildSet {
     }
 
     pub fn kill_reap(&mut self, slot: i32, stdout_out: &mut []u8, stderr_out: &mut []u8) -> WaitResult {
-        if slot < 0 || slot >= self.cap || !self.active[slot] {
+        if slot < 0 || slot >= self.cap || !self.slots[slot].active {
             return WaitResult { ok: false, exited: false, timed_out: false, code: -1, signal: 0, error: 22 }
         }
         unsafe {
             if target_is("windows") {
                 mut code := 0
-                if !self.reaped[slot] {
-                    _ := win.kill(ptr(usize(self.win_jobs[slot])), 124)
-                    _ := win.wait(ptr(usize(self.win_processes[slot])), -1, &mut code)
+                if !self.slots[slot].reaped {
+                    _ := win.kill(ptr(usize(self.slots[slot].win_job)), 124)
+                    _ := win.wait(ptr(usize(self.slots[slot].win_process)), -1, &mut code)
                 }
                 self.drain(slot, &mut stdout_out, &mut stderr_out); self.release_slot(slot)
                 return WaitResult { ok: false, exited: true, timed_out: true, code: 124, signal: 9, error: 60 }
             }
-            pid := self.pids[slot]
-            pgid := self.pgids[slot]
+            pid := self.slots[slot].pid
+            pgid := self.slots[slot].pgid
             if (pgid <= 0 || os_kill(-pgid, 9) != 0) && pid > 0 {
                 _ := os_kill(pid, 9)
             }
@@ -2051,11 +2202,15 @@ impl ChildSet {
         mut sink_out: []u8 = []
         mut sink_err: []u8 = []
         for slot in 0..self.cap {
-            if self.active[slot] {
+            if self.slots[slot].active {
                 _ := self.kill_reap(slot, &mut sink_out, &mut sink_err)
                 sink_out.clear()
                 sink_err.clear()
             }
         }
+    }
+
+    fn dispose(&mut self) {
+        self.kill_all()
     }
 }

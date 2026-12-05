@@ -6,16 +6,14 @@ import cache_io
 import stderr
 import agent
 import cli
+import dependencies
 import extensions
 import fmt
-import ..bundled as bundled
 import ..target as targets
-import ..frontend.ast as ast
-import ..frontend.derive as derive
 import ..frontend.diagnostics as diag
 import ..frontend.explain as explain
-import ..frontend.lexer as lexer
-import ..frontend.parser as parser
+import ..frontend.sources as sources
+import ..hir.hir_types as ht
 import ..hir.hir_body as hir_body
 import ..hir.hir_lower as hir_lower
 import ..hir.hir_mono as hir_mono
@@ -40,22 +38,21 @@ import std.array as array
 import upgrade
 import sys
 
-fn emit_human_diagnostics(loaded: &modules.Loaded, items: &[]diag.Diagnostic, capture: bool) -> string {
+fn emit_human_diagnostics(ws: &mut modules.ParsedWorkspace, items: &[]diag.Diagnostic, capture: bool) -> string {
     mut messages: []string = []
     mut first_code := ""
     mut multiple_codes := false
     for i in 0..items.len {
         d := &items[i]
-        if d.severity == .Error && explain.has_code(d.code) {
+        cstr := diag.code_str(d.code)
+        if d.severity == .Error && explain.has_code(cstr) {
             if first_code == "" {
-                first_code = d.code.clone()
-            } else if first_code != d.code {
+                first_code = cstr.clone()
+            } else if first_code != cstr {
                 multiple_codes = true
             }
         }
-        src := agent.source_for_path(&loaded, d.path)
-        note_src := if d.note_path != "" { agent.source_for_path(&loaded, d.note_path) } else { "" }
-        message := diag.render_human(&d, src, note_src)
+        message := diag.render_human_cached(d, &mut ws.sources)
         _ := stderr.eprint(message)
         if capture { messages.push(move message) }
     }
@@ -67,6 +64,14 @@ fn emit_human_diagnostics(loaded: &modules.Loaded, items: &[]diag.Diagnostic, ca
         }
     }
     array.join(&messages, "\n")
+}
+
+fn clone_diag(d: &diag.Diagnostic) -> diag.Diagnostic {
+    if d.severity == .Warning {
+        return diag.make_warning(d.code, d.file, d.start, d.end, d.message.clone())
+    }
+    diag.make_error_full(d.code, d.file, d.start, d.end, d.message.clone(),
+        d.note_file, d.note_start, d.note_end, d.note_message.clone(), d.help.clone())
 }
 
 pub struct EmitterConfig {
@@ -180,573 +185,49 @@ fn build_emitter_config(options: &cli.Options, platform: i32, output: string, er
     cfg
 }
 
-struct LexWaveIn {
-    sources: []string,
-}
-
-struct LexWaveOut {
-    packed: []lexer.Packed,
-}
-
-fn lex_header_chunk_worker(move chunk: LexWaveIn) -> LexWaveOut {
-    m := chunk.sources.len
-    mut pks: []lexer.Packed = []
-    pks.reserve(m)
-    for k in 0..m {
-        s := chunk.sources[k].clone()
-        pks.push(lexer.scan_headers_packed(s))
-    }
-    LexWaveOut { packed: move pks }
-}
-
-fn lex_wave_headers_v2(loader: &mut modules.Loader, first: i32, last: i32, workers: i32) {
-    n := last - first
-    if n <= 1 || workers <= 1 {
-        modules.scan_wave_headers_serial(&mut loader, first, last, 1)
-        return
-    }
-    mut total: i64 = 0
-    for owner in first..last {
-        size := modules.module_bytes(&loader, owner)
-        if size > 2097152 {
-            modules.scan_wave_headers_serial(&mut loader, first, last, 1)
-            return
-        }
-        total += i64(size)
-    }
-    if total < 16384 {
-        modules.scan_wave_headers_serial(&mut loader, first, last, 1)
-        return
-    }
-    mut n_chunks := workers
-    if n_chunks > n { n_chunks = n }
-    // LPT descending size order across n_chunks
-    mut order: []i32 = []
-    mut lens: []i32 = []
-    order.reserve(n)
-    lens.reserve(n)
-    for k in 0..n {
-        order.push(k)
-        lens.push(modules.module_bytes(&loader, first + k))
-    }
-    for i in 1..n {
-        ko := order[i]
-        kl := lens[ko]
-        mut j := i - 1
-        while j >= 0 && lens[order[j]] < kl {
-            order[j + 1] = order[j]
-            j -= 1
-        }
-        order[j + 1] = ko
-    }
-    mut chunks: []LexWaveIn = []
-    mut loads: []i64 = []
-    for _ in 0..n_chunks {
-        chunks.push(LexWaveIn { sources: [] })
-        loads.push(0)
-    }
-    mut item_chunk: []i32 = []
-    mut item_pos: []i32 = []
-    item_chunk.reserve(n)
-    item_pos.reserve(n)
-    for _ in 0..n { item_chunk.push(0); item_pos.push(0) }
-    for oi in 0..n {
-        k := order[oi]
-        mut best := 0
-        for ci in 1..n_chunks {
-            if loads[ci] < loads[best] { best = ci }
-        }
-        item_chunk[k] = best
-        item_pos[k] = chunks[best].sources.len
-        chunks[best].sources.push(modules.module_source(&loader, first + k))
-        loads[best] += i64(lens[k]) + 512
-    }
-    mut outs: []LexWaveOut = []
-    outs.reserve(n_chunks)
-    if n_chunks == 1 {
-        ch0 := replace(&mut chunks[0], LexWaveIn { sources: [] })
-        outs.push(lex_header_chunk_worker(move ch0))
-    } else {
-        task scope jobs(n_chunks - 1) {
-            mut tasks: []Task<LexWaveOut> = []
-            tasks.reserve(n_chunks - 1)
-            for ci in 1..n_chunks {
-                ch := replace(&mut chunks[ci], LexWaveIn { sources: [] })
-                tasks.push(jobs.spawn(lex_header_chunk_worker, move ch))
-            }
-            ch0 := replace(&mut chunks[0], LexWaveIn { sources: [] })
-            outs.push(lex_header_chunk_worker(move ch0))
-            for _ in 1..n_chunks {
-                outs.push(tasks.remove(0).join())
-            }
-        }
-    }
-    for k in 0..n {
-        ci := item_chunk[k]
-        pos := item_pos[k]
-        if !modules.admit_tokens(&mut loader, first + k, &outs[ci].packed[pos]) {
-            break
-        }
-    }
-}
-
-struct ParseChunkIn {
-    indices: []i32,
-    paths: []string,
-    sources: []string,
-    caps: []i32,
-    root_pkg_user: []bool,
-    has_json: bool,
-    unused_functions: bool,
-}
-
-struct ParseChunkOut {
-    mods: []hir_body.ModuleInput,
-    used_imports: []i32,
-    diags: []diag.Diagnostic,
-    diag_starts: []i32,
-    diag_counts: []i32,
-}
-
-fn collect_unused_functions(path: string, tree: &ast.Module, toks: &lexer.Tokens, diags: &mut []diag.Diagnostic) {
-    if !tree.ok { return }
-    mut candidates := Map<string, i64>::new()
-    for i in 0..tree.items.len {
-        item := &tree.items[i]
-        if item.kind == .Fn && !item.is_pub && !item.is_test && item.attr_count == 0 && item.name != "main" {
-            candidates.put(item.name.clone(), i64(i))
-        }
-    }
-    if candidates.len() == 0 { return }
-    n_toks := toks.kinds.len
-    for t in 0..n_toks {
-        if toks.kinds[t] != .Name { continue }
-        name := &toks.texts[t]
-        id := i32(candidates.get_or(name.clone(), -1))
-        if id < 0 { continue }
-        if t > 0 && toks.kinds[t - 1] == .Symbol && (toks.texts[t - 1] == "." || toks.texts[t - 1] == "::") { continue }
-        at := toks.starts[t]
-        item := &tree.items[id]
-        if at == item.name_span.start || (at >= item.body_span.start && at < item.body_span.end) { continue }
-        _ := candidates.remove(name.clone())
-    }
-    for i in 0..tree.items.len {
-        item := &tree.items[i]
-        if !candidates.contains(item.name) { continue }
-        diags.push(diag.Diagnostic {
-            severity: .Warning,
-            code: "W1003",
-            path: path.clone(),
-            start: item.name_span.start,
-            end: item.name_span.end,
-            message: "private function '" + item.name + "' has no references outside its own definition",
-            note_path: "",
-            note_start: -1,
-            note_end: -1,
-            note_message: "",
-            help: "",
-        })
-    }
-}
-
-fn parse_one_v2(v2_ctx: &modules.V2BodyCheckCtx, mod_id: i32, path: string, source: string, has_json: bool,
-    check_unused_fns: bool, used_imports: &mut []i32, diags: &mut []diag.Diagnostic) -> ast.Module {
-    mut toks := lexer.scan(source, false)
-    if mod_id >= 0 && v2_ctx.active {
-        modules.check_v2_module_tokens(&v2_ctx, mod_id, &toks, &mut used_imports, &mut diags)
-    }
-    derive.expand_v2(&mut toks, has_json)
-    tree := parser.parse_tokens_no_source(path, &toks)
-    if check_unused_fns {
-        collect_unused_functions(path, &tree, &toks, &mut diags)
-    }
-    tree
-}
-
-fn parse_chunk_worker(move chunk_in: ParseChunkIn, v2_ctx: &modules.V2BodyCheckCtx) -> ParseChunkOut {
-    mut chunk := move chunk_in
-    mut out: []hir_body.ModuleInput = []
-    mut used_imports: []i32 = []
-    mut diags: []diag.Diagnostic = []
-    mut diag_starts: []i32 = []
-    mut diag_counts: []i32 = []
-    out.reserve(chunk.indices.len)
-    diag_starts.reserve(chunk.indices.len)
-    diag_counts.reserve(chunk.indices.len)
-    for k in 0..chunk.indices.len {
-        mod_id := chunk.indices[k]
-        p := replace(&mut chunk.paths[k], "")
-        s := replace(&mut chunk.sources[k], "")
-        d0 := diags.len
-        mut tree := if mod_id < 0 {
-            toks_pre := lexer.scan(s, false)
-            parser.parse_tokens_no_source(p, &toks_pre)
-        } else {
-            check_unused := chunk.unused_functions && k < chunk.root_pkg_user.len && chunk.root_pkg_user[k]
-            parse_one_v2(&v2_ctx, mod_id, p, s, chunk.has_json, check_unused, &mut used_imports, &mut diags)
-        }
-        diag_starts.push(d0)
-        diag_counts.push(diags.len - d0)
-        out.push(hir_body.ModuleInput {
-            mod_id: mod_id,
-            path: move p,
-            source: move s,
-            caps_mask: chunk.caps[k],
-            ast: move tree,
-        })
-    }
-    ParseChunkOut { mods: move out, used_imports: move used_imports, diags: move diags, diag_starts: move diag_starts, diag_counts: move diag_counts }
-}
-
-fn find_json_mod_id(loaded: &modules.Loaded) -> i32 {
-    if loaded.json_symbols.len == 0 { return -1 }
-    for i in 0..loaded.paths.len {
-        p := &loaded.paths[i]
-        if p == "<stdlib/json.ddr>" || (p.len >= 16 && p[(p.len - 16)..p.len] == "/stdlib/json.ddr") ||
-           (p.len >= 9 && p[(p.len - 9)..p.len] == "/json.ddr") {
-            return i
-        }
-    }
-    -1
-}
-
-fn parse_v2_modules(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, mods: &mut []hir_body.ModuleInput, edges: &mut []hir_body.ImportEdge, jobs: i32, check_only: bool, unused_functions: bool) {
-    n := loaded.paths.len
-    json_mod := find_json_mod_id(&loaded)
-    has_json := json_mod >= 0
-    pre_src := bundled.core_prelude()
-    ff_src := if check_only { "" } else { bundled.float_formatter() }
-    mut total_src_bytes: i64 = i64(pre_src.len) + i64(ff_src.len)
-    for i in 0..n {
-        if i < loaded.sources.len { total_src_bytes += i64(loaded.sources[i].len) }
-    }
-    if jobs > 1 && n >= 4 && total_src_bytes >= 16384 {
-        total_n := if check_only { n + 1 } else { n + 2 }
-        mut n_chunks := jobs
-        if n_chunks > total_n { n_chunks = total_n }
-        // Sort module indices by descending source length for LPT load balancing
-        mut order: []i32 = []
-        mut lens: []i32 = []
-        order.reserve(total_n)
-        lens.reserve(total_n)
-        for i in 0..n {
-            order.push(i)
-            lens.push(if i < loaded.sources.len { loaded.sources[i].len } else { 0 })
-        }
-        order.push(n); lens.push(pre_src.len)
-        if !check_only {
-            order.push(n + 1); lens.push(ff_src.len)
-        }
-        m_todo := order.len
-        for i in 1..m_todo {
-            key_ord := order[i]
-            key_len := lens[i]
-            mut j := i - 1
-            while j >= 0 && lens[j] < key_len {
-                order[j + 1] = order[j]
-                lens[j + 1] = lens[j]
-                j -= 1
-            }
-            order[j + 1] = key_ord
-            lens[j + 1] = key_len
-        }
-        mut chunks: []ParseChunkIn = []
-        mut loads: []i64 = []
-        for _ in 0..n_chunks {
-            chunks.push(ParseChunkIn { indices: [], paths: [], sources: [], caps: [], root_pkg_user: [], has_json: has_json, unused_functions: unused_functions })
-            loads.push(0)
-        }
-        mut mod_chunk: []i32 = []
-        mut mod_pos: []i32 = []
-        mod_chunk.reserve(total_n)
-        mod_pos.reserve(total_n)
-        for _ in 0..total_n { mod_chunk.push(-1); mod_pos.push(-1) }
-        for oi in 0..m_todo {
-            idx := order[oi]
-            mut best := 0
-            for ci in 1..n_chunks {
-                if loads[ci] < loads[best] { best = ci }
-            }
-            mod_chunk[idx] = best
-            mod_pos[idx] = chunks[best].indices.len
-            if idx < n {
-                chunks[best].indices.push(idx)
-                chunks[best].paths.push(loaded.paths[idx].clone())
-                chunks[best].sources.push(if idx < loaded.sources.len { loaded.sources[idx].clone() } else { "" })
-                chunks[best].caps.push(if idx < loaded.module_caps.len { loaded.module_caps[idx] } else { 0 })
-                chunks[best].root_pkg_user.push(if idx < loaded.root_pkg_user.len { loaded.root_pkg_user[idx] } else { false })
-            } else if idx == n {
-                chunks[best].indices.push(-1)
-                chunks[best].paths.push("<core_prelude>")
-                chunks[best].sources.push(pre_src.clone())
-                chunks[best].caps.push(0)
-                chunks[best].root_pkg_user.push(false)
-            } else {
-                chunks[best].indices.push(-2)
-                chunks[best].paths.push("<float_formatter>")
-                chunks[best].sources.push(ff_src.clone())
-                chunks[best].caps.push(0)
-                chunks[best].root_pkg_user.push(false)
-            }
-            loads[best] += i64(lens[oi]) + 512
-        }
-        mut outs: []ParseChunkOut = []
-        outs.reserve(n_chunks)
-        task scope parse_workers(n_chunks - 1, shared v2_ctx) {
-            mut tasks: []Task<ParseChunkOut> = []
-            tasks.reserve(n_chunks - 1)
-            for ci in 1..n_chunks {
-                ch := replace(&mut chunks[ci], ParseChunkIn { indices: [], paths: [], sources: [], caps: [], root_pkg_user: [], has_json: has_json, unused_functions: unused_functions })
-                tasks.push(parse_workers.spawn(parse_chunk_worker, move ch))
-            }
-            ch0 := replace(&mut chunks[0], ParseChunkIn { indices: [], paths: [], sources: [], caps: [], root_pkg_user: [], has_json: has_json, unused_functions: unused_functions })
-            outs.push(parse_chunk_worker(move ch0, &v2_ctx))
-            for _ in 1..n_chunks {
-                outs.push(tasks.remove(0).join())
-            }
-        }
-        mut all_diags: []diag.Diagnostic = []
-        for i in 0..n {
-            ci := mod_chunk[i]
-            pos := mod_pos[i]
-            ds := outs[ci].diag_starts[pos]
-            dc := outs[ci].diag_counts[pos]
-            for dk in 0..dc {
-                all_diags.push(diag.clone_diag(&outs[ci].diags[ds + dk]))
-            }
-        }
-        if v2_ctx.active {
-            mut used_flags: []bool = []
-            used_flags.reserve(v2_ctx.tracked_import_owners.len)
-            for _ in 0..v2_ctx.tracked_import_owners.len { used_flags.push(false) }
-            for ci in 0..outs.len {
-                for ui in 0..outs[ci].used_imports.len {
-                    idx := outs[ci].used_imports[ui]
-                    if idx >= 0 && idx < used_flags.len { used_flags[idx] = true }
-                }
-            }
-            modules.finalize_v2_body_checks(&v2_ctx, &used_flags, &all_diags, &mut loaded)
-        } else {
-            for di in 0..all_diags.len {
-                loaded.diagnostics.push(diag.clone_diag(&all_diags[di]))
-            }
-        }
-        mods.reserve(n + 2)
-        for i in 0..n {
-            ci := mod_chunk[i]
-            pos := mod_pos[i]
-            mut m_in := replace(&mut outs[ci].mods[pos], hir_body.ModuleInput {
-                mod_id: 0, path: "", source: "", caps_mask: 0,
-                ast: ast.new_module("", ""),
-            })
-            if has_json {
-                edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
-            }
-            for ii in 0..m_in.ast.items.len {
-                it := &m_in.ast.items[ii]
-                if it.kind == .Import && it.name != "" {
-                    mut alias := it.name.clone()
-                    mut last_dot := -1
-                    for cidx in 0..alias.len {
-                        if alias[cidx] == 46 { last_dot = cidx }
-                    }
-                    if last_dot >= 0 && last_dot + 1 < alias.len {
-                        alias = alias[(last_dot + 1)..alias.len]
-                    }
-                    tmod := modules.imported_module(&loaded, i, alias)
-                    if tmod >= 0 {
-                        edges.push(hir_body.ImportEdge {
-                            owner_mod: i,
-                            alias: move alias,
-                            target_mod: tmod,
-                        })
+fn check_pkg_native_libs(ws: &modules.ParsedWorkspace, deps: &dependencies.Graph, prog: &mut hir_body.HirProgram) {
+    if deps.pkg_labels.len <= 1 { return }
+    for mi in 0..ws.modules.len {
+        if mi >= ws.mod_pkg_ids.len { continue }
+        pkg_id := ws.mod_pkg_ids[mi]
+        if pkg_id <= 0 { continue }
+        m := &ws.modules[mi]
+        pkg_name := if pkg_id < deps.pkg_labels.len { deps.pkg_labels[pkg_id].clone() } else { "" }
+        for ai in 0..m.attrs.len {
+            a := &m.attrs[ai]
+            if !ws.interner.eq_sym(a.name, "link") { continue }
+            for j in 0..a.arg_count {
+                arg := &m.attr_args[a.first_arg + j]
+                val_s := ws.interner.get_str(arg.value)
+                if val_s == "" { continue }
+                mut lib := ""
+                if arg.key < 0 || ws.interner.eq_sym(arg.key, "") {
+                    if val_s == "weak" || val_s == "delay" { continue }
+                    lib = val_s
+                } else {
+                    k_s := ws.interner.get_str(arg.key)
+                    if k_s == "kind" || k_s == "weak" || k_s == "delay" { continue }
+                    if k_s == "framework" {
+                        lib = "framework:" + val_s
+                    } else {
+                        lib = val_s
                     }
                 }
-            }
-            mods.push(move m_in)
-        }
-        imp_keys := loaded.imports.keys()
-        for ki in 0..imp_keys.len {
-            k := &imp_keys[ki]
-            if k.len > 6 && k[0..6] == "__sym:" {
-                rest := k[6..k.len]
-                mut c1 := -1; mut c2 := -1
-                for ci in 0..rest.len {
-                    if rest[ci] == 58 {
-                        if c1 < 0 { c1 = ci } else if c2 < 0 { c2 = ci; break }
-                    }
-                }
-                if c1 > 0 && c2 > c1 + 1 && c2 + 1 < rest.len {
-                    mut own := 0
-                    for di in 0..c1 { own = own * 10 + i32(rest[di] - 48) }
-                    al_sym := "__sym:" + rest[(c1 + 1)..rest.len]
-                    tmod := i32(loaded.imports.get_or(k.clone(), -1))
-                    if tmod >= 0 || tmod == -2 {
-                        edges.push(hir_body.ImportEdge {
-                            owner_mod: own,
-                            alias: move al_sym,
-                            target_mod: tmod,
-                        })
-                    }
+                if !dependencies.pkg_allows_native_lib(deps, pkg_id, lib) {
+                    prog.diagnostics.push(diag.make_error(
+                        .E5003, m.file_id, a.span.start, a.span.end,
+                        "dependency '" + pkg_name + "' declares @link for native library '" + lib + "', which is not allowed in native_libs",
+                    ))
+                    prog.ok = false
                 }
             }
         }
-        mut pre_in := replace(&mut outs[mod_chunk[n]].mods[mod_pos[n]], hir_body.ModuleInput {
-            mod_id: 0, path: "", source: "", caps_mask: 0, ast: ast.new_module("", ""),
-        })
-        pre_in.mod_id = n
-        mods.push(move pre_in)
-        if check_only {
-            mods.push(hir_body.ModuleInput {
-                mod_id: n + 1,
-                path: "<float_formatter>",
-                source: "",
-                caps_mask: 0,
-                ast: ast.new_module("<float_formatter>", ""),
-            })
-        } else {
-            mut ff_in := replace(&mut outs[mod_chunk[n + 1]].mods[mod_pos[n + 1]], hir_body.ModuleInput {
-                mod_id: 0, path: "", source: "", caps_mask: 0, ast: ast.new_module("", ""),
-            })
-            ff_in.mod_id = n + 1
-            mods.push(move ff_in)
-        }
-        return
-    }
-    mods.reserve(n + 2)
-    mut ser_used: []i32 = []
-    mut ser_diags: []diag.Diagnostic = []
-    for i in 0..n {
-        path := loaded.paths[i].clone()
-        source := if i < loaded.sources.len { loaded.sources[i].clone() } else { "" }
-        caps := if i < loaded.module_caps.len { loaded.module_caps[i] } else { 0 }
-        check_unused := unused_functions && i < loaded.root_pkg_user.len && loaded.root_pkg_user[i]
-        tree := parse_one_v2(&v2_ctx, i, path, source, has_json, check_unused, &mut ser_used, &mut ser_diags)
-        if has_json {
-            edges.push(hir_body.ImportEdge { owner_mod: i, alias: "__derive_json", target_mod: json_mod })
-        }
-        for ii in 0..tree.items.len {
-            it := &tree.items[ii]
-            if it.kind == .Import && it.name != "" {
-                mut alias := it.name.clone()
-                mut last_dot := -1
-                for ci in 0..alias.len {
-                    if alias[ci] == 46 { last_dot = ci }
-                }
-                if last_dot >= 0 && last_dot + 1 < alias.len {
-                    alias = alias[(last_dot + 1)..alias.len]
-                }
-                tmod := modules.imported_module(&loaded, i, alias)
-                if tmod >= 0 {
-                    edges.push(hir_body.ImportEdge {
-                        owner_mod: i,
-                        alias: move alias,
-                        target_mod: tmod,
-                    })
-                }
-            }
-        }
-        mods.push(hir_body.ModuleInput {
-            mod_id: i,
-            path: move path,
-            source: move source,
-            caps_mask: caps,
-            ast: move tree,
-        })
-    }
-    if v2_ctx.active {
-        mut used_flags: []bool = []
-        used_flags.reserve(v2_ctx.tracked_import_owners.len)
-        for _ in 0..v2_ctx.tracked_import_owners.len { used_flags.push(false) }
-        for ui in 0..ser_used.len {
-            idx := ser_used[ui]
-            if idx >= 0 && idx < used_flags.len { used_flags[idx] = true }
-        }
-        modules.finalize_v2_body_checks(&v2_ctx, &used_flags, &ser_diags, &mut loaded)
-    } else {
-        for di in 0..ser_diags.len {
-            loaded.diagnostics.push(diag.clone_diag(&ser_diags[di]))
-        }
-    }
-    imp_keys := loaded.imports.keys()
-    for ki in 0..imp_keys.len {
-        k := &imp_keys[ki]
-        if k.len > 6 && k[0..6] == "__sym:" {
-            rest := k[6..k.len]
-            mut c1 := -1; mut c2 := -1
-            for ci in 0..rest.len {
-                if rest[ci] == 58 {
-                    if c1 < 0 { c1 = ci } else if c2 < 0 { c2 = ci; break }
-                }
-            }
-            if c1 > 0 && c2 > c1 + 1 && c2 + 1 < rest.len {
-                mut own := 0
-                for di in 0..c1 { own = own * 10 + i32(rest[di] - 48) }
-                al_sym := "__sym:" + rest[(c1 + 1)..rest.len]
-                tmod := i32(loaded.imports.get_or(k.clone(), -1))
-                if tmod >= 0 || tmod == -2 {
-                    edges.push(hir_body.ImportEdge {
-                        owner_mod: own,
-                        alias: move al_sym,
-                        target_mod: tmod,
-                    })
-                }
-            }
-        }
-    }
-    mut pre_tree := parser.parse_source("<core_prelude>", pre_src)
-    pre_tree.source = ""
-    mods.push(hir_body.ModuleInput {
-        mod_id: loaded.paths.len,
-        path: "<core_prelude>",
-        source: move pre_src,
-        caps_mask: 0,
-        ast: move pre_tree,
-    })
-    if check_only {
-        mods.push(hir_body.ModuleInput {
-            mod_id: loaded.paths.len + 1,
-            path: "<float_formatter>",
-            source: "",
-            caps_mask: 0,
-            ast: ast.new_module("<float_formatter>", ""),
-        })
-    } else {
-        mut ff_tree := parser.parse_source("<float_formatter>", ff_src)
-        ff_tree.source = ""
-        mods.push(hir_body.ModuleInput {
-            mod_id: loaded.paths.len + 1,
-            path: "<float_formatter>",
-            source: move ff_src,
-            caps_mask: 0,
-            ast: move ff_tree,
-        })
     }
 }
 
-fn append_loader_diagnostics_v2(loaded: &modules.Loaded, prog: &hir_body.HirProgram, items: &mut []diag.Diagnostic) {
-    mut used_pairs := Set<i64>::new()
-    if loaded.unused_namespaces.len() > 0 {
-        for fi in 0..prog.fns.len {
-            om := prog.fns[fi].owner_mod
-            if om < 0 || om >= loaded.paths.len { continue }
-            for ei in 0..prog.fns[fi].exprs.len {
-                ex := &prog.fns[fi].exprs[ei]
-                if (ex.kind == .Call && ex.c == 0) || ex.kind == .MethodCall || ex.kind == .FnRef {
-                    callee := ex.a
-                    if callee >= 0 && callee < prog.fns.len {
-                        cm := prog.fns[callee].owner_mod
-                        if cm >= 0 && cm != om { _ := used_pairs.insert(diag.module_pair(om, cm)) }
-                    }
-                }
-            }
-        }
-    }
-    for i in 0..loaded.diagnostics.len {
-        if loaded.unused_namespaces.contains(i) && used_pairs.contains(loaded.unused_namespaces.get_or(i, -1)) {
-            continue
-        }
-        items.push(diag.clone_diag(&loaded.diagnostics[i]))
+fn append_loader_diagnostics_v2(ws: &modules.ParsedWorkspace, _prog: &hir_body.HirProgram, items: &mut []diag.Diagnostic) {
+    for i in 0..ws.diagnostics.len {
+        items.push(clone_diag(&ws.diagnostics[i]))
     }
 }
 
@@ -755,28 +236,15 @@ fn finish_exit(code: i32, allow_fast_exit: bool) -> i32 {
     code
 }
 
-fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, options: &cli.Options, platform: i32, compile_jobs: i32, load_ns: i64, receipt: &build_receipt.Receipt, default_target: i32, fast_exit: bool) -> i32 {
+fn run_check_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platform: i32, compile_jobs: i32, load_ns: i64, receipt: &build_receipt.Receipt, default_target: i32, fast_exit: bool) -> i32 {
     allow_fast_exit := fast_exit && !options.runtime_profile && !options.profile_compiler
-    t0 := if options.timings { time.monotonic_ns() } else { 0 }
-    mut mods: []hir_body.ModuleInput = []
-    mut edges: []hir_body.ImportEdge = []
-    parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges, compile_jobs, true, options.unused_functions)
-    if !loaded.ok {
-        loader_items := agent.resolve_loader_diagnostics(&loaded)
-        if options.agent {
-            empty := agent.empty_bindings()
-            agent.report_result(&loaded, &empty, &loader_items, false)
-        } else {
-            _ := emit_human_diagnostics(&loaded, &loader_items, false)
-        }
-        return finish_exit(1, allow_fast_exit)
-    }
-
     t1 := if options.timings { time.monotonic_ns() } else { 0 }
-    mut prog := hir_lower.lower_modules_parallel_check(&mut mods, &mut edges, platform, compile_jobs)
+    // M3C HIR integration point: lower ParsedWorkspace directly in check mode
+    mut prog := hir_lower.lower_workspace_check_parallel(&mut ws, platform, compile_jobs)
+    check_pkg_native_libs(ws, &options.deps, &mut prog)
     t2 := if options.timings { time.monotonic_ns() } else { 0 }
     mut items: []diag.Diagnostic = []
-    append_loader_diagnostics_v2(&loaded, &prog, &mut items)
+    append_loader_diagnostics_v2(ws, &prog, &mut items)
     mut ok := prog.ok
     mut t3: i64 = t2
     mut t4: i64 = t2
@@ -786,20 +254,20 @@ fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         res := mir_check.check_program_only_parallel(&prog, compile_jobs)
         t4 = if options.timings { time.monotonic_ns() } else { 0 }
         ok = res.ok
-        for i in 0..res.diagnostics.len { items.push(diag.clone_diag(&res.diagnostics[i])) }
+        for i in 0..res.diagnostics.len { items.push(clone_diag(&res.diagnostics[i])) }
     } else {
-        for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
+        for i in 0..prog.diagnostics.len { items.push(clone_diag(&prog.diagnostics[i])) }
     }
     if options.timings && !options.timings_json && !options.run && !options.run_tests {
         load_ms := load_ns / 1000000
-        p_ms := (t1 - t0) / 1000000
         l_ms := (t2 - t1) / 1000000
         m_ms := (t3 - t2) / 1000000
         c_ms := (t4 - t3) / 1000000
-        tot_ms := (load_ns + (t4 - t0)) / 1000000
-        print(f"check-v2 timings: load={load_ms}ms parse={p_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms total={tot_ms}ms (types={prog.types.entries.len} fns={prog.fns.len})")
+        tot_ms := (load_ns + (t4 - t1)) / 1000000
+        print(f"check-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms total={tot_ms}ms (types={prog.types.entries.len} fns={prog.fns.len})")
     }
 
+    nmods := ws.modules.len
     if options.agent {
         mut b_mods: []i32 = []
         mut b_starts: []i32 = []
@@ -807,28 +275,28 @@ fn run_check_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         mut b_types: []string = []
         for fi in 0..prog.fns.len {
             f := &prog.fns[fi]
-            if f.is_generic_template || f.owner_mod < 0 || f.owner_mod >= loaded.paths.len { continue }
-            for li in 0..f.locals.len {
-                loc := &f.locals[li]
+            if f.is_generic_template || f.owner_mod < 0 || f.owner_mod >= nmods { continue }
+            for li in 0..f.local_len {
+                loc := hir_body.fn_local(&prog, fi, li)
                 if loc.name == "" || loc.name[0] == b'_' || loc.span_start < 0 { continue }
-                tname := if loc.ty >= 0 && loc.ty < prog.types.entries.len { prog.types.entries[loc.ty].name.clone() } else { "" }
+                tname := if loc.ty >= 0 && loc.ty < prog.types.entries.len { ht.type_name(&prog.types, loc.ty) } else { "" }
                 b_mods.push(f.owner_mod)
                 b_starts.push(loc.span_start)
                 b_names.push(loc.name.clone())
                 b_types.push(move tname)
             }
         }
-        agent.report_v2_result(&loaded, &b_mods, &b_starts, &b_names, &b_types, &items, ok)
+        agent.report_v2_result(ws, &b_mods, &b_starts, &b_names, &b_types, &items, ok)
         return finish_exit(if ok { 0 } else { 1 }, allow_fast_exit)
     }
     if !ok {
-        _ := emit_human_diagnostics(&loaded, &items, false)
+        _ := emit_human_diagnostics(&mut ws, &items, false)
         return finish_exit(1, allow_fast_exit)
     }
     mut warnings := ""
-    if !options.timings_json { warnings = emit_human_diagnostics(&loaded, &items, receipt.path != "") }
-    build_receipt.record_check(&receipt, &loaded.build_inputs, loaded.paths.len, warnings, default_target)
-    print(f"checked (v2) {options.input} ({loaded.paths.len} modules)")
+    if !options.timings_json { warnings = emit_human_diagnostics(&mut ws, &items, receipt.path != "") }
+    build_receipt.record_check(&receipt, &ws.build_inputs, nmods, warnings, default_target)
+    print(f"checked (v2) {options.input} ({nmods} modules)")
     finish_exit(0, allow_fast_exit)
 }
 
@@ -836,36 +304,23 @@ fn executable_output(platform: i32) -> bool {
     targets.is_darwin(platform) || targets.is_linux(platform)
 }
 
-fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, options: &cli.Options, platform: i32,
+fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platform: i32,
     default_target: i32, output_in: string, compile_jobs: i32, load_ns: i64,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8, receipt: &build_receipt.Receipt, fast_exit: bool) -> i32 {
     allow_fast_exit := fast_exit && !options.runtime_profile && !options.profile_compiler
     mut output := output_in.clone()
     is_wasm := platform == 3 || platform == 4
     is_bare_metal := platform == 6
-    t0 := if options.timings { time.monotonic_ns() } else { 0 }
-    mut mods: []hir_body.ModuleInput = []
-    mut edges: []hir_body.ImportEdge = []
-    parse_v2_modules(&mut loaded, &v2_ctx, &mut mods, &mut edges, compile_jobs, false, false)
-    if !loaded.ok {
-        loader_items := agent.resolve_loader_diagnostics(&loaded)
-        if options.agent {
-            empty := agent.empty_bindings()
-            agent.report_result(&loaded, &empty, &loader_items, false)
-        } else {
-            _ := emit_human_diagnostics(&loaded, &loader_items, false)
-        }
-        return finish_exit(1, allow_fast_exit)
-    }
-
     t1 := if options.timings { time.monotonic_ns() } else { 0 }
-    mut prog := hir_lower.lower_modules_parallel(&mut mods, &mut edges, platform, compile_jobs)
+    // M3C HIR integration point: lower ParsedWorkspace directly in build mode
+    mut prog := hir_lower.lower_workspace_parallel(&mut ws, platform, compile_jobs)
+    check_pkg_native_libs(ws, &options.deps, &mut prog)
     t2 := if options.timings { time.monotonic_ns() } else { 0 }
     mut items: []diag.Diagnostic = []
-    append_loader_diagnostics_v2(&loaded, &prog, &mut items)
+    append_loader_diagnostics_v2(ws, &prog, &mut items)
     mut parse_err := false
-    for mi in 0..mods.len {
-        if mods[mi].ast.diagnostics.len > 0 { parse_err = true; break }
+    for mi in 0..ws.modules.len {
+        if ws.modules[mi].diagnostics.len > 0 { parse_err = true; break }
     }
     android := targets.is_android(platform)
     mut has_entry := prog.entry_fn >= 0
@@ -876,54 +331,45 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         }
     }
     if !parse_err && !options.tests && !options.list_groups && !has_entry && (!android || prog.ok) {
-        root_path := if loaded.paths.len > 0 { loaded.paths[0].clone() } else { options.input.clone() }
-        root_src := if loaded.sources.len > 0 { loaded.sources[0].clone() } else { "" }
+        root_src := if sources.file_count(&ws.sources) > 0 { sources.file_text_str(&ws.sources, 0) } else { "" }
         sp := diag.resolve_span(root_src, 0, -1)
-        mut main_items: []diag.Diagnostic = [diag.Diagnostic {
-            severity: .Error,
-            code: "E2006",
-            path: root_path,
-            start: sp.start,
-            end: sp.end,
-            message: if android { "Android shared library needs an exported function" } else { "program needs main" },
-            note_path: "",
-            note_start: -1,
-            note_end: -1,
-            note_message: "",
-            help: if android { "add an '@export' function for the host to call" } else { "add 'fn main() { ... }' to the root module, or run 'dunder check' / 'dunder test'" },
-        }]
+        mut main_items: []diag.Diagnostic = [diag.make_error_help(
+            .E2006, 0, sp.start, sp.end,
+            if android { "Android shared library needs an exported function" } else { "program needs main" },
+            if android { "add an '@export' function for the host to call" } else { "add 'fn main() { ... }' to the root module, or run 'dunder check' / 'dunder test'" },
+        )]
         if options.agent {
             empty_records := agent.empty_bindings()
-            agent.report_result(&loaded, &empty_records, &main_items, false)
+            agent.report_result(ws, &empty_records, &main_items, false)
         } else {
-            _ := emit_human_diagnostics(&loaded, &main_items, false)
+            _ := emit_human_diagnostics(&mut ws, &main_items, false)
         }
         return finish_exit(1, allow_fast_exit)
     }
     if !prog.ok {
-        for i in 0..prog.diagnostics.len { items.push(diag.clone_diag(&prog.diagnostics[i])) }
+        for i in 0..prog.diagnostics.len { items.push(clone_diag(&prog.diagnostics[i])) }
         if options.agent {
             empty_records := agent.empty_bindings()
-            agent.report_result(&loaded, &empty_records, &items, false)
+            agent.report_result(ws, &empty_records, &items, false)
         } else {
-            _ := emit_human_diagnostics(&loaded, &items, false)
+            _ := emit_human_diagnostics(&mut ws, &items, false)
         }
         return finish_exit(1, allow_fast_exit)
     }
     if options.list_groups {
-        for i in 0..loaded.groups.len { print(f"{i} {loaded.groups[i]}") }
+        for i in 0..ws.groups.len { print(f"{i} {ws.groups[i]}") }
         return finish_exit(0, allow_fast_exit)
     }
     if options.tests {
-        _ := hir_lower.synthesize_test_entry(&mut prog, &loaded.groups, options.group, options.group >= 0 || is_wasm)
+        _ := hir_lower.synthesize_test_entry(&mut prog, &ws.groups, options.group, options.group >= 0 || is_wasm)
     }
     hir_mono.monomorphize(&mut prog)
     if options.runtime_profile {
         mut has_reach_task := false
         for fi_t in 0..prog.fns.len {
             if prog.fns[fi_t].body_stmt < 0 { continue }
-            for si_t in 0..prog.fns[fi_t].stmts.len {
-                if prog.fns[fi_t].stmts[si_t].kind == .TaskScope { has_reach_task = true; break }
+            for si_t in 0..prog.fns[fi_t].stmt_len {
+                if hir_body.fn_stmt(&prog, fi_t, si_t).kind == .TaskScope { has_reach_task = true; break }
             }
             if has_reach_task { break }
         }
@@ -932,19 +378,19 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         }
     }
     t3 := if options.timings { time.monotonic_ns() } else { 0 }
-    chk := if options.tests {
+    mut chk := if options.tests {
         mir_check.check_program_tests_parallel(&prog, compile_jobs)
     } else {
         mir_check.check_program_parallel(&prog, compile_jobs)
     }
     t4 := if options.timings { time.monotonic_ns() } else { 0 }
-    for i in 0..chk.diagnostics.len { items.push(diag.clone_diag(&chk.diagnostics[i])) }
+    for i in 0..chk.diagnostics.len { items.push(clone_diag(&chk.diagnostics[i])) }
     if !chk.ok {
         if options.agent {
             empty_records := agent.empty_bindings()
-            agent.report_result(&loaded, &empty_records, &items, false)
+            agent.report_result(ws, &empty_records, &items, false)
         } else {
-            _ := emit_human_diagnostics(&loaded, &items, false)
+            _ := emit_human_diagnostics(&mut ws, &items, false)
         }
         return finish_exit(1, allow_fast_exit)
     }
@@ -972,7 +418,8 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         ssa_opts.main_file = if main_rp.ok { main_rp.value } else { options.input.clone() }
     }
 
-    mut image := match ssa_driver.compile_hir_bodies_native_with_signer(&prog, &chk.bodies, &ssa_opts, &loaded.sources, &signer) {
+    // M3C SSA/Backend integration point: pass &mut ws.sources (&mut sources.SourceStore) directly, ZERO sources clone
+    mut image := match ssa_driver.compile_hir_bodies_native_with_signer_mut(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer) {
         .Ok(img) => img,
         .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
     }
@@ -980,10 +427,15 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
 
     mut warnings := ""
     if !options.agent && !options.timings_json && !options.run && !options.run_tests {
-        warnings = emit_human_diagnostics(&loaded, &items, receipt.path != "")
+        warnings = emit_human_diagnostics(&mut ws, &items, receipt.path != "")
     }
     if options.app {
-        error := bundle.publish_configured(output, &mut image, &loaded.paths, &signer, options.package_version, &emitter.bundle)
+        mut bundle_paths: []string = []
+        bundle_paths.reserve(sources.file_count(&ws.sources))
+        for i in 0..sources.file_count(&ws.sources) {
+            bundle_paths.push(sources.file_path(&ws.sources, i))
+        }
+        error := bundle.publish_configured(output, &mut image, &bundle_paths, &signer, options.package_version, &emitter.bundle)
         if error != "" { return finish_exit(failure(error), allow_fast_exit) }
     } else {
         if !cli.prepare_parent(output) { return finish_exit(failure("cannot create output directory"), allow_fast_exit) }
@@ -997,20 +449,19 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
         }
         published := sys.rename(temporary, output)
         if !published.ok { _ := sys.remove_file(temporary); return finish_exit(failure(sys.error_message(published.error)), allow_fast_exit) }
-        build_receipt.record(&receipt, &loaded.build_inputs, &image, warnings, default_target)
+        build_receipt.record(&receipt, &ws.build_inputs, &image, warnings, default_target)
     }
 
     if options.timings && !options.timings_json && !options.run && !options.run_tests {
         t6 := time.monotonic_ns()
         load_ms := load_ns / 1000000
-        p_ms := (t1 - t0) / 1000000
         l_ms := (t2 - t1) / 1000000
         m_ms := (t3 - t2) / 1000000
         c_ms := (t4 - t3) / 1000000
         e_ms := (t5 - t4) / 1000000
         i_ms := (t6 - t5) / 1000000
-        ms := (load_ns + (t6 - t0)) / 1000000
-        print(f"build-v2 timings: load={load_ms}ms parse={p_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={chk.bodies.len}; ssa)")
+        ms := (load_ns + (t6 - t1)) / 1000000
+        print(f"build-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={chk.bodies.len}; ssa)")
     }
     if options.run {
         if options.app { output = bundle.executable_path(output, platform) }
@@ -1024,15 +475,15 @@ fn run_build_v2(loaded: &mut modules.Loaded, v2_ctx: &modules.V2BodyCheckCtx, op
             policy.scalar_enabled = options.scalar_opt; policy.ownership_enabled = options.ownership_opt; policy.runtime_profile = options.runtime_profile
             policy.const_div_enabled = options.const_div_opt; policy.frame_free_enabled = options.frame_free; policy.range_enabled = options.range_opt; policy.inline_enabled = options.inline_opt; policy.mir_opt_enabled = options.mir_opt && options.mir_pass
             policy.mir_memory_enabled = options.mir_memory; policy.mir_ssa_enabled = options.mir_ssa; policy.mir_values_enabled = options.mir_values
-            keys = receipts.keys_configured(&loaded, options.output, platform, options.timeout_ms, &policy)
+            keys = receipts.keys_configured(ws, options.output, platform, options.timeout_ms, &policy)
         }
-        result_code := process.tests_parallel(output, &loaded.groups, &keys, options.affected, options.test_filter, options.timeout_ms, default_target, options.workers)
+        result_code := process.tests_parallel(output, &ws.groups, &keys, options.affected, options.test_filter, options.timeout_ms, default_target, options.workers)
         _ := sys.remove_file(output)
         return finish_exit(result_code, allow_fast_exit)
     }
     if options.agent {
         empty_records := agent.empty_bindings()
-        agent.report_result(&loaded, &empty_records, &items, true)
+        agent.report_result(ws, &empty_records, &items, true)
     } else if options.install {
         print("installed " + output)
     } else {
@@ -1054,7 +505,7 @@ pub fn native_platform() -> i32 {
 }
 
 pub fn build(default_target: i32) -> i32 {
-    build_configured(default_target, 1, false, macho.digest_pages, modules.scan_wave_serial)
+    build_configured(default_target, 1, false, macho.digest_pages, modules.parse_wave_serial)
 }
 
 fn print_top_help(default_target: i32, default_workers: i32, supports_workers: bool) {
@@ -1363,19 +814,19 @@ fn run_help(default_target: i32, default_workers: i32, supports_workers: bool) -
 
 pub fn build_configured(default_target: i32, default_workers: i32, supports_workers: bool,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8,
-    lex: fn(&mut modules.Loader, i32, i32, i32)) -> i32 {
+    lex: fn(&mut modules.ModuleDiscovery, i32, i32, i32)) -> i32 {
     build_configured_impl(default_target, default_workers, supports_workers, false, digest_pages, lex)
 }
 
 pub fn build_configured_fast(default_target: i32, default_workers: i32, supports_workers: bool,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8,
-    lex: fn(&mut modules.Loader, i32, i32, i32)) -> i32 {
+    lex: fn(&mut modules.ModuleDiscovery, i32, i32, i32)) -> i32 {
     build_configured_impl(default_target, default_workers, supports_workers, true, digest_pages, lex)
 }
 
 fn build_configured_impl(default_target: i32, default_workers: i32, supports_workers: bool, fast_exit: bool,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8,
-    lex: fn(&mut modules.Loader, i32, i32, i32)) -> i32 {
+    lex: fn(&mut modules.ModuleDiscovery, i32, i32, i32)) -> i32 {
     if sys.arg_count() == 1 || sys.arg(1) == "--help" || sys.arg(1) == "-h" {
         print_top_help(default_target, default_workers, supports_workers)
         return 0
@@ -1435,7 +886,7 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
             return process.exec_external(ext_path, &ext_args, cache_io.self_executable(default_target), default_target)
         }
     }
-    options := cli.options_for(default_target, default_workers, supports_workers)
+    mut options := cli.options_for(default_target, default_workers, supports_workers)
     if options.error != "" {
         _ := stderr.eprint(options.error)
         return 2
@@ -1484,48 +935,46 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
         }
     }
     compile_jobs := if options.profile_compiler || options.debug_info { 1 } else { options.workers }
-    need_flat_source := options.run_tests && (options.affected || sys.metadata(options.output + "/.affected").is_dir)
-    defer_body_checks := !need_flat_source && !options.tests
-    scan_fn := if defer_body_checks && compile_jobs > 1 { lex_wave_headers_v2 } else if defer_body_checks { modules.scan_wave_headers_serial } else { lex }
-    lexing := modules.Lexing { track_inputs: receipt.path != "", unused_functions: need_flat_source && options.unused_functions, symbol_owners: false, references: false, jobs: compile_jobs, scan: scan_fn }
-    dep_graph := modules.DepGraph {
-        pkg_dirs: options.deps.pkg_dirs.clone(), pkg_entries: options.deps.pkg_entries.clone(),
-        pkg_caps: options.deps.pkg_caps.clone(), pkg_labels: options.deps.pkg_labels.clone(),
-        edge_owners: options.deps.edge_owners.clone(), edge_names: options.deps.edge_names.clone(), edge_targets: options.deps.edge_targets.clone(),
+    load_opts := modules.LoadOptions {
+        track_inputs: receipt.path != "",
+        unused_functions: options.unused_functions && options.checking,
+        tests: options.tests,
+        group: options.group,
+        wasm_suite: is_wasm,
+        jobs: compile_jobs,
+        platform: platform,
+        record_symbols: false,
+        record_references: false,
     }
-    mut v2_ctx := modules.empty_v2_body_check_ctx()
+    empty_ov := modules.empty_overlay()
     t_load_start := if options.timings { time.monotonic_ns() } else { 0 }
-    mut loaded := if need_flat_source {
-        mut empty_toks := lexer.empty(false)
-        modules.load_group_with_dep_graph(options.input, options.tests, false, options.group, is_wasm, &mut empty_toks, &dep_graph, &lexing)
-    } else {
-        modules.load_group_v2(options.input, options.tests, options.group, is_wasm, &dep_graph, &lexing, defer_body_checks, &mut v2_ctx)
-    }
+    mut ws := modules.load_workspace_with(options.input.as_str(), &mut options.deps, &empty_ov, &load_opts, lex)
     load_ns := if options.timings { time.monotonic_ns() - t_load_start } else { 0 }
-    if !loaded.ok {
-        items := agent.resolve_loader_diagnostics(&loaded)
+    if !ws.ok {
+        items := agent.resolve_loader_diagnostics(&ws)
         if options.agent {
             empty := agent.empty_bindings()
-            agent.report_result(&loaded, &empty, &items, false)
+            agent.report_result(&ws, &empty, &items, false)
         } else {
-            _ := emit_human_diagnostics(&loaded, &items, false)
+            _ := emit_human_diagnostics(&mut ws, &items, false)
         }
         return 1
     }
     if options.list_groups {
-        for i in 0..loaded.groups.len { print(f"{i} {loaded.groups[i]}") }
+        for i in 0..ws.groups.len { print(f"{i} {ws.groups[i]}") }
         return 0
     }
     if options.debug_info && (is_wasm || is_bare_metal || platform == 5) { return failure("-g/--debug is not supported for wasm32, esp32 or windows targets") }
     if options.symbols && (is_wasm || is_bare_metal || platform == 5) { return failure("--symbols is not supported for wasm32, esp32 or windows targets") }
     if options.checking {
-        return run_check_v2(&mut loaded, &v2_ctx, &options, platform, compile_jobs, load_ns, &receipt, default_target, fast_exit)
+        return run_check_v2(&mut ws, &options, platform, compile_jobs, load_ns, &receipt, default_target, fast_exit)
     }
     out_exists := sys.metadata(output).ok
-    for path in &loaded.paths {
+    for i in 0..sources.file_count(&ws.sources) {
+        path := sources.file_path(&ws.sources, i)
         if path.len > 0 && path[0] != 60 {
             if path == output || (out_exists && sys.same_file(path, output)) { return failure("output must not overwrite source") }
         }
     }
-    run_build_v2(&mut loaded, &v2_ctx, &options, platform, default_target, output, compile_jobs, load_ns, digest_pages, &receipt, fast_exit)
+    run_build_v2(&mut ws, &options, platform, default_target, output, compile_jobs, load_ns, digest_pages, &receipt, fast_exit)
 }
