@@ -129,22 +129,9 @@ reads a byte range and requires digits without underscores. The result has `ok`,
 direct rounding as source-code literals and preserve the sign on underflow to
 zero.
 
-## Executed programs and limits
+## ABI and methods
 
-```sh
-# In Dunder's testbed dunder-hundmat:
-dunder run dogfood/numeric/main.ddr
-# 5.0
-# 2.0
-# true
-dunder test dogfood/numeric/main.ddr
-# 7 passed, 0 failed
-```
-
-The programs exercise typed vectors, scaled hypotenuse, tolerance comparisons,
-compensated summation, bisection with a callback, and Runge–Kutta integration.
-The helpers demonstrate how floating-point support works in Dunder programs. The
-methods in `std.math.Trigonometry` use the same computation as the free
+The methods in `std.math.Trigonometry` use the same computation as the free
 functions `math.sin`, `math.cos`, and `math.tan`. With `f32`, the angle is
 widened before computation and the result is rounded to `f32`. A module using
 the methods can write `import std.math`. Write `import std.math as _` to load

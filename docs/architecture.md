@@ -220,13 +220,6 @@ embedded source text is regenerated, [selfhost/embed.ddr](../selfhost/embed.ddr)
 reads the same list. Regular file imports are resolved on disk relative to the
 importing file.
 
-The graphics examples (Metal, Vulkan, WebGPU) in the `dunder-hundmat` testbed
-exercise Dunder's FFI and code generation: they describe the libraries' C
-layout, look up function pointers, and own the window, rendering, and event
-logic, while the WebGPU example calls its JavaScript host through an ordinary
-Wasm import. [Dunder's FFI contract](ffi.md) ·
-[dunder-hundmat](https://github.com/Mik-pe/dunder-hundmat)
-
 The machine layer owns instruction encoding, linear register allocation, and
 branch range. The platform layer adapts entry points, system calls, metadata
 layout, and binary formats. The ARM64 targets share the encoder

@@ -1,5 +1,66 @@
 # Distributing Dunder
 
+## Dunder 2.0
+
+`2.0.0` completes a full Data-Oriented Design (DOD) and ownership-driven
+redesign across the self-hosted compiler, standard library, and bundled
+packages:
+
+- **Compiler architecture (`selfhost/`)**:
+  - Central immutable `SourceStore` with lazy `line_starts` and `StringInterner`,
+    typed `ErrorCode` diagnostics, 12-byte POD span-based `Token`s, compact
+    `ast.Module`, AST-level `@derive`, single-lex `ParsedWorkspace`, and
+    `ScopeIndex`-backed `dunder lsp`.
+  - Phase-split HIR (`hir_resolve.ddr`, `hir_expr.ddr`, `hir_builtins.ddr`,
+    `hir_subst.ddr`) with immutable `ResolvedWorld`, stack-owned `FnLowerCtx`,
+    flat `HirProgram` arenas, and `TypeTableBuilder -> SealedTypeTable`.
+  - Compact POD MIR2/SSA IR with zero-clone inlining and lowering passes,
+    `IselSharedCtx` + `ChunkOutput` (eliminating sentinel symbol biases and
+    redundant source/module clones), `ObjectModule` hash indexes and rodata
+    string interning, `O(1)`-preamble incremental fragment caching, unified
+    `ssa_expand` + read-only SwissTable `ssa_runtime` (zero-alloc `&str` `Map`
+    lookup and single-hash `entry_or_*`), and shared `regalloc.ddr` shrinking
+    the 4 ISel backends by ~8,700 lines.
+- **Standard library and packages (`stdlib/`, `packages/`)**:
+  - `std.sync`: lock-free `SyncSlab` allocator (replacing per-primitive OS page
+    `mmap`), 64-byte cache-line-padded `@repr(C)` headers, OS futex wait/wake
+    (`__ulock_wait`/`SYS_futex`/`SRWLOCK`) giving 0-FD channels and semaphores,
+    and typed `Mutex<T>`/`MutexGuard<T>`/`Condvar<T>`.
+  - DOD layouts and zero-copy improvements: compact `json.Doc` (`JsonNode` +
+    `JsonKey` + `utf8.validate_range`, `Writer::into_bytes`), `@repr(C) []PollFd`
+    in `std.net`, buffered `Child::read_stdout_line` and `[]ChildSlot` in
+    `std.process`, `bytes.pad` / `io.Write` / `array.join` allocation fixes,
+    `opaque Request` + `ConnPool` in `packages/http`, `ResultSet`/`RowView`/
+    `Statement` in `packages/sqlite`, reusable `Client` in `packages/http_client`,
+    and borrowing `Matches::subcommand` in `packages/cli`.
+
+### Upgrading from 1.3 to 2.0
+
+Several public standard library and package APIs were tightened for memory
+safety and explicit ownership:
+
+- **`std.net.PollSet`** is now `pub opaque struct`. Replace direct `poll.revents[i]`
+  field reads with `poll.revents(i)`.
+- **Raw OS file-descriptor / handle functions** in `std.sys` (`net_peek`,
+  `net_set_nonblocking`, `net_set_nodelay`, `net_local_port`,
+  `net_shutdown_write`), `std.signal` (`close_raw_watcher`), and `std.terminal`
+  (`window_size`, `RawMode::enter_on`) are now `unsafe fn`; use the safe
+  resource-borrowing methods where available.
+- **`std.sync.Mutex<T>` and `Condvar<T>`**: `Mutex<T>` now owns its protected
+  value and returns an RAII `MutexGuard<T>` from `.lock()`; access the payload
+  through the guard (e.g. `guard.get()` / `guard.get_mut()`) and pass
+  `&mut guard` to `Condvar::wait`.
+- **RAII cleanup on `process.Child`, `process.ChildSet`, and `io.BufWriter<W>`**:
+  all three are now `@resource(dispose)`. `ChildSet::insert` takes `move child`
+  instead of `&mut Child`; `BufWriter::into_inner` consumes `move self`.
+- **`packages/sqlite`**: `Database::begin(&mut self)` requires an exclusive
+  borrow of `Database` while a `Transaction` is active, and query results use
+  `ResultSet`/`RowView` borrowing accessors (`as_str`/`as_bytes`) rather than
+  cloning column name arrays per row.
+- **`packages/http` and `packages/cli`**: `http.Request` is now `opaque` (use
+  its accessor methods), and `cli.Matches::subcommand(&self)` returns
+  `Option<&Matches> from self` instead of cloning the subcommand tree.
+
 ## Dunder 1.3
 
 `1.3.1` optimizes x86-64 code generation and runtime routines and fixes

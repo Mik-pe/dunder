@@ -12,21 +12,18 @@ The compiler links native executables and signs macOS binaries. On macOS and Lin
 builds can embed DWARF debug information with `-g`. The toolchain also includes
 a formatter (`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **1.3.1** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
-as a preview for x86-64/Windows. `1.3.1` boosts x86-64 performance
-significantly (better register allocation without unnecessary spills around bit/SIMD intrinsics,
-immediate folding, constant shifts, branchless `cmov`, out-of-line traps,
-fast `Map<u32/u64>` lookup, and SSE2 `mem_copy`/`mem_zero`) and fixes
-deep cloning on `Map::get()` for `[]T` as well as `u8`/`u16` rotation on ARM64.
-In addition, the 1.3 series brings fast, safe block,
-search, and endian operations in `std.bytes`, thread-safe `Once` primitives in
-`std.sync` (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, `StaticOnce*`),
-automatic `&mut` reborrowing, disjoint field borrows, `type` aliases for
-`extern "C" fn` function pointers, `static`/`static mut` globals in `.bss`,
-native bit and endian intrinsics with `@inline` support and safe
-loop bounds-check elimination (BCE), as well as `dunder test --filter`,
-clearer `assert` diagnostics, and `dunder build --symbols`.
-[Installation and compatibility](docs/releases.md)
+Dunder **2.0.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+as a preview for x86-64/Windows. `2.0.0` completes a full data-oriented and
+ownership-driven redesign across the compiler, standard library, and packages:
+single-owner `SourceStore` and span-based lexing, phase-split HIR (`ResolvedWorld`,
+stack-owned `FnLowerCtx`, `SealedTypeTable`), compact POD MIR2/SSA IR with
+zero-clone passes and shared `regalloc`, unified SSA expansion and `ChunkOutput`
+per-function caching, slab- and futex-backed `std.sync` with typed
+`Mutex<T>`/`MutexGuard<T>` and 0-FD channels, opaque `PollSet` and `unsafe fn`
+raw-FD boundaries, RAII `@resource(dispose)` on `Child`/`ChildSet`/`BufWriter`,
+and zero-copy DOD layouts across `std.json`, `std.net`, `std.process`, `http`,
+`sqlite`, `http_client`, and `cli`.
+[Installation, compatibility, and 2.0 migration notes](docs/releases.md)
 
 ```dunder
 @test {
@@ -113,10 +110,6 @@ Run `./tools/install.sh` to install the self-built version in
 - [Standard library](docs/standard.md) contains collections, streams, math, serialization, and OS access. [API levels](docs/standard.md#choosing-an-api-level) · [System library](docs/sys.md) · [TOML](docs/toml.md) · [Cryptography](docs/crypto.md)
 - [Packages](packages/) provide [SQLite](docs/sqlite.md), [HTTP server and HTTP client](docs/http.md), [command-line parser](packages/cli/), [structured logging](packages/log/), and [zlib decoding](packages/zlib/) for applications.
 - [C FFI](docs/ffi.md) describes external calls and data layout. [Parallel tasks and synchronization](docs/tasks.md)
-
-Hundmat is Dunder's testbed. Tabell, the HTTP server, and the graphics examples for
-Metal, Vulkan, and WebGPU let us test the language, compiler, and
-standard library in real programs. [dunder-hundmat](https://github.com/Mik-pe/dunder-hundmat)
 
 ## Compiler development
 

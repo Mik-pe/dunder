@@ -21,11 +21,5 @@ or `--linux x86_64` cross-builds the compiler and test tools. The Linux tests
 run with those binaries in Kiri. Run release packaging and its tests on macOS.
 Run benchmarks only on request.
 
-`../dunder-hundmat` is Dunder's testbed of real programs, including
-Tabell, an HTTP server, and graphics examples. Use those programs to discover
-and test improvements in Dunder. Changes in Hundmat should serve that purpose.
-Place general improvements to the language, compiler, and standard library
-here.
-
 Use synthetic or public test fixtures. Omit names and contents
 from private projects in Dunder's code, documentation, and commit messages.

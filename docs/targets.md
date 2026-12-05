@@ -187,9 +187,7 @@ branches before `@link`/`extern` symbols are registered; for example,
 `std.process` builds static ELF binaries on Linux via `sys.linux_syscall` and
 `sys.envp` without `libc` or `libdl`. Reachable `extern` declarations produce a
 dynamic ELF with the declared libraries and symbols, separate RX/RW segments,
-and the target's C ABI. The graphics examples in the testbed
-[dunder-hundmat](https://github.com/Mik-pe/dunder-hundmat) use these imports to
-load and invoke graphics. The stack is non-executable and the code segment is
+and the target's C ABI. The stack is non-executable and the code segment is
 non-writable. Linux return and runtime errors use `exit_group` so that graphics
 driver worker threads also terminate. The system library adapts syscall numbers,
 arguments, metadata layout, and error codes to the target. Dunder's internal
@@ -248,7 +246,6 @@ machine. Run the APK on Android to test the system's calls. `dunder run` and
 During a standard run of `tools/verify-selfhost.sh`, Skrift's package tests are
 included when the repo exists alongside Dunder as `../dunder-skrift`. They run
 with the newly built host compiler and are selected with `--filter ecosystem:`.
-The programs in `../dunder-hundmat` are tested separately in Hundmat's repo.
 
 Run interactive window tests in an active graphical session. On Wayland, a
 compositor may pause presentation when the session is locked. A test over SSH
