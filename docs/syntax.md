@@ -1,8 +1,8 @@
-# Dunders syntax
+# Dunder Syntax
 
-Källfiler använder **`.ddr`**, till exempel `main.ddr` och `functions.ddr`.
+Source files use **`.ddr`**, for example `main.ddr` and `functions.ddr`.
 
-## Deklarationer och muterbarhet
+## Declarations and mutability
 
 ```dunder
 count := 42
@@ -14,30 +14,31 @@ mut big: i64 = 0
 total += 1
 ```
 
-`:=` deklarerar ett nytt namn i det aktuella blocket och härleder dess typ.
-`: Typ =` gör samma sak med en explicit typ. Ett nytt `:=` med samma namn i
-samma scope är ett fel. `_ := expr` kastar bort ett returvärde utan att binda
-ett läsbart namn och kan upprepas i samma scope. Både `ping()` och
-`_ := ping()` kör ett anrop som returnerar `()`. Ett inre block får skugga ett
-yttre namn.
+`:=` declares a new name in the current block and infers its type.
+`: Type =` does the same with an explicit type. Another `:=` with the same name in
+the same scope is an error. `_ := expr` discards a return value without binding
+a readable name and may be repeated in the same scope. Both `ping()` and
+`_ := ping()` execute a call that returns `()`. An inner block may shadow an
+outer name.
 
-I värdeuttryck väljs en aktiv lokal bindning före ett namngivet typnamn.
-En arrayparameter `Values` kan därför använda `Values.len` även om det
-finns en enum som heter `Values`. Typannotationer använder typnamnens
-eget uppslag. Regeln gäller både filbaserade byggen och kompilatorns
-direkta käll- och token-API, oberoende av optimeringsläge.
+In value expressions, an active local binding is chosen before a named type name.
+An array parameter `Values` can therefore use `Values.len` even if there is an
+enum named `Values`. Type annotations use type-name lookup directly. This rule
+applies to both file-based builds and the compiler's direct source and token
+API, regardless of optimization mode.
 
-Bindningar och funktionsparametrar är oföränderliga som standard. `mut` är
-det explicita valet av muterbarhet. Typen ändras aldrig efter deklarationen.
-All deklaration kräver initiering. Det finns inga oinitierade lokaler i denna
-delmängd. Oföränderlighet kräver inte att uttrycket kan beräknas vid byggtid.
-`var` är ett vanligt namn och kan användas för lokaler, parametrar och importalias.
+Bindings and function parameters are immutable by default. `mut` is the
+explicit opt-in to mutability. A variable's type never changes after declaration.
+Every declaration requires initialization; there are no uninitialized locals in
+this subset. Immutability does not require the expression to be computable at
+compile time. `var` is an ordinary identifier and may be used for locals,
+parameters, and import aliases.
 
-### Konstanter på modulnivå
+### Module-level constants
 
-Konstanter kan deklareras på modulnivå med `const` (och exporteras med
-`pub const`), antingen som skalärer eller konstanta fasta tabeller i
-programbilden:
+Constants can be declared at module level with `const` (and exported with
+`pub const`), either as scalars or constant fixed-size arrays in the program
+image:
 
 ```dunder
 const LIMIT: i32 = 64
@@ -45,43 +46,44 @@ pub const WEIGHTS: [i32; 4] = [10, 20, 30, 40]
 const ZEROS: [u8; LIMIT] = [0; LIMIT]
 ```
 
-Heltalskonstanter kan även ge längden i fasta arraytyper som `[u8; LIMIT]`.
-Konstanta tabeller byggs vid kompilering och delas som skrivskyddade data utan
-att någon ny array allokeras vid varje anrop. `@resource`-typer och körtidsberoende
-uttryck tillåts inte i `const`.
+Integer constants can also specify the length in fixed-size array types such as
+`[u8; LIMIT]`. Constant arrays are built at compile time and shared as
+read-only data without allocating a new array on each call. `@resource` types
+and runtime-dependent expressions are not allowed in `const`.
 
-## Typer och uttryck
+## Types and expressions
 
-| Typ | Betydelse |
+| Type | Meaning |
 | --- | --- |
-| `i8` .. `i64`, `isize` | Signerade heltal (8–64 bitar samt pekarbrett `isize`); `i32` är standard för okontextualiserade heltalsliteraler. |
+| `i8` .. `i64`, `isize` | Signed integers (8–64 bits plus pointer-sized `isize`); `i32` is the default for uncontextualized integer literals. |
 | `f32` | IEEE 754 binary32. |
-| `f64` | IEEE 754 binary64; standard för okontextualiserade flyttalsliteraler. |
-| `bool` | `true` eller `false`; ingen implicit konvertering till/från heltal. |
-| `string` | Oföränderlig, giltig UTF-8. |
-| `&str` | Scope-bunden lånad, oföränderlig UTF-8-vy av en sträng (t.ex. `&text[a..b]`, `text.as_str()`; kan ingå i en struct eller enum inom lånets livslängd). |
-| `u8` .. `u64`, `usize` | Osignerade heltal (bland annat `b'a'`-byteliteraler och `text[i]: u8`). |
-| `rune` | En Unicode-kodpunkt; skild från heltal och sträng. |
-| `()` | Inget returvärde; implicit returtyp för funktioner utan `->`. |
-| `fn(i32) -> i32` | Ett funktionsvärde med angivna parameter- och returtyper. |
-| `[i32; 8]` | En array med åtta element; längden ingår i typen. |
-| `[]i64` | En dynamisk typad array. |
-| `&Point` | Ett läslån som parameter eller oföränderlig lokal referens. |
-| `&mut Point` | Ett exklusivt skrivlån i en parameter, lokal bindning eller retur från en muterbar parameter. |
-| `Point` / `geometry.Point` | En namngiven struct i aktuell eller importerad modul. |
-| `Command` / `sys.IoError` | En nominell enum med namngivna värden eller payload-varianter. |
-| `Option<T>` | [Preludiets optionstyp (`Some(T)`, `None`)](enums.md). |
-| `Result<T, E>` | [Typad enum för framgång och fel](enums.md#typade-fel-med-result). |
-| `range` | Ett intervall med `i32`-gränser; `a..b` är halvöppet, `a..=b` inkluderar båda gränserna. |
-| `Task<R>` | Ett flyttbart resultat­handtag (`move_only`) till en [isolerad uppgift](tasks.md), konsumeras med `.join()`. |
+| `f64` | IEEE 754 binary64; default for uncontextualized floating-point literals. |
+| `bool` | `true` or `false`; no implicit conversion to/from integers. |
+| `string` | Immutable, valid UTF-8. |
+| `&str` | Scope-bound borrowed, immutable UTF-8 view of a string (e.g. `&text[a..b]`, `text.as_str()`; may be stored in a struct or enum within the borrow's lifetime). |
+| `u8` .. `u64`, `usize` | Unsigned integers (including `b'a'` byte literals and `text[i]: u8`). |
+| `rune` | A Unicode code point; distinct from integers and strings. |
+| `()` | No return value; implicit return type for functions without `->`. |
+| `fn(i32) -> i32` | A function value with specified parameter and return types. |
+| `[i32; 8]` | An array of eight elements; the length is part of the type. |
+| `[]i64` | A dynamically sized typed array. |
+| `&Point` | A read borrow as a parameter or immutable local reference. |
+| `&mut Point` | An exclusive write borrow in a parameter, local binding, or return from a mutable parameter. |
+| `Point` / `geometry.Point` | A named struct in the current or an imported module. |
+| `Command` / `sys.IoError` | A nominal enum with named values or payload variants. |
+| `Option<T>` | [The prelude's option type (`Some(T)`, `None`)](enums.md). |
+| `Result<T, E>` | [Typed enum for success and error](enums.md#typed-errors-with-result). |
+| `range` | An interval with `i32` bounds; `a..b` is half-open, `a..=b` includes both bounds. |
+| `Task<R>` | A movable result handle (`move_only`) to an [isolated task](tasks.md), consumed with `.join()`. |
 
-Numeriska literaler kan få sin typ från en annotering, funktionens parameter
-eller returtyp, eller en typad operand på valfri sida. Om `n` är en `i64`
-blir både `1 + n` och `n + 1` en `i64`. Befintliga värden konverteras aldrig implicit
-mellan olika heltalsbredder (`i8`..`i64`, `isize`, `u8`..`u64`, `usize`). Konvertering till en smalare typ, exempelvis
-`i16(value)`, kontrollerar att värdet ryms. En literal utanför sitt typintervall är ett typfel.
-Flyttalsliteraler, konverteringar, NaN, avrundning och numeriska metoder
-beskrivs i [flyttalsreglerna](floating.md).
+Numeric literals can take their type from an annotation, the function's
+parameter or return type, or a typed operand on either side. If `n` is an `i64`,
+both `1 + n` and `n + 1` become `i64`. Existing values are never implicitly
+converted between different integer widths (`i8`..`i64`, `isize`, `u8`..`u64`,
+`usize`). Converting to a narrower type, such as `i16(value)`, checks that the
+value fits. A literal outside its type's range is a type error. Floating-point
+literals, conversions, NaN, rounding, and numeric methods are described in
+[the floating-point rules](floating.md).
 
 ```dunder
 small := 42
@@ -89,29 +91,30 @@ large := i64(small) + 1
 ok := large == 43
 ```
 
-Operatorer i fallande prioritet: unärt `-`/`!`, `*`/`/`/`%`, `+`/`-`,
-`<`/`<=`/`>`/`>=`, `==`/`!=`, `&&`, `||`. `&&` och `||` kortsluter.
-Bool stöder likhet/olikhet och logiska operationer. Heltalsoperationer kräver
-matchande typer. Division avrundar mot noll; resten har täljarens tecken.
-För sammansatta och egendefinierade typer skickas `==`/`!=` vidare till traiten
-`Eq` (`eq`/`ne`) och `<`/`<=`/`>`/`>=` till traiten `Ord` (`lt`/`le`/`gt`/`ge`)
-genom att låna operanderna utan att flytta ägarskap.
+Operators in descending precedence: unary `-`/`!`, `*`/`/`/`%`, `+`/`-`,
+`<`/`<=`/`>`/`>=`, `==`/`!=`, `&&`, `||`. `&&` and `||` short-circuit.
+`bool` supports equality/inequality and logical operations. Integer operations
+require matching types. Division truncates toward zero; the remainder has the
+sign of the dividend. For composite and user-defined types, `==`/`!=` dispatch
+to the `Eq` trait (`eq`/`ne`) and `<`/`<=`/`>`/`>=` dispatch to the `Ord` trait
+(`lt`/`le`/`gt`/`ge`) by borrowing the operands without moving ownership.
 
-Spill i `+`, `-`, `*`, unärt minus, divisionen `MIN/-1` och avsmalnande
-konvertering avslutar processen med status 101. Division/rest med noll ger
-102. Ogiltiga arrayindex ger 103 och en misslyckad `assert` ger 104.
-Konvertering från `i32` till en enum utan payload kontrollerar deklarerade
-värden och ger 108 för okända värden; se [enums och match](enums.md).
-Reglerna gäller även optimerade byggen. För uttrycklig omslagsaritmetik finns
-metoderna `.wrapping_add`, `.wrapping_sub` och `.wrapping_mul` (infixoperatorer
-med wraparound saknas).
+Overflow in `+`, `-`, `*`, unary minus, division `MIN/-1`, and narrowing
+conversions terminates the process with exit status 101. Division/remainder by
+zero exits with 102. Out-of-bounds array indices exit with 103, and a failed
+`assert` exits with 104. Converting from `i32` to a payloadless enum checks
+declared values and exits with 108 for unknown values; see
+[enums and match](enums.md). These rules also apply to optimized builds. For
+explicit wrapping arithmetic, the methods `.wrapping_add`, `.wrapping_sub`, and
+`.wrapping_mul` are provided (there are no wraparound infix operators).
 
-### Assertioner
+### Assertions
 
-På de nativa målen skriver en misslyckad `assert` källfil,
-radnummer och originaluttryck till stderr före exit 104. När villkorets
-yttersta operation är en jämförelse av skalärvärden skrivs båda värdena.
-En enum utan payload, en rune och en råpekare visas med sitt heltalsvärde.
+On native targets, a failed `assert` prints the source file, line number, and
+original expression to stderr before exiting with status 104. When the
+condition's outermost operation is a comparison of scalar values, both values
+are printed. A payloadless enum, a `rune`, and a raw pointer are shown as their
+integer value.
 
 ```text
 src/main.ddr:7: assertion failed: answer == 42
@@ -119,38 +122,38 @@ src/main.ddr:7: assertion failed: answer == 42
   right = 42
 ```
 
-Samma diagnostik gäller booleska testuttryck i `@test`. Villkoret
-utvärderas en gång och godkända assertioner skriver ingenting.
-WebAssembly använder en trap vid misslyckade assertioner.
+The same diagnostics apply to boolean test expressions in `@test`. The
+condition is evaluated once, and passing assertions print nothing. WebAssembly
+traps on failed assertions.
 
-### Stränginterpolering
+### String interpolation
 
-`f"..."` och `f'...'` innehåller vanliga Dunder-uttryck mellan `{` och `}`:
+`f"..."` and `f'...'` contain ordinary Dunder expressions between `{` and `}`:
 
 ```dunder
 name := "å 🌍"
 count := 3
-message := f"{name}: {count + 1} objekt, redo={true}"
-label := f"status: {if count > 0 { "aktiv" } else { "tom" }}"
+message := f"{name}: {count + 1} objects, ready={true}"
+label := f"status: {if count > 0 { "active" } else { "empty" }}"
 escaped := f"{{{count}}}"
 ```
 
-Hålen kan innehålla anrop, fältåtkomst, indexering, `if`, `match` och
-nästlade interpolerade strängar. De utvärderas exakt en gång i källordning.
-Tidigare strängvärden hålls levande även om ett senare hål ersätter deras
-ursprungliga variabel. Resultatet är en vanlig ägd `string`.
+Holes may contain calls, field access, indexing, `if`, `match`, and nested
+interpolated strings. They are evaluated exactly once in source order. Earlier
+string values are kept alive even if a later hole replaces their original
+variable. The result is an ordinary owned `string`.
 
-Utan formatangivelse använder `f"{value}"` metoden `value.str()`.
-Det fungerar för strängar, strängvyer, tal, `bool` och `rune`, och även
-för egna typer med en åtkomlig `str()` som returnerar `string`.
-Med `impl Display` eller `@derive(Display)` kan samma typ även skrivas
-direkt med `print(value)`.
+Without a format specifier, `f"{value}"` calls `value.str()`. This works for
+strings, string views, numbers, `bool`, and `rune`, as well as custom types with
+an accessible `str()` returning `string`. With `impl Display` or
+`@derive(Display)`, the same type can also be printed directly with
+`print(value)`.
 
-Heltal kan formateras med `:d` för decimal, `:x` för gemena hexadecimala
-siffror och `:X` för versaler. En bredd före formatkoden fyller ut med
-blanksteg eller, om den börjar med `0`, med nollor. Om bokstaven utelämnas
-används decimalformat. Bredden är ett minimum och räknar med eventuellt
-minustecken. Negativa värden visas med minustecken även i hexadecimal form.
+Integers can be formatted with `:d` for decimal, `:x` for lowercase hexadecimal
+digits, and `:X` for uppercase. A width before the format code pads with
+spaces or, if it starts with `0`, with zeros. If the letter is omitted, decimal
+format is used. The width is a minimum and includes any minus sign. Negative
+values are shown with a minus sign even in hexadecimal form.
 
 ```dunder
 name := "å 🌍"
@@ -158,43 +161,45 @@ color := 0xaf
 hex := f"#{color:04X}"      // "#00AF"
 position := f"{-7:04d}"    // "-007"
 count := f"{3:02}"         // "03"
-left := f"{name:<6}"       // vänsterjusterad till bredd 6
-right := f"{name:>6}"      // högerjusterad till bredd 6
+left := f"{name:<6}"       // left-aligned to width 6
+right := f"{name:>6}"      // right-aligned to width 6
 ```
 
-För `f32` och `f64` ger `:.Nf` fast decimalform med exakt N decimaler
-(0–1074). `f"{1.25:.3f}"` ger `1.250` och `f"{2.5:.0f}"` ger `2`.
-Avrundningen använder flyttalets exakta värde och väljer jämn slutsiffra
-vid lika avstånd. Negativ noll behåller sitt tecken. Specialvärden skrivs
-`nan`, `inf` och `-inf`.
+For `f32` and `f64`, `:.Nf` produces fixed-point decimal form with exact `N`
+decimal places (0–1074). `f"{1.25:.3f}"` produces `1.250` and `f"{2.5:.0f}"`
+produces `2`. Rounding uses the exact floating-point value and rounds half to
+even. Negative zero preserves its sign. Special values are formatted as `nan`,
+`inf`, and `-inf`.
 
-För strängar stöder formatangivelsen bredd och justering med `:<N`
-(vänsterjustering) och `:>N` (högerjustering), som fyller ut med blanksteg upp
-till minst `N` kodpunkter om strängen är kortare.
+For strings, the format specifier supports width and alignment with `:<N`
+(left-aligned) and `:>N` (right-aligned), padding with spaces up to at least `N`
+code points if the string is shorter.
 
-`{{` och `}}` ger bokstavliga klamrar. I exemplet blir `escaped` strängen `"{3}"`.
-Övriga escapes fungerar som i vanliga strängar, inklusive Unicode och NUL. I en enradig `f"..."` får textsegmentet inte innehålla råa
-radbrytningar, men uttrycken kan sträcka sig över flera rader; flerradiga
-`f"""..."""` tillåter råa radbrytningar i textsegmenten. Ett tomt hål,
-en ensam `}`, obalanserade delimiters eller en oavslutad interpolation ger
-ett kompileringsfel på originalpositionen. Nästlade interpolerade strängar
-har en gräns på 64 nivåer. En sträng utan `f` behåller alltid sin vanliga
-tolkning, även när den innehåller klamrar.
+`{{` and `}}` produce literal braces. In the example, `escaped` becomes the
+string `"{3}"`. Other escapes work as in ordinary strings, including Unicode and
+NUL. In a single-line `f"..."`, text segments may not contain raw newlines,
+though expressions may span multiple lines; multiline `f"""..."""` allows raw
+newlines in text segments. An empty hole, a lone `}`, unbalanced delimiters, or
+an unterminated interpolation produces a compile error at the original source
+location. Nested interpolated strings have a limit of 64 levels. A string
+without `f` always keeps its normal interpretation, even when it contains
+braces.
 
-## Generiska deklarationer
+## Generic declarations
 
-Funktioner på modulnivå, structar och enums kan deklarera en eller flera
-typparametrar. Vid anrop till generiska funktioner kan typargumenten
-antingen skrivas uttryckligen mellan `<` och `>` eller härledas automatiskt
-från argumenten (eller en förväntad returtyp) när alla typparametrar framgår,
-till exempel `array.reverse(&mut v)`, `array.contains(&v, 42)` eller
-`identity("Dunder")`. Detsamma gäller associerade funktioner på generiska
-typer, såsom `Box::new(42)` eller med typannotering på variabel eller returtyp
-(`mut m: Map<string, i32> = Map::new()` och `fn mk() -> Map<string, i32> { Map::new() }`).
-Explicita `<Typargument>` krävs när typerna inte framgår lokalt — exempelvis
-vid en oannoterad `mut m := Map::new()` (`Map<string, i32>::new()`) — eller
-när funktionen används som ett funktionsvärde utan anrop.
-Ett `impl` för en generisk typ binder typens parametrar i samma ordning.
+Module-level functions, structs, and enums can declare one or more type
+parameters. When calling generic functions, type arguments can either be
+written explicitly between `<` and `>` or inferred automatically from the
+arguments (or an expected return type) when all type parameters are determined,
+for example `array.reverse(&mut v)`, `array.contains(&v, 42)`, or
+`identity("Dunder")`. The same applies to associated functions on generic types,
+such as `Box::new(42)` or via a type annotation on a variable or return type
+(`mut m: Map<string, i32> = Map::new()` and
+`fn mk() -> Map<string, i32> { Map::new() }`). Explicit `<TypeArguments>` are
+required when types cannot be determined locally — for example, in an
+unannotated `mut m := Map::new()` (`Map<string, i32>::new()`) — or when the
+function is used as a function value without being called. An `impl` for a
+generic type binds the type's parameters in the same order.
 
 ```dunder
 struct Box<T> { value: T }
@@ -216,39 +221,38 @@ fn main() {
 }
 ```
 
-Kompilatorn skapar en specialisering för varje kombination av deklaration
-och konkreta typargument som programmet använder. Kroppen typkontrolleras
-med de konkreta typerna. En metod som anropas på ett värde av typen `T`
-måste därför finnas och vara åtkomlig för den valda typen. Flyttar, lån och
-resursstädning följer de vanliga reglerna i varje specialisering.
-En specialiserad funktion kan skickas vidare som funktionsvärde,
-exempelvis `identity<i32>`. Importerade deklarationer används på samma sätt,
-exempelvis `lib.Box<[]i32>`. [Körbart exempel med två moduler](../tests/fixtures/generics/main.ddr)
+The compiler generates a specialization for each combination of declaration and
+concrete type arguments used by the program. The body is type-checked with the
+concrete types. A method called on a value of type `T` must therefore exist and
+be accessible for the chosen type. Moves, borrows, and resource cleanup follow
+the usual rules in each specialization. A specialized function can be passed as
+a function value, for example `identity<i32>`. Imported declarations are used in
+the same way, for example `lib.Box<[]i32>`.
+[Runnable two-module example](../tests/fixtures/generics/main.ddr)
 
-Ett `where` efter typens parameterlista anger krav som gäller så fort typen
-används. Krav uttrycks som traitgränser (`T: Trait1 + Trait2`) eller direkt i
-parameterlistan (`<T: Trait1 + Trait2>`), inklusive inbyggda strukturella
-traits som `T: Storable`, `T: Clone`, `T: Copy`, `T: Sendable` och `T: Sync`.
+A `where` clause after the type's parameter list specifies requirements that
+apply whenever the type is used. Requirements are expressed as trait bounds
+(`T: Trait1 + Trait2`) or directly in the parameter list (`<T: Trait1 + Trait2>`),
+including built-in structural traits such as `T: Storable`, `T: Clone`,
+`T: Copy`, `T: Sendable`, and `T: Sync`.
 
-På en generisk funktion kan `where` stå efter signaturen. På ett
-`impl`-block står det efter mottagartypen, exempelvis
-`impl Box<T> where T: Measurable` eller
-`impl Describe for Box<T> where T: Describe`. För vanliga `impl`-block
-kontrolleras kraven när en av dess metoder används. För villkorliga
-traitimplementationer aktiveras implementationen enbart för de typargument
-som uppfyller kraven.
+On a generic function, `where` can follow the signature. On an `impl` block, it
+follows the receiver type, for example `impl Box<T> where T: Measurable` or
+`impl Describe for Box<T> where T: Describe`. For ordinary `impl` blocks,
+requirements are checked when one of their methods is used. For conditional
+trait implementations, the implementation is enabled only for type arguments
+that satisfy the requirements.
 
-### Traits och `impl Trait for Type`
+## Traits and impl Trait for Type
 
-En `trait`-deklaration namnger ett statiskt kontrakt med noll eller flera
-metodsignaturer (säkra `fn` eller `unsafe fn` i en modul med `capability unsafe`)
-samt valfria supertraits efter `:`. Metodsignaturer får
-innehålla `Self` även inuti generiska typer som `Result<Self, string>`, och en
-traitmetod kan ha en standardkropp (`fn ne(&self, other: &Self) -> bool { ... }`)
-som syntetiseras automatiskt när en implementation inte ersätter den. En
-implementation i `impl Trait for Type` måste matcha säkerheten (`fn` respektive
-`unsafe fn`) i traitdeklarationen. Implementering sker
-explicit med `impl Trait for Type`:
+A `trait` declaration names a static contract with zero or more method
+signatures (safe `fn` or `unsafe fn` in a module with `capability unsafe`) and
+optional supertraits after `:`. Method signatures may contain `Self` even inside
+generic types such as `Result<Self, string>`, and a trait method may have a
+default body (`fn ne(&self, other: &Self) -> bool { ... }`) that is synthesized
+automatically when an implementation does not override it. An implementation in
+`impl Trait for Type` must match the safety (`fn` vs. `unsafe fn`) of the trait
+declaration. Implementation is explicit with `impl Trait for Type`:
 
 ```dunder
 pub trait Describe {
@@ -274,69 +278,75 @@ fn label<T: Ordered>(x: T) -> string {
 }
 ```
 
-Metoder i `impl Trait for Type` ärver synlighet från traiten och skrivs utan
-`pub`. Antingen traiten eller måltypen måste deklareras i samma modul
-(lokala traits kan implementeras för primitiva, sammansatta och importerade
-typer). Kompilatorn tillhandahåller fem inbyggda strukturella traits:
+Methods in `impl Trait for Type` inherit visibility from the trait and are
+written without `pub`. Either the trait or the target type must be declared in
+the same module (local traits may be implemented for primitive, composite, and
+imported types). The compiler provides five built-in structural traits:
 
-- `Sendable` (säker ägarskapsöverföring mellan trådar) och `Sync` (säker
-  samtidig delning av `&T` över trådgränser, t.ex. i `Published<T>` och
-  `task scope (shared ...)`) härleds automatiskt för vanliga transparenta
-  structar, enums, tupler och arrayer vars delar uppfyller respektive trait
-  (inklusive `string`, `Result<T, E>` och sammansatta arrayer). För en
-  icke-`@resource` `opaque struct` tillåts verifierad säker
-  `impl Sendable for Typ {}` / `impl Sync for Typ {}` (eller villkorligt som
-  `impl Sendable for Map<K, V> where K: Sendable, V: Sendable {}`), varpå
-  kompilatorn kontrollerar alla privata fält och avvisar `@resource` och
-  råpekare. För `@resource`-typer, råpekare eller interiör muterbarhet krävs
-  uttryckligen **`unsafe impl Sendable for Typ {}`** respektive
-  **`unsafe impl Sync for Typ {}`** i en modul med `capability unsafe`.
-  Oklassificerade `@resource`- eller `opaque struct`-typer, råpekare, lån och
-  `Task<R>` är varken `Sendable` eller `Sync`. En icke-lånande closure (`ClosureEnv`)
-  ärver strukturellt `Sendable` (och `Fn` även `Sync`) från sina fångade värden
-  för traitkrav, men `task scope`-isoleringen avvisar alla closures över
-  `task`-gränser.
-- `Storable` anger att typen får lagras som arrayelement eller fält.
-- `Clone` gäller strukturellt för typer utan `@resource`-fält och utan inbyggda
-  lån (`Result<T, E>`, `[]T`, tupler, structar och enums vars delar är `Clone`).
-- `Copy` gäller för värden utan heap- eller ägarskapsstädning (`bool`, heltal,
-  `f32`, `f64`, `rune`, pekare, råa `fn(...)`-funktionsvärden, delade vyer
-  `&T`/`&str`/`&[]T`, fältlösa enums samt aggregat, tupler och fasta arrayer
-  `[T; N]` vars delar är `Copy`, men inte `string`, `[]T`, `&mut T` eller
-  fångande closures `Fn(...)`). Fasta arrayer `[T; N]` lagras alltid inline
-  på stacken eller i aggregat (upp till 1 048 575 byte) utan heapallokering.
-- Värden av typen `Fn(...)` följer flyttsemantik. En vanlig `Fn`-closure får
-  inte fånga en icke-`Clone` `@resource` genom värde (`E3099`; använd i stället
-  `move fn[...]` för `FnOnce` eller `fn[mut ...]` för `FnMut`), och `Fn`
-  implementerar `Clone` via referensräknad miljö. `FnMut` och `FnOnce` är aldrig `Clone`.
-- `Clone` och `Copy` är strukturella och kan inte implementeras manuellt.
+- `Sendable` (safe ownership transfer across threads) and `Sync` (safe
+  concurrent sharing of `&T` across thread boundaries, e.g., in `Published<T>`
+  and `task scope (shared ...)`) are derived automatically for ordinary
+  transparent structs, enums, tuples, and arrays whose parts satisfy the
+  respective trait (including `string`, `Result<T, E>`, and composite arrays).
+  For a non-`@resource` `opaque struct`, verified safe
+  `impl Sendable for Type {}` / `impl Sync for Type {}` (or conditionally, such
+  as `impl Sendable for Map<K, V> where K: Sendable, V: Sendable {}`) is
+  allowed, whereupon the compiler checks all private fields and rejects
+  `@resource` and raw pointers. For `@resource` types, raw pointers, or interior
+  mutability, **`unsafe impl Sendable for Type {}`** and
+  **`unsafe impl Sync for Type {}`** respectively are explicitly required in a
+  module with `capability unsafe`. Unclassified `@resource` or `opaque struct`
+  types, raw pointers, borrows, and `Task<R>` are neither `Sendable` nor
+  `Sync`. A non-borrowing closure (`ClosureEnv`) structurally inherits
+  `Sendable` (and `Fn` also `Sync`) from its captured values for trait bounds,
+  but `task scope` isolation rejects all closures across `task` boundaries.
+- `Storable` indicates that the type may be stored as an array element or struct
+  field.
+- `Clone` applies structurally to types without `@resource` fields and without
+  built-in borrows (`Result<T, E>`, `[]T`, tuples, structs, and enums whose
+  parts are `Clone`).
+- `Copy` applies to values without heap or ownership cleanup (`bool`, integers,
+  `f32`, `f64`, `rune`, pointers, raw `fn(...)` function values, shared views
+  `&T`/`&str`/`&[]T`, fieldless enums, and aggregates, tuples, and fixed arrays
+  `[T; N]` whose parts are `Copy`, but not `string`, `[]T`, `&mut T`, or
+  capturing closures `Fn(...)`). Fixed arrays `[T; N]` are always stored inline
+  on the stack or in aggregates (up to 1,048,575 bytes) without heap
+  allocation.
+- Values of type `Fn(...)` follow move semantics. An ordinary `Fn` closure may
+  not capture a non-`Clone` `@resource` by value (`E3099`; use `move fn[...]`
+  for `FnOnce` or `fn[mut ...]` for `FnMut` instead), and `Fn` implements
+  `Clone` via a reference-counted environment. `FnMut` and `FnOnce` are never
+  `Clone`.
+- `Clone` and `Copy` are structural and cannot be implemented manually.
 
-I preludiet finns `Eq`, `Ord: Eq`, `Hash: Eq`, `Display` och
-`Default` utan import. Metoden `cmp` i `Ord` returnerar enumtypen `Ordering` med
-varianterna `Less`, `Equal` och `Greater`. Heltal, `bool`, `rune` och `string`
-stöder alla fem. Flyttal stöder `Display` och `Default`.
-[Jämförelser för flyttal](floating.md#aritmetik-och-ieee-värden)
+The prelude provides `Eq`, `Ord: Eq`, `Hash: Eq`, `Display`, and `Default`
+without an import. The `cmp` method in `Ord` returns the enum type `Ordering`
+with variants `Less`, `Equal`, and `Greater`. Integers, `bool`, `rune`, and
+`string` support all five. Floating-point types support `Display` and `Default`.
+[Floating-point comparisons](floating.md#arithmetic-and-ieee-values)
 
-`Option<T>` och `Result<T, E>` stöder `Eq`, `Ord`, `Hash` och `Display`
-när deras innehållstyper uppfyller motsvarande krav. Standardvärdet för
-`Option<T>` är `.None`. Dynamiska arrayer och tupler med två eller tre
-element stöder `Eq`, `Ord` och `Hash` på samma villkor. Standardvärdet för
-`[]T` är en tom array när `T: Storable`. En två- eller tretupel (`(A, B)` eller
-`(A, B, C)`) kan skapas med `Default` när varje elementtyp har ett standardvärde.
+`Option<T>` and `Result<T, E>` support `Eq`, `Ord`, `Hash`, and `Display` when
+their inner types satisfy the corresponding requirements. The default value for
+`Option<T>` is `.None`. Dynamic arrays and tuples of two or three elements
+support `Eq`, `Ord`, and `Hash` under the same conditions. The default value for
+`[]T` is an empty array when `T: Storable`. A two- or three-tuple (`(A, B)` or
+`(A, B, C)`) can be constructed with `Default` when each element type has a
+default value.
 
-En trait kan implementeras för alla fasta arraylängder med
-`impl Trait for [T; N] where T: ...`. Elementtypen `T` och längden `N` är
-tillgängliga i metoden. `Self::from_array(move values)` tar en ägd `[]T`
-av samma längd. Vid längdskillnad stoppar programmets assertionskontroll.
+A trait can be implemented for all fixed array lengths with
+`impl Trait for [T; N] where T: ...`. The element type `T` and length `N` are
+available inside the method. `Self::from_array(move values)` takes an owned
+`[]T` of the same length. A length mismatch triggers the program's assertion
+check.
 
-Structar och enum kan dessutom automatiskt härleda implementationer med
-`@derive(Eq, Hash, Display)` samt JSON-serialisering med `@derive(Encode, Decode)`
-(kräver `std.json`); `@derive(Default)` stöds för structar (enums implementerar
-`Default` manuellt).
-För `@derive(Eq)` måste varje structfält och varje värde i en enumvariant
-ha en typ som implementerar `Eq`.
-Uttryck som `Result<T, ()>` och `Result<(), E>` konstrueras med bara `.Err`
-respektive `.Ok` när payloadtypen är `()`.
+Structs and enums can also automatically derive implementations with
+`@derive(Eq, Hash, Display)` as well as JSON serialization with
+`@derive(Encode, Decode)` (requires `std.json`); `@derive(Default)` is
+supported for structs (enums implement `Default` manually). For `@derive(Eq)`,
+every struct field and every value in an enum variant must have a type that
+implements `Eq`. Expressions like `Result<T, ()>` and `Result<(), E>` can be
+constructed with just `.Err` and `.Ok` respectively when the payload type is
+`()`.
 
 ```dunder
 trait Measurable { fn size(&self) -> i32 }
@@ -350,54 +360,57 @@ fn main() {
 }
 ```
 
-Två importalias till samma deklaration ger samma instans när argumentens
-typer är lika. En metod som behöver ytterligare operationer på `T`
-kontrolleras för den konkreta mottagaren när metoden används. [Typidentitet och kontrolltidpunkter](generics-design.md)
+Two import aliases to the same declaration yield the same type instance when the
+argument types match. A method that requires additional operations on `T` is
+checked for the concrete receiver when the method is used.
+[Type identity and checking phases](generics-design.md)
 
-## Funktioner och kontrollflöde
+## Functions and control flow
 
-[Fibonacci-exemplet](../examples/fibonacci.ddr) visar en funktion med typad
-parameter, returvärde och en loop över ett intervall.
+[The Fibonacci example](../examples/fibonacci.ddr) shows a function with a typed
+parameter, a return value, and a loop over a range.
 
-Parameter- och returtyper i funktionssignaturer är explicita. Framåtanrop,
-rekursion och ömsesidig rekursion tillåts. Parametrarna är oföränderliga.
-Vanliga sträng- och aggregatparametrar lånar indata för läsning under
-anropet; skalärer kan överföras som billiga värden. Explicit `&T` fungerar
-också för läslån. `&mut T` kräver ett uttryckligt skrivlån vid anropet.
-Lokala läsreferenser kan namnges med `r := &value` eller `r: &T = &value` och
-kan bindas om lokalt med `mut r: &T` (där en ny tilldelning släpper föregående
-ursprung). Fält och arrayelement går också att låna. Lån följer icke-lexikala
-livstider över kontrollflödesgrafen (CFG-NLL) och upphör efter sin sista
-nåbara användning. En läsning i en loop bevaras längs bakåtkanten och en läsning
-i `defer` håller lånet vid liv längs varje utgångsväg (`return`, `?`, `break`,
-`continue` och blockslut). Oberoende syskonfält får ändras; ett elementlån låser
-hela arrayen. Flytt, `replace` och motstridiga skrivningar av lånad lagring avvisas.
-Ursprung bakom `&mut T` är invarianta, och överskrivning av lagrade lånefält via
-en `&mut`-funktionsparameter är förbjuden i 1.0.
+Parameter and return types in function signatures are explicit. Forward calls,
+recursion, and mutual recursion are allowed. Parameters are immutable. Ordinary
+string and aggregate parameters borrow the input for reading during the call;
+scalars can be passed as cheap values. Explicit `&T` also works for read
+borrows. `&mut T` requires an explicit write borrow at the call site. Local read
+references can be named with `r := &value` or `r: &T = &value` and can be
+locally rebound with `mut r: &T` (where a new assignment releases the previous
+origin). Fields and array elements can also be borrowed. Borrows follow
+non-lexical lifetimes over the control-flow graph (CFG-NLL) and end after their
+last reachable use. A read inside a loop is preserved along the back edge, and a
+read in `defer` keeps the borrow alive along every exit path (`return`, `?`,
+`break`, `continue`, and end of block). Independent sibling fields may be
+mutated; an element borrow locks the entire array. Moves, `replace`, and
+conflicting writes to borrowed storage are rejected. Origins behind `&mut T` are
+invariant, and overwriting stored borrow fields via an `&mut` function parameter
+is forbidden in 1.0.
 
-Temporära uttryck får lånas direkt vid anrop, exempelvis `read(&f())` och
-`sum(&[1, 2])`, och hålls levande tills anropet är klart. De får inte bindas
-som lokala referenser. Lokala skrivlån skrivs `r := &mut value`. En funktion
-kan returnera ett lån från en parameter. Ett returnerat skrivlån kräver en
-muterbar källparameter. Finns det flera möjliga källor anger `from namn`
-vilken parameter returvärdet lånar från; en metod på en typ med lagrade lån
-kan projicera ett specifikt fälts ursprung med `from self.fält`, och en post
-eller enum som lånar från flera delade parametrar kan ange dem tillsammans med
-`from (a, b)`. Anroparen håller samtliga källor lånade tills returvärdet är
-färdiganvänt. En funktionstyp eller closuretyp anger samma kontrakt med
-positioner, exempelvis `fn(&i32, &i32) -> Par from (1, 2)`.
+Temporary expressions may be borrowed directly in a call, such as `read(&f())`
+and `sum(&[1, 2])`, and are kept alive until the call completes. They may not
+be bound as local references. Local write borrows are written `r := &mut value`.
+A function may return a borrow from a parameter. A returned write borrow
+requires a mutable source parameter. When there are multiple possible sources,
+`from name` specifies which parameter the return value borrows from; a method on
+a type with stored borrows can project a specific field's origin with
+`from self.field`, and a struct or enum that borrows from multiple shared
+parameters can specify them together with `from (a, b)`. The caller keeps all
+specified sources borrowed until the return value is no longer used. A function
+type or closure type specifies the same contract using 1-based positions, for
+example `fn(&i32, &i32) -> Pair from (1, 2)`.
 
 ```dunder
 fn tail(values: &[]i32) -> &[]i32 { &values[1..] }
 fn first(a: &i32, b: &i32) -> &i32 from a { a }
 ```
 
-Delade lån (`&T`, `&str`, `&[]T`) får ingå i både structfält och enum-payloads,
-medan exklusiva lån (`&mut T`) får ingå i enum-payloads (inklusive
-`Option<&mut T>` och `Result<&mut T, E>`) men avvisas i structfält (`E3001`).
-Källan följer med
-genom anrop, fältåtkomst, mönsterbindningar och `?`. I exemplet får anroparen
-behålla resultatet så länge `values` lever och elementen ligger kvar.
+Shared borrows (`&T`, `&str`, `&[]T`) may appear in both struct fields and enum
+payloads, whereas exclusive borrows (`&mut T`) may appear in enum payloads
+(including `Option<&mut T>` and `Result<&mut T, E>`) but are rejected in struct
+fields (`E3001`). The origin propagates through calls, field accesses, pattern
+bindings, and `?`. In the example, the caller may keep the result as long as
+`values` is alive and its elements remain in place.
 
 ```dunder
 fn first_if_present(values: &[]i32) -> Option<&i32> from values {
@@ -406,16 +419,17 @@ fn first_if_present(values: &[]i32) -> Option<&i32> from values {
 }
 ```
 
-I en funktionstyp anges källan med ett ettbaserat parameternummer, exempelvis
-`fn(&i32, &i32) -> &i32 from 1`. Även anrop via en funktionsvariabel eller
-closure kontrollerar sambandet mellan argument, fångad miljö och resultat.
-Lexikala scratch-arenor deklareras som block med `region namn(antal_byte) { ... }`
-(eller `region namn { ... }` med 64 KiB standardkapacitet), där allokeringar
-via `namn.alloc(n)` är bundna till regionens livstid och inte får lämna blocket.
-[Låne- och escapegränser](memory.md#lokala-läslån-och-intervallvyer) ·
-[Lexikala scratch-regioner](memory.md#lexikala-scratch-regioner).
+In a function type, the source is specified with a one-based parameter index,
+for example `fn(&i32, &i32) -> &i32 from 1`. Calls through a function variable
+or closure also check the relationship between arguments, captured environment,
+and result. Lexical scratch arenas are declared as blocks with
+`region name(byte_count) { ... }` (or `region name { ... }` with a 64 KiB
+default capacity), where allocations via `name.alloc(n)` are bound to the
+region's lifetime and may not escape the block.
+[Borrow and escape bounds](memory.md#local-read-borrows-and-range-views) ·
+[Lexical scratch regions](memory.md#lexical-scratch-regions).
 
-En funktion som ska behålla resursen deklarerar `move`:
+A function that takes ownership of a resource declares `move`:
 
 ```dunder
 fn keep(move values: []i32) -> []i32 { values }
@@ -430,16 +444,16 @@ fn main() {
 }
 ```
 
-Tilldelningen flyttar arrayen från `a` till `b` och anropet lämnar den vidare
-till `keep`. Litteraler och färska ägda returvärden kan lämnas direkt till en
-`move`-parameter. En `move`-parameter av kopierbar skalär typ fungerar som
-ett vanligt skalärvärde. Funktionstyper följer samma regel:
-`fn([]i32) -> i32` lånar, medan `fn(move []i32) -> []i32` tar över en array.
-Dessa funktionstyper är olika och kan inte bytas mot varandra.
+The assignment moves the array from `a` to `b`, and the call transfers it to
+`keep`. Literals and fresh owned return values can be passed directly to a
+`move` parameter. A `move` parameter of a copyable scalar type behaves like an
+ordinary scalar value. Function types follow the same rule:
+`fn([]i32) -> i32` borrows, whereas `fn(move []i32) -> []i32` takes ownership
+of an array. These function types are distinct and cannot be interchanged.
 
-`replace(&mut place, replacement)` returnerar det tidigare värdet och
-installerar ersättaren. Det fungerar även bakom en `&mut`-parameter och för
-fält och arrayelement. Ersättaren följer samma regel som en `move`-parameter:
+`replace(&mut place, replacement)` returns the previous value and installs the
+replacement. It also works behind an `&mut` parameter and for fields and array
+elements. The replacement follows the same rule as a `move` parameter:
 
 ```dunder
 fn drain(values: &mut []i32) -> []i32 { replace(&mut values, []) }
@@ -454,20 +468,22 @@ fn main() {
 }
 ```
 
-Destinationen måste redan vara initierad. Ersättningsuttrycket får inte
-flytta eller mutera samma rot som destinationen. [Minne och utvärderingsordning](memory.md#fält-element-och-begränsningar).
+The destination must already be initialized. The replacement expression must not
+move or mutate the same root as the destination.
+[Memory and evaluation order](memory.md#fields-elements-and-restrictions).
 
-Argument överförs i målplattformens register (`x0`–`x7` och `d0`–`d7` på ARM64,
-sex heltalsregister och åtta `xmm`-register på x86-64/Linux samt fyra
-positionsplatser på x86-64/Windows) med spill på stacken. Nativ C-FFI följer
-det deklarerade C-ABI:t.
+Arguments are passed in the target platform's registers (`x0`–`x7` and `d0`–`d7`
+on ARM64, six integer registers and eight `xmm` registers on x86-64/Linux, and
+four argument slots on x86-64/Windows) with spill to the stack. Native C FFI
+follows the declared C ABI.
 
-`main` tar inga argument och returnerar `()` eller `i32`. En `i32`-retur blir
-processens exitstatus enligt operativsystemets vanliga regler. Övriga
-funktioner med returvärde måste returnera på varje väg. Kontrollen behandlar
-loopar konservativt: lägg en retur efter loopen om funktionen returnerar ett värde.
+`main` takes no arguments and returns `()` or `i32`. An `i32` return becomes
+the process's exit status according to standard operating system rules. All
+other functions with a return value must return on every path. The checker
+treats loops conservatively: place a return after the loop if the function
+returns a value.
 
-Funktionens sista uttryck utan semikolon får ge returvärdet:
+A function's final expression without a semicolon may provide the return value:
 
 ```dunder
 fn div_by_five(x: i32) -> i32 {
@@ -479,48 +495,51 @@ fn maximum(a: i32, b: i32) -> i32 {
 }
 ```
 
-Det gäller även slutliga grenar i `if/else` och slutliga nästlade block.
-Ett semikolon gör uttrycket till en vanlig sats och ger inget returvärde.
-Ett vanligt block i en funktion utan returvärde fortsätter till nästa sats.
+This also applies to final branches in `if/else` and final nested blocks. A
+semicolon turns the expression into an ordinary statement and produces no return
+value. A plain block in a function with no return value continues to the next
+statement.
 
-### Villkorsuttryck
+### Conditional expressions
 
-Ett `if`-uttryck kan ge värdet till en bindning, ett funktionsargument eller
-en operand. Varje gren har ett eget block. Dess sista uttryck utan semikolon
-ger grenens värde.
+An `if` expression can supply the value for a binding, a function argument, or
+an operand. Each branch has its own block. Its final expression without a
+semicolon produces the branch's value.
 
 ```dunder
-fn biljettpris(alder: i32, grundpris: i32) -> i32 {
-    pris := if alder < 18 {
-        rabatt := grundpris / 2
-        grundpris - rabatt
-    } else { grundpris }
-    return pris + 5
+fn ticket_price(age: i32, base_price: i32) -> i32 {
+    price := if age < 18 {
+        discount := base_price / 2
+        base_price - discount
+    } else { base_price }
+    return price + 5
 }
 ```
 
-Villkoren har typen `bool` och prövas i ordning. Bara den valda grenen körs.
-Ett `if` i uttrycksposition kräver ett avslutande `else`. Alla vägar som når
-slutet av uttrycket måste ge värden av samma typ. Ett `return` lämnar hela
-funktionen. Inuti en loop kan en gren också lämna varvet med `break` eller
-`continue`. Om samtliga grenar lämnar uttrycket behöver en bindning en
-uttrycklig typ, exempelvis `x: i32 = ...`.
+Conditions have type `bool` and are tested in order. Only the selected branch
+runs. An `if` in expression position requires a trailing `else`. All paths
+reaching the end of the expression must produce values of the same type. A
+`return` exits the entire function. Inside a loop, a branch may also exit the
+iteration with `break` or `continue`. If all branches exit the expression, a
+binding requires an explicit type, such as `x: i32 = ...`.
 
-Ett ägt slutvärde flyttas ut innan grenens `defer` körs och dess lokaler
-städas. Grenen får använda lokala lån och returnera lånade vyer (`&[]T`,
-`&str`). Utanför en funktions returposition avvisar kompilatorn explicita
-`&x`/`&mut x`-referenser som `if`-grenens slutvärde (`E4003`).
+An owned final value is moved out before the branch's `defer` runs and its
+locals are cleaned up. A branch may use local borrows and return borrowed views
+(`&[]T`, `&str`). Outside a function's return position, the compiler rejects
+explicit `&x`/`&mut x` references as the final value of an `if` branch
+(`E4003`).
 
-En kvalificerad variant med nyttolast kan användas som funktion. För
-`enum Bredd { Fast(u16), Fyll }` har `Bredd.Fast` typen
-`fn(u16) -> Bredd`. Konstruktorer tar ägda nyttolaster med `move`.
+A qualified variant with a payload can be used as a function. For
+`enum Width { Fixed(u16), Fill }`, `Width.Fixed` has the type
+`fn(u16) -> Width`. Constructors take owned payloads with `move`.
 
-För en enum kan ett `match`-uttryck välja värde efter variant och binda
-variantens payload (`v` eller `mut v` när värdet får ägas/muteras) eller
-kasta bort oanvända värden med jokertecknet `_` (exempelvis `.Err(_)`).
-[Enums och match](enums.md#kontrollflöde-med-match) · [Match som uttryck](enums.md#match-som-uttryck)
+For an enum, a `match` expression can select a value by variant and bind the
+variant's payload (`v` or `mut v` when the value may be owned/mutated), or
+discard unused values with the wildcard `_` (for example `.Err(_)`).
+[Enums and match](enums.md#control-flow-with-match) ·
+[Match as an expression](enums.md#match-as-an-expression)
 
-### Funktionsvärden och callbacks
+### Function values and callbacks
 
 ```dunder
 fn double(value: i32) -> i32 {
@@ -545,24 +564,25 @@ fn main() -> i32 {
 }
 ```
 
-Ett namngivet funktionsnamn utan `(...)` är ett värde. `:=` härleder hela
-funktionstypen. Typen skrivs `fn(Parametertyper) -> Returtyp`, utan
-parameternamn; `fn(i32)` betyder `fn(i32) -> ()`.
+A named function without `(...)` is a value. `:=` infers the full function
+type. The type is written `fn(ParameterTypes) -> ReturnType`, without parameter
+names; `fn(i32)` means `fn(i32) -> ()`.
 
-Parameter- och returtyper måste matcha exakt när en funktion lagras, skickas,
-returneras eller tilldelas. Funktionsvärden är oföränderliga som standard;
-`mut transform := double` tillåter byte till en annan funktion med samma typ.
-Funktioner kan ta och returnera andra funktionsvärden, även i flera nivåer.
-Anrop utvärderar först funktionen och därefter argumenten från vänster till
-höger. Inbyggda operationer som `print` är ännu inte funktionsvärden; skriv
-en vanlig `fn` som omslag vid behov. Funktionsvärden saknar likhetsoperator.
+Parameter and return types must match exactly when a function is stored,
+passed, returned, or assigned. Function values are immutable by default;
+`mut transform := double` allows reassigning to another function of the same
+type. Functions can take and return other function values, even across multiple
+levels. Calls evaluate the function first and then the arguments from left to
+right. Built-in operations like `print` are not yet function values; write a
+regular `fn` wrapper if needed. Function values do not have an equality
+operator.
 
-En anonym funktion skrivs `fn(x: i32) -> i32 { x * 2 }`. Lägg till en
-lista i hakparenteser för att fånga lokala värden. Typerna kan härledas. En closure utan
-infångade värden har samma funktionstyp `fn(...)` som en namngiven funktion,
-men en closure som fångar värden får funktionstypen `Fn(...)` (med varianterna
-`&Fn(...)`, `&mut FnMut(...)`, `FnMut(...)` och `FnOnce(...)`) och kan inte
-omvandlas till en rå `fn(...)`-pekare.
+An anonymous function is written `fn(x: i32) -> i32 { x * 2 }`. Add a list in
+square brackets to capture local values. Types can be inferred. A closure with
+no captured values has the same function type `fn(...)` as a named function,
+whereas a closure that captures values has the function type `Fn(...)` (with
+variants `&Fn(...)`, `&mut FnMut(...)`, `FnMut(...)`, and `FnOnce(...)`) and
+cannot be converted to a raw `fn(...)` pointer.
 
 ```dunder
 fn plus(base: i32) -> Fn(i32) -> i32 {
@@ -575,29 +595,30 @@ fn main() {
 }
 ```
 
-Listan utvärderas när closuren skapas. `fn[x]` följer vanliga äganderegler:
-kopierbara värden kopieras, medan resursägande värden flyttas in. En vanlig
-fångande `Fn(...)` är flyttbunden (`move_only`), får inte fånga en icke-`Clone`
-`@resource` genom värde (`E3099`) och stöder `.clone()` via delad
-referensräknad miljö. En rå `fn(...)` utan captures är `Copy`. `fn[mut x]` ger
-en `FnMut` (kan fånga `@resource`, aldrig `Clone`) som låter kroppen ändra sitt
-eget infångade värde mellan anrop. `move fn[x]` ger en `FnOnce` (kan fånga
-`@resource`, aldrig `Clone`) som förbrukas när den anropas. Resurser som miljön
-fortfarande äger städas när miljön släpps.
+The capture list is evaluated when the closure is created. `fn[x]` follows
+ordinary ownership rules: copyable values are copied, while resource-owning
+values are moved in. A regular capturing `Fn(...)` is move-only (`move_only`),
+may not capture a non-`Clone` `@resource` by value (`E3099`), and supports
+`.clone()` via a shared reference-counted environment. A raw `fn(...)` without
+captures is `Copy`. `fn[mut x]` produces an `FnMut` (can capture `@resource`,
+never `Clone`) that lets the body mutate its own captured value between calls.
+`move fn[x]` produces an `FnOnce` (can capture `@resource`, never `Clone`) that
+is consumed when called. Resources still owned by the environment are cleaned
+up when the environment is dropped.
 
-`fn[&x]` och `fn[&mut x]` lånar den ursprungliga lagringen. Den senare
-kan ändra anroparens värde. En sådan closure får bindas lokalt eller
-skickas till en synkron callback. Lånen gäller så länge closuren används.
-Kompilatorn avvisar försök att returnera eller lagra dessa closures i en
-container. Parametern `&Fn(...)` tillåter läsanrop. `&mut FnMut(...)`
-tillåter även callbacks som skriver till sin miljö.
-[Körbara exempel](../tests/suites/test_closures.ddr)
+`fn[&x]` and `fn[&mut x]` borrow the original storage. The latter can mutate
+the caller's value. Such a closure may be bound locally or passed to a
+synchronous callback. The borrows remain active as long as the closure is used.
+The compiler rejects attempts to return or store these closures in a container.
+The `&Fn(...)` parameter type allows read calls; `&mut FnMut(...)` also allows
+callbacks that write to their environment.
+[Runnable examples](../tests/suites/test_closures.ddr)
 
-### Flervärdesreturer
+### Multi-value returns
 
-En funktion kan returnera flera värden som en typad tupel. Returtypen
-anger typerna och ordningen. Bind hela resultatet eller plocka isär det
-med ett namn eller `_` för varje komponent.
+A function can return multiple values as a typed tuple. The return type
+specifies the types and order. Bind the whole result or destructure it with a
+name or `_` for each component.
 
 ```dunder
 fn read_tag(offset: i64) -> (i64, string) {
@@ -613,49 +634,50 @@ fn main() {
 }
 ```
 
-Komponenterna nås med nollbaserade fält som `.0` och `.1`. En tupel
-har minst två komponenter, kan nästlas och kan lagras som ett vanligt
-värde. I `pair := (42, "tagg")` härleds typen `(i32, string)` från
-komponenterna. En returtyp, parametertyp eller lokal typannotering ger
-också komponenterna deras typer, exempelvis för en tom array i
+Components are accessed with zero-based fields such as `.0` and `.1`. A tuple
+has at least two components, can be nested, and can be stored as an ordinary
+value. In `pair := (42, "tag")`, the type `(i32, string)` is inferred from the
+components. A return type, parameter type, or local type annotation also
+provides the component types, for example for an empty array in
 `pair: (i32, []string) = (42, [])`.
 
-Varje komponent måste vara lagringsbar. En tupel som äger en sträng,
-array eller resurs flyttas när den binds eller plockas isär. Bindningen
-`(value, _) := read()` släpper den överhoppade komponentens ägare direkt.
-`mut (value, status) := read()` gör båda bindningarna muterbara.
+Every component must be storable. A tuple that owns a string, array, or resource
+is moved when bound or destructured. The binding `(value, _) := read()`
+immediately drops the owner of the skipped component.
+`mut (value, status) := read()` makes both bindings mutable.
 
-### Startpunkt och returvärden
+### Entry point and return values
 
-`fn main()` körs vid programstart och ger exitkod 0. Med `fn main() -> i32`
-används returvärdet som processens exitkod. Exempelvis ger `return 7` exitkod
-7, även genom `dunder run`. `dunder build` och `dunder run` kräver en
-startpunkt i rotfilen. `dunder check` kan även kontrollera en biblioteksmodul
-utan `main`. En vanlig funktion utan `->` returnerar `()`; den får använda
-`return` utan värde eller nå slutet av kroppen. En funktion med returtyp
-måste returnera ett värde av rätt typ på alla vägar enligt kontrollen ovan.
+`fn main()` runs at program startup and exits with code 0. With
+`fn main() -> i32`, the return value is used as the process's exit code. For
+example, `return 7` yields exit code 7, including through `dunder run`.
+`dunder build` and `dunder run` require an entry point in the root file.
+`dunder check` can also check a library module without `main`. A regular
+function without `->` returns `()`; it may use `return` without a value or
+reach the end of its body. A function with a return type must return a value of
+the matching type on all paths according to the rule above.
 
-`dunder run [fil.ddr]` bygger och kör den nya binären. Byggmeddelanden går
-till stderr och programmets stdout bevaras. Ett kompileringsfel startar
-aldrig en tidigare binär från samma utdataplats.
+`dunder run [file.ddr]` builds and runs the new binary. Build diagnostics go to
+stderr and the program's stdout is preserved. A compilation error never launches
+a previous binary from the same output path.
 
-`if` och `while` kräver `bool`, aldrig ett heltal. `else if`, `else`, `break`
-och `continue` stöds. Block ger lexikala scope. `print` skriver en rad
-med ett tal, `bool`, `rune`, `string`, `&str` eller en typ som implementerar
-`Display`. En enum kan till exempel använda `@derive(Display)`.
-`assert(condition)` kräver `bool` och avslutar processen vid `false`.
+`if` and `while` require `bool`, never an integer. `else if`, `else`, `break`,
+and `continue` are supported. Blocks create lexical scopes. `print` writes a
+line with a number, `bool`, `rune`, `string`, `&str`, or a type implementing
+`Display`. An enum, for example, can use `@derive(Display)`.
+`assert(condition)` requires `bool` and terminates the process on `false`.
 
-Vanliga enkla satser avslutas med radbrytning eller valfritt semikolon.
-`}` får avsluta den sista satsen i ett block. Parenteser tillåter flerradiga
-anrop och uttryck; en rad får fortsätta efter en binär operator.
-Kommentarer skrivs `// ...` eller `/* ... */`. Källan är UTF-8 och namn
-får innehålla bokstäver som `å`, `ä` och `ö`, även i lokala bindningar och
-parametrar. Nyckelorden är engelska.
+Simple statements are terminated by a newline or an optional semicolon. `}` may
+terminate the last statement in a block. Parentheses allow multiline calls and
+expressions; a line may continue after a binary operator. Comments are written
+`// ...` or `/* ... */`. Source files are UTF-8 and identifiers may contain
+letters such as `å`, `ä`, and `ö`, including in local bindings and parameters.
+Keywords are in English.
 
-## Moduler och importer
+## Modules and imports
 
-En fil är en modul. Namnen i modulen är lokala för den filen. Skriv en
-import på toppnivå med **punkter, utan citattecken eller filändelse**:
+Each file is a module. Names in the module are local to that file. Write a
+top-level import using **dots, without quotes or a file extension**:
 
 ```dunder
 import math
@@ -666,49 +688,50 @@ import std.Map
 import std.json.Doc
 ```
 
-`import sys` väljer det inbäddade systembiblioteket; se [sys](sys.md).
-Det kan aliaseras och dedupliceras precis som andra moduler. En egen lokal
-fil med samma namn importeras uttryckligt som `import .sys as local`.
+`import sys` selects the built-in system library; see [sys](sys.md). It can be
+aliased and deduplicated just like other modules. A local file of your own with
+the same name is imported explicitly as `import .sys as local`.
 
-Det sista segmentet kan också peka på en exporterad typ eller konstant med stor
-begynnelsebokstav i modulen i stället för att binda hela modulen som ett alias:
-`import std.Map` (eller `import std.Map as HashMap`), `import std.json.Doc`,
-`import std.alloc.Pool` och `import .geometry.Point`. En sådan direktimport
-ger samma användning utan modulprefix, inklusive metodanrop som `Map::new()`,
-och följer modulens vanliga `pub`-synlighet och kapabilitetskontroll.
-Sökvägar med liten begynnelsebokstav fortsätter att importera modulen.
+The final segment can also refer to an exported capitalized type or constant in
+the module instead of binding the entire module as an alias: `import std.Map`
+(or `import std.Map as HashMap`), `import std.json.Doc`, `import std.alloc.Pool`,
+and `import .geometry.Point`. Such a direct import provides the same usage
+without a module prefix, including method calls like `Map::new()`, and follows
+the module's normal `pub` visibility and capability checking. Lowercase paths
+continue to import the module.
 
-Med `pub type Step = state.Phase` kan en modul exportera en namngiven
-struct eller enum under ett annat namn. Aliaset betecknar samma typ i
-signaturer, konstruktorer och mönster. Utan `pub` är aliaset lokalt.
+With `pub type Step = state.Phase`, a module can export a named struct or enum
+under a different name. The alias refers to the same type in signatures,
+constructors, and patterns. Without `pub`, the alias is local.
 
-Den första importen läser `math.ddr` bredvid den importerande filen. Den andra
-läser `geometry/vector.ddr` relativt samma fil. Sökningen beror inte på
-processens arbetskatalog. Punktnotation översätts till kataloger när filen läses.
+The first import reads `math.ddr` next to the importing file. The second reads
+`geometry/vector.ddr` relative to the same file. Lookup does not depend on the
+process's working directory. Dot notation is translated to directories when the
+file is read.
 
-| Import | Var modulen finns |
+| Import | Where the module lives |
 | --- | --- |
-| `std.map` | Det inbäddade standardbiblioteket (`import std.Map` direktimporterar `Map`). |
-| `std.json.Doc` | Direktimporterar den publika typen `Doc` från `std.json`. |
-| `geometry.vector` | `geometry/vector.ddr` relativt den importerande filen. |
-| `.sys` | `sys.ddr` i samma katalog, även när namnet finns i standardbiblioteket. |
-| `..shared.config` | `shared/config.ddr` en katalog upp. |
-| `...shared.config` | `shared/config.ddr` två kataloger upp. |
+| `std.map` | The built-in standard library (`import std.Map` directly imports `Map`). |
+| `std.json.Doc` | Directly imports the public type `Doc` from `std.json`. |
+| `geometry.vector` | `geometry/vector.ddr` relative to the importing file. |
+| `.sys` | `sys.ddr` in the same directory, even when the name exists in the standard library. |
+| `..shared.config` | `shared/config.ddr` one directory up. |
+| `...shared.config` | `shared/config.ddr` two directories up. |
 
-En inledande punkt väljer uttryckligen den lokala katalogen; varje ytterligare
-inledande punkt går en katalog upp.
-Absoluta sökvägar och suffix i importer avvisas. Utan `as` kommer aliaset
-från det sista sökvägssegmentet; `import geometry.vector` får alias `vector`.
-Ett alias måste vara ett giltigt, icke reserverat namn. Till exempel kräver
-`import foo-bar as foo` ett explicit alias eftersom bindestreck inte ingår i namn.
+A leading dot explicitly selects the local directory; each additional leading
+dot moves one directory up. Absolute paths and file extensions in imports are
+rejected. Without `as`, the alias comes from the last path segment;
+`import geometry.vector` gets the alias `vector`. An alias must be a valid,
+unreserved identifier. For example, `import foo-bar as foo` requires an
+explicit alias because hyphens are not allowed in identifiers.
 
-Modulnamnet skrivs sammanhängande, utan mellanslag runt punkterna. Skriv mellanslag
-före `as` eller en efterföljande kommentar: `import std.map // uppslagstabell`.
-Tomma segment inne i namnet, som `std..map`, och en avslutande punkt avvisas.
-Äldre importer med snedstreck eller citattecken stöds för kompatibilitet;
-de behandlas fortfarande som filsökvägar och behövs inte för nya importer.
+The module path is written continuously without spaces around dots. Put a space
+before `as` or a trailing comment: `import std.map // lookup table`. Empty
+segments inside the path, such as `std..map`, and a trailing dot are rejected.
+Legacy imports with slashes or quotes are supported for compatibility; they are
+still treated as file paths and are unnecessary for new imports.
 
-I `math.ddr` anropar den publika funktionen `double` den privata funktionen `scale`.
+In `math.ddr`, the public function `double` calls the private function `scale`.
 
 ```dunder
 pub fn double(value: i32) -> i32 {
@@ -720,7 +743,7 @@ fn scale(value: i32, factor: i32) -> i32 {
 }
 ```
 
-I `main.ddr` används `math.double` som funktionsvärde.
+In `main.ddr`, `math.double` is used as a function value.
 
 ```dunder
 import math
@@ -731,42 +754,45 @@ fn main() {
 }
 ```
 
-`fn` är privat; `pub fn` exporterar en namngiven funktion. Samma fil kan
-anropa sina privata funktioner. Andra moduler får bara använda dess publika
-funktioner via sitt importalias. `struct`/`pub struct` och `enum`/`pub enum`
-följer samma synlighetsregel; fält och varianter följer typens synlighet.
-Funktionsvärden och deras strukturella typer
-fungerar likadant över modulgränser som inom en fil.
+`fn` is private; `pub fn` exports a named function. The same file can call its
+private functions. Other modules may only access its public functions through
+their import alias. `struct`/`pub struct` and `enum`/`pub enum` follow the same
+visibility rule; fields and variants inherit the type's visibility. Function
+values and their structural types work identically across module boundaries and
+within a single file.
 
-En modulimport binder ett modulalias. Med `import math` anropas funktionen
-som `math.double`. En lokal bindning som `double := math.double` ger den
-ett kortare namn. Med `import std.math as _` laddas modulen utan att binda
-ett namn. Då kan du exempelvis anropa `angle.sin()` på ett flyttal.
-Alias får inte krocka med ett annat importalias eller en toppnivåfunktion i
-samma fil. Lokala värden får skugga ett alias; det skuggade namnet ger då
-inte längre tillgång till modulen i det scopet. En moduls egna importer
-exporteras inte vidare. Varje fil importerar sina egna beroenden uttryckligt.
+A module import binds a module alias. With `import math`, the function is called
+as `math.double`. A local binding such as `double := math.double` gives it a
+shorter name. With `import std.math as _`, the module is loaded without binding
+a name, allowing you to call e.g. `angle.sin()` on a floating-point number.
+Aliases must not collide with another import alias or a top-level function in
+the same file. Local values may shadow an alias; the shadowed name then no
+longer provides access to the module in that scope. A module's own imports are
+not re-exported. Each file imports its own dependencies explicitly.
 
-Moduler kan innehålla konstanter, funktioner, typdeklarationer och
-`impl`-block. Konstanternas värden beräknas vid kompilering. Körbara
-satser hör hemma i funktioner. Typer och signaturer från hela grafen fastställs före kropparna.
-Cirkulära importer är därför tillåtna och kan innehålla ömsesidig rekursion.
-Den kanoniska filsökvägen identifierar en modul: flera alias, gemensamma
-beroenden och symboliska länkar laddar samma fil en gång. Filernas och
-funktionernas ordning bestäms av källans import-/deklarationsordning.
+Modules may contain constants, functions, type declarations, and `impl` blocks.
+Constant values are evaluated at compile time. Executable statements belong
+inside functions. Types and signatures from the entire module graph are resolved
+before function bodies. Circular imports are therefore allowed and may contain
+mutual recursion. The canonical file path identifies a module: multiple aliases,
+shared dependencies, and symbolic links load the same file once. The order of
+files and functions is determined by the source import/declaration order.
 
-Rotfilen är filen som ges till kommandot eller manifestets `root`. Bara dess
-`main` är startpunkt; en importerad `main` ersätter aldrig en saknad rot-main.
-Fel i importerade filer anger deras egen fil, rad och kolumn. Ett missat eller
-oläsbart beroende anger importplatsen. `dunder check`, `build` och `run` läser
-hela det uttryckligt importerade trädet och ignorerar andra filer i katalogen.
-Ett nytt bygge läser om beroenden. Manifestet kan ange [lokala kataloger och Git-källor](dependencies.md); Git-källor låses till commits i `dunder.lock`. Oförändrade projektbyggen återanvänder [byggkvitton](incremental.md).
+The root file is the file passed to the command or specified by the manifest's
+`root`. Only its `main` is the entry point; an imported `main` never substitutes
+for a missing root `main`. Errors in imported files report their own file, line,
+and column. A missing or unreadable dependency reports the import site.
+`dunder check`, `build`, and `run` read the entire explicitly imported tree and
+ignore other files in the directory. A fresh build re-reads dependencies. The
+manifest can specify [local directories and Git sources](dependencies.md); Git
+sources are locked to commits in `dunder.lock`. Unchanged project builds reuse
+[build receipts](incremental.md).
 
-Hela programmet länkas av Dunders egen backend. Moduler är källnamnrymder,
-inte dynamiska bibliotek. Ingen GCC/LLVM-, assembler- eller länkprocess startas
-under Dunder-kompileringen.
+The entire program is linked by Dunder's own backend. Modules are source
+namespaces, not dynamic libraries. No GCC/LLVM, assembler, or linker process is
+spawned during Dunder compilation.
 
-## Structar och uttryck som argument
+## Structs and expressions as arguments
 
 ```dunder
 pub struct Point {
@@ -787,37 +813,37 @@ fn main() {
 }
 ```
 
-Structar är nominella: olika deklarationer ger olika typer även med samma
-fält. Importerade typer behåller sin identitet över moduler och i callbacks.
-Alla fält måste anges exakt en gång; deras ordning i uttrycket är valfri.
-Fältuttrycken utvärderas i den ordning de står i källan. Varje fält får vara
-en skalär typ, ett funktionsvärde, en fast/dynamisk array, en struct eller
-en enum. Ett delat lån får också vara fälttyp. Kompilatorn avvisar inline-cykler.
+Structs are nominal: separate declarations produce distinct types even with
+identical fields. Imported types retain their identity across modules and in
+callbacks. All fields must be specified exactly once; their order in the
+expression is arbitrary. Field expressions are evaluated in source order. Each
+field may be a scalar type, a function value, a fixed/dynamic array, a struct,
+or an enum. A shared borrow may also be a field type. The compiler rejects
+inline cycles.
 
-En struct med enbart kopierbara fält kan kopieras vid bindning och
-tilldelning. Resursägande structar flyttas i stället. Vanliga
-funktionsparametrar lånar structen för läsning.
-Oberoende resursfält kan flyttas separat, även i nästlade structar. Ett
-flyttat fält i muterbar lagring kan återinitieras med tilldelning; hela
-structen kan användas igen när alla fält är initierade.
-`@resource` markerar en unik extern resurs även när dess fält bara är
-skalärer. En sådan struct och aggregat som innehåller den flyttas och
-kan inte klonas. Skriv `@resource(dispose)` för att välja en
-[automatisk stängningsmetod](memory.md#automatisk-stängning).
-Ändringar i `moved` påverkar därför inte `original`. Parametrar är
-oföränderliga; kopiera till en `mut` för att ändra fält. Structar kan också
-returneras från funktioner. Anroparen äger resultatets lagring, så en
-returnerad lokal lämnar ingen pekare till avslutad stacklagring. Detta
-fungerar även för callbackreturer, rekursion och importerade nominella typer.
+A struct with only copyable fields can be copied on binding and assignment.
+Resource-owning structs are moved instead. Ordinary function parameters borrow
+the struct for reading. Independent resource fields can be moved separately,
+even in nested structs. A moved field in mutable storage can be reinitialized by
+assignment; the whole struct can be used again once all fields are initialized.
+`@resource` marks a unique external resource even when its fields are only
+scalars. Such a struct and aggregates containing it are moved and cannot be
+cloned. Write `@resource(dispose)` to specify an
+[automatic closing method](memory.md#automatic-closing). Changes to `moved`
+therefore do not affect `original`. Parameters are immutable; copy into a `mut`
+binding to mutate fields. Structs can also be returned from functions. The
+caller owns the result's storage, so returning a local leaves no pointer to
+exited stack storage. This also works for callback returns, recursion, and
+imported nominal types.
 
-I `if`-/`while`-villkor och `for`-huvuden behöver ett direkt struct-uttryck
-parenteser runt sig för att skiljas från kontrollflödets block. I vanliga
-anropsargument, deklarationer och testfall behövs inga extra parenteser.
+In `if`/`while` conditions and `for` headers, a direct struct literal needs
+parentheses around it to distinguish it from the control-flow block. In ordinary
+call arguments, declarations, and test cases, no extra parentheses are needed.
 
-### `impl`-block och metoder
+### `impl` blocks and methods
 
-Associerade funktioner och metoder för en struct eller enum kan fördelas på
-flera `impl`-block inom paketet som deklarerar typen.
+Associated functions and methods for a struct or enum can be split across
+multiple `impl` blocks within the package that declares the type.
 
 ```dunder
 pub opaque struct Counter {
@@ -843,31 +869,35 @@ impl Counter {
 }
 ```
 
-- En syskonmodul kan använda `import .modell as m` och `impl m.Typ { ... }`,
-  eller importera `Typ` direkt. Modulen med metoderna måste ingå i importgrafen.
-  Paketets rotmodul kan ta med den med `import .metoder as _`. Då kan även
-  paketets användare anropa de publika metoderna.
-- Synligheten anges per metod med `pub fn`. En privat metod är åtkomlig i
-  modulen där metoden deklareras. Fälten i en `opaque struct` är privata för
-  modulen där typen deklareras. Även en privat städmetod som typen anger med
-  `@resource` måste definieras där. Två vanliga `impl`-block för samma typ får
-  inte deklarera samma metodnamn.
-- Inuti ett `impl`-block refererar `Self` till måltypen i typer, structliteraler
-  (`Self { ... }`), enumvarianter (`Self.Variant`) och associerade anrop
-  (`Self::new(...)`).
-- Första parametern kan vara `&self` (delat lån), `&mut self` (muterbart lån),
-  `self` eller `move self` (värdeöverföring; `mut self` / `move mut self` tillåter
-  även mutering av `self`), eller explicit `self: &Self`, `self: &mut Self` / `self: Self`.
-- Funktioner utan `self` anropas med `Typ::namn(...)` (eller via modulalias
-  `mod.Typ::namn(...)`) och kan tas som funktionsvärden (`Typ::namn`). Metoder
-  med `self` anropas med `val.namn(...)` eller med UFCS `Typ::namn(&val, ...)`.
-- `@requires(...)` och `unsafe fn` stöds på enskilda metoder i `impl`, men
-  `@test` är reserverat för funktioner på modulnivå (både kopplade `@test { ... }`-block
-  och fristående `@test fn ...`).
+- A sibling module can use `import .model as m` and `impl m.Type { ... }`, or
+  import `Type` directly. The module containing the methods must be part of the
+  import graph. The package's root module can include it with
+  `import .methods as _`, allowing users of the package to call the public
+  methods as well.
+- Visibility is specified per method with `pub fn`. A private method is
+  accessible in the module where the method is declared. The fields of an
+  `opaque struct` are private to the module where the type is declared. Any
+  private cleanup method specified by the type via `@resource` must also be
+  defined there. Two ordinary `impl` blocks for the same type may not declare
+  the same method name.
+- Inside an `impl` block, `Self` refers to the target type in type annotations,
+  struct literals (`Self { ... }`), enum variants (`Self.Variant`), and
+  associated calls (`Self::new(...)`).
+- The first parameter may be `&self` (shared borrow), `&mut self` (mutable
+  borrow), `self` or `move self` (value transfer; `mut self` / `move mut self`
+  also allow mutating `self`), or explicit `self: &Self`, `self: &mut Self` /
+  `self: Self`.
+- Functions without `self` are called with `Type::name(...)` (or via a module
+  alias `mod.Type::name(...)`) and can be taken as function values
+  (`Type::name`). Methods with `self` are called with `val.name(...)` or with
+  UFCS `Type::name(&val, ...)`.
+- `@requires(...)` and `unsafe fn` are supported on individual methods in
+  `impl`, while `@test` is reserved for module-level functions (both attached
+  `@test { ... }` blocks and standalone `@test fn ...`).
 
-Ett fält eller metodanrop kan fortsätta på nästa rad. Ge raden med
-punkten större indrag än raden där satsen började. Följande anrop i
-samma kedja kan ha samma indrag.
+A field access or method call may continue on the next line. Indent the line
+with the dot further than the line where the statement began. Subsequent calls
+in the same chain may share the same indentation.
 
 ```dunder
 fn tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -878,10 +908,11 @@ fn tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
 }
 ```
 
-En punkt på satsens ursprungliga indrag kan börja ett eget uttryck, till
-exempel en enumvariant som `.Ok(text)`. Ett semikolon avslutar alltid satsen.
+A dot at the statement's original indentation can start a separate expression,
+such as an enum variant like `.Ok(text)`. A semicolon always ends the
+statement.
 
-## Arrayer, intervall och iteratorer
+## Arrays, ranges, and iterators
 
 ```dunder
 fn sum(values: [i32; 4]) -> i32 {
@@ -900,75 +931,77 @@ fn main() {
 }
 ```
 
-`[a, b, c]` bygger en array. `[value; N]` utvärderar `value` en gång och
-upprepar värdet. Längden anges med en heltalsliteral eller en namngiven heltalskonstant. Elementtypen är
-en lagringsbar typ som ett primitivt värde, en struct, en enum eller en
-annan array. Den härleds eller hämtas från förväntad arraytyp.
-En fast array får använda högst 1 048 575 byte. Tomma arrayliteraler kräver explicit typ.
+`[a, b, c]` constructs an array. `[value; N]` evaluates `value` once and repeats
+the value. The length is given by an integer literal or a named integer
+constant. The element type is a storable type such as a primitive value, a
+struct, an enum, or another array. It is inferred or taken from the expected
+array type. A fixed array may use at most 1,048,575 bytes. Empty array literals
+require an explicit type.
 
-När kontexten ger en arraytyp används dess elementtyp för heltalsliteralerna.
-Annars kan det första typade numeriska elementet ge typen även åt tidigare
-heltalsliteraler. `[0, u8(255), 1]` får typen `[u8; 3]`.
-En array med enbart heltalsliteraler får `i32` om alla ryms där, annars
-`i64`. Samma regel gäller `[value; N]` när `value` är en heltalsliteral.
-Literaler måste rymmas i den valda typen och typade element måste ha samma typ.
+When the context provides an array type, its element type is used for the
+integer literals. Otherwise, the first typed numeric element can also type
+earlier integer literals. `[0, u8(255), 1]` gets the type `[u8; 3]`. An array
+of only integer literals gets `i32` if all fit, otherwise `i64`. The same rule
+applies to `[value; N]` when `value` is an integer literal. Literals must fit
+in the chosen type, and typed elements must have the same type.
 
-Dynamiska arrayer `[]T` samt fasta arrayer `[T; N]` med flyttbundna element
-flyttas vid bindning och retur. En fast array `[T; N]` av `Copy`-element är däremot
-själv `Copy` och kopieras automatiskt vid bindning och retur (fasta arrayer
-lagras inline på stacken eller i aggregat utan heapallokering). Vanliga parametrar lånar för
-läsning. `mut` krävs för att tilldela ett element. Index har typen `i32`; negativa index och index vid
-eller efter längden ger runtimefel. `len(values)` och `values.len` ger
-längden som `i32`. Fasta arrayer av flyttbundna element kan returneras genom ägaröverföring på samma sätt som
-andra resursägande värden.
-En lokal variabel eller parameter får heta `len`. Den skuggar det
-fristående anropet `len(a)` i sitt block. Medlemsåtkomst som `a.len`
-avgörs av mottagarens typ, så ett eget structfält kan också heta `len`.
-`values.swap(i, j)` byter två element utan kloning och kräver muterbar lagring.
-`values.remove(i)` flyttar ut och returnerar elementet vid index `i` i en
-muterbar dynamisk array. Efterföljande element förskjuts åt vänster med
-bibehållen ordning.
+Dynamic arrays `[]T` and fixed arrays `[T; N]` with move-only elements are
+moved on binding and return. A fixed array `[T; N]` of `Copy` elements is
+itself `Copy` and is automatically copied on binding and return (fixed arrays
+are stored inline on the stack or in aggregates without heap allocation).
+Ordinary parameters borrow for reading. `mut` is required to assign to an
+element. Indices have type `i32`; negative indices and indices at or beyond the
+length cause a runtime error. `len(values)` and `values.len` return the length
+as `i32`. Fixed arrays of move-only elements can be returned by transferring
+ownership in the same way as other resource-owning values. A local variable or
+parameter may be named `len`. It shadows the standalone `len(a)` call in its
+block. Member access like `a.len` is resolved by the receiver's type, so a
+user-defined struct field can also be named `len`. `values.swap(i, j)` swaps two
+elements without cloning and requires mutable storage. `values.remove(i)` moves
+out and returns the element at index `i` in a mutable dynamic array. Subsequent
+elements shift left while preserving order.
 
-`middle := &values[start..end]` skapar en lånad `&[]T` utan heapallokering
-eller retain (observera skillnaden mot `text[start..end]` på en sträng, som
-skapar en ny ägd `string`, medan `&text[start..end]` ger en lånad `&str`-vy).
-En explicit annotering, `middle: &[]i32 = &values[1..3]`, går
-också bra. Vyn använder originalets adress, och dess `len` och `cap()` är
-intervallängden. Fasta arrayer och redan lånade vyer kan skäras på samma sätt.
-Gränserna utvärderas en gång från vänster till höger; ett intervall utanför
-`0 <= start <= end <= values.len` ger status 103. Vyn är oföränderlig och
-lånar hela arrayen fram till sin sista läsning; `values[start..end]` utan `&`
-avvisas för arrayer — använd `(&values[start..end]).clone()` när en egen
-ägd array behövs.
+`middle := &values[start..end]` creates a borrowed `&[]T` without heap
+allocation or retain (note the difference from `text[start..end]` on a string,
+which creates a new owned `string`, whereas `&text[start..end]` yields a
+borrowed `&str` view). An explicit annotation,
+`middle: &[]i32 = &values[1..3]`, also works. The view uses the original's
+address, and its `len` and `cap()` equal the range length. Fixed arrays and
+already-borrowed views can be sliced in the same way. Bounds are evaluated once
+from left to right; a range outside `0 <= start <= end <= values.len` exits
+with status 103. The view is immutable and borrows the entire array until its
+last read; `values[start..end]` without `&` is rejected for arrays — use
+`(&values[start..end]).clone()` when an independent owned array is needed.
 
-För iteration är `for` lånande som standard men låser bara fältets egen
-ägarskapssökväg (så `for x in record.left` tillåter ändring av `record.right`),
-och `for x in move values` märker varje elementbindning som ett färskt ägt
-värde vid t.ex. `out.push(x)`.
+For iteration, `for` borrows by default but locks only the field's own
+ownership path (so `for x in record.left` allows mutating `record.right`), and
+`for x in move values` marks each element binding as a fresh owned value for
+e.g. `out.push(x)`.
 
-`start..end` har typen `range`, inkluderar start och utesluter slut;
-`start..=end` inkluderar båda gränserna. Gränserna är `i32`, utvärderas en
-gång och iterationen går uppåt. När gränserna är lika ger `a..a` noll varv
-och `a..=a` ett varv. Om start är större än slut blir det noll varv.
-Intervall kan lagras, skickas och returneras som vanliga värden.
+`start..end` has type `range`, including `start` and excluding `end`;
+`start..=end` includes both bounds. The bounds are `i32`, evaluated once, and
+iteration proceeds upward. When the bounds are equal, `a..a` runs zero
+iterations and `a..=a` runs one iteration. If `start` is greater than `end`,
+zero iterations run. Ranges can be stored, passed, and returned as ordinary
+values.
 
-`for` stöder intervall, arrayer, `.iter()`-värden, uppslagstabeller och
-mängder (`for (k, v) in &map`, `for v in &set`) samt vilken typ som helst
-som implementerar den inbyggda traiten `Iterator` (se nedan). Loopvariabeln
-är oföränderlig och lokal till loopen. `break` lämnar närmaste loop;
-`continue` går till nästa element. Vanlig iteration lånar samlingen för
-läsning och avvisar mutation eller flytt av samma samling under loopen.
-`for value in move values` konsumerar ägaren. Med `.enumerate()` fås ett
-tupelmönster: `for (i, x) in values.enumerate()`.
+`for` supports ranges, arrays, `.iter()` values, maps, and sets
+(`for (k, v) in &map`, `for v in &set`), as well as any type that implements
+the built-in `Iterator` trait (see below). The loop variable is immutable and
+local to the loop. `break` exits the innermost loop; `continue` advances to the
+next element. Ordinary iteration borrows the collection for reading and rejects
+mutating or moving the same collection during the loop.
+`for value in move values` consumes the owner. `.enumerate()` yields a tuple
+pattern: `for (i, x) in values.enumerate()`.
 
-`for value in values.iter()` lånar också. En lagrad ägande iterator skapas
-med `(move values).iter()` eller från en uttrycklig klon, som i exemplet
-ovan. Iteratorn kan läslånas flera gånger; bindning till en ny ägare flyttar
-den. En egen typ görs itererbar med `impl Iterator for Typ` och metoden
-`fn next(&mut self) -> Option<T>`; `for`-loopar accepterar då värdet direkt
-(även med `&mut`-lån för att dra flera element i taget).
+`for value in values.iter()` also borrows. A stored owning iterator is created
+with `(move values).iter()` or from an explicit clone, as in the example above.
+The iterator can be read-borrowed multiple times; binding it to a new owner
+moves it. A custom type is made iterable with `impl Iterator for Type` and the
+method `fn next(&mut self) -> Option<T>`; `for` loops then accept the value
+directly (also with `&mut` borrows to pull multiple elements at a time).
 
-## Taggade tester
+## Tagged tests
 
 ```dunder
 @test {
@@ -983,10 +1016,10 @@ fn div_by_five(x: i32) -> i32 {
 }
 ```
 
-`@test { ... }` hör till den direkt följande funktionen. Varje rad
-`(arg1, arg2, ...) -> expected` anropar just den funktionen och kontrollerar
-likhet. Samtliga argument och det förväntade värdet är vanliga typkontrollerade
-uttryck. Struct-uttryck fungerar direkt:
+`@test { ... }` applies to the immediately following function. Each
+`(arg1, arg2, ...) -> expected` row calls that function and checks equality.
+All arguments and the expected value are ordinary type-checked expressions.
+Struct literals work directly:
 
 ```dunder
 struct Point { x: i32, y: i32 }
@@ -1001,50 +1034,54 @@ fn length_squared(p: Point) -> i32 {
 }
 ```
 
-Testblocket har eget scope och får använda vanliga deklarationer, uttryck,
-anrop, villkor och loopar. Ett fristående bool-uttryck blir en assertion;
-`assert(...)` fungerar också. Oanvända taluttryck är fel. Förväntade
-tabellresultat måste stödja likhet (`==`, inklusive typer som implementerar `Eq`
-som `[]T`, tupler, `Result<T, E>` och egna structar/enums med `impl Eq`). Kortformen anropar alltid den annoterade funktionen, även
-om en lokal bindning i testblocket skuggar dess namn.
+The test block has its own scope and may use ordinary declarations, expressions,
+calls, conditionals, and loops. A standalone `bool` expression becomes an
+assertion; `assert(...)` also works. Unused numeric expressions are errors.
+Expected table results must support equality (`==`, including types that
+implement `Eq` such as `[]T`, tuples, `Result<T, E>`, and user-defined
+structs/enums with `impl Eq`). The shorthand always calls the annotated
+function, even if a local binding in the test block shadows its name.
 
-Fristående tester skrivs `@test fn descriptive_name() { ... }`. En sådan
-testfunktion ska sakna parametrar och returnera `()`. Den ingår bara i
-testbyggen; den vanliga funktionen efter ett kopplat testblock ingår i
-både testbyggen och vanliga byggen.
+Standalone tests are written `@test fn descriptive_name() { ... }`. Such a
+test function must take no parameters and return `()`. It is included only in
+test builds; the regular function after an attached test block is included in
+both test builds and regular builds.
 
-`dunder test [file.ddr]` samlar tester ur hela det explicit importerade trädet,
-en gång per kanonisk fil. Saknad `main` är tillåten och en befintlig `main`
-körs inte. Varje testfunktion eller kopplat block blir en egen nativeprocess.
-Första felaktiga assertionen avbryter det blocket. Nästa test körs ändå.
-Runnern skriver varje tests stdout före dess resultat i testordning, även när
-testet godkänns. Stderr vidarebefordras direkt. Vid en misslyckad assertion
-innehåller stderr källrad och operandvärden.
+`dunder test [file.ddr]` collects tests across the entire explicitly imported
+tree, once per canonical file. A missing `main` is allowed, and an existing
+`main` is not executed. Each test function or attached block runs in its own
+native process. The first failing assertion aborts that block; subsequent tests
+still run. The runner prints each test's stdout before its result in test order,
+even when the test passes. Stderr is forwarded directly. On a failing assertion,
+stderr includes the source line and operand values.
 
-Standardtidsgränsen är fem sekunder per test, ändringsbar med
-`--timeout-ms 1000`. Runnern stoppar och väntar in en process som överskrider
-gränsen. `-o directory` väljer baskatalog för tillfälliga testbinärer;
-varje körning får en egen underkatalog som städas efteråt. Exitstatus är 0
-när alla tester passerar, annars 1. Noll hittade tester rapporteras uttryckligt.
+The default timeout is five seconds per test, configurable with
+`--timeout-ms 1000`. The runner terminates and waits for any process that
+exceeds the limit. `-o directory` chooses the base directory for temporary test
+binaries; each run gets its own subdirectory that is cleaned up afterward. The
+exit status is 0 when all tests pass, otherwise 1. Finding zero tests is
+reported explicitly.
 
-`dunder check` typkontrollerar både funktioner och tester i den valda rotfilen
-och i importerade projektmoduler. Det omfattar fristående testfunktioner och tabellfall.
-Kommandot kör varken programmet eller testerna. En testrot kan sakna `main`.
+`dunder check` type-checks both functions and tests in the selected root file
+and in imported project modules. This covers standalone test functions and
+table cases. The command runs neither the program nor the tests. A test root
+may omit `main`.
 
-Utan fil väljer `dunder check`, `build` och `run` manifestets `root`.
-`dunder check --tests` och `dunder test` väljer `test_root` när den anges
-och annars `root`. För en uttrycklig testfil används `dunder check fil.ddr`.
+Without a file argument, `dunder check`, `build`, and `run` select the
+manifest's `root`. `dunder check --tests` and `dunder test` select `test_root`
+when specified and `root` otherwise. For an explicit test file, use
+`dunder check file.ddr`.
 
-## UTF-8-strängar och runes
+## UTF-8 strings and runes
 
-En lokal vy kan låna direkt från en strängkonstant med `LABEL.as_str()`.
-Metoden `hash()` på `&str` använder samma UTF-8-byte som en ägd sträng.
-`std.text.view.scalar_at(vy, byteindex)` ger `.Some((skalär, nästa_byteindex))`
-vid en skalärs början. Vid strängslut, utanför vyn eller på en fortsättningsbyte
-blir resultatet `.None`.
+A local view can borrow directly from a string constant with `LABEL.as_str()`.
+The `hash()` method on `&str` uses the same UTF-8 bytes as an owned string.
+`std.text.view.scalar_at(view, byte_index)` returns
+`.Some((scalar, next_byte_index))` at the start of a scalar. At the end of the
+string, out of bounds, or on a continuation byte, the result is `.None`.
 
 ```dunder
-fn greet(name: string) -> string { "Hej, " + name + "!" }
+fn greet(name: string) -> string { "Hello, " + name + "!" }
 
 fn main() {
     text := 'åäö 🌍'
@@ -1057,116 +1094,118 @@ fn main() {
 }
 ```
 
-Strängar är alltid giltig UTF-8 och deras byte är oföränderliga.
-`mut text := "a"; text = "b"` byter hela värdet; direkt ändring av ett byte
-är förbjuden. Strängar kan skickas och returneras, även genom callbacks,
-och lagras i arrayer och structfält. Bindningar och returer flyttar ägandet;
-en uttrycklig `.clone()` delar den oföränderliga texten med en ny ägare.
+Strings are always valid UTF-8 and their bytes are immutable.
+`mut text := "a"; text = "b"` replaces the entire value; direct mutation of a
+byte is forbidden. Strings can be passed and returned, including through
+callbacks, and stored in arrays and struct fields. Bindings and returns move
+ownership; an explicit `.clone()` shares the immutable text with a new owner.
 
-`"..."` och `'...'` ger samma typ `string`. Backticks ger typen `rune`,
-exempelvis `` `å` `` eller `` `🌍` ``. En sådan literal måste innehålla exakt
-en Unicode-skalär. `rune` är en egen typ som stödjer jämförelse (`==`, `!=`,
-`<`, `<=`, `>`, `>=`), `print`, `.str()` och explicit heltalskonvertering med
-`i32(r)`/`i64(r)` (dock inte aritmetik som `+`/`-`/`*`/`/`/`%`).
-`rune(number)` kontrollerar att talet är 0–0x10FFFF och inte en surrogate.
-Ingen implicit konvertering mellan rune, heltal och string sker.
+`"..."` and `'...'` produce the same type `string`. Backticks produce the type
+`rune`, for example `` `å` `` or `` `🌍` ``. Such a literal must contain exactly
+one Unicode scalar. `rune` is a distinct type supporting comparisons (`==`,
+`!=`, `<`, `<=`, `>`, `>=`), `print`, `.str()`, and explicit integer conversion
+with `i32(r)`/`i64(r)` (though not arithmetic such as `+`/`-`/`*`/`/`/`%`).
+`rune(number)` checks that the number is in 0–0x10FFFF and is not a surrogate.
+No implicit conversion occurs between `rune`, integer, and `string`.
 
-Escape-sekvenser: `\\`, `\"`, `\'`, `` \` ``, `\n`, `\r`, `\t`, `\0`,
-`\xHH`, `\uHHHH` och `\u{H...}` med en till sex hexsiffror.
-Byte-escapes valideras tillsammans: `"\xC3\xA5"` är `"å"`, men `"\xFF"`
-är ett kompileringsfel. Surrogates och värden över Unicode-intervallet
-avvisas. NUL är tillåten i strängdata; längden avgör slutet, ingen nollterminering används.
+Escape sequences: `\\`, `\"`, `\'`, `` \` ``, `\n`, `\r`, `\t`, `\0`,
+`\xHH`, `\uHHHH`, and `\u{H...}` with one to six hex digits. Byte escapes are
+validated together: `"\xC3\xA5"` is `"å"`, whereas `"\xFF"` is a compile error.
+Surrogates and values above the Unicode range are rejected. NUL is allowed in
+string data; length determines the end, and no null termination is used.
 
-Råa strängar skrivs `r"..."`, `r'...'`, `r#"..."#` (med högst 64 `#`)
-samt flerradiga `"""..."""` och `r#"""..."""#` (och `f"""..."""` med
-interpolering). Flerradiga literaler använder automatisk dedent efter
-avslutningsradens indentering; oescapade radbrytningar tillåts i flerradiga och
-råa literaler. Dessutom finns kompileringstidsinbäddning med
-`@embed_file("relativ/sökväg")` (`string`, UTF-8-kontrollerad) och
-`@embed_bytes("relativ/sökväg")` (`[]u8` / `[u8; N]`), strikt begränsad till
-filer innanför paketets rot och spårad av den inkrementella byggcachen.
-Sökvägen utgår från katalogen med bibliotekets `dunder.toml`, även när
-biblioteket byggs som beroende och manifestets `root` ligger i en underkatalog.
+Raw strings are written `r"..."`, `r'...'`, `r#"..."#` (with at most 64 `#`), as
+well as multiline `"""..."""` and `r#"""..."""#` (and `f"""..."""` with
+interpolation). Multiline literals apply automatic dedent based on the closing
+line's indentation; unescaped newlines are allowed in multiline and raw
+literals. In addition, compile-time embedding is available via
+`@embed_file("relative/path")` (`string`, UTF-8 validated) and
+`@embed_bytes("relative/path")` (`[]u8` / `[u8; N]`), strictly restricted to
+files inside the package root and tracked by the incremental build cache. The
+path is resolved relative to the directory containing the library's
+`dunder.toml`, even when the library is built as a dependency and the
+manifest's `root` lies in a subdirectory.
 
-`f"Hej {name}, {count + 1}!"` och `f'Hej {name}!'` interpolerar uttryck
-från vänster till höger (liksom på `&str`-vyer, med bredd/justering som
-`f"{v:>8}"`). Hål utan formatkod använder `.str()`. Uttrycken
-lånar sina operander; att formatera en sträng flyttar inte dess ägare.
-`{{` och `}}` ger bokstavliga klamrar. Vanliga strängliteraler interpolerar
-inte. Fel i uttrycken pekar på deras ursprungliga källpositioner.
+`f"Hello {name}, {count + 1}!"` and `f'Hello {name}!'` interpolate expressions
+from left to right (as well as on `&str` views, with width/alignment such as
+`f"{v:>8}"`). Holes without a format code use `.str()`. Expressions borrow
+their operands; formatting a string does not move its owner. `{{` and `}}`
+produce literal braces. Plain string literals do not interpolate. Errors in
+expressions point to their original source positions.
 
-| Operation | Betydelse |
+| Operation | Meaning |
 | --- | --- |
-| `text.len`, `text.len()`, `len(text)` | Antal byte, `i32`, konstant tid (fungerar på både `string` och `&str`). |
-| `text[i]`, `view[i]` | Ett byte som `u8` (i linje med `b'a'`-literaler). |
-| `text[start..end]` | Ny ägd `string` från halvöppna bytegränser (till skillnad från arrayer som kräver `&arr[start..end]` för en lånad `&[]T` eller `(&arr[start..end]).clone()` för en kopia). Båda gränserna måste vara UTF-8-gränser. |
-| `&text[start..end]`, `text.as_str()` | Lånad UTF-8-strängvy av typen `&str`, utan ny sträng eller retain (`view.as_bytes()` ger `&[]u8`). |
-| `text.runes()[i]` | En rune efter avkodning från början; linjär tid. |
-| `text.runes().len` | Antal kodpunkter; linjär tid. `.len()` och `len(...)` fungerar också. |
-| `for r in text.runes()` | Avkodar kodpunkter i ett linjärt pass (på både `string` och `&str`). |
-| `for byte in text.bytes()` | Itererar `u8`-byte i ett linjärt pass (på både `string` och `&str`). |
-| `a + b` | Bygger en ny sträng av två ägda `string` (ej på `&str`; använd `.clone()` vid behov). |
-| `a == b`, `a != b` | Jämför innehåll (även mellan `string` och `&str`), inklusive eventuella NUL. |
-| `<`, `<=`, `>`, `>=` | Lexikografisk ordning efter UTF-8-byte (fungerar mellan `string` och `&str`), utan språklig sortering. |
-| `value.str()` | Sträng av heltal, flyttal, bool eller rune; på `&str` och `.to_string()` skapas en ägd `string`. |
+| `text.len`, `text.len()`, `len(text)` | Number of bytes, `i32`, constant time (works on both `string` and `&str`). |
+| `text[i]`, `view[i]` | One byte as `u8` (consistent with `b'a'` literals). |
+| `text[start..end]` | New owned `string` from half-open byte bounds (unlike arrays, which require `&arr[start..end]` for a borrowed `&[]T` or `(&arr[start..end]).clone()` for a copy). Both bounds must be UTF-8 boundaries. |
+| `&text[start..end]`, `text.as_str()` | Borrowed UTF-8 string view of type `&str`, without allocating a new string or retain (`view.as_bytes()` returns `&[]u8`). |
+| `text.runes()[i]` | One `rune` after decoding from the start; linear time. |
+| `text.runes().len` | Number of code points; linear time. `.len()` and `len(...)` also work. |
+| `for r in text.runes()` | Decodes code points in one linear pass (on both `string` and `&str`). |
+| `for byte in text.bytes()` | Iterates `u8` bytes in one linear pass (on both `string` and `&str`). |
+| `a + b` | Builds a new string from two owned `string` values (not on `&str`; use `.clone()` when needed). |
+| `a == b`, `a != b` | Compares contents (also between `string` and `&str`), including any NUL bytes. |
+| `<`, `<=`, `>`, `>=` | Lexicographical order by UTF-8 bytes (works between `string` and `&str`), without locale-specific collation. |
+| `value.str()` | String from an integer, float, `bool`, or `rune`; on `&str`, both `.str()` and `.to_string()` create an owned `string`. |
 
-`.bytes()` och `.runes()` ger självständiga arrayer av typen `[]u8`
-respektive `[]rune`. Direkt iteration kan strömma från en behållen
-strängsnapshot eller en `&str`-vy utan mellanarray. Om originalbindningen får en ny sträng
-behåller konverteringen eller iterationen sina gamla värden. `for` direkt över en string eller `&str` avvisas:
-välj `.bytes()` eller `.runes()` uttryckligt. `break` och `continue` fungerar
-för båda. Lagrade arrayiteratorer äger sin samling; skapa dem med
-`(move values).iter()` eller `values.clone().iter()`.
-Intervall i index skrivs direkt i hakparentesen (`text[start..end]`); ett
-lagrat eller returnerat `range`-värde accepteras inte som index.
-En namngiven strängvy, exempelvis `utf8 := &text[1..7]` för `"xå🌍y"`,
-pekar direkt in i originalet med typen `&str` och stöder nollallokerande
-hjälpare i [`std.text.view`](standard.md#moduler). Båda gränserna måste vara
-UTF-8-gränser även när vyn är tom. Intervallfel ger 103 före
-UTF-8-kontrollen som ger 106. `.clone()` på `&str` ger en ägd `string`,
-medan `utf8.as_bytes()` ger motsvarande `&[]u8`-bytevy.
+`.bytes()` and `.runes()` return independent arrays of type `[]u8` and `[]rune`
+respectively. Direct iteration can stream from a retained string snapshot or an
+`&str` view without an intermediate array. If the original binding is assigned a
+new string, the conversion or iteration retains its old values. `for` directly
+over a `string` or `&str` is rejected: choose `.bytes()` or `.runes()`
+explicitly. `break` and `continue` work for both. Stored array iterators own
+their collection; create them with `(move values).iter()` or
+`values.clone().iter()`. Index ranges are written directly inside the brackets
+(`text[start..end]`); a stored or returned `range` value is not accepted as an
+index. A named string view, such as `utf8 := &text[1..7]` for `"xå🌍y"`,
+points directly into the original with type `&str` and supports zero-allocating
+helpers in [`std.text.view`](standard.md#modules). Both bounds must be UTF-8
+boundaries even when the view is empty. Range errors exit with 103 before the
+UTF-8 check, which exits with 106. `.clone()` on `&str` yields an owned
+`string`, while `utf8.as_bytes()` yields the corresponding `&[]u8` byte view.
 
-En rune är en Unicode-kodpunkt, inte ett grapheme-kluster. Exempelvis har
-`"é"` en rune och `"e\u{301}"` två; strängarna jämförs som olika.
-Grafemklusteriteration (UAX #29) och Unicode-gemener finns i
-[`std.text`](standard.md#moduler) (`std.text.graphemes` och
-`std.text.lower_unicode`), medan normalisering, fullständig case folding och
-allmän Unicode-klassificering ännu inte stöds. Dogfood-ordräknaren känner bara igen de
-blanktecken som uttryckligen listas i dess Dunder-källa.
+A `rune` is a Unicode code point, not a grapheme cluster. For example, `"é"` has
+one rune and `"e\u{301}"` has two; the strings compare unequal. Grapheme cluster
+iteration (UAX #29) and Unicode lowercase are available in
+[`std.text`](standard.md#modules) (`std.text.graphemes` and
+`std.text.lower_unicode`), whereas normalization, full case folding, and general
+Unicode classification are not yet supported. The dogfood word counter only
+recognizes the whitespace characters explicitly listed in its Dunder source.
 
-Literalerna ligger i programbilden. Dynamiska strängar delar minnespool med
-arrayer och frigörs när sista ägaren försvinner. Sammanslagning, snitt och
-konvertering av heltal eller runor skapar nya strängar. Temporärer behåller
-sina värden över senare sidoeffekter i samma uttryck. `.bytes()` och `.runes()`
-behåller sina ursprungliga element om källsträngen ersätts under iterationen.
+Literals reside in the program image. Dynamic strings share a memory pool with
+arrays and are freed when the last owner disappears. Concatenation, slicing, and
+integer or rune conversions create new strings. Temporaries retain their values
+across later side effects in the same expression. `.bytes()` and `.runes()` keep
+their original elements if the source string is replaced during iteration.
 
-Ogiltiga index och intervall ger status 103. Strängoperatorerna ger 105 vid
-misslyckad allokering och 106 för ett snitt mitt i en UTF-8-sekvens eller
-ett ogiltigt `rune(number)`. [Minneskontrakt och körbara prov](memory.md).
+Invalid indices and ranges exit with status 103. String operators exit with 105
+on allocation failure and 106 for a slice in the middle of a UTF-8 sequence or
+an invalid `rune(number)`. [Memory contract and runnable tests](memory.md).
 
-## Råtyper, privilegier och C-layout
+## Raw types, capabilities, and C layout
 
-`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize` samt
-typade råpekare (`*const T`, `*mut T`) och opaka `extern type`-deklarationer
-kan användas i variabler, fält och samlingar. `@repr(C)` på `struct` och
-`union` (samt modifierarna `packed`, `packed(N)` och `align(N)`) anger
-C-fältlayout, och `@repr(<heltal>) enum` deklarerar öppna C-ABI-enums.
-Statiska C- och UTF-16-strängliteraler skrivs `c"..."` (`&ffi.CStr`) och
-`w"..."` (`&ffi.WStr`). En modul med `capability unsafe` kan använda
-`unsafe fn` (även i `trait` och `impl Trait for Type`), `unsafe { ... }`,
+`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, as well
+as typed raw pointers (`*const T`, `*mut T`) and opaque `extern type`
+declarations, can be used in variables, fields, and collections. `@repr(C)` on
+`struct` and `union` (as well as the modifiers `packed`, `packed(N)`, and
+`align(N)`) specifies C field layout, and `@repr(<integer>) enum` declares open
+C-ABI enums. Static C and UTF-16 string literals are written `c"..."`
+(`&ffi.CStr`) and `w"..."` (`&ffi.WStr`). A module with `capability unsafe` can
+use `unsafe fn` (also in `trait` and `impl Trait for Type`), `unsafe { ... }`,
 `unsafe impl Sendable` / `unsafe impl Sync`,
 `addr_of(&place)` / `addr_of(&mut place)`, `bytes_view(&owner, base, length)`,
-`@link(...) extern "<abi>" { ... }` (inklusive variadiska `...`-parametrar och
-`static`/`static mut`-datasymboler) samt toppnivå-callbacks med
-`extern "<abi>" fn` och `Option<extern "<abi>" fn(...)>`.
-`capability filesystem`, `network`, `process` och `stdio` styr tillgången till
-delegerbara OS-handtag (alla `sys.fd_*` samt `sys.net_read`, `sys.net_write`,
-`sys.net_poll` och `sys.net_close` i `std.sys` är `unsafe fn`). `@resource(dispose)` stöder städmetoden
-`fn dispose(&self)` eller `fn dispose(&mut self)`; destrukturering av en
-`@resource(dispose)`-struct avvisas i säker kod och tillåts endast inuti
-`unsafe { ... }` i den deklarerande modulen. En `pub opaque struct`
-exponerar typen och låter den definierande modulen äga konstruktion och
-fältåtkomst — i `std.alloc` är `OwnedBuf<A>`, `Bump<A>`, `Arena<A>`,
-`FrozenArena<A>`, `Capped<A>`, `Block` och `Layout` förseglade som
-`pub opaque struct` med säkra läsmetoder (`.len()`, `.cap()`, `.size()`,
-`.align()`, `.used()`, `.remaining()`). [Språkkontrakt och exempel](ffi.md)
+`@link(...) extern "<abi>" { ... }` (including variadic `...` parameters and
+`static`/`static mut` data symbols), as well as top-level callbacks with
+`extern "<abi>" fn` and `Option<extern "<abi>" fn(...)>`.
+`capability filesystem`, `network`, `process`, and `stdio` govern access to
+delegable OS handles (all `sys.fd_*` as well as `sys.net_read`,
+`sys.net_write`, `sys.net_poll`, and `sys.net_close` in `std.sys` are
+`unsafe fn`). `@resource(dispose)` supports the cleanup method
+`fn dispose(&self)` or `fn dispose(&mut self)`; destructuring a
+`@resource(dispose)` struct is rejected in safe code and allowed only inside
+`unsafe { ... }` in the declaring module. A `pub opaque struct` exposes the type
+while letting the defining module own construction and field access — in
+`std.alloc`, `OwnedBuf<A>`, `Bump<A>`, `Arena<A>`, `FrozenArena<A>`,
+`Capped<A>`, `Block`, and `Layout` are sealed as `pub opaque struct` with safe
+read methods (`.len()`, `.cap()`, `.size()`, `.align()`, `.used()`,
+`.remaining()`). [Language contract and examples](ffi.md)

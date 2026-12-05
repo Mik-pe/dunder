@@ -1,67 +1,69 @@
-# Kodgenerering och SSA-optimering i Dunder 1.0
+# Code Generation and SSA Optimization in Dunder 1.0
 
-Dunder 1.0 kompilerar varje program genom en enda enkelriktad, typad pipeline
-från källkod till nativ maskinkod eller WebAssembly — utan tokenomskrivning,
-utan lyft från ARM64-maskinord och utan målplattformsemulering:
+Dunder 1.0 compiles every program through a single unidirectional, typed
+pipeline from source code to native machine code or WebAssembly — without token
+rewriting, without lifting from ARM64 machine words, and without target-platform
+emulation:
 
 ```text
 parser -> HIR (hir_lower + hir_mono)
        -> MIR2 (mir_build + mir_verify + mir_init + mir_borrowck + mir_escape + mir_drop_elab)
-       -> SSA MIR (ssa_ir + ssa_lower + ssa_opt; valfri ssa_verify / ssa_runtime)
-       -> Nativ ISel (arm64_isel | x86_isel | wasm_isel) + kodare (arm64_enc | x86_enc | wasm_bytes)
-       -> ObjectModule (+ valfri ssa_fragments SHA-256-cache)
+       -> SSA MIR (ssa_ir + ssa_lower + ssa_opt; optional ssa_verify / ssa_runtime)
+       -> Native ISel (arm64_isel | x86_isel | wasm_isel) + encoders (arm64_enc | x86_enc | wasm_bytes)
+       -> ObjectModule (+ optional ssa_fragments SHA-256 cache)
        -> {Mach-O | ELF64 | PE32+ | WASM32/WASI}
 ```
 
-Overflow, ogiltiga array- och sliceindex, UTF-8-gränser och ogiltiga
-konverteringar behåller samma säkerhetsregler i alla byggprofiler och för alla
-sex mål. Kompilatorn får bara ta bort en kontroll när SSA-analysen bevisar att
-den aldrig kan utlösas.
+Overflow, invalid array and slice indices, UTF-8 boundaries, and invalid
+conversions preserve the same safety rules in all build profiles and across all
+six targets. The compiler may only remove a check when SSA analysis proves it
+can never trigger.
 
-## Gemensam helfunktionskedja
+## Unified whole-function pipeline
 
-Alla nåbara funktioner passerar samma måloberoende helfunktionskedja efter
-drop-elaborering i [`selfhost/mir2/mir_drop_elab.ddr`](../selfhost/mir2/mir_drop_elab.ddr):
+All reachable functions pass through the same target-independent whole-function
+pipeline after drop elaboration in
+[`selfhost/mir2/mir_drop_elab.ddr`](../selfhost/mir2/mir_drop_elab.ddr):
 
-1. **Sänkning till SSA MIR ([`ssa_lower.ddr`](../selfhost/ssa/ssa_lower.ddr)):**
-   Omvandlar varje verifierad post-drop `MirBody` till en typad, måloberoende
-   [`SsaFunc`](../selfhost/ssa/ssa_ir.ddr) med virtuella SSA-värden, basblock
-   med blockparametrar och explicita `StackSlot(size, align)` för adresserbara
-   eller sammansatta värden. Förstklassiga 2-ords `Copy`-vyer (`&str`, `&[]T`)
-   passeras och returneras direkt som `(ptr, len)` utan 48-bytes
-   stackbeskrivare.
-2. **Semantisk verifiering ([`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr)):**
-   Verifierar CFG-integritet, SSA-dominans, blockparameteraritet, strikt
-   typlikhet över instruktioner och anrop samt `StackSlot`-gränser när
-   verifiering är aktiverad (`verify_ssa` respektive `verify_each` per pass,
-   exempelvis i enhetstesterna; vanliga CLI-byggen kör utan denna extra runda).
-3. **Valfri SSA-syntetiserad runtime ([`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr)):**
-   Syntetiserar måloberoende runtimehjälpare, `task scope`-samordning och den
-   skrivskyddade `.rodata`-tabellen `TYPE_DESC_TABLE` (för frysta sammansatta
-   nyttolaster med `rc <= -3`) när `BuildOptions.synthesize_runtime` aktiveras
-   (exempelvis i SSA-runtime- och E2E-proven). I vanliga CLI-byggen emitterar
-   respektive ISel-backend runtimehjälparna direkt.
+1. **Lowering to SSA MIR ([`ssa_lower.ddr`](../selfhost/ssa/ssa_lower.ddr)):**
+   Converts each verified post-drop `MirBody` into a typed, target-independent
+   [`SsaFunc`](../selfhost/ssa/ssa_ir.ddr) with virtual SSA values, basic
+   blocks with block parameters, and explicit `StackSlot(size, align)` for
+   addressable or composite values. First-class 2-word `Copy` views (`&str`,
+   `&[]T`) are passed and returned directly as `(ptr, len)` without 48-byte
+   stack descriptors.
+2. **Semantic verification ([`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr)):**
+   Verifies CFG integrity, SSA dominance, block-parameter arity, strict type
+   equality across instructions and calls, and `StackSlot` bounds when
+   verification is enabled (`verify_ssa` and `verify_each` per pass, for
+   example in the unit tests; regular CLI builds run without this extra pass).
+3. **Optional SSA-synthesized runtime ([`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr)):**
+   Synthesizes target-independent runtime helpers, `task scope` coordination,
+   and the read-only `.rodata` table `TYPE_DESC_TABLE` (for frozen composite
+   payloads with `rc <= -3`) when `BuildOptions.synthesize_runtime` is enabled
+   (for example in the SSA runtime and E2E tests). In regular CLI builds, each
+   ISel backend emits the runtime helpers directly.
 
-## Enad SSA MIR-optimerare
+## Unified SSA MIR optimizer
 
-Optimeraren i [`selfhost/ssa/ssa_opt.ddr`](../selfhost/ssa/ssa_opt.ddr) kör fem
-sammansatta, verifierade pass över `SsaProgram` / `SsaFunc` (stängs av med
-`--mir=off` eller `-g`/`--debug`, och ersätter den äldre skaläroptimeraren
-och lyftbaserade MIR-kedjan):
+The optimizer in [`selfhost/ssa/ssa_opt.ddr`](../selfhost/ssa/ssa_opt.ddr) runs
+five composed, verified passes over `SsaProgram` / `SsaFunc` (disabled with
+`--mir=off` or `-g`/`--debug`, replacing the older scalar optimizer and
+lifting-based MIR pipeline):
 
-| Pass | Funktion i `ssa_opt.ddr` | Ansvar |
+| Pass | Function in `ssa_opt.ddr` | Responsibility |
 | --- | --- | --- |
-| **Mem2Reg / SROA** | `pass_mem2reg` | Främjar oexponerade skalära `StackSlot`-platser och fält i POD-poster till rena SSA-värden och blockparametrar. |
-| **Enad SSA-inlining** | `pass_inline` | Inlinar små och lövliknande funktioner (inkl. metoder, generiska instanser, `Option`/`Result` och vyer) direkt i SSA MIR med bevarad typ- och effektintegritet (och undviker inlining av funktioner med `INTRINSIC_STATIC_BYTES`). |
-| **GVN & konstantvikning** | `pass_gvn_const_fold` | Dominatorbaserad värdenumrering, konstantvikning, algebraiska förenklingar och kopiepropagering. |
-| **Gräns- & overfloweliminering** | `pass_check_elision` | Bevisar redundanta indexgräns- och overflowkontroller i loopar och raka block och eliminerar bevisat säkra kontroller. |
-| **CFG-förenkling & DCE** | `pass_cfg_dce` | Tar bort oanvända SSA-värden, förenklar konstanta grenar, slår ihop tomma hoppblock och rensar onåbar kod. |
+| **Mem2Reg / SROA** | `pass_mem2reg` | Promotes unexposed scalar `StackSlot` locations and fields in POD structs to pure SSA values and block parameters. |
+| **Unified SSA inlining** | `pass_inline` | Inlines small and leaf-like functions (including methods, generic instances, `Option`/`Result`, and views) directly in SSA MIR while preserving type and effect integrity (and avoids inlining functions containing `INTRINSIC_STATIC_BYTES`). |
+| **GVN & constant folding** | `pass_gvn_const_fold` | Dominator-based value numbering, constant folding, algebraic simplifications, and copy propagation. |
+| **Bounds & overflow elimination** | `pass_check_elision` | Proves redundant index-bounds and overflow checks in loops and straight-line blocks and eliminates provably safe checks. |
+| **CFG simplification & DCE** | `pass_cfg_dce` | Removes unused SSA values, simplifies constant branches, merges empty jump blocks, and eliminates unreachable code. |
 
-## Nativa instruktionsväljare och kodare
+## Native instruction selectors and encoders
 
-[`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr) sänker det optimerade
-SSA-programmet direkt till målplattformens egen instruktionsväljare och
-tillståndslösa kodare:
+[`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr) lowers the optimized SSA
+program directly to the target platform's own instruction selector and stateless
+encoder:
 
 - **ARM64 (`arm64-macos`, `arm64-linux`):**
   [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) →
@@ -71,8 +73,8 @@ tillståndslösa kodare:
   [`elf.ddr`](../selfhost/backend/elf.ddr) +
   [`dwarf.ddr`](../selfhost/backend/dwarf.ddr).
 - **x86-64 (`x86_64-linux`, `x86_64-windows`):**
-  [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) (nativ System V AMD64- och
-  Win64-ABI, linjär registerallokering, 0 `%r15`-registerbankemulering) →
+  [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) (native System V AMD64 and
+  Win64 ABI, linear register allocation, 0 `%r15` register-bank emulation) →
   [`x86_enc.ddr`](../selfhost/backend/x86_enc.ddr) →
   [`object_module.ddr`](../selfhost/backend/object_module.ddr) →
   [`elf.ddr`](../selfhost/backend/elf.ddr) /
@@ -80,25 +82,27 @@ tillståndslösa kodare:
   [`dwarf.ddr`](../selfhost/backend/dwarf.ddr).
 - **WebAssembly (`wasm32`, `wasm32-wasi`):**
   [`wasm_isel.ddr`](../selfhost/backend/wasm_isel.ddr) →
-  [`wasm_bytes.ddr`](../selfhost/backend/wasm_bytes.ddr) (nativa typade
-  Wasm-lokaler, strukturerat kontrollflöde, endast 2 globaler och per-signatur
+  [`wasm_bytes.ddr`](../selfhost/backend/wasm_bytes.ddr) (native typed Wasm
+  locals, structured control flow, only 2 globals, and per-signature
   `call_indirect`).
 
-## Inkrementell fragmentcache och verifiering
+## Incremental fragment cache and verification
 
-Modulen [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) implementerar
-en innehållshashad fragmentcache via `ssa_driver`s `cache_dir`-API. Varje
-funktionsfragment nycklas på SHA-256 av `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`,
-mål, `run_opt`, startflagga samt funktionens kanoniska HIR, refererade typer,
-direkta anropssignaturer och konstanter (däremot inte kompilatorbinärens
-identitet). Varma träffar återanvänder färdiga `ObjectModule`-fragment utan att
-köra om SSA-optimering eller ISel och ger byteidentiska resultat med rena
-byggen. I CLI:t (`driver.ddr`) skickas för närvarande en tom `cache_dir`, så
-`dunder build --incremental` väntar på inkoppling mot `ssa_fragments.ddr`.
-Läs mer i [snabba återbyggen och agentutdata](incremental.md) och
-[1.0-arkitekturspecifikationen](memory-safety-1.0.md).
+The module [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr)
+implements a content-hashed fragment cache via `ssa_driver`'s `cache_dir` API.
+Each function fragment is keyed on the SHA-256 of `"dunder-ssa-frag-v1"`,
+`FRAGMENT_VERSION`, target, `run_opt`, entry flag, plus the function's canonical
+HIR, referenced types, direct call signatures, and constants (though not the
+identity of the compiler binary). Warm hits reuse prebuilt `ObjectModule`
+fragments without rerunning SSA optimization or ISel and produce results
+byte-for-byte identical to clean builds. In the CLI (`driver.ddr`), an empty
+`cache_dir` is currently passed, so `dunder build --incremental` awaits wiring
+to `ssa_fragments.ddr`. Read more in [fast rebuilds and agent
+output](incremental.md) and [the 1.0 architecture
+specification](memory-safety-1.0.md).
 
-Hela SSA-kedjan verifieras via [SSA-enhetstesterna](../tests/ssa_all_units.ddr)
-(och [`tests/ssa_units.ddr`](../tests/ssa_units.ddr)),
-[FFI-/task-paritetssviten](../tests/suites/test_build_v2_ffi_tasks.ddr) och
+The entire SSA pipeline is verified via the [SSA unit
+tests](../tests/ssa_all_units.ddr) (and
+[`tests/ssa_units.ddr`](../tests/ssa_units.ddr)), [the FFI/task parity
+suite](../tests/suites/test_build_v2_ffi_tasks.ddr), and
 `./tools/verify-selfhost.sh`.

@@ -1,58 +1,58 @@
-# Minne och ägarskap
+# Memory and ownership
 
-Dunder frigör strängar, arraybuffertar och sammansatta värden under körning.
-Kompilatorn lägger in städning vid tilldelning, blockslut, retur, `break`
-och `continue`. Den genererade koden och minnespoolen följer med varje program
-på ARM64/macOS, ARM64/Linux, x86-64/Linux, x86-64/Windows samt Wasm32
-(`wasm32` och `wasm32-wasi`).
+Dunder frees strings, array buffers, and composite values at runtime.
+The compiler inserts cleanup at assignment, block exit, return, `break`,
+and `continue`. The generated code and memory pool are bundled with every
+program on ARM64/macOS, ARM64/Linux, x86-64/Linux, x86-64/Windows, and
+Wasm32 (`wasm32` and `wasm32-wasi`).
 
 
-I ett program byggt med `-g` anger standardfel källfil, rad, kolumn och
-operation vid heltalsspill (status 101) och index utanför en array eller vy
-(status 103). Positionen avser operatorn eller den inledande hakparentesen,
-även när felet uppstår i en importerad modul.
+In a program built with `-g`, standard error reports source file, line, column,
+and operation on integer overflow (status 101) and out-of-bounds array or view
+indexing (status 103). The location refers to the operator or the opening
+square bracket, even when the error occurs in an imported module.
 
-## Ägare, lån och kloning
+## Owners, borrows, and cloning
 
-En bindning är oföränderlig utan `mut`. Muterbarhet anger vilka ändringar
-som är tillåtna; ägarskap anger vem som ska frigöra värdet.
+A binding is immutable without `mut`. Mutability specifies which modifications
+are allowed; ownership specifies who must free the value.
 
-| Användning | Regel |
+| Usage | Rule |
 | --- | --- |
-| `b := a`, tilldelning, retur och konstruktion | Flyttar resursägande värden till mottagaren. |
-| Vanlig funktionsparameter | Lånar strängar och aggregat för läsning under anropet. |
-| `r := &place` | Namnger ett oföränderligt läslån. Läsningar i en loop kan upprepas. En läsning i `defer` håller lånet vid liv till blockslut. |
-| `&mut value` | Exklusivt skrivlån av muterbar lagring, lokalt eller vid anrop. |
-| `move`-parameter och `consume(move value)` | Funktionen tar över ägarskapet. |
-| `value.clone()` | Skapar en ytterligare ägare uttryckligen. |
-| Vanlig `for value in values` | Läslån av samlingen under loopen. |
+| `b := a`, assignment, return, and construction | Moves resource-owning values to the recipient. |
+| Regular function parameter | Borrows strings and aggregates for reading during the call. |
+| `r := &place` | Names an immutable read borrow. Reads in a loop can repeat. A read in `defer` keeps the borrow alive until block exit. |
+| `&mut value` | Exclusive write borrow of mutable storage, locally or at a call. |
+| `move` parameter and `consume(move value)` | The function takes over ownership. |
+| `value.clone()` | Explicitly creates an additional owner. |
+| Regular `for value in values` | Read borrow of the collection during the loop. |
 
-Regeln för flytt gäller `string`, dynamiska arrayer (`[]T`), iteratorer,
-`&mut T`, fångande closures (`Fn`, `FnMut`, `FnOnce`) samt fasta arrayer `[T; N]`, structar och enums som innehåller
-flyttbundna värden (inklusive `Map`, `Set` och `@resource`). Tal, bool, runes, pekare, rena
-funktionspekare (`fn(...)`), delade vyer (`&T`, `&str`, `&[]T`), fältlösa enums och `Copy`-värden (nästlade structar,
-tupler, data-enums och fasta arrayer `[T; N]` vars element är `Copy`) kopieras i stället vid tilldelning och retur.
-`&str` och `&[]T` är förstklassiga 2-ords `Copy`-värden `(ptr, len)` (16 byte på 64-bitars nativa mål, 8 byte på `wasm32`) som skickas och returneras direkt i register utan stackbeskrivare.
-En vanlig `Fn(...)` får inte fånga en icke-klonbar `@resource` genom värde (`E3099`;
-använd i stället `move fn[...]` för `FnOnce` eller `fn[mut ...]` för `FnMut`),
-implementerar `Clone` via referensräkning i miljön och får inte lämna sitt
-scope som ägt structfält när den innehåller lånade fångster (`E3001`). Anrop av
-`FnMut` kräver `mut`-bindning eller `&mut`-åtkomst. `FnMut` och `FnOnce` är
-aldrig `Clone`. `Copy`-structar, tupler, data-enums och fasta arrayer `[T; N]`
-av POD-element lagras som platta inline-värden på stacken (utan heapallokering
-eller referensräkning), och lån (`&T`/`&mut T`) passerar buffertpekaren direkt
-(`T*`) på samma sätt som för `@repr(C)`. Samma platta POD-värden lagras dessutom
-avboxade direkt intill varandra i bufferten för `[]T`, `[T; N]`, `Map` och `Set`
-utan separata elementallokeringar. Typens ägarskap bestämmer kopierings- och
-flyttreglerna.
+The move rule applies to `string`, dynamic arrays (`[]T`), iterators,
+`&mut T`, capturing closures (`Fn`, `FnMut`, `FnOnce`), as well as fixed arrays `[T; N]`, structs, and enums containing
+values with move semantics (including `Map`, `Set`, and `@resource`). Numbers, booleans, runes, pointers, pure
+function pointers (`fn(...)`), shared views (`&T`, `&str`, `&[]T`), fieldless enums, and `Copy` values (nested structs,
+tuples, data enums, and fixed arrays `[T; N]` whose elements are `Copy`) are instead copied on assignment and return.
+`&str` and `&[]T` are first-class 2-word `Copy` values `(ptr, len)` (16 bytes on 64-bit native targets, 8 bytes on `wasm32`) passed and returned directly in registers without stack descriptors.
+A regular `Fn(...)` may not capture a non-cloneable `@resource` by value (`E3099`;
+use `move fn[...]` for `FnOnce` or `fn[mut ...]` for `FnMut` instead),
+implements `Clone` via environment reference counting, and may not escape its
+scope as an owned struct field when it contains borrowed captures (`E3001`). Calling
+`FnMut` requires a `mut` binding or `&mut` access. `FnMut` and `FnOnce` are
+never `Clone`. `Copy` structs, tuples, data enums, and fixed arrays `[T; N]`
+of POD elements are stored as flat inline values on the stack (without heap allocation
+or reference counting), and borrows (`&T`/`&mut T`) pass the buffer pointer directly
+(`T*`) in the same way as for `@repr(C)`. The same flat POD values are also stored
+unboxed and contiguously in the buffer for `[]T`, `[T; N]`, `Map`, and `Set`
+without separate element allocations. The type's ownership determines the copy and
+move rules.
 
-### Unika externa resurser
+### Unique external resources
 
-`@resource` på en struct anger att värdet äger en unik extern resurs,
-även när representationen bara består av heltal eller pekare. Värdet och
-aggregat som innehåller det flyttas; `.clone()` och replikering av en
-sådan resurs avvisas. Vanliga parametrar lånar fortfarande för läsning.
-Markeringen är skild från `opaque`, som styr åtkomst till representationen.
+`@resource` on a struct indicates that the value owns a unique external resource,
+even when its representation consists only of integers or pointers. The value and
+aggregates containing it are moved; `.clone()` and replication of such a
+resource are rejected. Regular parameters still borrow for reading.
+The annotation is distinct from `opaque`, which controls access to the representation.
 
 ```dunder
 @resource
@@ -67,74 +67,74 @@ fn main() {
 }
 ```
 
-Standardbibliotekets `TcpListener`, `TcpStream`, `StreamSet`, `UdpSocket`, `File`,
-`sqlite.Database`, kanaler (`Sender`/`Receiver`), `Child`,
+The standard library's `TcpListener`, `TcpStream`, `StreamSet`, `UdpSocket`, `File`,
+`sqlite.Database`, channels (`Sender`/`Receiver`), `Child`,
 `ChildSet`, `ChildStdin`, `ChildStdout`, `ChildStderr`, `FileReader`,
-`FileWriter` samt allokeringsbehållarna `Bump`, `OwnedBuf`, `Arena` och
-`FrozenArena` är sådana resurser. Allokator- och bufferttyperna i `std.alloc`
-(`OwnedBuf<A>`, `Bump<A>`, `Arena<A>`, `FrozenArena<A>`, `Capped<A>`, `Block`
-och `Layout`) är förseglade som `pub opaque struct` så att säker kod inte kan
-förfalska interna pekare, längder eller kapaciteter (läsåtkomst sker via säkra
-metoder som `.len()`, `.cap()`, `.size()`, `.align()`, `.used()` och `.remaining()`).
-Råa OS-filbeskrivaranrop i `std.sys` (`sys.net_read`, `sys.net_write`,
-`sys.net_close`, `sys.net_poll` och `sys.fd_*`) är `unsafe fn`; säker kod
-använder i stället ägda `@resource`-handtag i `std.net` och `std.fs`.
-Handtag som `TcpListener`, `TcpStream`, `UdpSocket`, `File` och `sqlite.Database`
-implementerar `unsafe impl Sendable` med strikt `move`-överföring mellan trådar
-(ingen kloning; sändarens ägarslot nollställs), medan trådsäkra synkroniseringshandtag
-som `Sender<T>`, `Receiver<T>`, `Published<T>`, `Semaphore`, `CancelToken`,
-`AtomicI64`, `AtomicBool` och `Waker` även deklarerar `unsafe impl Sync`.
-`task scope`-arbetsytor kan även äga `@resource(dispose)`-fält som stängs på
-ägarens tråd när scopet avslutas. Fil- och körningskapabiliteter som bara
-innehåller en sökväg kan däremot uttryckligen klonas.
-Lokala resurser i en worker följer scopets beviljade kapabiliteter och effektregler.
-Transport över en isolerad taskgräns kräver `Sendable`-värden; frysta ögonblicksbilder
-i `std.sync.Published<T>` och `task scope (shared ...)` kräver `T: Sendable + Sync`
-(se [Isolerade uppgifter](tasks.md)). Resurstyper använder Dunders vanliga structlayout
-och lagras som ägda värden.
+`FileWriter`, and the allocator containers `Bump`, `OwnedBuf`, `Arena`, and
+`FrozenArena` are such resources. The allocator and buffer types in `std.alloc`
+(`OwnedBuf<A>`, `Bump<A>`, `Arena<A>`, `FrozenArena<A>`, `Capped<A>`, `Block`,
+and `Layout`) are sealed as `pub opaque struct` so that safe code cannot
+forge internal pointers, lengths, or capacities (read access goes through safe
+methods such as `.len()`, `.cap()`, `.size()`, `.align()`, `.used()`, and `.remaining()`).
+Raw OS file descriptor calls in `std.sys` (`sys.net_read`, `sys.net_write`,
+`sys.net_close`, `sys.net_poll`, and `sys.fd_*`) are `unsafe fn`; safe code
+instead uses owned `@resource` handles in `std.net` and `std.fs`.
+Handles such as `TcpListener`, `TcpStream`, `UdpSocket`, `File`, and `sqlite.Database`
+implement `unsafe impl Sendable` with strict `move` transfer across threads
+(no cloning; the sender's ownership slot is zeroed), while thread-safe synchronization handles
+such as `Sender<T>`, `Receiver<T>`, `Published<T>`, `Semaphore`, `CancelToken`,
+`AtomicI64`, `AtomicBool`, and `Waker` also declare `unsafe impl Sync`.
+`task scope` workspaces can also own `@resource(dispose)` fields that are closed on
+the owner's thread when the scope exits. File and runtime capabilities that only
+contain a path can, by contrast, be explicitly cloned.
+Local resources in a worker follow the scope's granted capabilities and effect rules.
+Transfer across an isolated task boundary requires `Sendable` values; frozen snapshots
+in `std.sync.Published<T>` and `task scope (shared ...)` require `T: Sendable + Sync`
+(see [Isolated tasks](tasks.md)). Resource types use Dunder's standard struct layout
+and are stored as owned values.
 
-### Automatisk stängning
+### Automatic closing
 
-Med `@resource(dispose)` anropar kompilatorn den privata instansmetoden
-`fn dispose(&self)` eller `fn dispose(&mut self)` när det sista ägda värdet
-släpps. Metoden måste vara säker och returnera `()`. Den körs synkront före
-frigöring av structens fält och kan därför blockera om stängningsoperationen
-blockerar. Samma regel gäller vid blockslut, `return` (även av ett felvärde via `?`),
-`break`, `continue`, ersättning av ett värde och när ägaren finns i ett aggregat.
-Muterbar `dispose(&mut self)` gör att resurser som `FileReader`, `Bump` och
-`OwnedBuf` även kan dela på en explicit `.close()` eller `.release()` (medan
-`Arena` exponerar `.release_all()` och `FrozenArena` städas via
-`dispose(&mut self)`) och lämna värdet tomt utan dubbel frigöring.
+With `@resource(dispose)`, the compiler calls the private instance method
+`fn dispose(&self)` or `fn dispose(&mut self)` when the last owned value is
+dropped. The method must be safe and return `()`. It runs synchronously before
+the struct's fields are freed and can therefore block if the closing operation
+blocks. The same rule applies at block exit, `return` (including returning an error value via `?`),
+`break`, `continue`, value replacement, and when the owner resides in an aggregate.
+Mutable `dispose(&mut self)` allows resources such as `FileReader`, `Bump`, and
+`OwnedBuf` to also share an explicit `.close()` or `.release()` (while
+`Arena` exposes `.release_all()` and `FrozenArena` is cleaned up via
+`dispose(&mut self)`) and leave the value empty without double freeing.
 
-**Destrukturering, `dropck` och panikkontrakt (1.0):**
-- **Destrukturering och partiell flytt:** både partiell fältflytt (`r.fält`) och
-  full struct-destrukturering (`Res { ... } := move r`) av en `@resource(dispose)`-struct
-  är **förbjudna i säker kod överallt** eftersom `dispose()` annars skulle hoppas över.
-  Destrukturering tillåts enbart inuti `unsafe { ... }` i den deklarerande modulen
-  (till exempel `OwnedBuf::into_allocator` och `Arena::freeze` i `std.alloc`, där
-  modulen själv garanterar städkontraktet).
-- **Drop-check (`dropck`):** om en `@resource(dispose)`-typ (direkt eller transitivt)
-  lagrar lån håller kompilatorns `Drop`-punkt dessa ursprung levande fram till
-  städningen så att `dispose(&self)` aldrig kan läsa en redan ändrad eller frigjord
-  ägare. Vanliga structar, enums och vyer utan `dispose` är `may_dangle` — deras
-  implicita städning håller inte ursprungen vid liv efter sista användningen.
-- **Panik- och fällkontrakt (abort-only):** `panic()`, `assert()` samt runtimefällor
-  (heltalsspill `101`, heltalsdivision/rest med noll `102`, index utanför gräns `103`,
-  misslyckad `assert` `104`, `panic()`/strängallokering `105`,
-  `unreachable`/ogiltig UTF-8 `106`, flyttalsfälla `107`, okänd sluten enum `108`,
-  kapacitets-/minnesgräns `109`, användning efter frigöring / sentinel `-1` `110`,
-  ogiltig callback `111`, task-/deskriptorfälla `112`) avbryter processen omedelbart
-  utan stackupprullning — varken `defer` eller `dispose` körs vid en panik.
-  Återhämtningsbara fel uttrycks med `Result<T, E>` och `?`, som alltid rullar upp
-  i strikt LIFO-ordning (`task scope`-inväntan före yttre `defer` och `dispose`).
+**Destructuring, `dropck`, and panic contract (1.0):**
+- **Destructuring and partial move:** both partial field move (`r.field`) and
+  full struct destructuring (`Res { ... } := move r`) of a `@resource(dispose)` struct
+  are **forbidden in safe code everywhere** because `dispose()` would otherwise be skipped.
+  Destructuring is allowed only inside `unsafe { ... }` in the declaring module
+  (for example `OwnedBuf::into_allocator` and `Arena::freeze` in `std.alloc`, where
+  the module itself guarantees the cleanup contract).
+- **Drop-check (`dropck`):** if a `@resource(dispose)` type (directly or transitively)
+  stores borrows, the compiler's `Drop` point keeps those origins alive until
+  cleanup so that `dispose(&self)` can never read an already modified or freed
+  owner. Regular structs, enums, and views without `dispose` are `may_dangle` — their
+  implicit cleanup does not keep origins alive past their last use.
+- **Panic and trap contract (abort-only):** `panic()`, `assert()`, and runtime traps
+  (integer overflow `101`, integer division/remainder by zero `102`, out-of-bounds index `103`,
+  failed `assert` `104`, `panic()`/string allocation `105`,
+  `unreachable`/invalid UTF-8 `106`, floating-point trap `107`, unknown closed enum `108`,
+  capacity/memory limit `109`, use-after-free / sentinel `-1` `110`,
+  invalid callback `111`, task/descriptor trap `112`) abort the process immediately
+  without stack unwinding — neither `defer` nor `dispose` runs on a panic.
+  Recoverable errors are expressed with `Result<T, E>` and `?`, which always unwind
+  in strict LIFO order (`task scope` awaiting before outer `defer` and `dispose`).
 
-Flytt av hela resursen överför stängningsansvaret. Använd `replace` för
-att ta över ett ägt fält och lämna ett giltigt värde åt stängningsmetoden.
-En separat explicit `close(&mut self)` kan rapportera operationens
-resultat. Låt den markera resursen stängd när ansvaret försvinner och låt
-`dispose` kontrollera markeringen. `TcpListener`, `TcpStream`,
-`StreamSet` och `UdpSocket` använder en negativ filbeskrivare som markering.
-`@resource` utan metodnamn ger unikt ägarskap med explicit stängning.
+Moving the whole resource transfers closing responsibility. Use `replace` to
+take over an owned field and leave a valid value for the closing method.
+A separate explicit `close(&mut self)` can report the operation's
+result. Have it mark the resource closed when responsibility leaves, and have
+`dispose` check that marker. `TcpListener`, `TcpStream`,
+`StreamSet`, and `UdpSocket` use a negative file descriptor as the marker.
+`@resource` without a method name gives unique ownership with explicit closing.
 
 ```dunder
 fn total(values: []i32) -> i32 {
@@ -148,7 +148,7 @@ fn retain(move values: []i32) -> []i32 { values }
 fn main() {
     mut values: []i32 = [1, 2, 3]
     values.reserve(32)
-    _ := values.try_reserve(64) // fallible alternativ med ReserveStatus
+    _ := values.try_reserve(64) // fallible alternative with ReserveStatus
     print(total(values))
     print(total(values))
     independent := values.clone()
@@ -158,84 +158,84 @@ fn main() {
 }
 ```
 
-Användning efter flytt ger kompileringsfel. En `mut`-lokal kan få ett nytt
-värde efter flytt. Efter grenar måste värdet finnas på varje väg som når
-användningen; en loop måste återställa värden som behövs i nästa varv.
-Ett lånat resursvärde får inte flyttas till en ägd bindning, retur eller container.
-Välj en `move`-parameter när funktionen ska behålla indata, eller klona när
-det ska finnas två oberoende ägare. Läslån kan namnges lokalt enligt reglerna
-nedan. Funktioner kan även lämna tillbaka läs- och skrivlån från en parameter.
+Use after move produces a compile error. A `mut` local can be given a new
+value after a move. After branches, the value must exist on every path that reaches
+the use; a loop must restore values needed on the next iteration.
+A borrowed resource value may not be moved into an owned binding, return, or container.
+Choose a `move` parameter when the function should retain the input, or clone when
+there should be two independent owners. Read borrows can be named locally according to the rules
+below. Functions can also return read and write borrows from a parameter.
 
-Flytt av en dynamisk array behåller buffert och kapacitet. `.clone()` ger en
-oberoende buffert och klonar ägda barn rekursivt; klonens reservkapacitet
-behöver inte matcha originalets. Strängar är oföränderliga: deras uttryckliga
-kloner delar UTF-8-data genom referensräkning. Kloning av en sträng behöver
-därför ingen teckenkopia. Literaler ligger i programbilden.
+Moving a dynamic array preserves its buffer and capacity. `.clone()` produces an
+independent buffer and clones owned children recursively; the clone's spare capacity
+does not need to match the original's. Strings are immutable: their explicit
+clones share UTF-8 data via reference counting. Cloning a string therefore
+needs no character copy. Literals reside in the program image.
 
-Tilldelning utvärderar det nya värdet innan det gamla släpps. Varje ägd
-resurs frigörs en gång när dess ägare lämnar sitt scope. `pop` tar över det
-borttagna elementet. `clear` släpper elementen och behåller kapaciteten.
+Assignment evaluates the new value before dropping the old one. Each owned
+resource is freed once when its owner leaves scope. `pop` takes over the
+removed element. `clear` drops the elements and keeps the capacity.
 
-Element kan vara structar, enums med payload eller andra fasta och
-dynamiska arrayer. Dessa värden använder samma klonings- och cleanupregler
-i en samling som utanför den. Ändliga rekursiva värden, exempelvis
-`Node { children: []Node }`, kan klonas. Om ett nåbart barn är en
-`@resource` avvisas kloning och upprepade arrayliteraler statiskt.
-`for element in &values` lånar ägda element; `for element in move values`
-flyttar dem. Referenser och scratchvyer får inte lagras som arrayelement.
-Arrayer av ohanterade `@repr(C)`-structar och av POD-värden (kopierbara
-structar, tupler, data-enums och fasta arrayer `[T; N]`) lagrar elementen
-avboxade och direkt intill varandra i samma buffert utan separata
-heapallokeringar per element vid `push`, `pop`, `remove`, `swap`, `replace`,
-`clone`, skivning (`&values[a..b]`), `for`-loopar eller lagring i `Map` och `Set`.
-Fasta POD-arrayer `[T; N]` lagras dessutom helt på stacken även som fristående värden och literaler,
-och kopiering eller parameteröverföring av t.ex. `[f64; 2]` eller `[f32; 4]` gör noll heapallokeringar.
+Elements may be structs, enums with payload, or other fixed and
+dynamic arrays. These values use the same cloning and cleanup rules
+inside a collection as outside it. Finite recursive values, for example
+`Node { children: []Node }`, can be cloned. If any reachable child is a
+`@resource`, cloning and repeated array literals are rejected statically.
+`for element in &values` borrows owned elements; `for element in move values`
+moves them. References and scratch views may not be stored as array elements.
+Arrays of unmanaged `@repr(C)` structs and of POD values (copyable
+structs, tuples, data enums, and fixed arrays `[T; N]`) store elements
+unboxed and contiguously in the same buffer without separate per-element
+heap allocations during `push`, `pop`, `remove`, `swap`, `replace`,
+`clone`, slicing (`&values[a..b]`), `for` loops, or storage in `Map` and `Set`.
+Fixed POD arrays `[T; N]` are also stored entirely on the stack even as standalone values and literals,
+and copying or passing parameters such as `[f64; 2]` or `[f32; 4]` performs zero heap allocations.
 
-Giltiga dynamiska arrayer rymmer upp till `1 GiB / sizeof(T)` element (eller
-`268 435 456` för nollstora element), oberoende av minnespoolens storlek.
-Runtime kontrollerar önskat antal före växande allokering och begränsar
-dubblerad kapacitet till denna gräns. När en giltig befintlig kapacitet räcker
-bevisar den också att antalet ryms. Negativa eller för stora antal når
-kapacitetsfällan, kod 109 (eller returnerar `.Err`/felstatus från fallibla
-`try_reserve` med `ReserveStatus`).
+Valid dynamic arrays hold up to `1 GiB / sizeof(T)` elements (or
+`268,435,456` for zero-sized elements), regardless of the memory pool size.
+The runtime checks the requested count before growing an allocation and caps
+doubled capacity at this limit. When a valid existing capacity is sufficient,
+it also proves that the count fits. Negative or excessive counts hit
+the capacity trap, code 109 (or return `.Err`/error status from fallible
+`try_reserve` with `ReserveStatus`).
 
-Direkt iteration med `for byte in text.bytes()` eller
-`for scalar in text.runes()` kan strömma från en behållen strängsnapshot
-utan att skapa konverteringens mellanbuffert. Källan utvärderas en gång;
-att ersätta strängen under loopen ändrar inte värdena som återstår.
-En lagrad konvertering är fortfarande en självständig array. Dolda
-mellanbuffertars allokering och resursåtgång är implementationsdetaljer;
-uttryckliga kapacitetskontroller och fel för index eller UTF-8 behålls.
+Direct iteration with `for byte in text.bytes()` or
+`for scalar in text.runes()` can stream from a retained string snapshot
+without creating the conversion's intermediate buffer. The source is evaluated once;
+replacing the string during the loop does not alter the remaining values.
+A stored conversion is still an independent array. Hidden
+intermediate buffers' allocation and resource usage are implementation details;
+explicit capacity checks and errors for indices or UTF-8 are preserved.
 
-Temporära resursägare överförs direkt till mottagaren. Skriv `move value`
-när ett redan lagrat värde lämnas till en ägande funktionsparameter.
-En ny ägare som skapas av ett anrop eller en literal kan lämnas direkt.
-Optimeringsflaggor ändrar inte reglerna för lån, flytt eller frigöring.
+Temporary resource owners are transferred directly to the recipient. Write `move value`
+when an already stored value is passed to an owning function parameter.
+A new owner created by a call or literal can be passed directly.
+Optimization flags do not change the rules for borrowing, moving, or freeing.
 
-Samma regel gäller icke-adresserbara uttryckstemporärers privata
-implementationslagring. Kompilatorn får hålla deras värden i register;
-resursfel för stacklagring som då aldrig skapas är inte garanterade.
-Detta tillåter inte att ta bort adresserbara källobjekt, uttryckliga
-allokeringar eller anropsargument. Deras giltiga adresser,
-utvärderingsordning och uttryckliga kontroller
-behålls. Rå maskinkods stackåtkomster får ingen sådan garanti av sitt
-instruktionsmönster. Okänd stacktrafik, SP-observationer och anrop kräver
-egna bevis innan deras fysiska stackförlopp får ändras.
+The same rule applies to the private implementation storage of non-addressable
+expression temporaries. The compiler may keep their values in registers;
+resource failures for stack storage that is never created are not guaranteed.
+This does not permit removing addressable source objects, explicit
+allocations, or call arguments. Their valid addresses,
+evaluation order, and explicit checks are
+preserved. Raw machine code's stack accesses receive no such guarantee from their
+instruction pattern. Unknown stack traffic, SP observations, and calls require
+their own proofs before their physical stack behavior may be changed.
 
-I `text + change(&mut text)` behåller vänsterledet strängen som lästes före
-funktionsanropet. Samma utvärderingsordning gäller för argument, index och
-snittgränser. En retur bevarar sitt resultat medan funktionen städar sina
-lokaler. Ett fatalt runtimefel avslutar processen eller avbryter Wasm-anropet.
+In `text + change(&mut text)`, the left-hand side retains the string that was read before
+the function call. The same evaluation order applies to arguments, indices, and
+slice bounds. A return preserves its result while the function cleans up its
+locals. A fatal runtime error terminates the process or aborts the Wasm call.
 
-### Lokala läslån och intervallvyer
+### Local read borrows and range views
 
-`r := &owner.field` och `r := &values[index]` skapar lokala referenser med härledd eller explicit typ (`r: &i32 = &values[0]`), och `mut r: &T` kan bindas om lokalt (`r = &annan`) varvid det tidigare ursprunget omedelbart släpps vid full överskrivning.
-Lånekontrollen arbetar som icke-lexikal livstidsanalys (**CFG-NLL / Polonius-lik** ursprungspropagering över kontrollflödesgrafen utan tokenskanning):
-- Ett lån upphör exakt efter sin sista nåbara användning i kontrollflödesgrafen. Ömsesidigt uteslutande `if`/`else`-grenar (exempelvis `if c { v.push(3) } else { print(r) }`) och sammanfallande fält- eller parameternamn (`Foo { r: 1 }`) ger inga falska konflikter.
-- Läsningar i loopar bevarar lånet längs bakåtkanter, och läsningar i `defer` håller både ägare och lån vid liv längs **varje** utgångsväg (`return`, `?`, `break`, `continue` och normalt blockslut).
-- **Invarians bakom `&mut`:** ursprung som ingår i `T` bakom `&mut T` eller `&mut FnMut` är bidirektionellt invarianta (`O_a <-> O_b`). Det förhindrar att ett kortlivat lokalt lån skrivs in i en mer långlivad ägare genom en muterbar referens. I Dunder 1.0 tillåts lokal ombindning (`mut r: &T` samt `&mut`-ombindning av lokala poster inom samma funktion), medan överskrivning av lagrade lånefält genom en `&mut`-funktionsparameter (t.ex. `fn set(dst: &mut Holder, val: &i32)`) avvisas.
-- **Tvåfaslån (`TwoPhaseMut`):** används strikt för implicita `&mut self`-metodmottagare (t.ex. `v.push(v.len)`). Under argumentutvärderingen tillåts delade läsningar av mottagaren, medan skrivningar, flyttar, `&mut` och ett andra tvåfaslån (`v.push(v.pop())`) avvisas; vid anropspunkten aktiveras lånet till fullt `Mut` och kontrolleras på nytt mot aktiva lån (så `v.push_ref(&v[0])` avvisas).
-- **Återlån och utvärderingsordning:** sammansatta uttryck — anropsargument, binära operatorer (inklusive `&str ==`/`!=`), snittgränser, structliteraler och `replace` — utvärderas strikt från vänster till höger med levande lån i temporärer. Återlån genom ett `&mut`-alias (`&*r`, `&mut *r`, `&r[0]`) kopplas till den underliggande ägaren så att motstridiga ändringar via aliaset fångas enhetligt.
+`r := &owner.field` and `r := &values[index]` create local references with an inferred or explicit type (`r: &i32 = &values[0]`), and `mut r: &T` can be rebound locally (`r = &other`), immediately releasing the previous origin upon full overwrite.
+Borrow checking operates as non-lexical lifetime analysis (**CFG-NLL / Polonius-like** origin propagation over the control-flow graph without token scanning):
+- A borrow ends immediately after its last reachable use in the control-flow graph. Mutually exclusive `if`/`else` branches (for example `if c { v.push(3) } else { print(r) }`) and colliding field or parameter names (`Foo { r: 1 }`) cause no false conflicts.
+- Reads in loops preserve the borrow along back edges, and reads in `defer` keep both owners and borrows alive along **every** exit path (`return`, `?`, `break`, `continue`, and normal block exit).
+- **Invariance behind `&mut`:** origins included in `T` behind `&mut T` or `&mut FnMut` are bidirectionally invariant (`O_a <-> O_b`). This prevents a short-lived local borrow from being written into a longer-lived owner through a mutable reference. In Dunder 1.0, local rebinding (`mut r: &T` and `&mut` rebinding of local records within the same function) is allowed, while overwriting stored borrow fields through a `&mut` function parameter (e.g. `fn set(dst: &mut Holder, val: &i32)`) is rejected.
+- **Two-phase borrows (`TwoPhaseMut`):** used strictly for implicit `&mut self` method receivers (e.g. `v.push(v.len)`). During argument evaluation, shared reads of the receiver are permitted, whereas writes, moves, `&mut`, and a second two-phase borrow (`v.push(v.pop())`) are rejected; at the call point, the borrow is activated to full `Mut` and re-checked against active borrows (so `v.push_ref(&v[0])` is rejected).
+- **Reborrows and evaluation order:** compound expressions — call arguments, binary operators (including `&str ==`/`!=`), slice bounds, struct literals, and `replace` — are evaluated strictly left-to-right with live borrows in temporaries. Reborrows through a `&mut` alias (`&*r`, `&mut *r`, `&r[0]`) are linked to the underlying owner so that conflicting mutations via the alias are caught uniformly.
 
 ```dunder
 fn main() {
@@ -248,141 +248,141 @@ fn main() {
         assert(independent[0] == 20)
     }
     values[1] = 21
-    text := "xå🌍y"
+    text := "xé🌍y"
     utf8: &str = &text[1..7]
-    assert(utf8.len == 6 && utf8 == "å🌍" && utf8[0] == 195)
+    assert(utf8.len == 6 && utf8 == "é🌍" && utf8[0] == 195)
 }
 ```
 
-`&values[start..end]` har typen `&[]T` för arrayens elementtyp. Det fungerar
-för fasta och dynamiska arrayer och för delintervall av en befintlig vy.
-`&text[start..end]` och `text.as_str()` ger en scope-bunden lånad UTF-8-strängvy
-av typen `&str` utan livstidsannotationer och utan ny strängallokering (med
-`.as_bytes()` för att se motsvarande `&[]u8`).
-Båda gränserna utvärderas en gång i källordning. Intervallet måste uppfylla
-`0 <= start <= end <= len`, annars blir runtime-status 103. För text krävs
-dessutom UTF-8-gränser, även för ett tomt intervall; ett brott ger 106 efter
-att intervallgränserna kontrollerats.
+`&values[start..end]` has type `&[]T` for the array's element type. It works
+for fixed and dynamic arrays and for subranges of an existing view.
+`&text[start..end]` and `text.as_str()` produce a scope-bound borrowed UTF-8 string view
+of type `&str` without lifetime annotations and without a new string allocation (with
+`.as_bytes()` to inspect the corresponding `&[]u8`).
+Both bounds are evaluated once in source order. The range must satisfy
+`0 <= start <= end <= len`, otherwise runtime status is 103. Text additionally requires
+UTF-8 boundaries, even for an empty range; a violation gives 106 after
+the range bounds have been checked.
 
-Vyn pekar på originalets element, skapar ingen heapbuffert och behåller
-ingen ägare genom referensräkning. `len` och `cap()` för `&[]T` ger vyns
-längd, medan `&str.len` ger antalet UTF-8-byte. Varken skrivning genom vyn,
-storleksändring eller `&mut str` är tillåten. En uttrycklig `.clone()` (eller `.str()`/`.to_string()`)
-på en `&str` skapar en ägd `string`, medan `.clone()` på `&[]T` ger `[]T`. Vyns livslängd skyddas i stället av lånet.
+The view points to the original's elements, creates no heap buffer, and retains
+no owner via reference counting. `len` and `cap()` for `&[]T` return the view's
+length, while `&str.len` gives the number of UTF-8 bytes. Neither writing through the view,
+resizing, nor `&mut str` is allowed. An explicit `.clone()` (or `.str()`/`.to_string()`)
+on a `&str` creates an owned `string`, while `.clone()` on `&[]T` produces `[]T`. The view's lifetime is instead protected by the borrow.
 
-Ett aktivt lån av ett structfält tillåter ändring och flytt av oberoende
-syskonfält. Flytt, `replace`, skrivning eller ett skrivlån som överlappar
-den lånade platsen avvisas, inklusive ändring av hela roten. Ett lån av
-ett arrayelement eller delintervall låser konservativt hela arrayen.
-Återlån följer den ursprungliga ägaren, även genom flera lokala alias.
+An active borrow of a struct field permits modification and moving of independent
+sibling fields. Moving, `replace`, writing, or a write borrow that overlaps
+the borrowed place is rejected, including modifying the entire root. A borrow of
+an array element or subrange conservatively locks the entire array.
+Reborrows follow the original owner, even across multiple local aliases.
 
-Temporära uttryck kan lånas under ett anrop, exempelvis `read(&f())` eller
-`sum(&[1, 2])`. Ägaren hålls då levande genom argumentutvärderingen och
-anropet. `r := &f()` och `r := &[1, 2]` avvisas: en lokal referens förlänger
-inte en temporärs livslängd. Samma regel gäller för resultatet av ett anrop
-som returnerar ett lån från temporären.
+Temporary expressions may be borrowed during a call, for example `read(&f())` or
+`sum(&[1, 2])`. The owner is then kept alive through argument evaluation and
+the call. `r := &f()` and `r := &[1, 2]` are rejected: a local reference does not
+extend a temporary's lifetime. The same rule applies to the result of a call
+that returns a borrow from the temporary.
 
-Nya lokala lån får inte lämnas till en funktion som kan exponera deras
-lagring som råpekare, inte heller genom indirekta anrop. Explicit `unsafe`
-kan observera adressen direkt, exempelvis med `addr(&view[0])` i ett
-identitetsprov; råpekaren följer då kontraktet för `unsafe`.
+New local borrows may not be passed to a function that can expose their
+storage as raw pointers, nor through indirect calls. Explicit `unsafe`
+can observe the address directly, for example with `addr(&view[0])` in an
+identity check; the raw pointer then follows the `unsafe` contract.
 
-### Lån i structar och enums
+### Borrows in structs and enums
 
-Delade och exklusiva lån kan ingå i structfält och enumpayloads, även via nästlade typer (inklusive `Option<&mut T>`, `Result<&str, E>` och användardefinierade markörer).
-En funktion som returnerar ett sådant värde anger källan med `from` när det finns flera möjliga källparametrar.
-Lokala värden — även från `if`- och `match`-uttryck (`r := if c { &a } else { &b }`) — kan låna från flera ägare; varje ägare förblir lånad till sista nåbara användningen. Vid retur måste samtliga ursprung härstamma från den deklarerade `from`-källan. Fältlösa enumvarianter som `.None` och `.Err` har ingen ägare (och `Option<extern "..." fn(...)>` använder nollpekaroptimering). Matchning och destrukturering bevarar sambandet med den ursprungliga lagringen.
+Shared and exclusive borrows may appear in struct fields and enum payloads, including via nested types (such as `Option<&mut T>`, `Result<&str, E>`, and user-defined markers).
+A function returning such a value specifies the source with `from` when there are multiple possible source parameters.
+Local values — even from `if` and `match` expressions (`r := if c { &a } else { &b }`) — may borrow from multiple owners; each owner remains borrowed until the last reachable use. On return, all origins must derive from the declared `from` source. Fieldless enum variants such as `.None` and `.Err` have no owner (and `Option<extern "..." fn(...)>` uses null-pointer optimization). Pattern matching and destructuring preserve the link to the original storage.
 
-Ett värde med lån kan bindas lokalt och skickas och returneras mellan funktioner.
-Arrayelement, ägda `Fn`-structfält (`E3001`), closures som lämnar scopet och taskgränser kräver fristående värden.
-Eftersom `&str` och `&[]T` är 2-ords `Copy`-värden `(ptr, len)` utan lokal stackramsbeskrivare kan även `Option<&str>`, `Result<&str, E>`, tupler och structar som lagrar delvyer returneras direkt när underliggande ägare anges med `from`.
+A value containing borrows may be bound locally and passed and returned between functions.
+Array elements, owned `Fn` struct fields (`E3001`), escaping closures, and task boundaries require standalone values.
+Because `&str` and `&[]T` are 2-word `Copy` values `(ptr, len)` without a local stack-frame descriptor, `Option<&str>`, `Result<&str, E>`, tuples, and structs storing slice views can also be returned directly when the underlying owner is specified with `from`.
 
-### Fält, element och begränsningar
+### Fields, elements, and restrictions
 
-Ett ägt managed-fält kan flyttas ut ur en lokal eller ett färskt returvärde
-utan datakopia. Oberoende fält, även nästlade, kan flyttas separat. Efter en
-fältflytt får syskonfält fortfarande läsas och ändras; läsning, lån eller
-flytt av hela föräldern kräver att alla dess fält är initierade. Tilldelning
-till ett muterbart fält återinitierar det fältets subträd; tilldelning till
-hela bindningen återinitierar allt. Grenar och loopkanter följer samma
-fältplatser, och vid villkorliga partiella fältflyttar eller självtilldelning
-(`b.r = b.r`) på vanliga structar med `@resource(dispose)`-fält elaborerar
-kompilatorn fältvisa `FieldDropFlag`-droppar så att kvarvarande fält frigörs
-exakt en gång vid cleanup.
-Flytt ur ett lån avvisas.
-Arrayelement kan flyttas ut ur en dynamisk array med `pop` eller
-`remove(index)`. `remove` överför ägarskapet till returvärdet och flyttar
-efterföljande element åt vänster inom samma buffert. Kvarvarande element
-behåller sin ordning och sina ägare. `.clone()` skapar en uttrycklig kopia
-av ett element eller ett inline-fält i C-layout.
-`values.swap(i, j)` byter element på plats utan kloning eller referensräkning.
-`swap(&mut a, &mut b)` byter två initierade ägare av samma typ, även bakom muterbara parametrar. Platserna måste vara åtskilda och båda indexuttrycken utvärderas före bytet.
+An owned managed field may be moved out of a local or a fresh return value
+without a data copy. Independent fields, including nested ones, may be moved separately. After a
+field move, sibling fields may still be read and modified; reading, borrowing, or
+moving the entire parent requires all of its fields to be initialized. Assigning
+to a mutable field reinitializes that field's subtree; assigning to
+the whole binding reinitializes everything. Branches and loop edges track the same
+field places, and on conditional partial field moves or self-assignment
+(`b.r = b.r`) on regular structs with `@resource(dispose)` fields, the
+compiler elaborates per-field `FieldDropFlag` drops so that remaining fields are freed
+exactly once at cleanup.
+Moving out of a borrow is rejected.
+Array elements may be moved out of a dynamic array with `pop` or
+`remove(index)`. `remove` transfers ownership to the return value and shifts
+subsequent elements left within the same buffer. Remaining elements
+keep their order and their owners. `.clone()` creates an explicit copy
+of an element or an inline field in C layout.
+`values.swap(i, j)` swaps elements in place without cloning or reference counting.
+`swap(&mut a, &mut b)` swaps two initialized owners of the same type, even behind mutable parameters. The places must be distinct and both index expressions are evaluated before the swap.
 
-`replace(&mut place, replacement)` installerar ett nytt värde och returnerar
-den tidigare ägaren. Destinationen måste vara initierad och muterbar och kan
-vara en lokal, ett fält, ett arrayelement eller lagring bakom en `&mut`-parameter.
-Ett redan lagrat resursägande ersättningsvärde kräver `move value`; ett färskt
-uttryck eller en uttrycklig klon kan lämnas direkt. Destinationen och dess
-index utvärderas en gång före ersättningsuttrycket. Det senare får inte
-flytta eller mutera destinationens rot. Båda operanderna är färdigutvärderade
-innan själva bytet, och inget anrop ser en oinitierad lucka.
+`replace(&mut place, replacement)` installs a new value and returns
+the previous owner. The destination must be initialized and mutable and may
+be a local, a field, an array element, or storage behind a `&mut` parameter.
+An already stored resource-owning replacement value requires `move value`; a fresh
+expression or an explicit clone can be passed directly. The destination and its
+indices are evaluated once before the replacement expression. The latter may not
+move or mutate the destination's root. Both operands are fully evaluated
+before the swap itself, and no call observes an uninitialized gap.
 
-För managed-värden överförs befintliga buffertar, adresser och kapaciteter.
-Inline C-lagring och fasta POD-arraylån behöver i stället en självständig
-bytekopia av returvärdet. Scratchlagring stöds inte av `replace`.
-Det finns ingen generell `take` med implicit standardvärde: en ersättare
-måste vara ett uttryckligen valt giltigt värde, även för `@resource`.
+For managed values, existing buffers, addresses, and capacities are transferred.
+Inline C storage and fixed POD array borrows instead require an independent
+byte copy of the return value. Scratch storage is not supported by `replace`.
+There is no general `take` with an implicit default value: a replacement
+must be an explicitly chosen valid value, even for `@resource`.
 
-Vanlig `for` och `match` lånar. Ett aktivt lån under `for x in record.field`
-eller `match record.enum_field` låser enbart det lånade fältets sökväg, så
-oberoende syskonfält kan fortfarande ändras eller växa med `.push(...)`.
-`for value in move values` respektive `match move value` överför ägaren direkt.
-Loopbindningen i `for value in move values` (samt vid iteration över en ägd
-temporär array, `for value in make_values()`) och en färsk fältprojektion
-från ett temporärt uttryck (`make_pair().left`) känns igen som färska ägda
-värden vid `push`, `replace` och ägande parametrar utan att extra `move`
-behövs; lagrade lokaler och fält på namngivna ägare kräver fortfarande
-`move value` (eller `.clone()` för klonbara värden).
-`for value in values.iter()` lånar också; en lagrad ägande iterator skapas
-från `(move values).iter()` eller `values.clone().iter()`.
+Regular `for` and `match` borrow. An active borrow under `for x in record.field`
+or `match record.enum_field` locks only the borrowed field's path, so
+independent sibling fields can still be modified or grown with `.push(...)`.
+`for value in move values` and `match move value` transfer the owner directly.
+The loop binding in `for value in move values` (as well as when iterating over an owned
+temporary array, `for value in make_values()`) and a fresh field projection
+from a temporary expression (`make_pair().left`) are recognized as fresh owned
+values at `push`, `replace`, and owning parameters without needing an extra
+`move`; stored locals and fields on named owners still require
+`move value` (or `.clone()` for cloneable values).
+`for value in values.iter()` also borrows; a stored owning iterator is created
+from `(move values).iter()` or `values.clone().iter()`.
 
-`match &mut pages[i]` lånar variantens nyttolast exklusivt. I en arm som
-`.Ready(n) => { n.value += 1 }` ändras posten i den ursprungliga arrayen.
-Ett delat mönster kan lämna en strängvy från ett fält när mottagaren äger
-fältet och returkontraktet anger `from self`.
+`match &mut pages[i]` borrows the variant's payload exclusively. In an arm such as
+`.Ready(n) => { n.value += 1 }`, the record in the original array is modified.
+A shared pattern can return a string view from a field when the receiver owns
+the field and the return contract specifies `from self`.
 
-Ett uppslag med returtypen `Option<&mut i32> from self` kan ge
-`.Some(&mut self.values[i])` eller `.None`. Värdet i `.Some` håller
-ägaren exklusivt lånad fram till sin sista användning. Matcha resultatet
-direkt eller använd `match move` för ett namngivet resultat; i `.Some(m) => { m.clear() }`
-återlånas `*m` för metodanrop och `&mut m` utan att flytta `m`.
-I en `match`-arm med guard hålls matchningsämnet under ett delat `Shared`-lån
-genom hela guarden, så guarden får varken mutera eller flytta ut bindningar (`if take(move v)` avvisas);
-först efter att guarden godkänts gäller vanliga flyttregler i armkroppen.
+A lookup with return type `Option<&mut i32> from self` can return
+`.Some(&mut self.values[i])` or `.None`. The value inside `.Some` keeps
+the owner exclusively borrowed until its last use. Match the result
+directly or use `match move` for a named result; in `.Some(m) => { m.clear() }`,
+`*m` is reborrowed for method calls and `&mut m` without moving `m`.
+In a `match` arm with a guard, the match subject is held under a shared `Shared` borrow
+throughout the guard, so the guard may neither mutate nor move out bindings (`if take(move v)` is rejected);
+only after the guard succeeds do normal move rules apply in the arm body.
 
-Även vanlig `match värde` (eller `match s.fält`) över en namngiven lokal eller
-ett ägt structfält tillåter att en arm flyttar ut en ägd eller `@resource`-nyttolast
-genom dess mönsterbindning (exempelvis `failure = e` i `.Err(e)`, `taken := c`
-eller `out.push(move c)` i `.Ok(c)`), på samma sätt som en partiell fältflytt:
-- Själva flytten förbrukar motsvarande ägarskapssökväg från den matchade roten
-  längs den armen, medan armar som bara läser eller divergerar (`return`,
-  `break`, `continue`) lämnar ämnet orört.
-- Gräns mot fältflyttar och lånade källor: en flytt ur `match` kräver ett ägt,
-  oindexerat ämne (inte en parameter/referens `fn f(r: Result<...>)`,
-  `match &r`, `match arr[i]` eller fält inuti en `@resource(dispose)`-struct
-  med automatisk stängning).
-- `.Ok(mut x)` skapar en muterbar bindning och kräver `match move ...` eller ett
-  färskt ägt uttryck (annars föreslås `match move` eller lokal kopia/`clone` för
-  klonbara typer). Icke-klonbara `@resource`-typer föreslår aldrig `.clone()`
-  i någon ägarskaps- eller lånediagnostik.
-Ägare som ett aktivt `defer` behöver måste vara initierade och olåsta för flytt
-längs varje väg som når `defer`-blocket — inklusive tidig `return`, `?`, `break` och `continue`.
+Even regular `match value` (or `match s.field`) over a named local or
+an owned struct field allows an arm to move out an owned or `@resource` payload
+through its pattern binding (for example `failure = e` in `.Err(e)`, `taken := c`,
+or `out.push(move c)` in `.Ok(c)`), in the same way as a partial field move:
+- The move itself consumes the corresponding ownership path from the matched root
+  along that arm, while arms that only read or diverge (`return`,
+  `break`, `continue`) leave the subject untouched.
+- Boundary with field moves and borrowed sources: a move out of `match` requires an owned,
+  unindexed subject (not a parameter/reference `fn f(r: Result<...>)`,
+  `match &r`, `match arr[i]`, or fields inside a `@resource(dispose)` struct
+  with automatic closing).
+- `.Ok(mut x)` creates a mutable binding and requires `match move ...` or a
+  fresh owned expression (otherwise `match move` or a local copy/`clone` is suggested for
+  cloneable types). Non-cloneable `@resource` types never suggest `.clone()`
+  in any ownership or borrow diagnostics.
+Owners required by an active `defer` must be initialized and unlocked for moving
+along every path that reaches the `defer` block — including early `return`, `?`, `break`, and `continue`.
 
-Arrayrepetition som `[text; 4]` är en uttrycklig replikering: initialiseraren
-utvärderas och konsumeras en gång, även om antalet är noll. Skriv
-`[text.clone(); 4]` när den befintliga strängägaren ska finnas kvar.
+Array repetition such as `[text; 4]` is an explicit replication: the initializer
+is evaluated and consumed once, even if the count is zero. Write
+`[text.clone(); 4]` when the existing string owner should remain.
 
-## Returnerade läslån
+## Returned read borrows
 
 ```dunder
 fn window(data: &[]u8, start: i32, end: i32) -> &[]u8 {
@@ -390,71 +390,71 @@ fn window(data: &[]u8, start: i32, end: i32) -> &[]u8 {
 }
 ```
 
-`window` kan lämna tillbaka en del av anroparens buffert. En funktion med
-flera delade parametrar anger källan med `from namn` efter returtypen.
-Samtliga returvägar måste kunna härledas till samma parameter. Ett fält,
-ett arrayelement, ett lokalt alias till parametern eller ett vidarebefordrat
-anrop kan alla uppfylla det kravet. Lokala ägare, råpekare och
-`move`-parametrar ger ingen sådan livstid.
+`window` can return part of the caller's buffer. A function with
+multiple shared parameters specifies the source with `from name` after the return type.
+All return paths must be derivable to the same parameter. A field,
+an array element, a local alias to the parameter, or a forwarded
+call can all satisfy that requirement. Local owners, raw pointers, and
+`move` parameters provide no such lifetime.
 
-Om anroparen binder resultatet till en lokal gäller lånet fram till
-referensens sista nåbara användning i kontrollflödesgrafen, med samma regler för loopar och
-`defer` som för direkta läslån. Det skyddar hela
-platsen som lämnades som källargument. Den som skickar `&record.bytes` kan
-alltså fortfarande ändra ett oberoende fält i `record`. Ett arrayintervall
-delar elementlagringen med originalet och returneras som ett 2-ords `Copy`-värde `(ptr, len)` i register utan lokal stackbeskrivare. I
-`unsafe` observerar `addr_of(&view[i])` adressen till originalelementet och
-`addr_of(&view)` adressen till vyns egen lokala cell. En uttrycklig `.clone()` ger en ägd kopia.
+If the caller binds the result to a local, the borrow remains active until
+the reference's last reachable use in the control-flow graph, with the same rules for loops and
+`defer` as for direct read borrows. That protects the entire
+place passed as the source argument. A caller passing `&record.bytes` can
+therefore still modify an independent field in `record`. An array slice
+shares element storage with the original and is returned as a 2-word `Copy` value `(ptr, len)` in registers without a local stack descriptor. In
+`unsafe`, `addr_of(&view[i])` observes the address of the original element and
+`addr_of(&view)` observes the address of the view's own local cell. An explicit `.clone()` gives an owned copy.
 
-En metod som uppdaterar sin samling kan lämna tillbaka en delad vy med
-`fn refresh(&mut self) -> &[]i32 from self`. Anroparen får läsa vyn
-och får ändra samlingen igen efter vyns sista användning.
+A method that updates its collection can return a shared view with
+`fn refresh(&mut self) -> &[]i32 from self`. The caller may read the view
+and may modify the collection again after the view's last use.
 
-En funktion kan också returnera ett exklusivt lån från en muterbar parameter,
-exempelvis `fn first(a: &mut []i32) -> &mut i32 from a { &mut a[0] }`.
-Anroparen kan binda resultatet lokalt och skriva genom det. Överlappande
-åtkomst måste vänta tills lånet upphör. Returkontraktet gäller vanliga Dunder-anrop. C-anrop,
-taskresultat och referenser lagrade i structar eller arrayer kräver egna
-livstidsregler och ingår inte. För låg-nivåbehållare som lagrar råa pekare
-(till exempel `OwnedBuf::as_bytes`, `Arena::bytes` och `FrozenArena::bytes` i
-`std.alloc`) skapar `unsafe bytes_view(&owner, base, length)` en lånad vy
-`&[]u8` bunden till `&owner`: kompilatorn håller källan lånad lika länge som
-vyn används; se [FFI och råminne](ffi.md).
+A function can also return an exclusive borrow from a mutable parameter,
+for example `fn first(a: &mut []i32) -> &mut i32 from a { &mut a[0] }`.
+The caller can bind the result locally and write through it. Overlapping
+access must wait until the borrow ends. The return contract applies to regular Dunder calls. C calls,
+task results, and references stored in structs or arrays require their own
+lifetime rules and are not included. For low-level containers storing raw pointers
+(for example `OwnedBuf::as_bytes`, `Arena::bytes`, and `FrozenArena::bytes` in
+`std.alloc`), `unsafe bytes_view(&owner, base, length)` creates a borrowed view
+`&[]u8` bound to `&owner`: the compiler keeps the source borrowed as long as
+the view is used; see [FFI and raw memory](ffi.md).
 
-## Pool och kostnader
+## Pool and costs
 
-På ARM64 (macOS/Linux) och x86-64/Linux använder varje tråd en låsfri
-trådlokal `ThreadArena` (i anroparsparat register `X21` på ARM64 respektive
-`R15` på x86-64/Linux) med 11 små- och mellanklasser (`32 B` till `32 KiB`
-totalstorlek inklusive 16-bytehuvud). ARM64 begär `4 MiB`-slabs med `64 KiB`
-som reserv vid minnesbrist; x86-64/Linux begär `64 KiB` för den första
-slaben och `4 MiB` vid påfyllning (med `64 KiB` reserv). Större allokeringar
-(`> 32 768` byte totalt) kringgår storleksklasserna helt och använder egen
-`mmap` (16 KiB-justerad på ARM64, 4 KiB-justerad på x86-64/Linux) samt direkt
-`munmap` vid frigöring. På x86-64/Windows reserveras en `4 MiB` bump-arena via
-`VirtualAlloc` vid programstart. Wasm32 använder en enkel first-fit-frilista
-kombinerad med bump-pekaren `$hp` och 8-bytehuvuden ovanpå `memory.grow`.
-Med `--runtime-profile` sparas räknarna i ett statiskt 128-byte `.bss`-block
-utan någon extra heapregion vid start.
+On ARM64 (macOS/Linux) and x86-64/Linux, each thread uses a lock-free
+thread-local `ThreadArena` (in callee-saved register `X21` on ARM64 and
+`R15` on x86-64/Linux, respectively) with 11 small and medium size classes (`32 B` to `32 KiB`
+total size including 16-byte header). ARM64 requests `4 MiB` slabs with `64 KiB`
+reserved for out-of-memory; x86-64/Linux requests `64 KiB` for the first
+slab and `4 MiB` on refill (with `64 KiB` reserved). Larger allocations
+(`> 32,768` bytes total) bypass the size classes completely and use their own
+`mmap` (16 KiB-aligned on ARM64, 4 KiB-aligned on x86-64/Linux) and direct
+`munmap` on free. On x86-64/Windows, a `4 MiB` bump arena is reserved via
+`VirtualAlloc` at program startup. Wasm32 uses a simple first-fit free list
+combined with the `$hp` bump pointer and 8-byte headers on top of `memory.grow`.
+With `--runtime-profile`, the counters are saved in a static 128-byte `.bss` block
+without any extra heap region at startup.
 
-Sträng- och objektlayouter är backend-interna. Statiska strängliteraler har
-referensräknare `0`; dynamiska strängar har `rc > 0` som uppdateras atomärt
-på nativa mål (`ldaxr`/`stlxr` på ARM64, `lock xadd` på x86-64), samt
-sentineltillstånd (`rc == -1` fälla, `rc <= -2` fryst ögonblicksbild).
-Strängar kan dela data utan cykler eftersom deras innehåll saknar referenser
-till andra objekt.
+String and object layouts are backend-internal. Static string literals have
+reference count `0`; dynamic strings have `rc > 0` updated atomically
+on native targets (`ldaxr`/`stlxr` on ARM64, `lock xadd` on x86-64), as well as
+sentinel states (`rc == -1` trap, `rc <= -2` frozen snapshot).
+Strings can share data without cycles because their contents contain no references
+to other objects.
 
-Dynamisk sammanslagning och snitt tillåter högst `1 GiB - 1` byte
-(`1 073 741 823` UTF-8-byte) på de nativa målen (status `105` vid överskridning),
-medan Wasm32 styrs av linjärt minne och `i32`-allokeringsgränsen (`memory.grow`).
-En ogiltig UTF-8-gräns eller Unicode-kodpunkt ger `106`. En ogiltig arraykapacitet
-eller otillräckligt utrymme för en array ger `109`. Wasm avbryter den aktuella
-körningen med en trap. För uttrycklig blockallokering utan dolda fällor erbjuder
-[`std.alloc`](standard.md#generell-allokering) `RawAllocator` (`Global`,
+Dynamic concatenation and slicing allow at most `1 GiB - 1` bytes
+(`1,073,741,823` UTF-8 bytes) on the native targets (status `105` when exceeded),
+while Wasm32 is governed by linear memory and the `i32` allocation limit (`memory.grow`).
+An invalid UTF-8 boundary or Unicode code point gives `106`. An invalid array capacity
+or insufficient space for an array gives `109`. Wasm aborts the current
+execution with a trap. For explicit block allocation without hidden traps,
+[`std.alloc`](standard.md#general-purpose-allocation) provides `RawAllocator` (`Global`,
 `System`, `Capped<A>`, `Tracking<A>`, `Bump<A>`), `OwnedBuf<A>`,
-`Arena<A>`/`FrozenArena<A>` samt generationssäkra `Pool<T>`/`Id<T>`.
+`Arena<A>`/`FrozenArena<A>`, and generation-safe `Pool<T>`/`Id<T>`.
 
-## Verifiering
+## Verification
 
 ```sh
 dunder_bin="$(./tools/bootstrap.sh)"
@@ -469,36 +469,36 @@ dunder_bin="$(./tools/bootstrap.sh)"
 "$dunder_bin" run tests/suites/test_alloc.ddr -- "$dunder_bin"
 ```
 
-Lånesviten korsbygger de tre nativa målen och kör värdmålets program.
-`--runner TARGET=COMMAND` kan upprepas för lokala målmiljöer, exempelvis
-`--runner 'arm64-linux=/sökväg/till/lokal-runner arm64'`. Kommandot får
-målbinärens absoluta sökväg som sista argument. Sviten kontrollerar adress,
-allokerings- och retainräknare, livstidsfel, intervall och UTF-8; den gör inga
-prestandamätningar.
+The borrow suite cross-builds the three native targets and runs the host target's program.
+`--runner TARGET=COMMAND` can be repeated for local target environments, for example
+`--runner 'arm64-linux=/path/to/local-runner arm64'`. The command receives
+the target binary's absolute path as its final argument. The suite checks addresses,
+allocation and retain counts, lifetime errors, ranges, and UTF-8; it does not perform
+benchmarks.
 
-Kontrakts- och ägarskapssviterna är skrivna i Dunder
-(`tests/suites/test_runtime_contracts.ddr`, m.fl.) med Node för Wasm-proven. Minnesproven håller
-bland annat arraykopior, nästlade enumvärden och strängreturer levande medan
-andra värden ersätts eller frigörs. På värdmålet kontrolleras resultat och
-maximal RSS för de minnesbegränsade fallen. [Dunder-programmen](../tests/contracts/). För Wasm kör Node separata prov för
-bland annat minnesoperationer och arrayer. [Wasm-målet](targets.md#webassembly)
+The contract and ownership suites are written in Dunder
+(`tests/suites/test_runtime_contracts.ddr`, etc.) with Node for the Wasm tests. The memory tests keep
+array copies, nested enum values, and string returns alive, among other things, while
+other values are replaced or freed. On the host target, results and
+peak RSS are checked for the memory-bounded cases. [Dunder programs](../tests/contracts/). For Wasm, Node runs separate tests for
+memory operations and arrays, among other things. [Wasm target](targets.md#webassembly)
 
-För heltal, flyttalsbitar, UTF-8 och samlingar finns
-[körbara referensfall](../tests/fixtures/runtime_contracts/). Felproven
-kontrollerar status och exakt utskrift före felet. Med `--case string_returns`
-körs ett enskilt prov. Vid körning med en emulator kan `--runner` ange
-programmet som startar målbinären. RSS-gränsen gäller när målbinären körs direkt.
+For integers, floating-point bits, UTF-8, and collections, there are
+[runnable reference cases](../tests/fixtures/runtime_contracts/). The failure tests
+check the exit status and exact output before the error. With `--case string_returns`,
+a single case is run. When running with an emulator, `--runner` can specify
+the program that launches the target binary. The RSS limit applies when the target binary is run directly.
 
-## Lexikala scratch-regioner
+## Lexical scratch regions
 
-En tidsbegränsad arena skapas med `region namn(antal_byte)`.
-Kapaciteten är ett `i32` som utvärderas en gång vid inträdet (utan parenteser
-är standardkapaciteten 64 KiB). Vid inträdet (`RegionEnter`) sparar runtimen
-trådens aktuella bump-markör (`X19`/`X20` på ARM64, `R15` på x86-64). Varje
-`alloc` allokerar nollställda element i trådens arena, och vid blockslut, retur
-eller loopavbrott (`RegionExit`) spolar runtimen tillbaka markören om den
-fortfarande befinner sig i samma slab. Underblock och loopar kan allokera från
-samma region.
+A time-bounded arena is created with `region name(byte_count)`.
+The capacity is an `i32` evaluated once on entry (without parentheses,
+the default capacity is 64 KiB). On entry (`RegionEnter`), the runtime saves
+the thread's current bump marker (`X19`/`X20` on ARM64, `R15` on x86-64). Each
+`alloc` allocates zeroed elements in the thread's arena, and at block exit, return,
+or loop exit (`RegionExit`), the runtime rewinds the marker if it is
+still in the same slab. Sub-blocks and loops can allocate from the
+same region.
 
 ```dunder
 struct Node { left: i32, right: i32, weight: i64 }
@@ -512,97 +512,97 @@ fn frame()->i64 {
 }
 ```
 
-En vy har fast längd. Den tillåter indexering och `len` och dess element
-kan lånas under ett funktionsanrop. Element kan vara tal, `bool`, `rune`
-eller structar med motsvarande värdefält. En kopia av en nod är ett vanligt
-värde. En hel vy av skalärer kan delas med en funktion som tar `&[]T`;
-en `RegionSlice` av sammansatta element (`struct`, `enum`, `tuple`) avvisas
-däremot som hel `&[]T`-parameter (`E4005`).
-Kompilatorn avvisar tilldelning, retur och råadresser av själva vyn, medan
-index utanför vyn ger status `103` och allokeringsbrist i `rt.alloc` ger `109`.
+A view has a fixed length. It allows indexing and `len`, and its elements
+can be borrowed during a function call. Elements can be numbers, `bool`, `rune`,
+or structs with corresponding value fields. A copy of a node is a regular
+value. An entire view of scalars can be shared with a function taking `&[]T`;
+a `RegionSlice` of composite elements (`struct`, `enum`, `tuple`) is, by contrast,
+rejected as a whole `&[]T` parameter (`E4005`).
+The compiler rejects assignment, return, and raw addresses of the view itself, while
+out-of-bounds indexing gives status `103` and allocation failure in `rt.alloc` gives `109`.
 
 
-Självkompilatorn stöder markörallokering för skalärer, vanliga flata
-structar med skalära fält och `@repr(C)`-structar med nästlade värdefält
-eller fasta arrayer av skalärer. För ett lån
-till ett skalärt element eller en hel vy kräver selfhost att elementens
-representation matchar funktionsparameterns lagring. Ett lån av ett enskilt
-fält eller en C-layout-struct använder regionens lagring. Ett muterbart lån
-av en hel vanlig struct använder en ägd tillfällig kopia och skriver tillbaka
-fältvärdena efter anropet. Självkompilatorn följer lån genom funktionsanrop,
-återlån och funktionspekare och avvisar lån som når `addr`. En kopia av ett
-enskilt element (liksom `.clone()` på en hel scratch-vy, som skapar en ägd
-`[]T`) blir ett vanligt självständigt värde, medan direkt bindning eller retur
-av själva scratch-vyn avvisas (`scratch values cannot escape the region`).
-En inre region kan skugga en yttre. Namnet på regionen och dess direkta
-deklarationer tillhör samma scope. Se `tests/contracts/region_borrows.ddr`
-och de ogiltiga exemplen under `tests/fixtures/region_errors/`.
+The self-host compiler supports marker allocation for scalars, regular flat
+structs with scalar fields, and `@repr(C)` structs with nested value fields
+or fixed arrays of scalars. For a borrow
+to a scalar element or an entire view, self-host requires the elements'
+representation to match the function parameter's storage. A borrow of a single
+field or a C-layout struct uses the region's storage. A mutable borrow
+of an entire regular struct uses an owned temporary copy and writes back
+the field values after the call. The self-host compiler tracks borrows through function calls,
+reborrows, and function pointers, and rejects borrows reaching `addr`. A copy of a
+single element (as well as `.clone()` on an entire scratch view, which creates an owned
+`[]T`) becomes a regular independent value, while direct binding or return
+of the scratch view itself is rejected (`scratch values cannot escape the region`).
+An inner region can shadow an outer one. The region's name and its direct
+declarations belong to the same scope. See `tests/contracts/region_borrows.ddr`
+and the invalid examples under `tests/fixtures/region_errors/`.
 
 
-### Packade bytebuffertar
+### Packed byte buffers
 
-`[]u8` använder en byte per element. `std.bytes.append_utf8` och
-`std.bytes.decode` arbetar med packade buffertar. Tabells CSV-fält, SHA-256
-och selfhost-kompilatorns kodbild och signatur använder samma representation.
-`sys.write_u8` och `sys.decode_u8` tar `&[]u8`. `&[]i32`-buffertar
-konverteras mellan representationerna med `std.bytes.from_i32` och
+`[]u8` uses one byte per element. `std.bytes.append_utf8` and
+`std.bytes.decode` operate on packed buffers. Tabell's CSV fields, SHA-256,
+and the self-host compiler's code image and signature use the same representation.
+`sys.write_u8` and `sys.decode_u8` take `&[]u8`. `&[]i32` buffers
+are converted between representations with `std.bytes.from_i32` and
 `std.bytes.to_i32`.
 
-### Maskinbreda buffertar
+### Machine-width buffers
 
-På nativa 64-bitarsmål tar `std.alloc.layout_array<T>(count)` ett antal av
-typen `usize`. `System` kan reservera en större region än minnespoolens
-blockgräns. Ett prov med 536 870 913 `u32` reserverar 2 147 483 652 byte,
-skriver det första och sista elementet och läser tillbaka det sista.
-Systemallokatorn reserverar virtuellt adressutrymme. Provet berör bara
-sidorna i vardera änden.
+On native 64-bit targets, `std.alloc.layout_array<T>(count)` takes a count of
+type `usize`. `System` can reserve a larger region than the memory pool's
+block limit. A test with 536,870,913 `u32` values reserves 2,147,483,652 bytes,
+writes the first and last element, and reads back the last.
+The system allocator reserves virtual address space. The test touches only
+the pages at either end.
 
-`alloc.with_bytes(block, read)` lånar ut hela blocket till en funktion
-med parametern `&alloc.ByteView` och returnerar funktionens resultat.
-Anropet är `unsafe`. Anroparen ansvarar för att blockets minne är
-initialiserat, läsbart och stabilt under hela anropet. `view.len()` och
-indexet i `view.get(index)` har typen `usize`. Vid slutet eller längre
-bort returnerar `get` värdet `.None`. Vyn och lån från den får bara
-användas under anropet.
+`alloc.with_bytes(block, read)` borrows the entire block to a function
+with parameter `&alloc.ByteView` and returns the function's result.
+The call is `unsafe`. The caller is responsible for ensuring the block's memory is
+initialized, readable, and stable throughout the call. `view.len()` and
+the index in `view.get(index)` have type `usize`. At the end or beyond,
+`get` returns `.None`. The view and borrows from it may only
+be used during the call.
 
-`view.window(first, end)` lånar ut intervallet som `&[]u8` utan att
-kopiera data. Gränserna måste uppfylla `first <= end && end <= view.len()`.
-Antalet byte i fönstret måste rymmas i `i32`. Ett tomt fönster vid slutet
-är giltigt och lokala index börjar på noll även när `first` ligger över
+`view.window(first, end)` borrows the range as `&[]u8` without
+copying data. The bounds must satisfy `first <= end && end <= view.len()`.
+The number of bytes in the window must fit in `i32`. An empty window at the end
+is valid, and local indices start at zero even when `first` is above
 2 GiB.
 
-`usize` passar för elementantal och C:s `size_t`. En baklängesloop med
-osignerade index kan börja vid den exklusiva slutgränsen, testa
-`end > first` och minska före läsning. En signerad pekarbred differens
-kan också representera läget −1 före första elementet. På de nativa
-64-bitarsmålen kan den uttryckas med `i64`. En sådan C-bindning behöver
-`i32` på wasm32 för att motsvara `ptrdiff_t`.
+`usize` is suitable for element counts and C's `size_t`. A backward loop with
+unsigned indices can start at the exclusive end bound, test
+`end > first`, and decrement before reading. A signed pointer-width difference
+can also represent position -1 before the first element. On the native
+64-bit targets, it can be expressed with `i64`. Such a C binding needs
+`i32` on wasm32 to correspond to `ptrdiff_t`.
 
-På wasm32 kontrollerar `Layout` både multiplikation och utfyllnad mot
-2 147 483 647 byte. Exempelvis ryms 536 870 911 stycken `u32` inom
-layoutgränsen. Nästa element ger `AllocError.InvalidLayout`.
-Omvandlingen från `usize` till `i32` kontrollerar att värdet ryms.
-En godkänd layout garanterar inte att värdens minne räcker.
-En HTTP-kropps bytegräns och `Capped<A>` begränsar fortfarande vad
-anroparen får förbruka oavsett adressbredd.
+On wasm32, `Layout` checks both multiplication and padding against
+2,147,483,647 bytes. For example, 536,870,911 `u32` values fit within
+the layout limit. The next element yields `AllocError.InvalidLayout`.
+Converting from `usize` to `i32` checks that the value fits.
+An approved layout does not guarantee that the host's memory is sufficient.
+An HTTP body byte limit and `Capped<A>` still restrict what
+the caller may consume regardless of address width.
 
-En synkron callback kan fånga en post med lånade fält genom `fn[&post]`.
-Både posten och fältens ägare förblir lånade medan callbacken kan anropas.
-En closure som returnerar ett lån härlett ur sin fångade miljö (t.ex. `fn[&v]() -> &i32 { &v[0] }`)
-binder returursprunget till miljöns fångade ursprung (`PARAM_ENV`), så att `v` förblir lånat så länge
-returvärdet används även efter att closuren själv gått ur bruk.
-En callback som ska överleva anropet behöver äga sina fångade data, och en
-lånande closure får inte lagras i ett ägt `Fn`-structfält (`E3001`).
+A synchronous callback can capture a record with borrowed fields via `fn[&record]`.
+Both the record and the fields' owners remain borrowed while the callback can be called.
+A closure that returns a borrow derived from its captured environment (e.g. `fn[&v]() -> &i32 { &v[0] }`)
+binds the return origin to the environment's captured origin (`PARAM_ENV`), so `v` remains borrowed as long as
+the return value is used even after the closure itself goes out of use.
+A callback that must outlive the call needs to own its captured data, and a
+borrowing closure may not be stored in an owned `Fn` struct field (`E3001`).
 
-Traiten `Iterator` är **icke-lånande** i 1.0: en iterator som bär ett lagrat lån (exempelvis
-`std.text.Graphemes`) knyter resultatet från `next(&mut self)` till ett delat lånefält på typen
-med `from self.text` — fristående från `&mut self`-lånet. När mottagaren är en lokal eller tillfällig
-iterator (som `for g in text.graphemes(s.as_str())`) hålls den lånade källan `s` låst genom hela
-loopen medan markörens egna fält kan flyttas fram, och två resultat från `Graphemes.next` kan
-läsas samtidigt. En iterator vars `next(&mut self)` försöker returnera ett lån bundet direkt till
-`&mut self` (`from self`, t.ex. `&mut self.buf[i]`) avvisas från `Iterator` eftersom upprepade
-`next()`-anrop annars skulle skapa överlappande `&mut`-alias.
+The `Iterator` trait is **non-borrowing** in 1.0: an iterator carrying a stored borrow (for example
+`std.text.Graphemes`) ties the result of `next(&mut self)` to a shared borrow field on the type
+with `from self.text` — independent of the `&mut self` borrow. When the receiver is a local or temporary
+iterator (such as `for g in text.graphemes(s.as_str())`), the borrowed source `s` is kept locked throughout
+the loop while the cursor's own fields can be advanced, and two results from `Graphemes.next` can
+be read concurrently. An iterator whose `next(&mut self)` attempts to return a borrow bound directly to
+`&mut self` (`from self`, e.g. `&mut self.buf[i]`) is rejected from `Iterator` because repeated
+`next()` calls would otherwise create overlapping `&mut` aliases.
 
-Funktioner med `Option<&str> from value`, `Result<&str, E> from value` eller användarstructar
-med `&str`/`&[]T`-fält returnerar 2-ords `Copy`-vyer `(ptr, len)` direkt utan stackramshinder;
-underliggande data förblir lånade från `value`.
+Functions with `Option<&str> from value`, `Result<&str, E> from value`, or user structs
+with `&str`/`&[]T` fields return 2-word `Copy` views `(ptr, len)` directly without stack-frame barriers;
+the underlying data remains borrowed from `value`.

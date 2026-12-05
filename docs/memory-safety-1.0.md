@@ -489,4 +489,4 @@ Every phase MUST maintain `tools/bootstrap.sh` (seed -> stage1 -> stage2 == stag
 
 #### Phase 5 (`1.0`) — Final Verification & Documentation Sync `[DONE]`
 1. Verified 3-stage byte-identical selfhost and `75/75` suites PASS (`26.69s`) at `6d9c418`, followed by Phase 5 soundness closure (`c45dd4d`), `arm64-linux` / `x86_64-linux` parity (`b5c5a54`, `c1d5dac`, `R15_MEM=0`), lock-free `ThreadArena` and parallel SSA/ISel speedups, and frozen 3-host `v1.0.0` seeds (`c1376c6`: `9.1 MB` `arm64-macos`, `9.0 MB` `arm64-linux`, `13.1 MB` `x86_64-linux`).
-2. Synchronized all `docs/` (`arkitektur.md`, `memory-safety-1.0.md`, `next-steps.md`, `optimization.md`, `targets.md`, `tasks.md`, `generics-design.md`, `sys.md`, `ffi.md`, `incremental.md`, etc.) with the finalized 1.0 module tree and contracts, with zero stale references or broken links.
+2. Synchronized all `docs/` (`architecture.md`, `memory-safety-1.0.md`, `next-steps.md`, `optimization.md`, `targets.md`, `tasks.md`, `generics-design.md`, `sys.md`, `ffi.md`, `incremental.md`, etc.) with the finalized 1.0 module tree and contracts, with zero stale references or broken links.

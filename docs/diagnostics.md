@@ -1,74 +1,78 @@
-# Riktlinjer för kompilatordiagnostik och hjälpsystem
+# Guidelines for Compiler Diagnostics and the Help System
 
-Dunders kompilator och verktygskedja ska aldrig lämna användaren eller en agent med bara en naken felkod eller ett kryptiskt internt meddelande. Varje fel och varning ska förklara **vad** som gick fel, **var** i källkoden det inträffade (samt relaterad orsak via `note:`), och **hur** problemet åtgärdas (`help:` och `dunder explain`).
+Dunder's compiler and toolchain must never leave a user or an agent with only a
+bare error code or a cryptic internal message. Every error and warning must
+explain **what** went wrong, **where** in the source code it occurred (along
+with any related cause via `note:`), and **how** to fix the problem (`help:` and
+`dunder explain`).
 
-## Riktlinjer för meddelanden
+## Message guidelines
 
-1. **Begripligt huvudmeddelande utan att kräva uppslagning**:
-   - Skriv koncis, exakt prosa med användarens egna namn och typer (t.ex. `type mismatch: expected string, got i32`), aldrig enbart en kod (`E3001`) eller interna symbolnamn som `__dunder_module_*`.
-   - Bevara exakta källspann (`path:line:col`) så att utdrag och understrykning (`^^^`) pekar på det felande uttrycket eller tokenet.
-2. **Sekundära spann (`note:`) när orsaken finns på en annan rad**:
-   - Vid flyttat värde (`E4001`): peka på raden där värdet flyttades (`note: value 'x' moved here`).
-   - Vid lånekonflikt (`E4003`) eller livslängdsfel: peka på raden där det aktiva lånet startade (`note: mutable borrow of 'x' started here` eller `note: borrow of 'x' started here`).
-   - Vid mutering av oföränderlig bindning (`E4002`): peka på bindningens eller parameterns deklaration.
-   - Vid generiska fel: visa anropsplatsen och den specialiserade signaturen.
-3. **Konkreta åtgärdsförslag (`help:`) och "menade du?"**:
-   - Fånga vanliga språköverföringsfel direkt vid källan (t.ex. `let`/`var` → `:=`, `func`/`def` → `fn`, `int`/`String`/`Vec` → `i32`/`string`/`[]T`, `.len()` → `.len`, saknade parenteser vid metodanrop).
-   - Ge typspecifika förslag vid typfel (`.str()`, `.as_str()`, `&...`, `&mut ...`, `.clone()`, `.Some(...)`/`.Ok(...)`, explicit konvertering `i64(x)`).
-   - Använd redigeringsavstånd (`diag.closest_match`) vid felstavade kommandon, lokaler, typer, metoder, fält, varianter och kapabiliteter (`did you mean '...'?`).
-4. **Enhetliga felkoder och inga falska kaskadfel**:
-   - Klassificera varje diagnostik konsekvent (`E1xxx` syntax/lexer, `E2xxx` moduler/namn/synlighet, `E3xxx` typer/traits/generics/mönster, `E4xxx` ägarskap/lån/resurser/regioner, `E5xxx` `unsafe`/kapabiliteter/FFI/tasks, `W1xxx` varningar).
-   - Undvik `E1000` och minimera följdfel efter parsning eller typsänkning (t.ex. återhämta `let x = 1` som lokalbindning efter att `E1002` rapporterats).
-5. **Maskinläsbar paritet (`--agent` och `dunder lsp`)**:
-   - `dunder check --agent` och `dunder build --agent` emitterar NDJSON-poster med `code`, `path`, `start`, `end`, `message`, samt valfria `note_path`, `note_start`, `note_end`, `note` och `help`.
-   - `dunder lsp` delar samma analyskedja som `dunder check`, inkluderar `note:` och `help:` i diagnostiktexten, emitterar LSP `relatedInformation` med klickbar källposition för sekundära `note:`-spann, och använder exakt `immutable_binding_note` för att erbjuda automatisk `mut`-kodåtgärd endast på lokala bindningar där `mut` är giltigt.
+1. **Understandable primary message without requiring a lookup**:
+   - Write concise, accurate prose using the user's own names and types (e.g., `type mismatch: expected string, got i32`), never just a code (`E3001`) or internal symbol names like `__dunder_module_*`.
+   - Preserve exact source spans (`path:line:col`) so snippets and underlines (`^^^`) point to the offending expression or token.
+2. **Secondary spans (`note:`) when the cause is on another line**:
+   - For moved values (`E4001`): point to the line where the value was moved (`note: value 'x' moved here`).
+   - For borrow conflicts (`E4003`) or lifetime errors: point to the line where the active borrow started (`note: mutable borrow of 'x' started here` or `note: borrow of 'x' started here`).
+   - For mutating an immutable binding (`E4002`): point to the binding's or parameter's declaration.
+   - For generic errors: show the call site and the specialized signature.
+3. **Concrete fix suggestions (`help:`) and "did you mean?"**:
+   - Catch common language-transfer mistakes directly at the source (e.g., `let`/`var` → `:=`, `func`/`def` → `fn`, `int`/`String`/`Vec` → `i32`/`string`/`[]T`, `.len()` → `.len`, missing parentheses on method calls).
+   - Provide type-specific suggestions on type errors (`.str()`, `.as_str()`, `&...`, `&mut ...`, `.clone()`, `.Some(...)`/`.Ok(...)`, explicit conversion `i64(x)`).
+   - Use edit distance (`diag.closest_match`) for misspelled commands, locals, types, methods, fields, variants, and capabilities (`did you mean '...'?`).
+4. **Consistent error codes and no spurious cascading errors**:
+   - Classify every diagnostic consistently (`E1xxx` syntax/lexer, `E2xxx` modules/names/visibility, `E3xxx` types/traits/generics/patterns, `E4xxx` ownership/borrows/resources/regions, `E5xxx` `unsafe`/capabilities/FFI/tasks, `W1xxx` warnings).
+   - Avoid `E1000` and minimize follow-on errors after parsing or type lowering (for example, recover `let x = 1` as a local binding after reporting `E1002`).
+5. **Machine-readable parity (`--agent` and `dunder lsp`)**:
+   - `dunder check --agent` and `dunder build --agent` emit NDJSON records with `code`, `path`, `start`, `end`, `message`, plus optional `note_path`, `note_start`, `note_end`, `note`, and `help`.
+   - `dunder lsp` shares the same analysis pipeline as `dunder check`, includes `note:` and `help:` in diagnostic text, emits LSP `relatedInformation` with a clickable source location for secondary `note:` spans, and uses exact `immutable_binding_note` to offer an automatic `mut` code action only on local bindings where `mut` is valid.
 
-## Hjälp direkt i kompilatorn
+## Built-in compiler help
 
-Kompilatorn tillhandahåller inbyggd hjälp i tre nivåer:
+The compiler provides built-in help at three levels:
 
-- **Översikt och kommandospecifik hjälp**:
-  - `dunder --help` och `dunder help` grupperar kommandon efter uppgift (`build`, `run`, `check`, `test`, `init`, `fmt`, `explain`, m.fl.).
-  - `dunder <kommando> --help` och `dunder help <kommando>` visar exakt användning och giltiga flaggor för kommandot. (`dunder run prog.ddr -- --help` skickar vidare `--help` till användarprogrammet.)
-  - Vid felstavat kommando (t.ex. `dunder bild`) föreslås närmaste kommando med `did you mean 'build'?`.
-- **Fördjupad felkodsförklaring (`dunder explain`)**:
-  - `dunder explain <KOD>` (t.ex. `dunder explain E4003` eller skiftlägesokänsligt `dunder explain e4003`) visar förklaring, trasigt kontra korrigerat kodexempel och lösningsråd.
-  - `dunder explain --list` listar samtliga diagnostikkoder med kort sammanfattning.
-  - Vid mänskliga felutskrifter på `stderr` avslutar kompilatorn med en hänvisning: `For more information about this error, try 'dunder explain <KOD>'.`
+- **Overview and command-specific help**:
+  - `dunder --help` and `dunder help` group commands by task (`build`, `run`, `check`, `test`, `init`, `fmt`, `explain`, etc.).
+  - `dunder <command> --help` and `dunder help <command>` show exact usage and valid flags for the command. (`dunder run prog.ddr -- --help` forwards `--help` to the user program.)
+  - On a misspelled command (e.g., `dunder bild`), the closest command is suggested with `did you mean 'build'?`.
+- **In-depth error code explanation (`dunder explain`)**:
+  - `dunder explain <CODE>` (e.g., `dunder explain E4003` or case-insensitive `dunder explain e4003`) displays an explanation, broken vs. fixed code examples, and resolution advice.
+  - `dunder explain --list` lists all diagnostic codes with a short summary.
+  - When printing human-readable errors to `stderr`, the compiler ends with a reference: `For more information about this error, try 'dunder explain <CODE>'.`
 
-## Diagnostikkoder
+## Diagnostic codes
 
-| Kod | Område | Betydelse |
+| Code | Area | Meaning |
 | --- | --- | --- |
-| `E1001` | Lexer & literaler | Oavslutad sträng/kommentar, ogiltig escape-sekvens, trasig f-sträng eller ogiltig UTF-8. |
-| `E1002` | Syntax | Oväntat eller saknat token, t.ex. `let`/`var`, `func`/`def` eller saknad `}`/`else`. |
-| `E1003` | Gränsvärden | Uttryck eller typparsning överskrider maximalt nästlingsdjup (128). |
-| `E1004` | Deklarationsplacering | Felplacerad `capability`-deklaration, ogiltiga attribut eller `pub impl`. |
-| `E1005` | Kontrollflöde | `break`/`continue` utanför loop eller hopp (`return`/`?`/`break`) inuti `defer`. |
-| `E2001` | Moduler & importer | Saknad modul, filändelse i `import`, importcykel eller ogiltig importsökväg. |
-| `E2002` | Okänt namn | Okänd lokal variabel, funktion, konstant eller lånekälla. |
-| `E2003` | Okänd typ eller medlem | Okänd typ, metod, structfält, enumvariant eller trait. |
-| `E2004` | Synlighet | Åtkomst till privat deklaration från en annan modul utan `pub`. |
-| `E2005` | Dubblett | Dubblett av deklaration, lokal variabel, fält, variant, metod eller importalias. |
-| `E2006` | Struktur & opaka gränser | Saknad `main`, åtkomst till fält/konstruktor i extern `opaque struct` eller reserverat `__`-namn. |
-| `E3001` | Typfel | Typinkompatibilitet, felaktig operator eller otillåten closure-konvertering. |
-| `E3002` | Retur & konstruktion | Funktion kan avslutas utan returvärde eller structkonstruktor saknar fält. |
-| `E3003` | Anrop & index | Fel antal argument, heltalsliteral utanför intervall eller ogiltig indexering/anrop. |
-| `E3004` | Traits & `@derive` | Saknad traitimplementation (`Eq`, `Ord`, `Display`, `Hash`, `Clone`, `Encode`, `Decode`) eller `@derive`-fel. |
-| `E3005` | Generics | Fel antal typargument, ej härledbar typparameter eller ouppfyllt `where`-villkor. |
-| `E3006` | Mönster & `match` | Icke-uttömmande `match`, oåtkomlig gren eller felaktigt mönster. |
-| `E3007` | Konstanter & intervall | Ogiltigt `const`-uttryck, kompileringstids-overflow, division med noll eller ogiltig cast. |
-| `E3099` | Övrig semantik | Cyklisk typ/konstant, icke-`Clone` `@resource` fångad i `Fn`, eller regelbrott för inbyggda traits/cleanup. |
-| `E4001` | Flyttar & initiering | Användning av flyttat eller oinitierat värde, eller flyttning ur indexerat element. |
-| `E4002` | Föränderlighet | Mutering av oföränderlig bindning, parameter, fält eller delat `&`-lån, eller `FnMut`-anrop utan `mut`. |
-| `E4003` | Lån & alias | Åtkomst eller mutering under aktivt lån, aliasande `&mut`-argument eller ogiltigt returlån. |
-| `E4004` | Resurser & `Copy` | Användning av `@resource` efter `dispose`, krav på konsumtion eller avsaknad av `Copy`. |
-| `E4005` | Regioner & råpekare | Lån från `region` eller lokalt scope flyr ut eller når en råpekare (`addr(...)`). |
-| `E5001` | `unsafe` | `unsafe`-operation eller `unsafe impl Sendable`/`Sync` utan `capability unsafe` eller `unsafe`-block. |
-| `E5002` | Kapabiliteter | Användning av `filesystem`, `network`, `process` eller `stdio` utan modulkapabilitet, manifestgrant eller `with (...)`. |
-| `E5003` | FFI & målplattform | Ogiltig C-ABI-typ, `@repr(C)`-fel, saknad `@link`-bindning eller målberoende begränsning. |
-| `E5004` | Tasks & samtidighet | Brott mot `Sendable`, `Sync`, `Storable` eller task-isolering vid `spawn` / `Published<T>`. |
-| `E9xxx` | Intern verifiering | Interna invariantfel i MIR2 (`E9001`) eller SSA (`E9100`, `E9101`) som aldrig ska förekomma för användarprogram. |
-| `W1001` | Varning | Oanvänd lokal variabel. |
-| `W1002` | Varning | Oanvänt importnamn. |
-| `W1003` | Varning | Oanvänd privat toppnivåfunktion (med `dunder check --unused-functions`). |
+| `E1001` | Lexer & literals | Unterminated string/comment, invalid escape sequence, malformed f-string, or invalid UTF-8. |
+| `E1002` | Syntax | Unexpected or missing token, such as `let`/`var`, `func`/`def`, or missing `}`/`else`. |
+| `E1003` | Limits | Expression or type parsing exceeds maximum nesting depth (128). |
+| `E1004` | Declaration placement | Misplaced `capability` declaration, invalid attributes, or `pub impl`. |
+| `E1005` | Control flow | `break`/`continue` outside a loop or jump (`return`/`?`/`break`) inside `defer`. |
+| `E2001` | Modules & imports | Missing module, file extension in `import`, import cycle, or invalid import path. |
+| `E2002` | Unknown name | Unknown local variable, function, constant, or borrow source. |
+| `E2003` | Unknown type or member | Unknown type, method, struct field, enum variant, or trait. |
+| `E2004` | Visibility | Access to a private declaration from another module without `pub`. |
+| `E2005` | Duplicate | Duplicate declaration, local variable, field, variant, method, or import alias. |
+| `E2006` | Structure & opaque boundaries | Missing `main`, access to fields/constructor of an external `opaque struct`, or reserved `__` name. |
+| `E3001` | Type errors | Type mismatch, invalid operator, or disallowed closure conversion. |
+| `E3002` | Return & construction | Function may exit without a return value or struct constructor is missing fields. |
+| `E3003` | Calls & indexing | Wrong argument count, out-of-range integer literal, or invalid indexing/call. |
+| `E3004` | Traits & `@derive` | Missing trait implementation (`Eq`, `Ord`, `Display`, `Hash`, `Clone`, `Encode`, `Decode`) or `@derive` error. |
+| `E3005` | Generics | Wrong number of type arguments, uninferrable type parameter, or unsatisfied `where` constraint. |
+| `E3006` | Patterns & `match` | Non-exhaustive `match`, unreachable arm, or invalid pattern. |
+| `E3007` | Constants & ranges | Invalid `const` expression, compile-time overflow, division by zero, or invalid cast. |
+| `E3099` | Other semantics | Cyclic type/constant, non-`Clone` `@resource` captured in `Fn`, or rule violation for built-in traits/cleanup. |
+| `E4001` | Moves & initialization | Use of a moved or uninitialized value, or moving out of an indexed element. |
+| `E4002` | Mutability | Mutating an immutable binding, parameter, field, or shared `&` borrow, or `FnMut` call without `mut`. |
+| `E4003` | Borrows & aliasing | Access or mutation during an active borrow, aliasing `&mut` arguments, or invalid return borrow. |
+| `E4004` | Resources & `Copy` | Use of `@resource` after `dispose`, consumption requirement violation, or missing `Copy`. |
+| `E4005` | Regions & raw pointers | Borrow from a `region` or local scope escapes or reaches a raw pointer (`addr(...)`). |
+| `E5001` | `unsafe` | `unsafe` operation or `unsafe impl Sendable`/`Sync` without `capability unsafe` or an `unsafe` block. |
+| `E5002` | Capabilities | Use of `filesystem`, `network`, `process`, or `stdio` without module capability, manifest grant, or `with (...)`. |
+| `E5003` | FFI & target platform | Invalid C ABI type, `@repr(C)` error, missing `@link` binding, or target-dependent restriction. |
+| `E5004` | Tasks & concurrency | Violation of `Sendable`, `Sync`, `Storable`, or task isolation in `spawn` / `Published<T>`. |
+| `E9xxx` | Internal verification | Internal invariant failures in MIR2 (`E9001`) or SSA (`E9100`, `E9101`) that should never occur for user programs. |
+| `W1001` | Warning | Unused local variable. |
+| `W1002` | Warning | Unused import name. |
+| `W1003` | Warning | Unused private top-level function (with `dunder check --unused-functions`). |

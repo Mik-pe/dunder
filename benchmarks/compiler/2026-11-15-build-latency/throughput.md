@@ -1,59 +1,59 @@
-# Vad kostar en rad att kompilera?
+# What Does It Cost to Compile One Line?
 
-På Apple M5 tog ett optimerat macOS-bygge av 101 024 rader på revision
-`326ee46` 504 ms i median, ungefär 201 000 rader/s. För en miljon rader/s
-måste hela processen rymmas inom 101 ms.
+On Apple M5, an optimized macOS build of 101,024 lines at revision
+`326ee46` took a median of 504 ms, roughly 201,000 lines/s. For one million lines/s,
+the entire process must fit within 101 ms.
 
-## Skalning och faser
+## Scaling and Phases
 
-Korpuset genererades med `tools/performance.py` och har 50 funktioner per
-modul med 96 additioner i varje funktion. Med 5, 10 och 20 moduler plus
-huvudmodulen tog byggena 131, 255 respektive 503 ms för 25 259, 50 514
-respektive 101 024 rader. Det är nära linjärt för den här fördelningen av
-funktionsstorlekar. Stora enskilda funktioner kan ha en annan kostnadsbild.
+The corpus was generated with `tools/performance.py` and has 50 functions per
+module with 96 additions in each function. With 5, 10, and 20 modules plus
+the main module, the builds took 131, 255, and 503 ms for 25,259, 50,514,
+and 101,024 lines, respectively. This is near-linear for this distribution of
+function sizes. Large individual functions may have a different cost profile.
 
-| Körning på hela korpuset | Total processtid | Läsning, lexning och namnupplösning | Kompilering | Mach-O och signering |
+| Run on full corpus | Total process time | Reading, lexing, and name resolution | Compilation | Mach-O and signing |
 | --- | ---: | ---: | ---: | ---: |
-| Standard, fyra workers | 504 ms | 75 ms | 361 ms | 60 ms |
-| En worker | 839 ms | 72 ms | 704 ms | 59 ms |
-| Åtta workers | 496 ms | 74 ms | 359 ms | 60 ms |
-| Typkontroll med `check` | 172 ms | 75 ms | 94 ms | — |
+| Default, four workers | 504 ms | 75 ms | 361 ms | 60 ms |
+| One worker | 839 ms | 72 ms | 704 ms | 59 ms |
+| Eight workers | 496 ms | 74 ms | 359 ms | 60 ms |
+| Type check with `check` | 172 ms | 75 ms | 94 ms | — |
 
-Varje cell är en separat median av sju körningar med varm filcache och utan
-inkrementell cache. Fasvärdena kommer från `--timings=json`. Processtiden
-omfattar även start och avslut. Diagnostikkörningar med `--mir-opt=off` tog
-503 ms och med `--mir=off` 330 ms. Den senare går via det seriella
-kodgenereringsspåret och ger annan maskinkod. Båda programmen skrev `595500`.
+Each cell is a separate median of seven runs with a warm file cache and without
+the incremental cache. The phase values come from `--timings=json`. Process time
+also includes startup and shutdown. Diagnostic runs with `--mir-opt=off` took
+503 ms and with `--mir=off` 330 ms. The latter goes through the serial
+code-generation path and produces different machine code. Both programs printed `595500`.
 
-## Var mellanrepresentationen kostar tid
+## Where the Intermediate Representation Costs Time
 
-Huvudtråden emitterar maskinkod och bygger sedan en mellanrepresentation
-(MIR) genom att avkoda den. På korpuset skapades 498 017 MIR-operationer.
-Varje operation har 29 obligatoriska kolumnposter för bland annat operander,
-registereffekter och ursprungsposition. Huvudtråden packade funktionerna i
-138 batcher om sammanlagt 80 790 264 byte i nyttolast till arbetstrådarna,
-som packade upp kolumnerna igen. Svaren innehöll 7 407 844 byte.
-[Definition och konstruktion av MIR](../../../selfhost/mir/mir.ddr) ·
-[Packning och uppackning](../../../selfhost/tasks/mir_task.ddr)
+The main thread emits machine code and then builds an intermediate representation
+(MIR) by decoding it. On the corpus, 498,017 MIR operations were created.
+Each operation has 29 mandatory column entries for operands,
+register effects, source location, and more. The main thread packed the functions into
+138 batches totaling 80,790,264 bytes of payload to the worker threads,
+which unpacked the columns again. The responses contained 7,407,844 bytes.
+[Definition and construction of MIR](../../../selfhost/mir/mir.ddr) ·
+[Packing and unpacking](../../../selfhost/tasks/mir_task.ddr)
 
-Separata klockprober på huvudtråden visade cirka 145 ms för emission av
-funktionskropparna, 109 ms för att bygga MIR och 52 ms för att packa den.
-Oberoende prober kan påverka körtiden. Arbetstrådarna kör samtidigt, så
-dessa tider ska inte adderas till tabellens kompileringsfas. Ett försök med
-kompakt kodning för konstanta och sekventiella kolumner ändrade medianen från
-501 till 497 ms i sex alternerande mätpar och gav byteidentisk maskinkod.
+Separate timing probes on the main thread showed about 145 ms for emitting the
+function bodies, 109 ms for building MIR, and 52 ms for packing it.
+Independent probes can affect runtime. The worker threads run concurrently, so
+these times must not be added to the table's compilation phase. An experiment with
+compact encoding for constant and sequential columns changed the median from
+501 to 497 ms across six alternating pairs and produced byte-identical machine code.
 
-I frontend kostade själva kopian av den platta tokenlistan, med 607 062
-poster och 9,71 MB kolumndata, cirka 1,1 ms. Lexern, modulskanningen och
-skapandet av den upplösta tokenlistan tog betydligt längre tid. I
-Mach-O-steget tog SHA-256 över 123 sidor på 16 KiB ungefär 54 ms av 60 ms.
-Proberna för dessa delsteg återskapade samma körbara binär som standardbygget.
+In the frontend, copying the flat token list alone, with 607,062
+entries and 9.71 MB of column data, cost about 1.1 ms. The lexer, module scanning, and
+constructing the resolved token list took significantly longer. In the
+Mach-O step, SHA-256 over 123 pages of 16 KiB took about 54 ms out of 60 ms.
+The probes for these substeps reproduced the exact same executable binary as the standard build.
 
-Nästa experiment är att låta varje arbetstråd bygga sin MIR från maskinord,
-etiketter, relokeringar och källmetadata. De räknade arrayerna för dessa indata
-upptar cirka 6,1 MB före meddelandehuvuden och eventuella extra uppgifter
-om externa etiketter. Det skulle flytta avkodningen från huvudtråden och
-undvika att packa den breda MIR-tabellen. Även frontend och bildsignering
-behöver bli snabbare för att hela bygget ska rymmas inom 101 ms.
+The next experiment is to let each worker thread build its MIR from machine words,
+labels, relocations, and source metadata. The counted arrays for these inputs
+occupy about 6.1 MB before message headers and any extra information
+about external labels. That would move decoding off the main thread and
+avoid packing the wide MIR table. Both the frontend and image signing also
+need to become faster for the whole build to fit within 101 ms.
 
-[Råmätningar och räknare](throughput.json)
+[Raw measurements and counters](throughput.json)

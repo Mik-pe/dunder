@@ -1,101 +1,103 @@
-# Generics i Dunders typsystem
+# Generics in Dunder's type system
 
-En generisk deklaration beskriver en familj av funktioner eller typer. En
-instans bestäms av **vilken deklaration** som används och **vilka typer**
-som fyller dess parameterplatser. Samma regel gäller för egna deklarationer
-och standardbibliotekets `Map`, `Set` och `Result`. Vid anrop kan kompilatorn härleda typargument ur
-argumenten eller den förväntade resultattypen. [Syntax och exempel](syntax.md#generiska-deklarationer)
+A generic declaration describes a family of functions or types. An instance is
+determined by **which declaration** is used and **which types** fill its
+parameter slots. The same rule applies to user declarations and the standard
+library's `Map`, `Set`, and `Result`. At call sites, the compiler can infer type
+arguments from the arguments or the expected result type.
+[Syntax and examples](syntax.md#generic-declarations)
 
-## Vad gör två instanser lika?
+## What makes two instances equal?
 
-`Box<(i32, bool,)>` och `Box<(i32, bool)>` är samma typ om båda namnen
-syftar på samma `Box`. Två moduler kan samtidigt deklarera varsin
-`Box<T>` med likadana fält. Dessa deklarationer ger olika typer, även om
-båda instansieras med `i32`.
+`Box<(i32, bool,)>` and `Box<(i32, bool)>` are the same type if both names refer
+to the same `Box`. Two modules can simultaneously declare their own `Box<T>`
+with identical fields. Those declarations produce distinct types, even if both
+are instantiated with `i32`.
 
-Modulladdaren binder importalias, lokala namn och typparametrar i deras
-lexikala omgivning. Därför är `Map < limit` en jämförelse när `Map` är
-en lokal variabel. I en typannotation slås `Map<i32, string>` upp som typ.
-Källtext som skickas direkt till kompilatorn använder samma bindning.
-[Namnbindning](../selfhost/driver/modules.ddr)
+The module loader binds import aliases, local names, and type parameters in
+their lexical scope. Therefore `Map < limit` is a comparison when `Map` is a
+local variable. In a type annotation, `Map<i32, string>` is looked up as a type.
+Source text passed directly to the compiler uses the same binding.
+[Name binding](../selfhost/driver/modules.ddr)
 
-Den ordinarie typparsern representerar exempelvis `Box<[]T>` som en
-tillämpning av den bundna deklarationen på en array av en typparameter.
-När argumentet för `T` blir känt får arrayen sitt vanliga typ-ID.
-Kompilatorns instanstabell använder deklarationens ID och den ordnade
-följden av argumentens typ-ID:n. För funktionstyper ingår bland annat
-anropskonvention, parameterlägen och returlånets källparameter i identiteten.
-[Parser](../selfhost/frontend/parser.ddr) · [HIR-typtabell](../selfhost/hir/hir_types.ddr) · [HIR-monomorfisering](../selfhost/hir/hir_mono.ddr)
+The regular type parser represents, for example, `Box<[]T>` as an application
+of the bound declaration to an array of a type parameter. When the argument for
+`T` becomes known, the array gets its normal type ID. The compiler's instance
+table uses the declaration's ID and the ordered sequence of the arguments' type
+IDs. For function types, the identity includes calling convention, parameter
+modes, and the return borrow's source parameter, among other things.
+[Parser](../selfhost/frontend/parser.ddr) · [HIR type table](../selfhost/hir/hir_types.ddr) · [HIR monomorphization](../selfhost/hir/hir_mono.ddr)
 
-## När kontrolleras koden?
+## When is the code checked?
 
-| Tidpunkt | Vad kompilatorn gör |
+| Stage | What the compiler does |
 | --- | --- |
-| Vid deklarationen | Binder namn, typparametrar och generiska tillämpningar i definitionsmodulen. Den ordinarie typkontrollen granskar slutna kroppar och självständiga delar av öppna kroppar. Ett okänt fritt funktionsnamn eller `true + 1` kan därmed fälla en oanvänd mall. |
-| När en typ används | Reserverar typens identitet, kontrollerar dess deklarerade krav och fastställer fält, varianttyper och metodsignaturer. Därefter gäller typens vanliga regler för layout, lån och städning. |
-| När en funktion eller metod används | Kontrollerar hela den konkreta kroppen med dess faktiska typer. En hänvisning till ett funktionsvärde räknas också som användning. Fel i en konkret kropp pekar på definitionen och visar vilka användningar som begärde instansen. |
+| At declaration | Binds names, type parameters, and generic applications in the defining module. The regular type checker inspects closed bodies and independent parts of open bodies. An unknown free function name or `true + 1` can therefore reject an unused template. |
+| When a type is used | Reserves the type's identity, checks its declared requirements, and determines fields, variant types, and method signatures. Thereafter, the type's usual rules for layout, borrowing, and cleanup apply. |
+| When a function or method is used | Checks the entire concrete body with its actual types. A reference to a function value also counts as a use. Errors in a concrete body point to the definition and show which uses requested the instance. |
 
-Ett typkrav tillhör alla instanser av typen. Dunder använder pragmatisk,
-behovsstyrd specialisering kombinerad med uttryckliga kontrakt för publika
-API:er via namngivna traits (`where T: Trait1 + Trait2` eller `<T: Trait1 + Trait2>`)
-samt inbyggda strukturella traits (`Sendable`, `Sync`, `Storable`, `Clone`, `Copy`).
-Exempelvis kräver `Map<K, V>` `K: Hash + Storable` och `V: Storable`, och deklarerar villkorligt
-`impl Sendable for Map<K, V> where K: Sendable, V: Sendable {}` samt
-`impl Sync for Map<K, V> where K: Sync, V: Sync {}`.
-Villkorliga traitimplementationer (`impl Trait for Box<T> where T: Trait`)
-inklusive implementationer för sammansatta typer (`impl Eq for []T where T: Eq`,
-`impl Ord for (A, B) where A: Ord, B: Ord`) och standardbibliotekets `impl Encode for []T`
-löses till fixpunkt under deklarationskontrollen och aktiveras bara när
-villkoren uppfylls, så exempelvis `Map<string, MyResource>` fortsätter fungera
-i enkeltrådad kod utan att bli `Sendable`.
-Traitmetoder med standardkropp syntetiseras per aktiv `impl` när metoden inte
-ersätts, och generiska typer i trait-signaturer kan innehålla `Self`
-(exempelvis `Result<Self, string>`). Sammansatta traitinstanser materialiseras
-behovsstyrt från typerna i generiska argument, jämförelseoperatorer och metodanrop.
-För en metod som läser `self.value.len` avgör fälttypen vid metodens
-användning om operationen är giltig. Därför kan en annan metod på
-`Box<i32>` användas även om `i32` saknar `len`.
-Ett uttryckligt krav på en funktion eller ett `impl`-block kontrolleras
-också när funktionen eller en metod i blocket väljs.
-För publika API:er anges gemensamma krav i deklarationen. Ett krav som bara
-en operation behöver hör till den metodens signatur eller villkorade
-`impl`-block. Exempelvis kräver `Map.get` att värdet kan klonas, medan
-`Map.with_value` kan låna även en unik resurs. Hela funktionskroppen
-kontrolleras fortfarande vid specialisering.
+A type constraint belongs to all instances of the type. Dunder uses pragmatic,
+demand-driven specialization combined with explicit contracts for public APIs
+via named traits (`where T: Trait1 + Trait2` or `<T: Trait1 + Trait2>`) as well
+as built-in structural traits (`Sendable`, `Sync`, `Storable`, `Clone`, `Copy`).
+For example, `Map<K, V>` requires `K: Hash + Storable` and `V: Storable`, and
+conditionally declares `impl Sendable for Map<K, V> where K: Sendable, V: Sendable {}`
+and `impl Sync for Map<K, V> where K: Sync, V: Sync {}`. Conditional trait
+implementations (`impl Trait for Box<T> where T: Trait`), including
+implementations for compound types (`impl Eq for []T where T: Eq`,
+`impl Ord for (A, B) where A: Ord, B: Ord`) and the standard library's
+`impl Encode for []T`, are solved to a fixed point during declaration checking
+and activated only when the conditions are satisfied, so for example
+`Map<string, MyResource>` continues to work in single-threaded code without
+becoming `Sendable`. Trait methods with a default body are synthesized per
+active `impl` when the method is not overridden, and generic types in trait
+signatures can contain `Self` (for example `Result<Self, string>`). Compound
+trait instances are materialized on demand from the types in generic arguments,
+comparison operators, and method calls. For a method that reads `self.value.len`,
+the field type at the method's use site determines whether the operation is
+valid. Therefore, another method on `Box<i32>` can be used even though `i32`
+lacks `len`. An explicit constraint on a function or an `impl` block is also
+checked when the function or a method in the block is selected. For public APIs,
+shared requirements are placed on the declaration. A requirement needed by only
+one operation belongs on that method's signature or a conditional `impl` block.
+For example, `Map.get` requires the value to be cloneable, whereas
+`Map.with_value` can borrow even a unique resource. The entire function body is
+still checked during specialization.
 
-En callbackparameter som `&Fn(&T, &T) -> Ordering` deltar i typhärledningen
-även när argumentet lånar lokala värden. För en `[]i32` kan både
-`array.sort_by(&mut xs, cmp)` och `array.sort_by<i32>(&mut xs, cmp)` använda
-samma lånade jämförelsefunktion.
-[Samlingarnas kontrakt](standard.md#generiska-samlingar) · [Traits](../tests/suites/test_traits.ddr) · [Körbart exempel](../tests/fixtures/generics/main.ddr)
+A callback parameter such as `&Fn(&T, &T) -> Ordering` participates in type
+inference even when the argument borrows local values. For a `[]i32`, both
+`array.sort_by(&mut xs, cmp)` and `array.sort_by<i32>(&mut xs, cmp)` can use
+the same borrowed comparison function.
+[Collection contracts](standard.md#generic-collections) · [Traits](../tests/suites/test_traits.ddr) · [Runnable example](../tests/fixtures/generics/main.ddr)
 
-Standardbibliotekets generiska deklarationer och förladdade traits (`Ordering`,
-`Eq`, `Ord`, `Hash`, `Display`, `Default`) samt deras implementationer för
-primitiver, `Option<T>`, `Result<T, E>` och sammansatta typer bäddas in från Dunderkällan.
-Operatorn `?` använder identiteten för det exporterade `Result` för att
-hitta dess framgångs- och feltyp. En användardeklarerad enum kan ha
-varianterna `Ok` och `Err` med vanlig enumsemantik.
-[Option](../runtime/prelude/option.ddr) · [Result](../runtime/prelude/result.ddr) · [Kombinatorer](../runtime/prelude/combinators.ddr) · [Sammansatta](../runtime/prelude/compound.ddr) · [Traits-preludium](../runtime/prelude/traits.ddr) · [Inbäddning](../selfhost/embed.ddr)
+The standard library's generic declarations and preloaded traits (`Ordering`,
+`Eq`, `Ord`, `Hash`, `Display`, `Default`) as well as their implementations for
+primitives, `Option<T>`, `Result<T, E>`, and compound types are embedded from
+the Dunder source. The `?` operator uses the identity of the exported `Result`
+to find its success and error types. A user-declared enum can have variants `Ok`
+and `Err` with normal enum semantics.
+[Option](../runtime/prelude/option.ddr) · [Result](../runtime/prelude/result.ddr) · [Combinators](../runtime/prelude/combinators.ddr) · [Compound](../runtime/prelude/compound.ddr) · [Traits prelude](../runtime/prelude/traits.ddr) · [Embedding](../selfhost/embed.ddr)
 
-## Från instans till körbar kod
+## From instance to executable code
 
-Samordnaren reserverar varje ny instans innan den följer dess beroenden.
-Rekursion med samma nyckel återanvänder instansen. Ett anrop med nya
-typargument lägger till en instans i arbetskön. Metodkroppar tas in när
-typkontrollen väljer dem. Den bundna källan och dess positioner återanvänds
-mellan upptäcktsvarven. Därefter får arbetarna en fryst deklarationsbild.
-Instanserna får vanlig maskinkod och vanliga städregler på native och Wasm.
-[HIR-monomorfisering](../selfhost/hir/hir_mono.ddr) · [HIR-sänkning](../selfhost/hir/hir_lower.ddr)
+The coordinator reserves each new instance before following its dependencies.
+Recursion with the same key reuses the instance. A call with new type arguments
+adds an instance to the work queue. Method bodies are pulled in when type
+checking selects them. The bound source and its source positions are reused
+between discovery rounds. Afterward, workers receive a frozen declaration
+image. Instances receive regular machine code and normal cleanup rules on
+native targets and Wasm.
+[HIR monomorphization](../selfhost/hir/hir_mono.ddr) · [HIR lowering](../selfhost/hir/hir_lower.ddr)
 
-Kompilatorn skiljer mellan rekursion med samma argument och en återkommande
-deklaration som får nya argument för varje steg. En kedja av 70 olika
-deklarationer och en cykel som roterar 67 typargument godtas. Vid upprepad tillväxt som `grow<T>` till
-`grow<[]T>` avbryts specialiseringen med diagnostik (`E3099`, när typens
-nästlingsdjup passerar 32).
+The compiler distinguishes between recursion with the same arguments and a
+recursive declaration that receives new arguments at each step. A chain of 70
+different declarations and a cycle rotating 67 type arguments are accepted. Upon
+repeated growth such as `grow<T>` to `grow<[]T>`, specialization aborts with a
+diagnostic (`E3099`, when type nesting depth exceeds 32).
 
-Generics-sviten bygger för fyra av målen (`arm64-macos`, `arm64-linux`,
-`x86_64-linux`, `wasm32`) och kör programmet på värden och i Wasm. För alla
-tre nativa målen jämför den bilder från seriella och parallella byggen byte
-för byte, och på värdmålet jämför den dessutom kalla och varma `--incremental`-byggen
-samt ändrade mallkroppar.
-[Genericsproven](../tests/suites/test_generics.ddr) · [Funktionscachen](incremental.md)
+The generics suite builds for four of the targets (`arm64-macos`, `arm64-linux`,
+`x86_64-linux`, `wasm32`) and runs the program on the host and in Wasm. For all
+three native targets, it compares images from serial and parallel builds byte
+for byte, and on the host target it also compares cold and warm `--incremental`
+builds as well as modified template bodies.
+[Generics tests](../tests/suites/test_generics.ddr) · [Function cache](incremental.md)

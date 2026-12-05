@@ -1,12 +1,12 @@
-# Enums och match
+# Enums and match
 
-Dunder har både namngivna heltalsvärden och varianter som bär data.
-Vanliga enums är slutna, nominella typer (medan `@repr(<heltal>) enum` deklarerar
-öppna C-ABI-enums): två deklarationer är olika typer även om
-varianterna råkar heta samma sak. `enum` är privat; `pub enum` exporterar
-typen och dess varianter. Importer har fortsatt inget suffix.
+Dunder has both named integer values and data-carrying variants. Plain enums
+are closed, nominal types (while `@repr(<integer>) enum` declares open C-ABI
+enums): two declarations are distinct types even if their variants happen to
+have the same names. `enum` is private; `pub enum` exports the type and its
+variants. Imports remain suffix-free.
 
-## Namngivna värden
+## Named values
 
 ```dunder
 enum FileKind {
@@ -23,21 +23,22 @@ fn main() {
 }
 ```
 
-Utelämnade värden börjar på noll och ökar från föregående värde. Explicita
-värden är signerade `i32`-heltalsliteraler, inklusive negativa värden.
-Tomma enums, dubbla namn, dubbla tal och värden utanför `i32` avvisas.
-Ingen implicit konvertering till heltal görs. `i32(kind)` och `i64(kind)`
-läser talvärdet; `FileKind(number)` tar en `i32` och kontrollerar att värdet
-finns i deklarationen. Ett okänt värde avslutar processen med status 108.
+Omitted values start at zero and increment from the previous value. Explicit
+values are signed `i32` integer literals, including negative values. Empty
+enums, duplicate names, duplicate numbers, and values outside `i32` are
+rejected. No implicit conversion to integer is performed. `i32(kind)` and
+`i64(kind)` read the numeric value; `FileKind(number)` takes an `i32` and
+checks that the value exists in the declaration. An unknown value exits the
+process with status 108.
 
-En vanlig enum utan data lagras som fyra byte och skickas direkt som värde i
-register över funktionsanrop, funktionspekare och `task`-gränser. En öppen
-`@repr(<heltal>) enum` använder angiven heltalsbredd och kräver ett
-jokertecken `_` i `match`. Den stöder `==` och `!=` mot samma typ och kan vara
-structfält eller element i en fast eller dynamisk array. Heltalsaritmetik och
-ordningsjämförelser kräver en explicit konvertering.
+A plain enum without data is stored as four bytes and passed directly by value
+in registers across function calls, function pointers, and `task` boundaries. An
+open `@repr(<integer>) enum` uses the specified integer width and requires a
+wildcard `_` in `match`. It supports `==` and `!=` against the same type and can
+be a struct field or an element in a fixed or dynamic array. Integer arithmetic
+and ordering comparisons require an explicit conversion.
 
-## Varianter med data
+## Variants with data
 
 ```dunder
 struct Point { x: f64, y: f64 }
@@ -68,128 +69,132 @@ fn main() {
 }
 ```
 
-Konstruktorer skrivs `Command.Pair(20, 22)`. Kortformen `.Pair(20, 22)`
-fungerar när typen framgår av en annotering, parameter, returtyp eller
-jämförelse. `value := .Pair(20, 22)` saknar däremot typkontext och avvisas.
-Varianter utan data kan skrivas med eller utan tomma parenteser.
-Importerade konstruktorer skrivs exempelvis `sys.IoError.Other(2)`.
+Constructors are written `Command.Pair(20, 22)`. The shorthand `.Pair(20, 22)`
+works when the type is clear from an annotation, parameter, return type, or
+comparison. `value := .Pair(20, 22)`, on the other hand, lacks type context and
+is rejected. Variants without data can be written with or without empty
+parentheses. Imported constructors are written, for example,
+`sys.IoError.Other(2)`.
 
-Payloads kan innehålla skalära typer, funktionsvärden, structar, fasta
-arrayer, dynamiska arrayer och andra enums. Direkt rekursiva värden som `enum Node { Next(Node) }`
-har ingen ändlig storlek och avvisas. Ett träd kan i dagens arena-dogfood
-i stället använda typade värden med indexhandtag till en separat buffert.
-Enums ger ingen ny allokerare eller ägar-/lånemodell.
+Payloads can contain scalar types, function values, structs, fixed arrays,
+dynamic arrays, and other enums. Directly recursive values such as
+`enum Node { Next(Node) }` have no finite size and are rejected. A tree in
+today's arena dogfooding can instead use typed values with index handles into a
+separate buffer. Enums do not introduce a new allocator or ownership/borrowing
+model.
 
-## Kontrollflöde med match
+## Control flow with match
 
-`match` utvärderar sitt argument en gång och prövar armarna uppifrån
-och ned. Ett mönster kan följas av `if` och ett villkor av typen `bool`.
-Villkoret prövas en gång när hela mönstret passar och kan använda armens
-payload-bindningar. Vid `true` körs armen. Vid `false` fortsätter matchningen
-med nästa arm.
-En variant som innehåller en annan enum kan matchas på båda nivåerna i
-samma mönster.
+`match` evaluates its argument once and tests the arms from top to bottom. A
+pattern can be followed by `if` and a condition of type `bool`. The condition is
+evaluated once when the whole pattern matches and can use the arm's payload
+bindings. On `true`, the arm runs. On `false`, matching continues with the next
+arm. A variant that contains another enum can be matched at both levels in the
+same pattern.
 
 ```dunder
 import sys
 
-fn beskriv(resultat: Result<string, sys.IoError>) -> string {
-    match resultat {
+fn describe(result: Result<string, sys.IoError>) -> string {
+    match result {
         .Ok(text) if text.len > 0 => text.clone(),
-        .Ok(_) => "tom fil",
-        .Err(.NotFound) => "filen saknas",
-        .Err(.Other(kod)) => f"systemfel {kod}",
-        .Err(fel) => fel.message(),
+        .Ok(_) => "empty file",
+        .Err(.NotFound) => "file not found",
+        .Err(.Other(code)) => f"system error {code}",
+        .Err(err) => err.message(),
     }
 }
 
 fn main() {
-    assert(beskriv(.Ok("hej")) == "hej")
-    assert(beskriv(.Ok("")) == "tom fil")
-    assert(beskriv(.Err(.NotFound)) == "filen saknas")
-    assert(beskriv(.Err(.Other(123))) == "systemfel 123")
+    assert(describe(.Ok("hello")) == "hello")
+    assert(describe(.Ok("")) == "empty file")
+    assert(describe(.Err(.NotFound)) == "file not found")
+    assert(describe(.Err(.Other(123))) == "system error 123")
 }
 ```
 
-I `.Err(.Other(kod))` bestämmer payloadtypen `sys.IoError` vad
-`.Other` betyder. Namnet `kod` binder ett oföränderligt `i32` i armen.
-`.Err(fel)` binder hela felvärdet för de fel som återstår. `.Err(_)`
-täcker samma fall och kastar bort payloaden. Även nästlade mönster
-som `.Err(.Other(kod)) if kod > 0`, varianter utan payload och `_`
-kan ha villkor. Ett ensamt `_` utan villkor täcker alla återstående fall
-och måste stå sist. Flera mönster kan också slås samman med `|` i samma arm,
-exempelvis `.Stop | .Reset => 0`; i payloadlistor täcker ett `..` alla
-återstående payloads (högst ett `..` per mönster).
+In `.Err(.Other(code))`, the payload type `sys.IoError` determines what `.Other`
+means. The name `code` binds an immutable `i32` in the arm. `.Err(err)` binds
+the full error value for the remaining errors. `.Err(_)` covers the same cases
+and discards the payload. Nested patterns such as `.Err(.Other(code)) if code > 0`,
+variants without a payload, and `_` can also have conditions. A bare `_` without
+a condition covers all remaining cases and must appear last. Multiple patterns
+can also be combined with `|` in the same arm, for example `.Stop | .Reset => 0`;
+in payload lists, `..` covers all remaining payloads (at most one `..` per
+pattern).
 
-Kompilatorn kräver att armarna utan villkor tillsammans täcker alla möjliga
-kombinationer av varianter. Detta gäller även när ett villkor är `if true`.
-Om en variant har två enumpayloads måste
-även kombinationerna av deras värden täckas (nästlad mönstertäckning kontrolleras
-upp till djup 6). Armar får överlappa när den
-senare armen fortfarande kan träffa ett nytt fall. Flyttas `.Err(fel)`
-före `.Err(.NotFound)` blir den specifika armen onåbar och bygget avvisas.
+The compiler requires the unconditional arms together to cover all possible
+combinations of variants. This also applies when a condition is `if true`. If a
+variant has two enum payloads, the combinations of their values must also be
+covered (nested pattern exhaustiveness is checked up to depth 6). Arms may
+overlap as long as the later arm can still match a new case. Moving `.Err(err)`
+before `.Err(.NotFound)` makes the specific arm unreachable, and the build is
+rejected.
 
-En payload kan bindas till ett namn (`v` eller `mut v`) eller hoppas över med `_`
-oavsett typ. För att fortsätta mönstret med en variant måste payloaden själv ha
-enumtyp. Kompilatorn kontrollerar variantnamn och antal payloadmönster på
-varje nivå.
+A payload can be bound to a name (`v` or `mut v`) or skipped with `_` regardless
+of type. To continue the pattern with a variant, the payload itself must have
+an enum type. The compiler checks variant names and payload pattern counts at
+every level.
 
-Vid `match` på en lokal ägd variabel eller ett ägt structfält (`match värde`,
-`match s.fält`) lånar mönsterbindningar som standard när armen bara läser dem.
-Om en arm flyttar ut en ägd payload (t.ex. `failure = e`, `ägd := v` eller
-`lista.push(move v)`) överförs ägarskapet ur det matchade värdet längs just den
-armen på motsvarande sätt som en fältflytt; icke-flyttande armar lämnar värdet
-levande. `match move value` och matchning av ett färskt ägt uttryck flyttar
-däremot in ägarskapet direkt i armarna efter att ett eventuellt villkor har
-lyckats och tillåter också `mut`-mönsterbindningar som `.Ok(mut x)` direkt.
-Se gränserna mellan fältflytt, mönsterbindning och lånade källor i
-[Minne och ägarskap](memory.md#fält-element-och-begränsningar). Komma skiljer armarna åt.
+When matching on a local owned variable or an owned struct field (`match value`,
+`match s.field`), pattern bindings borrow by default when the arm only reads
+them. If an arm moves out an owned payload (e.g., `failure = e`, `owned := v`,
+or `list.push(move v)`), ownership is transferred out of the matched value along
+that arm in the same way as a field move; non-moving arms leave the value live.
+`match move value` and matching a fresh owned expression, by contrast, move
+ownership directly into the arms after any guard condition succeeds, and also
+allow `mut` pattern bindings such as `.Ok(mut x)` directly. See the boundaries
+between field moves, pattern bindings, and borrowed sources in
+[Memory and ownership](memory.md#fields-elements-and-restrictions). Commas
+separate the arms.
 
-Som sats kan `match` ha block med flera satser.
-En avslutande `match` kan ge funktionens returvärde genom armarnas sista
-uttryck. Explicit `return` fungerar också. `break` och `continue` syftar på
-en omgivande loop.
+As a statement, `match` can have blocks with multiple statements. A trailing
+`match` can supply the function's return value via the final expression of its
+arms. Explicit `return` also works. `break` and `continue` refer to an enclosing
+loop.
 
-### Match som uttryck
+### Match as an expression
 
 ```dunder
-enum Leverans { Hamta, Skicka(i32) }
+enum Delivery { Pickup, Ship(i32) }
 
-fn totalpris(pris: i32, leverans: Leverans) -> i32 {
-    frakt := match leverans {
-        .Hamta => 0,
-        .Skicka(avgift) => {
-            emballage := 5
-            avgift + emballage
+fn total_price(price: i32, delivery: Delivery) -> i32 {
+    shipping := match delivery {
+        .Pickup => 0,
+        .Ship(fee) => {
+            packaging := 5
+            fee + packaging
         },
     }
-    pris + frakt
+    price + shipping
 }
 
 fn main() {
-    assert(totalpris(100, .Skicka(29)) == 134)
+    assert(total_price(100, .Ship(29)) == 134)
 }
 ```
 
-Efter `=>` kan du skriva ett uttryck eller ett block med lokala bindningar
-och satser. Blockets sista uttryck utan semikolon ger värdet. De armar som
-når slutet av matchningen måste ge samma typ. En arm som lämnar funktionen
-med `return` eller hoppar med `break` eller `continue` behöver inget slutvärde.
-Typen kan komma från en annotering eller en funktionsparameter. När en enum
-förväntas fungerar kortformen `.Variant` även sist i ett block. Med `:=`
-härleder kompilatorn typen från den första armen som ger ett värde.
+After `=>`, you can write an expression or a block with local bindings and
+statements. The block's final expression without a semicolon supplies the value.
+Arms that reach the end of the match must produce the same type. An arm that
+exits the function with `return` or jumps with `break` or `continue` does not
+need a final value. The type can come from an annotation or a function
+parameter. When an enum is expected, the shorthand `.Variant` also works at the
+end of a block. With `:=`, the compiler infers the type from the first arm that
+produces a value.
 
-## Typade fel med Result
+## Typed errors with Result
 
-`Result<T, E>` är en generisk enum i språkets fördefinierade bibliotek med varianterna `.Ok(T)` och `.Err(E)`.
-Använd `.Ok` eller `.Err` utan parenteser när den variantens typ är `()`.
-Skriv `Result<i32, string>.Ok(42)` för att välja typen utan förväntad
-kontext. Varje par av konkreta typargument får en egen statisk typ.
+`Result<T, E>` is a generic enum in the language's prelude with variants
+`.Ok(T)` and `.Err(E)`. Use `.Ok` or `.Err` without parentheses when that
+variant's type is `()`. Write `Result<i32, string>.Ok(42)` to choose the type
+without an expected context. Each pair of concrete type arguments gets its own
+static type.
 
 ```dunder
 fn parse_port(text: string) -> Result<i32, string> {
     if text == "443" { return .Ok(443) }
-    .Err("ogiltig port")
+    .Err("invalid port")
 }
 
 fn label(text: string) -> Result<string, string> {
@@ -198,59 +203,59 @@ fn label(text: string) -> Result<string, string> {
 }
 ```
 
-Postfixoperatorn `?` utvärderar sitt Result-uttryck en gång. Vid `.Ok`
-ger den variantens värde. Vid `.Err` returnerar den felet från den
-omgivande funktionen genom dess vanliga returstädning. Funktionens
-feltyp måste vara densamma som operandens. Funktionens framgångstyp
-kan väljas oberoende.
+The postfix operator `?` evaluates its `Result` expression once. On `.Ok`, it
+yields the variant's value. On `.Err`, it returns the error from the enclosing
+function through its normal return cleanup. The function's error type must be
+the same as the operand's. The function's success type can be chosen
+independently.
 
-`Result` följer samma ägarskapsregler som andra enums. När ett Result
-innehåller en resurs flyttar `?` ut den valda varianten. Vid vanlig `match res`
-på en ägd lokal eller ett ägt fält kan en arm också flytta ut `.Ok(v)` eller
-`.Err(e)` direkt utan `match move` (och lämnar `res` förbrukat efter den armen),
-medan `.Ok` eller `.Err` utan parenteser används när payloadtypen är `()`.
-Metoder på värdet anropas med parenteser: `.is_ok()`, `.is_err()`,
+`Result` follows the same ownership rules as other enums. When a `Result`
+contains a resource, `?` moves out the selected variant. In a plain `match res`
+on an owned local or an owned field, an arm can also move out `.Ok(v)` or
+`.Err(e)` directly without `match move` (leaving `res` consumed after that arm),
+while `.Ok` or `.Err` without parentheses is used when the payload type is `()`.
+Methods on the value are called with parentheses: `.is_ok()`, `.is_err()`,
 `.unwrap()`, `.expect(msg)`, `.unwrap_err()`, `.unwrap_or(...)`,
-`.unwrap_or_else(...)`, `.ok()`, `.err()` och `.unwrap_or_default()`
-(den senare kräver `T: Default`). Motsvarande metoder finns
-på preludiets `Option<T>` (`Some`/`None`): `.is_some()`, `.is_none()`,
-`.unwrap()`, `.expect(msg)`, `.unwrap_or(...)`, `.unwrap_or_else(...)`,
-`.unwrap_or_default()` och `.ok_or(err)`.
+`.unwrap_or_else(...)`, `.ok()`, `.err()`, and `.unwrap_or_default()` (the last
+requires `T: Default`). Corresponding methods exist on the prelude's
+`Option<T>` (`Some`/`None`): `.is_some()`, `.is_none()`, `.unwrap()`,
+`.expect(msg)`, `.unwrap_or(...)`, `.unwrap_or_else(...)`,
+`.unwrap_or_default()`, and `.ok_or(err)`.
 
-`map`, `and_then`, `map_err`, `ok_or_else` och `unwrap_or_else` lånar
-callbacken som `&mut FnMut`. De accepterar namngivna funktioner och
-closures som fångar egna eller lånade värden. Ett valt anrop sker en gång,
-innan metoden returnerar. Övriga varianter hoppar över callbacken. En
-callback som får variantens innehåll tar över det med en `move`-parameter.
-[Körbart exempel med automatisk resursstängning](../tests/fixtures/results.ddr)
+`map`, `and_then`, `map_err`, `ok_or_else`, and `unwrap_or_else` borrow the
+callback as `&mut FnMut`. They accept named functions and closures that capture
+owned or borrowed values. A selected call happens once, before the method
+returns. Other variants skip the callback. A callback that receives the
+variant's contents takes ownership of it via a `move` parameter.
+[Runnable example with automatic resource closing](../tests/fixtures/results.ddr)
 
-## Lagring och dispatch
+## Storage and dispatch
 
-En enum med data innehåller en tagg och plats för den största variantens
-payload direkt i värdet. I Dunder 1.0 lagras samtliga data-enums — både `Copy`
-och resursägande, oavsett storlek — inline som platta taggade unioner (utan
-heapallokering och utan statiska enkelinstanser för fältlösa varianter; endast
-`Option<extern "..." fn(...)>` använder nollpekaroptimering). Själva taggningen
-behöver inget extra heapobjekt eller vtables. Payloads följer sina typers
-ägarskapsregler. Flytt överför befintlig lagring. En uttrycklig `.clone()`
-klonar ägda arraybarn till oberoende buffertar; oföränderlig strängtext kan
-delas med referensräkning. Funktionsvärden i payloads kan vara namngivna
-funktioner eller closures.
+An enum with data contains a tag and space for the largest variant's payload
+directly inside the value. In Dunder 1.0, all data enums — both `Copy` and
+resource-owning, regardless of size — are stored inline as flat tagged unions
+(without heap allocation and without static singletons for fieldless variants;
+only `Option<extern "..." fn(...)>` uses null-pointer optimization). Tagging
+itself requires no extra heap object or vtables. Payloads follow their types'
+ownership rules. Moving transfers existing storage. An explicit `.clone()`
+clones owned array children into independent buffers; immutable string text can
+be shared with reference counting. Function values in payloads can be named
+functions or closures.
 
-`match` kompileras till taggjämförelser och direkta grenar. Resursägande
-structar, arrayer och resursägande data-enums flyttas vid bindning, tilldelning
-och retur, medan kopieringsbara `Copy`-enums kopieras som vanliga värden. Vanliga
-parametrar lånar för läsning, där lån av sammansatta värden passerar
-adressen direkt. Anroparen äger resultatets lagring, även vid callbacks och
-rekursion. Minneslayouten är ännu inget stabilt externt ABI.
+`match` compiles to tag comparisons and direct branches. Resource-owning structs,
+arrays, and resource-owning data enums are moved on binding, assignment, and
+return, whereas copyable `Copy` enums are copied as ordinary values. Ordinary
+parameters borrow for reading, where borrows of compound values pass the address
+directly. The caller owns the result's storage, including with callbacks and
+recursion. The memory layout is not yet a stable external ABI.
 
-Modellen ligger nära kombinationen av
-[Zigs tagged unions](https://ziglang.org/documentation/master/#Tagged-union)
-och [Odins explicita enumvärden och kontextuella kortformer](https://odin-lang.org/docs/overview/#enumerations).
-Arenaallokering och val av dispatch är separata frågor: slutna varianter
-med statiskt kontrollerad `match` behöver ingen dynamisk metodtabell.
+The model is close to the combination of
+[Zig's tagged unions](https://ziglang.org/documentation/master/#Tagged-union)
+and [Odin's explicit enum values and contextual shorthands](https://odin-lang.org/docs/overview/#enumerations).
+Arena allocation and dispatch choice are separate concerns: closed variants with
+statically checked `match` need no dynamic method table.
 
-## Verifiering och nuvarande gränser
+## Verification and current limits
 
 ```sh
 dunder run tests/suites/test_results.ddr -- "$(command -v dunder)"
@@ -258,21 +263,21 @@ dunder run tests/suites/test_aggregate_arrays.ddr -- "$(command -v dunder)"
 dunder run tests/suites/test_diagnostics.ddr -- "$(command -v dunder)"
 ```
 
-`tests/suites/test_results.ddr` provar båda enumformerna, nästlade `Ok`/`Err`-resultat,
-`?`-operatorn och feldiagnostik. Native-integrationstester täcker typfel,
-modulidentitet, privata typer, egna taggvärden, arrayer/structfält, blandade
-payloads, funktionsvärden, callbacks, rekursiva returer, stackargument och
-verklig fil-I/O.
+`tests/suites/test_results.ddr` tests both enum forms, nested `Ok`/`Err`
+results, the `?` operator, and error diagnostics. Native integration tests cover
+type errors, module identity, private types, custom tag values, arrays/struct
+fields, mixed payloads, function values, callbacks, recursive returns, stack
+arguments, and real file I/O.
 
-Fasta och dynamiska arrayer kan innehålla enums med payload. Ett element
-kan i sin tur äga en array, en struct eller en annan enum. Ägarskap och
-kloning följer payloadens typ. [Körbart exempel](../tests/fixtures/aggregate_arrays/enums.ddr)
+Fixed and dynamic arrays can contain enums with payloads. An element can in turn
+own an array, a struct, or another enum. Ownership and cloning follow the
+payload's type. [Runnable example](../tests/fixtures/aggregate_arrays/enums.ddr)
 
-För djup rekursiv layoutberäkning avvisas.
-Alternativa mönster skrivs `.A | .B`. Likhet, hash och utskrift
-för structar och data-enums härleds med `@derive(Eq)`, `@derive(Hash)` och
-`@derive(Display)` (och med `std.json` även `@derive(Encode, Decode)`), medan
-`@derive(Default)` gäller för structar (enums implementerar `Default` manuellt);
-utan härledning används `match` för att välja payload eller en
-textrepresentation. [sys](sys.md) använder konkreta `Result<...>` och
-`IoError`. `Option<T>` (`Some`/`None`) finns i preludiet.
+Overly deep recursive layout calculation is rejected. Alternative patterns are
+written `.A | .B`. Equality, hashing, and printing for structs and data enums
+are derived with `@derive(Eq)`, `@derive(Hash)`, and `@derive(Display)` (and
+with `std.json` also `@derive(Encode, Decode)`), while `@derive(Default)`
+applies to structs (enums implement `Default` manually); without derivation,
+`match` is used to select a payload or text representation. [sys](sys.md) uses
+concrete `Result<...>` and `IoError`. `Option<T>` (`Some`/`None`) is in the
+prelude.

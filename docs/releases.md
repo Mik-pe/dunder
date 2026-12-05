@@ -1,154 +1,151 @@
-# Distribuera Dunder
+# Distributing Dunder
 
 ## Dunder 1.3
 
-`1.3.1` optimerar x86-64-kodgenereringen och körmiljön samt rättar ägarskaps-
-och bitrotationsbuggar:
+`1.3.1` optimizes x86-64 code generation and runtime routines and fixes
+ownership and bit-rotation bugs:
 
-- **x86-64-registerallokering och kodgenerering**: rena inline-intrinsiker
-  (bitoperationer, skift, wrapping-aritmetik, endian-byten, flyttalsbitar,
-  atomiker och 1/2-op SIMD) markeras inte längre som anrop, vilket frigör
-  7 GP- och 14 XMM-register i heta loopar; direktregisterläsning utan
-  onödiga `mov`, immediate-folding (`cmp`/`add`/`sub`/`and`/`or`/`imul`),
-  enkelinstruktions `shl`/`shr` för konstantskift, grenfritt `cmov` för
-  `Select`, out-of-line trap-stubs för gräns-/overflowkontroller, inline
-  fast-path för `arr.push()`, nativ `rol`/`ror` och grenfritt SWAR
-  `reverse_bits()`.
-- **x86-64-körmiljö och `std.bytes`**: registerbaserad, anropsfri fast-path i
-  `__dunder_map_find` och snabb heltalshash/jämförelse för 4/8-bytes nycklar,
-  16-bytes SSE2 `movdqu`-loopar i `mem_copy`/`mem_zero`, 8-bytes
-  `mem_equal`, samt `.swap_bytes()` + `@inline` i `std.bytes`
-  `read_u*_be`/`write_u*_be`.
-- **Rättelser**: `Map::get()` djupklonar nu ägda värdetyper som `[]T` via
-  `clone_syms` på både ARM64 och x86-64 (förhindrar use-after-free när
-  returvärdet droppas), och `u8`/`u16` `.rotate_left()`/`.rotate_right()`
-  roterar inom exakt bitbredd på ARM64.
+- **x86-64 register allocation and code generation**: pure inline intrinsics
+  (bit operations, shifts, wrapping arithmetic, endian swaps, float bit casts,
+  atomics, and 1/2-op SIMD) are no longer marked as calls, freeing 7 GP and 14
+  XMM registers in hot loops; direct register reads without redundant `mov`,
+  immediate folding (`cmp`/`add`/`sub`/`and`/`or`/`imul`), single-instruction
+  `shl`/`shr` for constant shifts, branchless `cmov` for `Select`, out-of-line
+  trap stubs for bounds/overflow checks, inline fast path for `arr.push()`,
+  native `rol`/`ror`, and branchless SWAR `reverse_bits()`.
+- **x86-64 runtime and `std.bytes`**: register-based, call-free fast path in
+  `__dunder_map_find` and fast integer hash/comparison for 4/8-byte keys,
+  16-byte SSE2 `movdqu` loops in `mem_copy`/`mem_zero`, 8-byte `mem_equal`,
+  plus `.swap_bytes()` + `@inline` in `std.bytes` `read_u*_be`/`write_u*_be`.
+- **Fixes**: `Map::get()` now deep-clones owned value types such as `[]T` via
+  `clone_syms` on both ARM64 and x86-64 (preventing use-after-free when the
+  returned value is dropped), and `u8`/`u16` `.rotate_left()`/`.rotate_right()`
+  rotate within the exact bit width on ARM64.
 
-`1.3.0` breddar standardbiblioteket, lånekontrollen, optimeraren och
-utvecklarverktygen:
+`1.3.0` expands the standard library, borrow checker, optimizer, and developer
+tooling:
 
-- **`std.bytes`**: snabba och gränskontrollerade block-, sök- och
-  endian-operationer (`copy_range`, `copy_within`, `fill_range`, `fill`,
-  `truncate`, `find_byte`, `find_byte_from`, `read_u{16,32,64}_{le,be}`,
-  `write_u{16,32,64}_{le,be}`).
-- **`std.sync`**: trådsäkra engångsprimitiv (`Once`, `OnceU64`, `OncePtr`,
-  `OnceCell<T>`) samt nollinitierade statiska varianter (`StaticOnce`,
-  `StaticOnceU64`, `StaticOncePtr`).
-- **Lånekontroll och språkergonomi**: automatisk `&mut`-återlåning vid
-  funktionsanrop, samtidiga disjunkta structfältlån, `type`-alias inklusive
-  `extern "C" fn(...)`-funktionspekare samt modulglobala `static` och
-  `static mut` placerade i `.bss`.
-- **Optimerare och hårdvaruintrinsiker**: nativa ARM64- och x86-64-sänkningar
-  för `.swap_bytes()`, `.trailing_zeros()`, `.leading_zeros()`,
-  `.count_ones()`, `.count_zeros()` och `.reverse_bits()`, `@inline` /
-  `@inline(always)` / `@inline(never)` med nivåindelad inlining över moduler
-  samt sund gränskontrollseliminering (BCE) i räknade loopar.
-- **CLI och verktyg**: `dunder test --filter <mönster>` / `-f`, tydligare
-  `assert`-feldiagnostik med fil/rad och fångad `stderr`, samt
-  `dunder build`/`run`/`install --symbols` för att behålla symboler i
-  Mach-O- och ELF-binärer.
+- **`std.bytes`**: fast, bounds-checked block, search, and endian operations
+  (`copy_range`, `copy_within`, `fill_range`, `fill`, `truncate`, `find_byte`,
+  `find_byte_from`, `read_u{16,32,64}_{le,be}`, `write_u{16,32,64}_{le,be}`).
+- **`std.sync`**: thread-safe one-time initialization primitives (`Once`,
+  `OnceU64`, `OncePtr`, `OnceCell<T>`) plus zero-initialized static variants
+  (`StaticOnce`, `StaticOnceU64`, `StaticOncePtr`).
+- **Borrow checking and language ergonomics**: automatic `&mut` reborrowing at
+  function calls, concurrent disjoint struct-field borrows, `type` aliases
+  including `extern "C" fn(...)` function pointers, and module-global `static`
+  and `static mut` placed in `.bss`.
+- **Optimizer and hardware intrinsics**: native ARM64 and x86-64 lowerings for
+  `.swap_bytes()`, `.trailing_zeros()`, `.leading_zeros()`, `.count_ones()`,
+  `.count_zeros()`, and `.reverse_bits()`, `@inline` / `@inline(always)` /
+  `@inline(never)` with tiered cross-module inlining, and sound bounds-check
+  elimination (BCE) in counted loops.
+- **CLI and tooling**: `dunder test --filter <pattern>` / `-f`, clearer
+  `assert` failure diagnostics with file/line and captured `stderr`, and
+  `dunder build`/`run`/`install --symbols` to retain symbols in Mach-O and ELF
+  binaries.
 
 ## Dunder 1.2
 
-`1.2.0` introducerar låg-nivå- och systemprimitiv i språk, kompilator och
-standardbibliotek:
+`1.2.0` introduces low-level and systems primitives across the language,
+compiler, and standard library:
 
-- **`std.simd`**: explicita 128-bitars `@repr(C, align(16))`-vektortyper
-  (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) sänkta till
-  ARM64 NEON och x86-64 SSE, med skalära reserver på WebAssembly och Xtensa.
-- **`std.vm`**: korsplattformsallokering och skydd av virtuellt minne
-  (`alloc_rw`, `alloc_jit` med `MAP_JIT` på macOS, `protect_*`,
+- **`std.simd`**: explicit 128-bit `@repr(C, align(16))` vector types (`V128`,
+  `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) lowered to ARM64 NEON
+  and x86-64 SSE, with scalar fallbacks on WebAssembly and Xtensa.
+- **`std.vm`**: cross-platform virtual memory allocation and protection
+  (`alloc_rw`, `alloc_jit` with `MAP_JIT` on macOS, `protect_*`,
   `jit_write_enable`, `icache_invalidate`, `page_size`).
-- **`std.thread` och `std.sync`**: OS-trådar (`spawn_raw`, `join`, `detach`,
-  `sleep_us`, `yield_now`, `available_parallelism`) samt `AtomicU32`, `Mutex`
-  och `Condvar`.
-- **Flyttal, heltal och `const`-evaluering**: `.to_u32_bits()`,
+- **`std.thread` and `std.sync`**: OS threads (`spawn_raw`, `join`, `detach`,
+  `sleep_us`, `yield_now`, `available_parallelism`) as well as `AtomicU32`,
+  `Mutex`, and `Condvar`.
+- **Floats, integers, and `const` evaluation**: `.to_u32_bits()`,
   `.to_u64_bits()`, `f32.from_u32_bits()`, `f64.from_u64_bits()`, `.mul_add()`,
-  `.cast_unsigned()`, `.cast_signed()`, `sys.fp_*`-kontroll för FPCR/MXCSR
-  (flush-to-zero och avrundningsläge), samt kompileringstidsevaluerade
-  `size_of(T)`, `align_of(T)` och `offset_of(T, fält)` i `const`-uttryck.
-- **ESP32 / Xtensa LX6**: förbättrad IRAM-placering (`@iram`), sänkning av
-  32-bitars atomiker/konverteringar och verifierade firmware-byggen.
+  `.cast_unsigned()`, `.cast_signed()`, `sys.fp_*` control for FPCR/MXCSR
+  (flush-to-zero and rounding mode), and compile-time evaluated `size_of(T)`,
+  `align_of(T)`, and `offset_of(T, field)` in `const` expressions.
+- **ESP32 / Xtensa LX6**: improved IRAM placement (`@iram`), lowering of
+  32-bit atomics/conversions, and verified firmware builds.
 
 ## Dunder 1.1
 
-Med 1.1.0 kan `dunder build` skapa iOS-appar för enhet och simulator på
-ARM64, delade bibliotek för Android på ARM64 och firmware för ESP32 med
-Xtensa LX6. Externa verktyg med namn som `dunder-flash` kan anropas som
-underkommandon, till exempel `dunder flash`. [Målplattformar och byggexempel](targets.md)
+With 1.1.0, `dunder build` can create iOS apps for device and simulator on
+ARM64, shared libraries for Android on ARM64, and firmware for ESP32 with Xtensa
+LX6. External tools named like `dunder-flash` can be invoked as subcommands,
+such as `dunder flash`. [Target platforms and build examples](targets.md)
 
-`1.1.1` rättar ägarskaps- och städhanteringen för `Option`- och `Result`-metoderna
-`.unwrap_or(...)`, `.unwrap_or_default()`, `.ok()` och `.err()`, samt
-uppdaterar droppflaggor när en enum-payload flyttas ut ur ett structfält.
+`1.1.1` fixes ownership and cleanup handling for the `Option` and `Result`
+methods `.unwrap_or(...)`, `.unwrap_or_default()`, `.ok()`, and `.err()`, and
+updates drop flags when an enum payload is moved out of a struct field.
 
-`@no_alloc` låter kompilatorn kontrollera funktioner som ska köras utan
-heapallokering. När en dynamisk array redan har reserverat utrymme kan
-`try_push` lägga till ett element inom den befintliga kapaciteten.
-Kör `dunder explain E5005` för ett exempel på allokeringsdiagnostiken.
+`@no_alloc` lets the compiler verify functions intended to run without heap
+allocation. When a dynamic array has already reserved space, `try_push` can
+append an element within the existing capacity. Run `dunder explain E5005` for
+an example of the allocation diagnostics.
 
 ## Dunder 1.0
 
-`1.0.0` markerar den gemensamma enkelriktade native SSA-kompilatorn (`parser -> HIR -> MIR2 -> SSA MIR -> native/Wasm ISel`), med frysta fröbinärer för ARM64/macOS, ARM64/Linux och x86-64/Linux. Program som följer den dokumenterade 1.0-syntaxen, ägarskaps- och lånereglerna samt standardbibliotekets publika kontrakt fortsätter att bygga och behålla samma dokumenterade beteende i kompatibla 1.x-utgåvor på de tre primära värdarna. [Arkitekturöversikt](arkitektur.md) · [Målplattformar](targets.md)
+`1.0.0` marks the unified unidirectional native SSA compiler (`parser -> HIR -> MIR2 -> SSA MIR -> native/Wasm ISel`), with frozen seed binaries for ARM64/macOS, ARM64/Linux, and x86-64/Linux. Programs that follow the documented 1.0 syntax, ownership and borrow rules, and public standard library contracts continue to build and keep the same documented behavior in compatible 1.x releases on the three primary hosts. [Architecture overview](architecture.md) · [Target platforms](targets.md)
 
-## Uppgradera från 0.12 till 0.13 (historisk)
+## Upgrading from 0.12 to 0.13 (historical)
 
-Byt `id: TaskID<T> = spawn jobs worker(arg)` mot
-`task: Task<T> = jobs.spawn(worker, arg)`. Hämta resultatet med
-`value := task.join()`. Handtaget förbrukas vid anropet. Om koden tidigare
-använde `await jobs(id)` flera gånger, spara resultatet i en lokal variabel
-och använd den igen.
+Replace `id: TaskID<T> = spawn jobs worker(arg)` with
+`task: Task<T> = jobs.spawn(worker, arg)`. Retrieve the result with
+`value := task.join()`. The handle is consumed by the call. If code previously
+used `await jobs(id)` multiple times, store the result in a local variable and
+reuse it.
 
-Ersätt `await! jobs(id)` med `task.join()` och `await_any jobs(ids)` med
-`jobs.wait_any(&tasks)`. För ett fristående jobb som returnerar `()` räcker
-en egen sats, `jobs.spawn(worker, arg)`. Kör sedan `dunder test` i projektet.
-[Parallella uppgifter och exempel](tasks.md)
+Replace `await! jobs(id)` with `task.join()` and `await_any jobs(ids)` with
+`jobs.wait_any(&tasks)`. For a standalone job returning `()`, a single statement
+`jobs.spawn(worker, arg)` suffices. Then run `dunder test` in the project.
+[Parallel tasks and examples](tasks.md)
 
-I generiska deklarationer skrivs `where storable(T)` nu `where T: Storable`.
-Ersätt ett metodkrav som `T.size: fn(T) -> i32` med en namngiven trait
-och implementera den för de typer som används. En closure av typen `Fn(...)`
-som fångar värden har en ägare. Använd `.clone()` när två ägare behöver dela
-samma closure. [Generiska typer och closures](syntax.md)
+In generic declarations, `where storable(T)` is now written `where T: Storable`.
+Replace a method constraint like `T.size: fn(T) -> i32` with a named trait and
+implement it for the types used. A closure of type `Fn(...)` that captures
+values has an owner. Use `.clone()` when two owners need to share the same
+closure. [Generic types and closures](syntax.md)
 
-## Versionsserien 0.11 (historisk)
+## The 0.11 release series (historical)
 
-Från `0.11.0` ska program som följer den dokumenterade syntaxen,
-typ- och ägarskapsreglerna och standardbibliotekets publika kontrakt fortsätta
-att bygga och ha samma dokumenterade beteende i senare 0.11-versioner.
-Löftet gäller ARM64/macOS och Linux på ARM64 och x86-64. Varje kandidat provas
-med den självbyggda kompilatorn på alla tre värdarna. Underhållsversioner får lägga till API:er
-och rätta fel där kompilatorn tidigare accepterade ogiltiga program. En ändring
-som kräver att giltiga program skrivs om hör till en ny versionsserie med
-migrationsanvisningar.
+Starting from `0.11.0`, programs that follow the documented syntax, type and
+ownership rules, and public standard library contracts continue to build and
+have the same documented behavior in later 0.11 releases. This promise applies
+to ARM64/macOS and Linux on ARM64 and x86-64. Each candidate is tested with the
+self-hosted compiler on all three hosts. Maintenance releases may add APIs and
+fix bugs where the compiler previously accepted invalid programs. A change that
+requires valid programs to be rewritten belongs to a new release series with
+migration notes.
 
-Binärkompatibilitet mellan kompilatorversioner, intern representation och exakt
-diagnostiktext kan ändras. Windows är en förhandsversion. WebAssembly och WASI är
-korskompileringsmål med egna begränsningar för bland annat systemanrop och tasks.
-Stabila installationer följer fortsatt den stabila releasekanalen.
-[Målplattformar](targets.md)
+Binary compatibility between compiler versions, internal representation, and
+exact diagnostic wording may change. Windows is a preview. WebAssembly and WASI
+are cross-compilation targets with their own restrictions for system calls,
+tasks, and similar features. Stable installations continue to follow the stable
+release channel. [Target platforms](targets.md)
 
-### Uppgradera från 0.10
+### Upgrading from 0.10
 
-Kör `dunder upgrade` och sedan `dunder test` i projektet. Två kontroller kan
-ge nya felmeddelanden i befintlig kod.
+Run `dunder upgrade` and then `dunder test` in the project. Two checks may
+produce new error messages in existing code.
 
-- Med `@derive(Eq)` måste varje structfält och varje enumvariants nyttolast
-  uppfylla traiten `Eq`. Om en fälttyp har en egen `eq`-metod, lägg den i
-  `impl Eq for Typ` eller använd `@derive(Eq)` även på fälttypen.
-- En closure som fångar en ägd array eller resurs genom värde tar över den
-  även när samma closure också innehåller lån. Behöver du fortsätta använda
-  ägaren efteråt kan du låna värdet i fångstlistan, till exempel
-  `fn[&values, &offset]() -> i32 { values.len + offset }`.
+- With `@derive(Eq)`, every struct field and every enum variant payload must
+  satisfy the `Eq` trait. If a field type has its own `eq` method, place it in
+  `impl Eq for Type` or apply `@derive(Eq)` to the field type as well.
+- A closure that captures an owned array or resource by value takes ownership
+  of it even when the same closure also contains borrows. If you need to keep
+  using the owner afterward, you can borrow the value in the capture list, for
+  example `fn[&values, &offset]() -> i32 { values.len + offset }`.
 
-Bygg om FFI-kod som använder arrayer av `@c_layout`-structar. Avståndet i
-byte mellan två element är nu `size_of(Typ)`, som i en C-array. Övervakade
-HTTP-anrop behöver libcurl 7.66 eller senare för att kunna avbrytas även
-under väntan på TLS eller svarshuvuden. [C-layout](ffi.md) · [HTTP-klienten](http.md)
+Rebuild FFI code that uses arrays of `@c_layout` structs. The byte stride
+between two elements is now `size_of(Type)`, matching a C array. Supervised
+HTTP calls require libcurl 7.66 or later to be cancellable even while waiting on
+TLS or response headers. [C layout](ffi.md) · [The HTTP client](http.md)
 
-## Installera en kompilator
+## Installing a compiler
 
-För ARM64/macOS och för ARM64 och x86-64 med glibc på Linux behöver
-installationen ett POSIX-skal, curl, gzip, awk och antingen
-`sha256sum` eller `shasum`, utöver vanliga filverktyg.
+For ARM64/macOS and for ARM64 and x86-64 with glibc on Linux, installation
+requires a POSIX shell, curl, gzip, awk, and either `sha256sum` or `shasum`, in
+addition to standard file utilities.
 
 ```sh
 curl -fsSLo install-dunder.sh https://raw.githubusercontent.com/Mik-pe/dunder/main/tools/install.sh && sh install-dunder.sh --release
@@ -156,16 +153,18 @@ export PATH="${DUNDER_HOME:-$HOME/.dunder}/bin:$PATH"
 dunder --version
 ```
 
-`--release` väljer senaste stabila version. För en bestämd tagg kan du
-exempelvis köra `sh install-dunder.sh --release v1.1.1`. Skriptet kontrollerar
-SHA-256 för arkivet och den uppackade binären samt att kompilatorn rapporterar
-rätt version och värd innan den ersätter `dunder` i installationskatalogen.
+`--release` selects the latest stable version. For a specific tag, you can run,
+for example, `sh install-dunder.sh --release v1.1.1`. The script verifies the
+SHA-256 of the archive and the unpacked binary and checks that the compiler
+reports the right version and host before replacing `dunder` in the
+installation directory.
 
 ### Windows x86-64
 
-Ladda ner [Windowskompilatorn](https://github.com/Mik-pe/dunder/releases/latest/download/x86_64-windows.exe)
-och [dess SHA-256](https://github.com/Mik-pe/dunder/releases/latest/download/x86_64-windows.sha256) från den senaste stabila releasen.
-Kör följande i PowerShell i nedladdningskatalogen.
+Download the [Windows compiler](https://github.com/Mik-pe/dunder/releases/latest/download/x86_64-windows.exe)
+and [its SHA-256](https://github.com/Mik-pe/dunder/releases/latest/download/x86_64-windows.sha256)
+from the latest stable release. Run the following in PowerShell in the download
+directory.
 
 ```powershell
 $expected = ((Get-Content -LiteralPath .\x86_64-windows.sha256 -Raw).Trim() -split '\s+')[0]
@@ -173,20 +172,19 @@ if ((Get-FileHash -LiteralPath .\x86_64-windows.exe -Algorithm SHA256).Hash -ne 
 .\x86_64-windows.exe --version
 ```
 
-Versionsutskriften ska ange den valda versionen och `x86_64-windows`.
-Lägg exe-filen som `dunder.exe` i en katalog på `PATH`. Med Git Bash går
-det också att köra samma `install.sh --release` som på de andra värdarna.
+The version output should state the chosen version and `x86_64-windows`. Place
+the `.exe` file as `dunder.exe` in a directory on `PATH`. With Git Bash, you can
+also run the same `install.sh --release` as on the other hosts.
 
-`dunder upgrade` på Windows använder `curl.exe`, kontrollerar SHA-256 och
-kör den hämtade filens `--version`. Om Windows håller den installerade filen
-öppen och hindrar bytet får kommandot slutstatus 3. Det skriver ut sökvägar
-och SHA-256 för den redan verifierade ersättningen. Stäng processerna som
-använder den installerade filen. Ange sedan sökvägarna och hashen från
-utskriften i PowerShell.
+`dunder upgrade` on Windows uses `curl.exe`, verifies SHA-256, and runs the
+downloaded file's `--version`. If Windows holds the installed file open and
+blocks replacement, the command exits with status 3. It prints the paths and
+SHA-256 of the already verified replacement. Close the processes using the
+installed file. Then enter the paths and hash from the output in PowerShell.
 
 ```powershell
-$candidate = Read-Host 'Sökväg till verifierad ersättning'
-$installed = Read-Host 'Sökväg till installerad kompilator'
+$candidate = Read-Host 'Path to verified replacement'
+$installed = Read-Host 'Path to installed compiler'
 $expected = Read-Host 'SHA-256'
 if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
 $backup = Join-Path ([IO.Path]::GetDirectoryName($candidate)) 'previous.exe'
@@ -194,27 +192,27 @@ $backup = Join-Path ([IO.Path]::GetDirectoryName($candidate)) 'previous.exe'
 & $installed --version
 ```
 
-Den tidigare kompilatorn ligger nu i `previous.exe` bredvid den angivna
-ersättningsfilens ursprungliga plats.
+The previous compiler now resides in `previous.exe` next to the original
+location of the specified replacement file.
 
-## Bygg releasepaket
+## Building release packages
 
-Bygg projektets release på ARM64/macOS. Ange versionsnumret från
-`compiler_version()` i `selfhost/driver/cli.ddr`. Med följande kommando
-hamnar de färdiga filerna i `build/release/v1.1.1/`.
+Build the project's release on ARM64/macOS. Specify the version number from
+`compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
+the built files land in `build/release/v1.1.1/`.
 
 ```sh
 ./tools/release.sh v1.1.1
 ```
 
-Med en lokal versionstagg byggs den commit som taggen pekar ut. Utan tagg
-används `HEAD`. Skriptet packar upp de incheckade källorna i en tillfällig
-katalog och kör `tools/bootstrap.sh` där. Macens kompilator måste nå
-fixpunkt och rapportera versionen från taggen. Den korskompilerar sedan
-Linux- och Windowskompilatorerna från samma ingång, `selfhost/main.ddr`.
-Kör hela testsviten inför publicering från samma incheckade revision.
-Det första kommandot provar även releasepaketeringen på macOS. De andra
-två kör de korsbyggda kompilatorerna i Kiri.
+With a local version tag, the commit pointed to by the tag is built. Without a
+tag, `HEAD` is used. The script unpacks the committed sources into a temporary
+directory and runs `tools/bootstrap.sh` there. The Mac compiler must reach a
+fixed point and report the version from the tag. It then cross-compiles the
+Linux and Windows compilers from the same entry point, `selfhost/main.ddr`. Run
+the full test suite before publishing from the same committed revision. The
+first command also tests release packaging on macOS. The other two run the
+cross-compiled compilers in Kiri.
 
 ```sh
 ./tools/verify-selfhost.sh --all
@@ -222,73 +220,74 @@ två kör de korsbyggda kompilatorerna i Kiri.
 ./tools/verify-selfhost.sh --linux x86_64 --all
 ```
 
-Inför x86-64-proven kontrollerar verifieraren att ett program kan välja
-`argv[0]` vid processbyte. Om Kiri använder Rosetta utan detta stöd
-registrerar skriptet samma Rosetta med flaggorna `P` och `F` (`PF`) i en privat
-användar- och monteringsnamnrymd. Initieringen behöver `SYS_ADMIN` för
-namnrymden och `SETFCAP` för rotanvändarens id-mappning. Alla
-Linux-capabilities släpps före proven och containerns seccomp-filter är aktivt.
-Med `release.sh`-flaggan `--outdir KATALOG` kan paketen skrivas till en annan katalog.
+Before the x86-64 tests, the verifier checks that a program can choose
+`argv[0]` on `exec`. If Kiri uses Rosetta without this support, the script
+registers the same Rosetta with flags `P` and `F` (`PF`) in a private user and
+mount namespace. Initialization requires `SYS_ADMIN` for the namespace and
+`SETFCAP` for the root user's ID mapping. All Linux capabilities are dropped
+before the tests, and the container's seccomp filter is active. With the
+`release.sh` flag `--outdir DIR`, packages can be written to another directory.
 
-## Publicera
+## Publishing
 
-När bygget ska bli tillgängligt för `dunder upgrade`, använd Git med
-skrivrättighet till repot och en autentiserad GitHub CLI.
+When the build should become available to `dunder upgrade`, use Git with write
+access to the repository and an authenticated GitHub CLI.
 
 ```sh
 ./tools/release.sh v1.1.1 --publish
 ```
 
-Om taggen saknades vid provbygget, sätt den på
-commitvärdet i `release.txt` innan publiceringskommandot körs.
+If the tag was missing during the test build, set it on the commit value in
+`release.txt` before running the publish command.
 
 ```sh
 git tag v1.1.1 "$(sed -n 's/^commit=//p' build/release/v1.1.1/release.txt)"
 ```
 
-En befintlig tagg på GitHub styr källrevisionen. Om taggen saknas skapar
-skriptet den i `Mik-pe/dunder` på den byggda revisionen. Lokala annoterade
-taggar behåller sin annotation. Därefter laddas filerna upp till ett
-releaseutkast och hämtas tillbaka för bytejämförelse innan utkastet
-publiceras. En version med förhandssuffix, exempelvis `v1.1.0-rc.1`,
-publiceras som en förhandsrelease.
+An existing tag on GitHub governs the source revision. If the tag is missing,
+the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
+tags keep their annotation. Next, the files are uploaded to a draft release and
+downloaded back for byte comparison before the draft is published. A version
+with a prerelease suffix, such as `v1.1.0-rc.1`, is published as a prerelease.
 
-Efter ett avbrott kan samma kommando köras igen. För ett utkast fortsätter
-uppladdningen med de filer som saknas eller skiljer sig. För en redan
-publicerad release jämför skriptet de publicerade filerna med det lokala
-bygget.
+After an interruption, the same command can be run again. For a draft, upload
+resumes with the files that are missing or differ. For an already published
+release, the script compares the published files against the local build.
 
-Skriptet skriver en kort standardbeskrivning. En förberedd versionstext kan
-läggas i `build/release/v1.1.1/notes.md` och uppdateras separat:
+The script writes a short default description. Prepared release notes can be
+placed in `build/release/v1.1.1/notes.md` and updated separately:
 
 ```sh
 gh release edit v1.1.1 --repo Mik-pe/dunder --notes-file build/release/v1.1.1/notes.md
 ```
 
-## Filer som uppgraderaren läser
+## Files read by the upgrader
 
-`release.txt` anger version och källcommit. Mål med gzip-arkiv har två SHA-256-värden i manifestet. Nyckeln `<mål>.gz.sha256` gäller gzip-arkivet och
-`<mål>.sha256` gäller kompilatorns körbara fil, även för den direkt hämtbara Windowsfilen.
+`release.txt` specifies the version and source commit. Targets with gzip
+archives have two SHA-256 values in the manifest. The `<target>.gz.sha256` key
+applies to the gzip archive and `<target>.sha256` applies to the compiler
+executable, including the directly downloadable Windows file.
 
-| Mål | Arkiv | Kontrollfil för arkivet |
+| Target | Archive | Checksum file for archive |
 | --- | --- | --- |
 | ARM64 macOS | `arm64-macos.gz` | `arm64-macos.sha256` |
 | ARM64 Linux | `arm64-linux.gz` | `arm64-linux.sha256` |
 | x86-64 Linux | `x86_64-linux.gz` | `x86_64-linux.sha256` |
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
-`dunder upgrade` läser manifestet från GitHubs senaste stabila release.
-`dunder upgrade --version v1.1.1` väljer den namngivna releasen.
-`--check` kontrollerar om en nyare version finns utan att skriva till disk och
-`--force` installerar även när versionen redan är installerad.
+`dunder upgrade` reads the manifest from GitHub's latest stable release.
+`dunder upgrade --version v1.1.1` selects the named release. `--check` checks
+whether a newer version is available without writing to disk, and `--force`
+installs even when that version is already installed.
 
-`dunder run tests/suites/test_release.ddr` (eller `./tools/verify-selfhost.sh --release`) provar paketering, avbruten uppladdning och
-omkörning i en lokal Git-kopia med simulerad GitHub CLI.
+`dunder run tests/suites/test_release.ddr` (or `./tools/verify-selfhost.sh --release`)
+tests packaging, interrupted uploads, and reruns in a local Git copy with a
+simulated GitHub CLI.
 
-`dunder run tests/suites/test_upgrade.ddr -- KOMPILATOR` provar den nativa uppgraderaren
-mot lokala releasefiler. Både namngivna och senaste releaser måste ersätta
-filen atomiskt, bevara symlänken och lämna den tidigare filens innehåll
-orört för en redan öppen läsare. Även fixturens återställning använder en
-ny tempfil och namnbyte: skrivning över en tidigare körd Mach-O-fil kan
-lämna macOS signaturcache inkonsekvent. Se Apples
+`dunder run tests/suites/test_upgrade.ddr -- COMPILER` tests the native
+upgrader against local release files. Both named and latest releases must
+replace the file atomically, preserve the symlink, and leave the previous
+file's contents untouched for an already open reader. Even the fixture's
+restoration uses a new temp file and rename: overwriting a previously executed
+Mach-O file can leave macOS's signature cache inconsistent. See Apple's
 [Updating Mac Software](https://developer.apple.com/documentation/security/updating-mac-software).

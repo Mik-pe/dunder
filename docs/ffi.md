@@ -1,16 +1,17 @@
-# Främmande funktioner (FFI), systemlänkning och råminne
+# Foreign Function Interface (FFI), System Linking, and Raw Memory
 
-Detta dokument är den auktoritativa specifikationen för Dunders FFI-språkyta,
-ABI-kontrakt, säkerhets- och kapabilitetsmodell, manifeststyrda länkpolicy i
-`dunder.toml` samt de inbyggda binäremittrarna (Mach-O, ELF64, PE32+ och
-WebAssembly).
+This document is the authoritative specification for Dunder's FFI language
+surface, ABI contract, safety and capability model, manifest-driven linking
+policy in `dunder.toml`, and built-in binary emitters (Mach-O, ELF64, PE32+,
+and WebAssembly).
 
-Dunder äger hela verktygskedjan från `.ddr` till körbar binär utan extern
-C-kompilator, assembler, länkare, plattforms-SDK, `.tbd`-stubbar eller
-`.lib`-importbibliotek. System- och grafik-API:er som Metal, Cocoa/AppKit,
-CoreGraphics, QuartzCore, Vulkan, Wayland, X11, DirectX 12, DXGI, Win32 och
-COM är dynamiskt länkade vid operativsystemets ABI-gräns och emitteras direkt
-av kompilatorns inbyggda bildskrivare — inklusive offline-korskompilering.
+Dunder owns the entire toolchain from `.ddr` to executable binary without an
+external C compiler, assembler, linker, platform SDK, `.tbd` stubs, or `.lib`
+import libraries. System and graphics APIs such as Metal, Cocoa/AppKit,
+CoreGraphics, QuartzCore, Vulkan, Wayland, X11, DirectX 12, DXGI, Win32, and
+COM are dynamically linked at the operating system ABI boundary and emitted
+directly by the compiler's built-in image writers — including offline
+cross-compilation.
 
 ```dunder
 capability unsafe
@@ -31,27 +32,27 @@ fn main() {
 
 ---
 
-## 1. Språkyta och typsystem
+## 1. Language surface and type system
 
-### 1.1 Primitiva FFI-typer och `std.ffi`
+### 1.1 Primitive FFI types and `std.ffi`
 
-Följande primitiva skalärtyper får passera en FFI-gräns och lagras i
-`@repr(C)`-typer:
+The following primitive scalar types may cross an FFI boundary and be stored in
+`@repr(C)` types:
 
-| Dunder-typ | Storlek / ABI | Anmärkning |
+| Dunder type | Size / ABI | Notes |
 | --- | --- | --- |
-| `i8`, `u8` | 1 byte | Signerat respektive osignerat heltal |
-| `i16`, `u16` | 2 byte | Tvåkomplement respektive osignerat |
-| `i32`, `u32` | 4 byte | Fast bredd |
-| `i64`, `u64` | 8 byte | Fast bredd |
-| `isize`, `usize` | Målets pekarbredd | 8 byte på 64-bitars nativa mål, 4 byte på `wasm32`/`wasm32-wasi` |
-| `f32`, `f64` | 4 respektive 8 byte | IEEE 754 binary32 / binary64 |
-| `bool` | 1 byte | Motsvarar C `_Bool` (`0` = `false`, `1` = `true`); utgående värden är alltid `0` eller `1`, inkommande icke-noll-byte tolkas som `true` |
+| `i8`, `u8` | 1 byte | Signed and unsigned integer, respectively |
+| `i16`, `u16` | 2 bytes | Two's complement and unsigned, respectively |
+| `i32`, `u32` | 4 bytes | Fixed width |
+| `i64`, `u64` | 8 bytes | Fixed width |
+| `isize`, `usize` | Target pointer width | 8 bytes on 64-bit native targets, 4 bytes on `wasm32`/`wasm32-wasi` |
+| `f32`, `f64` | 4 and 8 bytes, respectively | IEEE 754 binary32 / binary64 |
+| `bool` | 1 byte | Corresponds to C `_Bool` (`0` = `false`, `1` = `true`); outgoing values are always `0` or `1`, incoming non-zero bytes are interpreted as `true` |
 
-Modulen `std.ffi` exporterar plattformsanpassade C-typalias och opaka
-`void`-typer som följer målplattformens C-ABI:
+The `std.ffi` module exports platform-adapted C type aliases and opaque `void`
+types that follow the target platform's C ABI:
 
-| Alias i `std.ffi` | `arm64-macos` | `arm64-linux` | `x86_64-linux` | `x86_64-windows` | `wasm32` / `wasi` |
+| Alias in `std.ffi` | `arm64-macos` | `arm64-linux` | `x86_64-linux` | `x86_64-windows` | `wasm32` / `wasi` |
 | --- | --- | --- | --- | --- | --- |
 | `c_char` | `i8` | `u8` | `i8` | `i8` | `i8` |
 | `c_schar` / `c_uchar` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` |
@@ -62,67 +63,70 @@ Modulen `std.ffi` exporterar plattformsanpassade C-typalias och opaka
 | `c_size_t` / `c_ssize_t` | `usize` / `isize` | `usize` / `isize` | `usize` / `isize` | `usize` / `isize` | `usize` / `isize` |
 | `c_void` | `extern type` | `extern type` | `extern type` | `extern type` | `extern type` |
 
-Notera skillnaden mellan **LP64** (macOS och Linux, där `c_long` är 64 bitar;
-`hir_lower.ddr` sänker i nuläget även `c_long`/`c_ulong` till 64 bitar på
-`wasm32`/`wasi`) och **LLP64** (Windows, där `c_long` är 32 bitar), samt att `char` är osignerat på ARM64/Linux. Använd alltid `std.ffi`-aliasen när en C-signatur anger `long` eller `char`, och explicita bredder (`u32`, `i64` m.fl.) när C-API:et anger `uint32_t`, `DWORD`, `HRESULT` osv.
+Note the difference between **LP64** (macOS and Linux, where `c_long` is 64
+bits; `hir_lower.ddr` currently also lowers `c_long`/`c_ulong` to 64 bits on
+`wasm32`/`wasi`) and **LLP64** (Windows, where `c_long` is 32 bits), as well as
+that `char` is unsigned on ARM64/Linux. Always use the `std.ffi` aliases when a
+C signature specifies `long` or `char`, and explicit widths (`u32`, `i64`, etc.)
+when the C API specifies `uint32_t`, `DWORD`, `HRESULT`, etc.
 
-### 1.2 Typade råpekare (`*const T` och `*mut T`)
+### 1.2 Typed raw pointers (`*const T` and `*mut T`)
 
-Dunder använder två skilda typade råpekartyper:
+Dunder uses two distinct typed raw pointer types:
 
-- `*const T` — skrivskyddad råpekare till ett värde av typen `T`.
-- `*mut T` — skrivbar råpekare till ett värde av typen `T`.
+- `*const T` — read-only raw pointer to a value of type `T`.
+- `*mut T` — writable raw pointer to a value of type `T`.
 
-Råpekare är `Copy`, har målets pekarbredd (`size_of(*const T) == size_of(usize)`)
-och tillåter null. För generiska `void*`-pekare används `*const ffi.c_void`
-respektive `*mut ffi.c_void`.
+Raw pointers are `Copy`, have the target's pointer width
+(`size_of(*const T) == size_of(usize)`), and allow null. For generic `void*`
+pointers, use `*const ffi.c_void` and `*mut ffi.c_void`, respectively.
 
-Skapande och konvertering:
+Creation and conversion:
 
-- `&place` konverteras till `*const T` via `addr_of(&place)` (kräver `unsafe`-kontext).
-- `&mut place` konverteras till `*mut T` via `addr_of(&mut place)` (kräver `unsafe`-kontext).
-- Nollpekare skapas säkert med `ffi.null<T>() -> *const T` och
+- `&place` is converted to `*const T` via `addr_of(&place)` (requires an `unsafe` context).
+- `&mut place` is converted to `*mut T` via `addr_of(&mut place)` (requires an `unsafe` context).
+- Null pointers are created safely with `ffi.null<T>() -> *const T` and
   `ffi.null_mut<T>() -> *mut T`.
-- Adresskonvertering: `p.addr() -> usize` (säker), `ffi.from_addr<T>(a: usize) -> *const T`
-  och `ffi.from_addr_mut<T>(a: usize) -> *mut T` (kräver `unsafe`).
+- Address conversion: `p.addr() -> usize` (safe), `ffi.from_addr<T>(a: usize) -> *const T`,
+  and `ffi.from_addr_mut<T>(a: usize) -> *mut T` (requires `unsafe`).
 
-Metoder på `*const T` och `*mut T`:
+Methods on `*const T` and `*mut T`:
 
-| Metod | Säkerhet | Beteende |
+| Method | Safety | Behavior |
 | --- | --- | --- |
-| `p.is_null() -> bool` | Säker | Sant exakt när adressen är `0`. |
-| `p.addr() -> usize` | Säker | Returnerar pekarens bitmönster. |
-| `p.cast<U>() -> *const U` / `*mut U` | Säker | Byter elementtyp med bevarad konst-/mut-kvalificering. |
-| `p.cast_const() -> *const T` | Säker | Nedgraderar `*mut T` till `*const T`. |
-| `p.cast_mut() -> *mut T` | Säker | Konverterar `*const T` till `*mut T` (skrivning kräver fortsatt `unsafe`). |
-| `p.add(n: usize) -> Self` | `unsafe` | Förskjuter pekaren `n * size_of(T)` byte framåt inom samma allokering. |
-| `p.sub(n: usize) -> Self` | `unsafe` | Förskjuter pekaren `n * size_of(T)` byte bakåt inom samma allokering. |
-| `p.offset(n: isize) -> Self` | `unsafe` | Signerad elementförskjutning med `n * size_of(T)` byte. |
-| `p.byte_add(n: usize)` / `.byte_sub(n: usize)` / `.byte_offset(n: isize)` | `unsafe` | Bytevis förskjutning utan skalning med `size_of(T)`. |
-| `p.read() -> T` | `unsafe` | Läser ett justerat värde av typen `T` (`T` måste vara `Copy` eller FFI-värdetyp). |
-| `p.write(val: T)` (`*mut T`) | `unsafe` | Skriver ett justerat värde av typen `T`. |
-| `p.read_unaligned() -> T` / `.write_unaligned(val: T)` | `unsafe` | Läser/skriver ojusterat värde (t.ex. från packade nätverks- eller filbuffertar). |
-| `p.as_ref(&owner) -> Option<&T> from owner` | `unsafe` | Returnerar `.None` vid null; binder annars en delad referens `&T` till ägaren `&owner`. |
-| `p.as_mut(&mut owner) -> Option<&mut T> from owner` (`*mut T`) | `unsafe` | Returnerar `.None` vid null; binder annars en exklusiv referens `&mut T` till `&mut owner`. |
+| `p.is_null() -> bool` | Safe | True exactly when the address is `0`. |
+| `p.addr() -> usize` | Safe | Returns the pointer's bit pattern. |
+| `p.cast<U>() -> *const U` / `*mut U` | Safe | Changes the element type while preserving const/mut qualification. |
+| `p.cast_const() -> *const T` | Safe | Downgrades `*mut T` to `*const T`. |
+| `p.cast_mut() -> *mut T` | Safe | Converts `*const T` to `*mut T` (writing still requires `unsafe`). |
+| `p.add(n: usize) -> Self` | `unsafe` | Offsets the pointer forward by `n * size_of(T)` bytes within the same allocation. |
+| `p.sub(n: usize) -> Self` | `unsafe` | Offsets the pointer backward by `n * size_of(T)` bytes within the same allocation. |
+| `p.offset(n: isize) -> Self` | `unsafe` | Signed element offset by `n * size_of(T)` bytes. |
+| `p.byte_add(n: usize)` / `.byte_sub(n: usize)` / `.byte_offset(n: isize)` | `unsafe` | Bytewise offset without scaling by `size_of(T)`. |
+| `p.read() -> T` | `unsafe` | Reads an aligned value of type `T` (`T` must be `Copy` or an FFI value type). |
+| `p.write(val: T)` (`*mut T`) | `unsafe` | Writes an aligned value of type `T`. |
+| `p.read_unaligned() -> T` / `.write_unaligned(val: T)` | `unsafe` | Reads/writes an unaligned value (e.g., from packed network or file buffers). |
+| `p.as_ref(&owner) -> Option<&T> from owner` | `unsafe` | Returns `.None` on null; otherwise binds a shared reference `&T` to the owner `&owner`. |
+| `p.as_mut(&mut owner) -> Option<&mut T> from owner` (`*mut T`) | `unsafe` | Returns `.None` on null; otherwise binds an exclusive reference `&mut T` to `&mut owner`. |
 
-För lånade bytevyer över sammanhängande minnesintervall finns den ägarbundna
-primitiven:
+For borrowed byte views over contiguous memory ranges, the owner-bound
+primitive is provided:
 
 - `unsafe bytes_view(&owner, base, len: usize) -> &[]u8 from owner`
 
-Vid positiv längd måste `base` vara skild från null och hela intervallet
-`[base, base + len)` måste vara giltigt och orört under `&owner`-lånets hela
-livstid.
+At positive length, `base` must be non-null and the entire range
+`[base, base + len)` must be valid and unmodified for the full lifetime of the
+`&owner` borrow.
 
-`==` och `!=` jämför två pekare av samma typ efter adress. Ett `addr_of(&buf)`
-på en dynamisk array `[]T` pekar på Dunders arraybeskrivare; för
-elementbufferten skickas `buf.as_ptr()` respektive `buf.as_mut_ptr()` (eller
-`addr_of(&buf[0])` när `buf.len > 0`).
+`==` and `!=` compare two pointers of the same type by address. An `addr_of(&buf)`
+on a dynamic array `[]T` points to Dunder's array descriptor; for the element
+buffer, pass `buf.as_ptr()` or `buf.as_mut_ptr()` (or `addr_of(&buf[0])` when
+`buf.len > 0`).
 
-### 1.3 Opaka FFI-typer (`extern type`)
+### 1.3 Opaque FFI types (`extern type`)
 
-För nominellt skilda, nollkostnadshandtag deklareras opaka främmande typer med
-`extern type`:
+For nominally distinct, zero-cost handles, opaque foreign types are declared
+with `extern type`:
 
 ```dunder
 pub extern type VkInstance_T
@@ -131,24 +135,24 @@ pub extern type HWND_T
 pub extern type MTLDevice
 ```
 
-Regler för `extern type`:
+Rules for `extern type`:
 
-- En `extern type` har okänd storlek vid kompilering och får aldrig förekomma
-  som värde, fält i en struct/union, returtyp per värde eller argument till
-  `size_of`, `align_of`, `.add()`, `.sub()`, `.read()` eller `.write()`.
-- Den används uteslutande bakom råpekare (`*const T`, `*mut T`), exempelvis
+- An `extern type` has unknown size at compile time and may never appear as a
+  value, a field in a struct/union, a return type by value, or an argument to
+  `size_of`, `align_of`, `.add()`, `.sub()`, `.read()`, or `.write()`.
+- It is used exclusively behind raw pointers (`*const T`, `*mut T`), for example
   `type VkDevice = *mut VkDevice_T`.
-- Två olika `extern type`-deklarationer är nominellt skilda typer: `*mut VkDevice_T`
-  kan aldrig av misstag skickas där `*mut VkInstance_T` förväntas.
-- För säkra, ägda handtag paketeras pekaren i en `@resource(dispose) pub opaque struct`.
+- Two different `extern type` declarations are nominally distinct types: `*mut VkDevice_T`
+  can never accidentally be passed where `*mut VkInstance_T` is expected.
+- For safe, owned handles, the pointer is wrapped in a `@resource(dispose) pub opaque struct`.
 
-### 1.4 Layoutattribut: `@repr(C)`, `struct`, `union` och öppna C-enums
+### 1.4 Layout attributes: `@repr(C)`, `struct`, `union`, and open C enums
 
-#### `@repr(C)` på `struct`
+#### `@repr(C)` on `struct`
 
-`@repr(C)` placerar fält i deklarationsordning enligt målets C-ABI med
-naturlig fältjustering och avrundar totalstorleken uppåt till den största
-fältjusteringen:
+`@repr(C)` places fields in declaration order according to the target's C ABI
+with natural field alignment and rounds the total size up to the largest field
+alignment:
 
 ```dunder
 @repr(C)
@@ -159,48 +163,51 @@ struct Header {
 }
 ```
 
-Modifierare som kan kombineras med `C`:
+Modifiers that can be combined with `C`:
 
-- `@repr(C, packed)` — sätter fältjustering till 1 byte (ingen utfyllnad mellan
-  fält eller i slutet).
-- `@repr(C, packed(N))` — begränsar varje fälts justering till högst `N`
-  (`N` är en tvåpotens: `1, 2, 4, 8, 16, ...`).
-- `@repr(C, align(N))` — höjer typens minsta justering till minst `N`
-  (`N` är en tvåpotens) och avrundar totalstorleken till en multipel av `N`
-  (används för exempelvis 16-bytejusterade SIMD-, Metal- och DirectX-typer).
-- `packed` och `align` ska inte kombineras i samma attribut (modifierarna gäller
-  `@repr(C)`-structar, inte unioner; kombinationen kontrolleras ännu inte av kompilatorn).
-- På en `packed`-typ avvisar kompilatorn att ta en direkt referens (`&s.field`,
-  `&mut s.field`) till ett fält vars justering kan understiga fälttypens
-  naturliga justering; fältet läses eller skrivs istället per värde (kopia)
-  eller via `addr_of(&s)` + `read_unaligned()`/`write_unaligned()`.
+- `@repr(C, packed)` — sets field alignment to 1 byte (no padding between fields
+  or at the end).
+- `@repr(C, packed(N))` — caps each field's alignment at most `N` (`N` is a
+  power of two: `1, 2, 4, 8, 16, ...`).
+- `@repr(C, align(N))` — raises the type's minimum alignment to at least `N`
+  (`N` is a power of two) and rounds the total size to a multiple of `N` (used,
+  for example, for 16-byte-aligned SIMD, Metal, and DirectX types).
+- `packed` and `align` should not be combined in the same attribute (the
+  modifiers apply to `@repr(C)` structs, not unions; the combination is not yet
+  checked by the compiler).
+- On a `packed` type, the compiler rejects taking a direct reference (`&s.field`,
+  `&mut s.field`) to a field whose alignment may be lower than the field type's
+  natural alignment; instead, the field is read or written by value (copy) or via
+  `addr_of(&s)` + `read_unaligned()`/`write_unaligned()`.
 
-Tillåtna fälttyper i `@repr(C)`-structar och -unioner:
+Allowed field types in `@repr(C)` structs and unions:
 
-- Primitiva FFI-typer (`i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64`, `bool`).
-- Typade råpekare (`*const T`, `*mut T`).
-- Externa funktionspekare (`extern "<abi>" fn(...) -> ...`) samt nullbara
-  `Option<extern "<abi>" fn(...) -> ...>`.
-- Öppna C-enums märkta `@repr(<heltal>)`.
-- Nästlade `@repr(C)`-structar och `@repr(C)`-unioner.
-- Fasta arrayer `[T; N]` av ovanstående typer (elementen ligger tätt med
-  `size_of(T)` bytes mellanrum, exakt som `T field[N]` i C).
+- Primitive FFI types (`i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64`, `bool`).
+- Typed raw pointers (`*const T`, `*mut T`).
+- External function pointers (`extern "<abi>" fn(...) -> ...`) as well as
+  nullable `Option<extern "<abi>" fn(...) -> ...>`.
+- Open C enums marked `@repr(<int>)`.
+- Nested `@repr(C)` structs and `@repr(C)` unions.
+- Fixed arrays `[T; N]` of the above types (elements are laid out densely
+  `size_of(T)` bytes apart, exactly like `T field[N]` in C).
 
-Hanterade Dunder-typer (`string`, `[]T`, `Map`, `Set`, fångande closures,
-slutna Dunder-enums och `@resource`-typer) är förbjudna i `@repr(C)`-typer.
-`size_of(T) -> usize`, `align_of(T) -> usize` och `offset_of(T, field) -> usize`
-utvärderas vid kompilering för valt mål.
+Managed Dunder types (`string`, `[]T`, `Map`, `Set`, capturing closures, closed
+Dunder enums, and `@resource` types) are forbidden in `@repr(C)` types.
+`size_of(T) -> usize`, `align_of(T) -> usize`, and `offset_of(T, field) -> usize`
+are evaluated at compile time for the selected target.
 
-#### Stackallokering och partiell nollinitiering
+#### Stack allocation and partial zero-initialization
 
-`@repr(C)`-structar och -unioner är värdetyper som lagras **direkt på stacken**
-(utan tvungen heapallokering vid literalkonstruktion, `zeroed()` eller retur
-från externa anrop). Stora structar bör av prestandaskäl fortfarande skickas
-med pekare till C-API:er som accepterar pekare.
+`@repr(C)` structs and unions are value types stored **directly on the stack**
+(without forced heap allocation on literal construction, `zeroed()`, or return
+from external calls). For performance reasons, large structs should still be
+passed by pointer to C APIs that accept pointers.
 
-- `ffi.zeroed<T>() -> T` (eller kontexttypad `zeroed()`, kräver `unsafe`) konstruerar ett värde på stacken
-  med alla `size_of(T)` byte — inklusive all utfyllnad — satta till `0`.
-- Partiell nollinitiering tillåts på `@repr(C)`-structar i `unsafe`-kontext:
+- `ffi.zeroed<T>() -> T` (or context-typed `zeroed()`, requires `unsafe`)
+  constructs a value on the stack with all `size_of(T)` bytes — including all
+  padding — set to `0`.
+- Partial zero-initialization is allowed on `@repr(C)` structs in an `unsafe`
+  context:
   ```dunder
   unsafe {
       info := VkInstanceCreateInfo {
@@ -210,15 +217,15 @@ med pekare till C-API:er som accepterar pekare.
       }
   }
   ```
-  Alla utelämnade fält samt all dold utfyllnad mellan och efter fält
-  nollställs deterministiskt, vilket eliminerar behovet av att manuellt lista
-  dussintals nollfält i Vulkan-, Win32- och DirectX-beskrivare.
+  All omitted fields as well as all hidden padding between and after fields are
+  deterministically zeroed, eliminating the need to manually list dozens of
+  zero fields in Vulkan, Win32, and DirectX descriptors.
 
-#### `@repr(C)` på `union`
+#### `@repr(C)` on `union`
 
-En `union` lagrar alla sina fält överlappande på byteoffset `0`. Dess
-justering är den största justeringen bland fälten och dess storlek är den
-största fältstorleken avrundad uppåt till justeringen.
+A `union` stores all of its fields overlapping at byte offset `0`. Its
+alignment is the maximum alignment among its fields, and its size is the
+maximum field size rounded up to that alignment.
 
 ```dunder
 @repr(C)
@@ -229,22 +236,22 @@ union VkClearColorValue {
 }
 ```
 
-Regler för `union`:
+Rules for `union`:
 
-- Alla `union`-deklarationer har C-layout även utan uttryckligt `@repr(C)`
-  (skriv `@repr(C)` för tydlighet; `packed` och `align(N)` tillämpas endast på structar).
-- Endast FFI-kompatibla värdetyper får vara fält (inga ägda/resursbärande
-  typer).
-- Konstruktion med ett fält (`VkClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }`)
-  nollställer eventuella resterande byte utöver det valda fältet så att inga
-  oinitierade utfyllnadsbyte läcker över FFI.
-- Tilldelning till ett fält (`u.uint32 = [1, 2, 3, 4]`) kräver inte `unsafe`,
-  men **varje läsning eller lån av ett unionfält kräver `unsafe`**.
+- All `union` declarations have C layout even without an explicit `@repr(C)`
+  (write `@repr(C)` for clarity; `packed` and `align(N)` apply only to structs).
+- Only FFI-compatible value types may be fields (no owned/resource-bearing
+  types).
+- Construction with one field (`VkClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }`)
+  zeroes any remaining bytes beyond the chosen field so that no uninitialized
+  padding bytes leak across FFI.
+- Assignment to a field (`u.uint32 = [1, 2, 3, 4]`) does not require `unsafe`,
+  but **every read or borrow of a union field requires `unsafe`**.
 
-#### Öppna C-ABI-enums (`@repr(<heltal>)`)
+#### Open C ABI enums (`@repr(<int>)`)
 
-En fältlös `enum` kan märkas med en explicit heltalstyp för direkt
-C-ABI-representation:
+A fieldless `enum` can be annotated with an explicit integer type for direct
+C ABI representation:
 
 `@repr(u8)`, `@repr(i8)`, `@repr(u16)`, `@repr(i16)`, `@repr(u32)`,
 `@repr(i32)`, `@repr(u64)`, `@repr(i64)`, `@repr(usize)`, `@repr(isize)`.
@@ -261,90 +268,90 @@ pub enum VkResult {
 }
 ```
 
-Kontrakt för `@repr(<heltal>)`-enums:
+Contract for `@repr(<int>)` enums:
 
-- Storlek, justering och anropskonvention är identiska med den angivna
-  heltalstypen. Typen är tillåten direkt i `extern`-signaturer och i
-  `@repr(C)`-structar och -unioner.
-- **Öppen semantik utan runtimefälla**: till skillnad från slutna Dunder-enums
-  (som fäller med status 108 för okända värden) kan en `@repr(<heltal>)`-enum
-  bära **vilket bitmönster som helst** i sin underliggande heltalstyp. En ny
-  returkod eller flagga från en grafikdrivrutin eller framtida OS-version
-  orsakar därför aldrig en krasch vid FFI-gränsen.
-- Inbyggda metoder på varje `@repr(Int)`-enum `E`:
-  - `E::from_raw(raw: Int) -> E` — ofelbar konstruktion från valfritt `Int`-värde.
-  - `E::try_from_raw(raw: Int) -> Option<E>` — returnerar `.Some(e)` endast om
-    `raw` matchar en namngiven variant, annars `.None`.
-  - `e.to_raw() -> Int` — returnerar det underliggande råa heltalsvärdet.
-- Eftersom typen är öppen kräver varje `match` på en `@repr(<heltal>)`-enum en
-  avslutande jokerarm (`_ => ...`).
+- Size, alignment, and calling convention are identical to the specified integer
+  type. The type is allowed directly in `extern` signatures and in `@repr(C)`
+  structs and unions.
+- **Open semantics without runtime trap**: unlike closed Dunder enums (which
+  trap with status 108 for unknown values), a `@repr(<int>)` enum can carry
+  **any bit pattern** of its underlying integer type. A new return code or flag
+  from a graphics driver or future OS version therefore never causes a crash at
+  the FFI boundary.
+- Built-in methods on every `@repr(Int)` enum `E`:
+  - `E::from_raw(raw: Int) -> E` — infallible construction from any `Int` value.
+  - `E::try_from_raw(raw: Int) -> Option<E>` — returns `.Some(e)` only if `raw`
+    matches a named variant, otherwise `.None`.
+  - `e.to_raw() -> Int` — returns the underlying raw integer value.
+- Because the type is open, every `match` on a `@repr(<int>)` enum requires a
+  trailing wildcard arm (`_ => ...`).
 
-### 1.5 C-strängar och UTF-16-strängar (`CStr`/`CString`, `WStr`/`WString`)
+### 1.5 C strings and UTF-16 strings (`CStr`/`CString`, `WStr`/`WString`)
 
-För nollkostnads strängöverföring till POSIX-, C-, ObjC- och Win32-API:er
-tillhandahåller språket och `std.ffi` fyra kompletterande typer:
+For zero-cost string passing to POSIX, C, ObjC, and Win32 APIs, the language
+and `std.ffi` provide four complementary types:
 
-- **`c"..."` -> `&ffi.CStr`**: statisk, NUL-avslutad UTF-8-sträng i
-  skrivskyddat datautrymme. Inbäddad NUL (`\0`) avvisas vid kompilering.
+- **`c"..."` -> `&ffi.CStr`**: static, NUL-terminated UTF-8 string in read-only
+  data space. Embedded NUL (`\0`) is rejected at compile time.
   - `.as_ptr() -> *const ffi.c_char`
-  - `.as_bytes() -> &[]u8` (utan avslutande NUL)
-  - `.as_bytes_with_nul() -> &[]u8` (inklusive avslutande NUL)
-  - `.len() -> usize` (antal byte före NUL) och `.is_empty() -> bool`
-- **`w"..."` -> `&ffi.WStr`**: statisk, NUL-avslutad UTF-16LE-sträng
-  (kompilerad som konstant `[u16; N]`). Inbäddad NUL avvisas vid kompilering.
-  Eliminerar dynamisk UTF-8 -> UTF-16-konvertering för konstanta Win32-namn
-  som fönsterklasser och DLL-sökvägar.
+  - `.as_bytes() -> &[]u8` (without trailing NUL)
+  - `.as_bytes_with_nul() -> &[]u8` (including trailing NUL)
+  - `.len() -> usize` (number of bytes before NUL) and `.is_empty() -> bool`
+- **`w"..."` -> `&ffi.WStr`**: static, NUL-terminated UTF-16LE string (compiled
+  as constant `[u16; N]`). Embedded NUL is rejected at compile time. Eliminates
+  dynamic UTF-8 -> UTF-16 conversion for constant Win32 names such as window
+  classes and DLL paths.
   - `.as_ptr() -> *const u16`
-  - `.as_units() -> &[]u16` (utan avslutande NUL)
-  - `.as_units_with_nul() -> &[]u16` (inklusive avslutande NUL)
-  - `.len() -> usize` (antal UTF-16-kodenheter före NUL) och `.is_empty() -> bool`
-- **`ffi.CString`**: ägd, heapallokerad, NUL-avslutad UTF-8-sträng.
-  - `CString::new(text: string) -> Result<CString, NulError>` och
-    `CString::from_bytes(data: &[]u8) -> Result<CString, NulError>` (avvisar inbäddad NUL).
-  - `.as_c_ptr() -> *const ffi.c_char` (och `.as_ptr() -> ptr`),
+  - `.as_units() -> &[]u16` (without trailing NUL)
+  - `.as_units_with_nul() -> &[]u16` (including trailing NUL)
+  - `.len() -> usize` (number of UTF-16 code units before NUL) and `.is_empty() -> bool`
+- **`ffi.CString`**: owned, heap-allocated, NUL-terminated UTF-8 string.
+  - `CString::new(text: string) -> Result<CString, NulError>` and
+    `CString::from_bytes(data: &[]u8) -> Result<CString, NulError>` (rejects embedded NUL).
+  - `.as_c_ptr() -> *const ffi.c_char` (and `.as_ptr() -> ptr`),
     `.as_bytes() -> &[]u8`, `.as_bytes_with_nul() -> &[]u8`,
     `.len() -> i32`, `.is_empty() -> bool`, `.to_string() -> Result<string, sys.IoError>`.
-- **`ffi.WString`**: ägd, NUL-avslutad UTF-16LE-sträng för dynamiska
-  Win32 `*W`-anrop.
-  - `WString::new(text: string) -> Result<WString, NulError>` och
-    `WString::from_units(data: &[]u16) -> Result<WString, NulError>` (avvisar inbäddad NUL).
-  - `.as_w_ptr() -> *const u16` (och `.as_ptr() -> ptr`), `.as_units_with_nul() -> &[]u16`, `.len() -> i32`,
+- **`ffi.WString`**: owned, NUL-terminated UTF-16LE string for dynamic Win32 `*W`
+  calls.
+  - `WString::new(text: string) -> Result<WString, NulError>` and
+    `WString::from_units(data: &[]u16) -> Result<WString, NulError>` (rejects embedded NUL).
+  - `.as_w_ptr() -> *const u16` (and `.as_ptr() -> ptr`), `.as_units_with_nul() -> &[]u16`, `.len() -> i32`,
     `.is_empty() -> bool`, `.to_string() -> Option<string>`.
-- **Inläsning från främmande strängpekare och OS-felkoder** (alla null-säkra):
+- **Reading from foreign string pointers and OS error codes** (all null-safe):
   - `unsafe ffi.c_strlen(p: ptr)` / `unsafe ffi.c_strnlen(p: ptr, limit: usize)`
-  - `unsafe ffi.from_cstr(p: ptr)` / `from_cstr_ptr(p: *const c_char) -> Option<string>` (validerar UTF-8)
+  - `unsafe ffi.from_cstr(p: ptr)` / `from_cstr_ptr(p: *const c_char) -> Option<string>` (validates UTF-8)
   - `unsafe ffi.from_cstr_bounded(p: ptr, max_bytes: usize)` / `from_cstr_ptr_bounded(p: *const c_char, max_bytes: usize) -> Option<string>`
   - `unsafe ffi.from_cstr_lossy(p: ptr)` / `from_cstr_ptr_lossy(p: *const c_char) -> Option<string>`
   - `unsafe ffi.c_wstrlen(p: ptr)` / `unsafe ffi.from_wstr(p: ptr)` / `from_wstr_ptr(p: *const u16)` /
-    `unsafe ffi.from_wstr_lossy(p: ptr)` / `from_wstr_ptr_lossy(p: *const u16) -> Option<string>` (avkodar UTF-16LE)
+    `unsafe ffi.from_wstr_lossy(p: ptr)` / `from_wstr_ptr_lossy(p: *const u16) -> Option<string>` (decodes UTF-16LE)
   - `unsafe ffi.errno() -> i32`, `unsafe ffi.set_errno(value: i32)`,
     `unsafe ffi.last_os_error() -> i32`
 
-### 1.6 Nullbara funktionspekare (NPO)
+### 1.6 Nullable function pointers (NPO)
 
-En främmande funktionspekartyp `extern "<abi>" fn(Parametrar) -> Resultat` är
-garanterat **icke-null**. Dunder-funktionspekare `fn(...)` och
-`extern "<abi>" fn(...)` är skilda typer och kan inte blandas implicit.
+A foreign function pointer type `extern "<abi>" fn(Params) -> Result` is
+guaranteed **non-null**. Dunder function pointers `fn(...)` and
+`extern "<abi>" fn(...)` are distinct types and cannot be mixed implicitly.
 
-`Option<extern "<abi>" fn(Parametrar) -> Resultat>` omfattas av
-**nollpekaroptimering (NPO)**:
+`Option<extern "<abi>" fn(Params) -> Result>` benefits from **null-pointer
+optimization (NPO)**:
 
-- Den har exakt samma storlek, justering och anropskonvention som en rå
-  funktionspekare (`size_of(usize)`).
-- `.None` representeras av adressen `0` (null); `.Some(f)` representeras av
-  funktionsadressen direkt utan taggbyte.
-- Typen får användas direkt som fält i `@repr(C)`-structar och -unioner samt
-  som parameter och returtyp i `extern`-funktioner (t.ex. valfria callbacks i
-  `VkAllocationCallbacks`, `wl_registry_listener` och `WNDCLASSEXW`).
+- It has the exact same size, alignment, and calling convention as a raw
+  function pointer (`size_of(usize)`).
+- `.None` is represented by address `0` (null); `.Some(f)` is represented by the
+  function address directly with no tag byte.
+- The type may be used directly as a field in `@repr(C)` structs and unions as
+  well as a parameter and return type in `extern` functions (e.g., optional
+  callbacks in `VkAllocationCallbacks`, `wl_registry_listener`, and `WNDCLASSEXW`).
 
 ---
 
-## 2. Externa deklarationer, anropskonventioner, globala symboler och callbacks
+## 2. External declarations, calling conventions, global symbols, and callbacks
 
-### 2.1 Grupperade `extern "<abi>"`-block och `@link(...)`
+### 2.1 Grouped `extern "<abi>"` blocks and `@link(...)`
 
-Främmande funktioner och datasymboler deklareras i grupperade `extern`-block
-kopplade till en **logisk biblioteksnyckel** via `@link(...)`:
+Foreign functions and data symbols are declared in grouped `extern` blocks bound
+to a **logical library key** via `@link(...)`:
 
 ```dunder
 capability unsafe
@@ -360,63 +367,61 @@ extern "C" {
 }
 ```
 
-#### Stödda anropskonventioner (`<abi>`)
+#### Supported calling conventions (`<abi>`)
 
-| Konvention | Betydelse och mål-ABI |
+| Convention | Meaning and target ABI |
 | --- | --- |
-| `"C"` | Målets standard-C-ABI: AAPCS64 på `arm64-macos`/`arm64-linux` (inkl. Apple-specifik stackpackning och variadik-på-stack på Darwin), full System V AMD64-klassificering (`INTEGER`/`SSE`/`MEMORY` för 1–16 byte samt stackkopia/`sret` för >16 byte) på `x86_64-linux`, Win64 på `x86_64-windows`, Wasm-import-ABI på `wasm32`/`wasm32-wasi`. |
-| `"system"` | Operativsystemets API-konvention: Win64 på `x86_64-windows`, `"C"` på övriga mål. Rekommenderas för Win32 och plattformsoberoende systemanrop. |
-| `"win64"`, `"sysv64"`, `"msvc-com"` | Accepteras syntaktiskt av parsern men sänks i Dunder `1.0.0` till målets standard-C-ABI (specifik ABI-tvångsklassificering per anrop samt MSVC C++ COM:s dolda `sret`-pekare i `RDX` för `<= 8`-bytesstructar är ännu inte implementerat i `x86_isel.ddr`). |
+| `"C"` | Target's standard C ABI: AAPCS64 on `arm64-macos`/`arm64-linux` (including Apple-specific stack packing and variadics-on-stack on Darwin), full System V AMD64 classification (`INTEGER`/`SSE`/`MEMORY` for 1–16 bytes and stack copy/`sret` for >16 bytes) on `x86_64-linux`, Win64 on `x86_64-windows`, Wasm import ABI on `wasm32`/`wasm32-wasi`. |
+| `"system"` | Operating system API convention: Win64 on `x86_64-windows`, `"C"` on other targets. Recommended for Win32 and cross-platform system calls. |
+| `"win64"`, `"sysv64"`, `"msvc-com"` | Accepted syntactically by the parser, but lowered in Dunder `1.0.0` to the target's standard C ABI (explicit per-call ABI override classification and MSVC C++ COM's hidden `sret` pointer in `RDX` for `<= 8`-byte structs are not yet implemented in `x86_isel.ddr`). |
 
-#### `@link(...)`-attributet
+#### The `@link(...)` attribute
 
-`@link(...)` fästs på ett `extern "<abi>" { ... }`-block:
+`@link(...)` is attached to an `extern "<abi>" { ... }` block:
 
-- `@link("<nyckel>")` — anger logisk biblioteksnyckel (t.ex. `"c"`, `"objc"`,
-  `"metal"`, `"vulkan"`, `"wayland-client"`, `"d3d12"`, `"user32"`). På
-  `wasm32`/`wasm32-wasi` anger strängen Wasm-importmodulens namn (t.ex.
+- `@link("<key>")` — specifies a logical library key (e.g., `"c"`, `"objc"`,
+  `"metal"`, `"vulkan"`, `"wayland-client"`, `"d3d12"`, `"user32"`). On
+  `wasm32`/`wasm32-wasi`, the string specifies the Wasm import module name (e.g.,
   `"wasi_snapshot_preview1"`).
-- `@link(macos = "<lib>", linux = "<lib>", windows = "<lib>")` — anger
-  plattformsspecifika biblioteksnycklar eller kanoniska biblioteksnamn direkt
-  i samma block (t.ex. `@link(macos = "/usr/lib/libsqlite3.dylib", linux = "libsqlite3.so.0")`).
-  `darwin` täcker macOS och iOS, `ios` täcker enhet och simulator och `android`
-  väljer Bionic-målet.
-- `@link(framework = "<Namn>")` motsvarar biblioteksnyckeln `framework:<Namn>`.
-  Dunder använder den versionsindelade systemvägen på macOS och
-  `/System/Library/Frameworks/<Namn>.framework/<Namn>` på iOS.
-- Valfria namngivna parametrar i `@link(...)`:
-  - `weak = true` — mjuk biblioteks- och symbolbindning (`LC_LOAD_WEAK_DYLIB`
-    + `BIND_SYMBOL_FLAGS_WEAK_IMPORT` på Mach-O, `STB_WEAK` på ELF64).
-    Används för valfria nyare OS-ramverk (t.ex. `MetalFX`) eller frivilliga
-    symboler.
-  - `delay = true` — fördröjd DLL-laddning på Windows via PE32+ Delay-Load
-    Import Directory (DataDir 13) så att avsaknad av exempelvis `d3d12.dll`
-    eller `d3dcompiler_47.dll` inte stoppar programstarten.
+- `@link(macos = "<lib>", linux = "<lib>", windows = "<lib>")` — specifies
+  platform-specific library keys or canonical library names directly in the
+  same block (e.g., `@link(macos = "/usr/lib/libsqlite3.dylib", linux = "libsqlite3.so.0")`).
+  `darwin` covers macOS and iOS, `ios` covers device and simulator, and `android`
+  selects the Bionic target.
+- `@link(framework = "<Name>")` corresponds to the library key `framework:<Name>`.
+  Dunder uses the versioned system path on macOS and
+  `/System/Library/Frameworks/<Name>.framework/<Name>` on iOS.
+- Optional named parameters in `@link(...)`:
+  - `weak = true` — weak library and symbol binding (`LC_LOAD_WEAK_DYLIB` +
+    `BIND_SYMBOL_FLAGS_WEAK_IMPORT` on Mach-O, `STB_WEAK` on ELF64). Used for
+    optional newer OS frameworks (e.g., `MetalFX`) or optional symbols.
+  - `delay = true` — delayed DLL loading on Windows via the PE32+ Delay-Load
+    Import Directory (DataDir 13) so that the absence of, for example,
+    `d3d12.dll` or `d3dcompiler_47.dll` does not prevent process startup.
 
-#### Medlemsattribut, variadiker och externa datasymboler (`static`)
+#### Member attributes, variadics, and external data symbols (`static`)
 
-Inne i ett `extern "<abi>" { ... }`-block kan varje deklaration ha:
+Inside an `extern "<abi>" { ... }` block, each declaration can have:
 
-- `pub` — exporterar symbolen från modulen.
-- `@link_name("<symbol>")` — binder Dunder-namnet till ett annat binärt
-  exportnamn (t.ex. flera typade alias för `objc_msgSend` eller
-  `curl_easy_setopt`).
-- `@weak` — markerar en enskild symbol som svag även i ett normalt block.
-- `@delay` — markerar en enskild symbol för fördröjd laddning på Windows.
-- `@thread_safe` — markerar att funktionen får anropas från isolerade `task`-arbetare.
-- `@requires(filesystem | network | process | stdio)` — kopplar kapabilitetskrav
-  till externa funktioner precis som vanliga Dunder-funktioner.
+- `pub` — exports the symbol from the module.
+- `@link_name("<symbol>")` — binds the Dunder name to a different binary export
+  name (e.g., multiple typed aliases for `objc_msgSend` or `curl_easy_setopt`).
+- `@weak` — marks an individual symbol as weak even inside a normal block.
+- `@delay` — marks an individual symbol for delay-loading on Windows.
+- `@thread_safe` — marks that the function may be called from isolated `task` workers.
+- `@requires(filesystem | network | process | stdio)` — attaches capability
+  requirements to external functions just like regular Dunder functions.
 
-*(Notera: `elf.ddr` och `pe.ddr` stöder symbolversionering och PE-ordinalimport i
-`SymbolSpec`-lagret, men `@link_ordinal(N)` och `@link_version("<ver>")`
-kopplas ännu inte från källattribut i `hir_lower.ddr`.)*
+*(Note: `elf.ddr` and `pe.ddr` support symbol versioning and PE ordinal import in
+the `SymbolSpec` layer, but `@link_ordinal(N)` and `@link_version("<ver>")` are
+not yet wired from source attributes in `hir_lower.ddr`.)*
 
-**Funktioner i `extern`-block** är alltid osäkra att anropa (anrop kräver
-`unsafe`-kontext). Nyckelordet `unsafe` skrivs därför inte framför `fn` inne i
-blocket.
+**Functions in `extern` blocks** are always unsafe to call (calling them
+requires an `unsafe` context). The `unsafe` keyword is therefore not written
+before `fn` inside the block.
 
-**Variadiska funktioner** skrivs med `...` sist i parameterlistan efter minst
-en fast parameter:
+**Variadic functions** are written with `...` last in the parameter list after
+at least one fixed parameter:
 
 ```dunder
 @link("curl")
@@ -425,18 +430,17 @@ extern "C" {
 }
 ```
 
-Vid anrop till en variadisk funktion gäller C:s standardregler för promovering:
-argument efter den sista fasta parametern måste vara C-promoverade skalärer
-(`i32`, `u32`, `i64`, `u64`, `isize`, `usize`, `*const T`, `*mut T`, `f64`,
-`extern fn` eller `Option<extern fn>`). Mindre heltal (`i8`, `u8`, `i16`,
-`u16`, `bool`) och `f32` konverteras uttryckligen av anroparen till `i32`/`u32`
-respektive `f64` (kompilatorn ger diagnostik om ett opromoverat värde skickas
-variadiskt). Variadiska aggregat stöds inte.
+When calling a variadic function, standard C promotion rules apply: arguments
+after the last fixed parameter must be C-promoted scalars (`i32`, `u32`, `i64`,
+`u64`, `isize`, `usize`, `*const T`, `*mut T`, `f64`, `extern fn`, or
+`Option<extern fn>`). Smaller integers (`i8`, `u8`, `i16`, `u16`, `bool`) and
+`f32` must be explicitly converted by the caller to `i32`/`u32` and `f64`,
+respectively (the compiler emits a diagnostic if an unpromoted value is passed
+variadically). Variadic aggregates are not supported.
 
-**Externa datasymboler (`static` / `static mut`)** importerar globala konstanter
-eller variabler exporterade av delade bibliotek (t.ex. Waylands
-`wl_*_interface`-tabeller, Cocoas `NSDefaultRunLoopMode`/`NSApp` och POSIX
-`environ`):
+**External data symbols (`static` / `static mut`)** import global constants or
+variables exported by shared libraries (e.g., Wayland's `wl_*_interface`
+tables, Cocoa's `NSDefaultRunLoopMode`/`NSApp`, and POSIX `environ`):
 
 ```dunder
 @link("wayland-client")
@@ -451,22 +455,22 @@ extern "C" {
 }
 ```
 
-En `extern static` emitteras som `STT_OBJECT` på ELF64, datapekare i
-`__DATA_CONST`/GOT på Mach-O och dataslot i IAT på PE32+. Både läsning,
-skrivning (`static mut`) och adressbildning (`addr_of(&wl_compositor_interface)`)
-kräver `unsafe`-kontext.
+An `extern static` is emitted as `STT_OBJECT` on ELF64, a data pointer in
+`__DATA_CONST`/GOT on Mach-O, and a data slot in the IAT on PE32+. Reading,
+writing (`static mut`), and taking the address (`addr_of(&wl_compositor_interface)`)
+all require an `unsafe` context.
 
-**Nåbarhetsbaserad beskärning**: `target_is("...")` i `if`/`else if`-grenar
-utvärderas vid kompilering före importregistrering. Onåbara `extern`-deklarationer
-skapar inga `LC_LOAD_DYLIB`-, `DT_NEEDED`- eller IAT-poster. Ett Linux-program
-utan nåbara `extern`-symboler fortsätter därmed att kompileras till en helt
-statisk, libc-fri ELF-binär med direkta systemanrop.
+**Reachability-based pruning**: `target_is("...")` in `if`/`else if` branches is
+evaluated at compile time before import registration. Unreachable `extern`
+declarations do not generate `LC_LOAD_DYLIB`, `DT_NEEDED`, or IAT entries. A
+Linux program with no reachable `extern` symbols thus continues to compile into
+a completely static, libc-free ELF binary with direct system calls.
 
-### 2.2 Callbacks (`extern "<abi>" fn`) och trådsäker körmiljö
+### 2.2 Callbacks (`extern "<abi>" fn`) and thread-safe runtime
 
-En toppnivåfunktion kan deklareras direkt med en främmande anropskonvention
-och skickas som typad funktionspekare till C, Objective-C, Win32, Wayland,
-Vulkan eller COM:
+A top-level function can be declared directly with a foreign calling convention
+and passed as a typed function pointer to C, Objective-C, Win32, Wayland,
+Vulkan, or COM:
 
 ```dunder
 capability unsafe
@@ -482,45 +486,46 @@ extern "C" fn on_registry_global(
 }
 ```
 
-Garantier och semantik för `extern "<abi>" fn`-callbacks:
+Guarantees and semantics for `extern "<abi>" fn` callbacks:
 
-1. **Fullständigt C-ABI i båda riktningarna**: parametrar och returvärden får
-   vara godtyckliga FFI-typer, inklusive `@repr(C)`-structar och -unioner per
-   värde, `@repr(<heltal>)`-enums, råpekare och `Option<extern fn>`.
-2. **Registerbevarande**: callback-prologen sparar och återställer samtliga
-   callee-saved register enligt målets ABI (inklusive `x19..x28` och `d8..d15`
-   på ARM64 samt `XMM6..XMM15` på Win64).
-3. **Trådisolerad arenakontext för samtidighet, reentrans och främmande trådar**:
-   - I `arm64_isel.ddr` och `x86_isel.ddr` sparar en `extern "<abi>" fn`-callback
-     trådens arenaregister i prologen (`X19`–`X21` på ARM64 respektive `R15`
-     på SysV x86-64), nollar dem så att eventuella allokeringar inne i
-     callbacken använder en egen isolerad/ny arena utan att krocka med
-     anroparen, och återställer registren i epilogen (aldrig via en delad global slot).
-   - Flera `task scope`-arbetare kan samtidigt anropa `@thread_safe`-märkta
-     `extern`-funktioner medan programmet även använder `extern "<abi>" fn`-callbacks
-     utan korruption av arbetarnas per-tråd-arenor.
-   - Reentranta callbacks (exempelvis `DispatchMessageW` -> `WndProc` ->
-     Win32-anrop -> ny `WndProc`, eller nästlade AppKit-delegater) fungerar med
-     obegränsat djup eftersom varje aktivering sparar och återställer sina
-     egna arenaregister på stacken.
-   - **Främmande OS-trådar** (t.ex. Metal-kompletteringshanterare,
-     ljudcallbacks eller drivrutinstrådar) fungerar direkt utan OS-TLS-krav eller
-     status 111: när arenaregistren nollställs vid inträdet skapas vid behov en
-     lättvikts `ThreadArena` för callback-aktiveringen.
-4. **Fällgräns (Abort-on-trap)**: Dunder-fällor (`panic`, `assert`, overflow,
-   ogiltigt index) får aldrig rulla upp stacken genom främmande C/ObjC/COM/OS-kod.
-   En fälla som når gränsen för en `extern "<abi>" fn` skriver diagnostik till
-   stderr och avslutar processen omedelbart och deterministiskt.
-5. **Kapabiliteter**: om en `extern "<abi>" fn` använder `@requires(...)`
-   kontrolleras kapabiliteten på det ställe där funktionsvärdet tas, precis
-   som för vanliga funktionsvärden.
+1. **Full C ABI in both directions**: parameters and return values may be
+   arbitrary FFI types, including `@repr(C)` structs and unions by value,
+   `@repr(<int>)` enums, raw pointers, and `Option<extern fn>`.
+2. **Register preservation**: the callback prologue saves and restores all
+   callee-saved registers according to the target ABI (including `x19..x28` and
+   `d8..d15` on ARM64, and `XMM6..XMM15` on Win64).
+3. **Thread-isolated arena context for concurrency, reentrancy, and foreign threads**:
+   - In `arm64_isel.ddr` and `x86_isel.ddr`, an `extern "<abi>" fn` callback saves
+     the thread's arena registers in the prologue (`X19`–`X21` on ARM64 and `R15`
+     on SysV x86-64), zeroes them so that any allocations inside the callback use
+     an isolated/fresh arena without colliding with the caller, and restores the
+     registers in the epilogue (never through a shared global slot).
+   - Multiple `task scope` workers can concurrently call `@thread_safe`-marked
+     `extern` functions while the program also uses `extern "<abi>" fn`
+     callbacks without corrupting the workers' per-thread arenas.
+   - Reentrant callbacks (e.g., `DispatchMessageW` -> `WndProc` -> Win32 call ->
+     another `WndProc`, or nested AppKit delegates) work to arbitrary depth
+     because each activation saves and restores its own arena registers on the
+     stack.
+   - **Foreign OS threads** (e.g., Metal completion handlers, audio callbacks, or
+     driver threads) work directly without OS TLS requirements or status 111:
+     when the arena registers are zeroed on entry, a lightweight `ThreadArena` is
+     created on demand for the callback activation.
+4. **Trap boundary (Abort-on-trap)**: Dunder traps (`panic`, `assert`, overflow,
+   invalid index) must never unwind the stack through foreign C/ObjC/COM/OS
+   code. A trap reaching the boundary of an `extern "<abi>" fn` writes a
+   diagnostic to stderr and terminates the process immediately and
+   deterministically.
+5. **Capabilities**: if an `extern "<abi>" fn` uses `@requires(...)`, the
+   capability is checked at the site where the function value is taken, just like
+   for regular function values.
 
-### 2.3 Resurssäker dynamisk laddning (`std.dl`)
+### 2.3 Resource-safe dynamic loading (`std.dl`)
 
-För bibliotek som är valfria vid körning, väljs dynamiskt (t.ex. Wayland vs
-X11 på samma Linux-binär) eller laddar funktioner via en drivrutinsloader
-(t.ex. Vulkan `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` eller
-`eglGetProcAddress`) tillhandahåller `std.dl` ett resurssäkert gränssnitt:
+For libraries that are optional at runtime, selected dynamically (e.g., Wayland
+vs. X11 in the same Linux binary), or load functions through a driver loader
+(e.g., Vulkan `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` or
+`eglGetProcAddress`), `std.dl` provides a resource-safe interface:
 
 ```dunder
 capability unsafe
@@ -537,11 +542,11 @@ unsafe fn open_vulkan() -> Result<(dl.Library, dl.ProcResolver), string> {
 }
 ```
 
-Kontrakt i `std.dl`:
+Contract in `std.dl`:
 
-- `pub enum LoadMode { Default, Lazy, Now }` — ersätter råa POSIX-heltal (`1`, `2`),
-  med `mode_flags(mode: LoadMode) -> i32`.
-- `@resource(dispose) pub opaque struct Library` (och `unsafe impl Sendable for Library`):
+- `pub enum LoadMode { Default, Lazy, Now }` — replaces raw POSIX integers (`1`,
+  `2`), with `mode_flags(mode: LoadMode) -> i32`.
+- `@resource(dispose) pub opaque struct Library` (and `unsafe impl Sendable for Library`):
   - `unsafe Library::open(path: string) -> Result<Library, string>`
   - `unsafe Library::open_with(path: string, mode: LoadMode) -> Result<Library, string>`
   - `unsafe Library::open_lazy(path: string) -> Result<Library, string>`
@@ -549,112 +554,114 @@ Kontrakt i `std.dl`:
   - `unsafe Library::current() -> Result<Library, string>` (alias `current_process`)
   - `lib.is_open() -> bool`, `lib.raw_handle() -> ptr`, `unsafe lib.close() -> bool`, `unsafe lib.leak() -> ptr`
   - `unsafe lib.symbol(name: string) -> Result<ptr, string>` / `unsafe lib.try_symbol(name: string) -> Option<ptr>`
-  - `unsafe lib.load_required_symbols(names: &[]string) -> Result<[]ptr, string>` (alias `load_symbols`) — laddar en hel grupp obligatoriska symboler och rapporterar alla saknade namn i ett samlat fel.
-  - `unsafe lib.load_optional_symbols(names: &[]string) -> []Option<ptr>` — returnerar `.Some(...)`/`.None` per symbol.
-  - `unsafe lib.resolver() -> ProcResolver` — skapar en `ProcResolver` kopplad till biblioteket.
-  - `dispose` frigör handtaget (`dlclose` / `FreeLibrary`). Anroparen ansvarar
-    för att `Library` hålls vid liv så länge någon upplöst funktionspekare kan
-    anropas.
-- **Enhetlig uppslagning och kedjor (`ProcResolver` och `ProcChain`)**:
+  - `unsafe lib.load_required_symbols(names: &[]string) -> Result<[]ptr, string>` (alias `load_symbols`) — loads an entire group of required symbols and reports all missing names in a single aggregated error.
+  - `unsafe lib.load_optional_symbols(names: &[]string) -> []Option<ptr>` — returns `.Some(...)`/`.None` per symbol.
+  - `unsafe lib.resolver() -> ProcResolver` — creates a `ProcResolver` bound to the library.
+  - `dispose` releases the handle (`dlclose` / `FreeLibrary`). The caller is
+    responsible for keeping `Library` alive for as long as any resolved function
+    pointer may be called.
+- **Unified lookup and chains (`ProcResolver` and `ProcChain`)**:
   - `unsafe ProcResolver::from_library(&lib)` / `unsafe from_raw_library(handle: ptr)`
-  - `unsafe ProcResolver::from_proc_addr(get_proc)` / `unsafe from_proc_addr_ptr(raw_fn: ptr)` / `unsafe from_library_proc_addr(&lib, loader_symbol)` — för 1-argumentsuppslagare (t.ex. `eglGetProcAddress`, `glXGetProcAddress`).
-  - `unsafe ProcResolver::from_context_proc_addr(context: ptr, get_proc)` / `unsafe from_context_proc_addr_ptr(context: ptr, raw_fn: ptr)` / `unsafe from_library_context_proc_addr(&lib, loader_symbol, context: ptr)` samt `unsafe resolver.derive_context(loader_symbol, context: ptr)` — för 2-arguments kontextuppslagare (t.ex. `vkGetInstanceProcAddr` -> `vkGetDeviceProcAddr`).
-  - `ProcChain` (`new`, `from_resolvers`, `push`, `len`, `is_empty`, samt `unsafe` `try_resolve`, `resolve`, `load_required_symbols`, `load_optional_symbols`) — ordnad reservkedja av uppslagare (t.ex. device -> instance -> library).
-  - Modulfunktioner: `unsafe dl.load_required_symbols`, `unsafe dl.load_optional_symbols`, `unsafe dl.load_proc_symbols`, `unsafe dl.load_optional_proc_symbols` (samt lågnivåfunktionerna `dl.open`, `open_with_mode`, `open_default`, `open_lazy`, `open_now`, `open_self`, `symbol`, `symbol_named`, `close`).
+  - `unsafe ProcResolver::from_proc_addr(get_proc)` / `unsafe from_proc_addr_ptr(raw_fn: ptr)` / `unsafe from_library_proc_addr(&lib, loader_symbol)` — for 1-argument lookups (e.g., `eglGetProcAddress`, `glXGetProcAddress`).
+  - `unsafe ProcResolver::from_context_proc_addr(context: ptr, get_proc)` / `unsafe from_context_proc_addr_ptr(context: ptr, raw_fn: ptr)` / `unsafe from_library_context_proc_addr(&lib, loader_symbol, context: ptr)` as well as `unsafe resolver.derive_context(loader_symbol, context: ptr)` — for 2-argument context lookups (e.g., `vkGetInstanceProcAddr` -> `vkGetDeviceProcAddr`).
+  - `ProcChain` (`new`, `from_resolvers`, `push`, `len`, `is_empty`, as well as `unsafe` `try_resolve`, `resolve`, `load_required_symbols`, `load_optional_symbols`) — ordered fallback chain of resolvers (e.g., device -> instance -> library).
+  - Module functions: `unsafe dl.load_required_symbols`, `unsafe dl.load_optional_symbols`, `unsafe dl.load_proc_symbols`, `unsafe dl.load_optional_proc_symbols` (as well as the low-level functions `dl.open`, `open_with_mode`, `open_default`, `open_lazy`, `open_now`, `open_self`, `symbol`, `symbol_named`, `close`).
 
 ---
 
-## 3. Säkerhets- och kapabilitetsmodell
+## 3. Safety and capability model
 
-### 3.1 Strikt modulbunden `capability unsafe`
+### 3.1 Strictly module-scoped `capability unsafe`
 
-Ett modulhuvud deklarerar vilka privilegier som får användas direkt i filen,
-exempelvis `capability filesystem, unsafe`.
+A module header declares which privileges may be used directly in the file, for
+example `capability filesystem, unsafe`.
 
-- `capability unsafe` kontrolleras **strikt per modul**. Om modul A importerar
-  modul B (t.ex. `std.alloc` eller en FFI-bindning) som deklarerar
-  `capability unsafe`, får modul A **aldrig** ärva `unsafe`-behörighet.
-- Utan `capability unsafe` i modulens eget huvud avvisas `extern`-block,
-  `extern "<abi>" fn`-definitioner, `unsafe fn`, `unsafe { ... }`,
-  `@thread_safe`, destrukturering av `@resource(dispose)` samt
-  `unsafe impl Sendable` och `unsafe impl Sync` (för `@resource`, råpekare
-  eller interiör muterbarhet). Verifierad säker `impl Sendable`/`impl Sync`
-  för icke-`@resource` `opaque struct`-typer kräver inte `capability unsafe`.
-- Säker kod får anropa publika, säkra omslagsfunktioner som exponerats av en
-  `unsafe`-modul, under förutsättning att omslaget upprätthåller kontrakten för
-  livstid, justering, nullfrihet och aliasing.
+- `capability unsafe` is checked **strictly per module**. If module A imports
+  module B (e.g., `std.alloc` or an FFI binding) that declares
+  `capability unsafe`, module A **never** inherits `unsafe` privileges.
+- Without `capability unsafe` in the module's own header, `extern` blocks,
+  `extern "<abi>" fn` definitions, `unsafe fn`, `unsafe { ... }`,
+  `@thread_safe`, destructuring of `@resource(dispose)`, and
+  `unsafe impl Sendable` and `unsafe impl Sync` (for `@resource`, raw pointers,
+  or interior mutability) are rejected. Verified safe `impl Sendable`/`impl Sync`
+  for non-`@resource` `opaque struct` types does not require `capability unsafe`.
+- Safe code may call public, safe wrapper functions exposed by an `unsafe`
+  module, provided that the wrapper upholds the contracts for lifetime,
+  alignment, non-nullness, and aliasing.
 
-### 3.2 Enhetlig `unsafe`- och `@requires`-kontroll
+### 3.2 Unified `unsafe` and `@requires` checking
 
-- Anrop till `extern`-funktioner, anrop via `extern fn`-värden, avreferering
-  eller pekarkalkyl på `*const T`/`*mut T`, läsning av `union`-fält,
-  läsning/skrivning/adress av `extern static` samt `as_ref`/`as_mut`/`bytes_view`
-  hör till den osäkra språkgränsen (`unsafe`-kontext krävs i 1.0.0 vid `extern`-anrop,
-  `union`-läsning, `extern static`, `addr_of`, `bytes_view`, `as_ref` och `as_mut`;
-  även pekarkalkyl och `.read`/`.write` ska hållas inom `unsafe`).
-- Kapabilitetskrav (`@requires(filesystem | network | process | stdio)`)
-  kontrolleras enhetligt både vid direkta anrop, när funktionsvärdet tas från
-  en `extern`-deklaration (`f := my_extern`) och när en funktion används som
-  `extern "<abi>" fn`-callback.
+- Calls to `extern` functions, calls through `extern fn` values, dereferencing
+  or pointer arithmetic on `*const T`/`*mut T`, reading `union` fields,
+  reading/writing/taking the address of `extern static`, and
+  `as_ref`/`as_mut`/`bytes_view` belong to the unsafe language boundary (an
+  `unsafe` context is required in 1.0.0 for `extern` calls, `union` reads,
+  `extern static`, `addr_of`, `bytes_view`, `as_ref`, and `as_mut`; pointer
+  arithmetic and `.read`/`.write` should also be kept inside `unsafe`).
+- Capability requirements (`@requires(filesystem | network | process | stdio)`)
+  are checked uniformly at direct calls, when taking the function value from an
+  `extern` declaration (`f := my_extern`), and when a function is used as an
+  `extern "<abi>" fn` callback.
 
-### 3.3 Tillåtelselista för nativa bibliotek (`native_libs`)
+### 3.3 Native library allowlist (`native_libs`)
 
-För tredjepartsberoenden i `dunder.toml` räcker `capabilities = ["unsafe"]`
-inte ensamt för att länka godtyckliga nativa bibliotek. Varje beroende måste
-dessutom ha de logiska biblioteksnycklar det länkar godkända i `native_libs`:
+For third-party dependencies in `dunder.toml`, `capabilities = ["unsafe"]` alone
+is not enough to link arbitrary native libraries. Each dependency must also have
+the logical library keys it links approved in `native_libs`:
 
 ```toml
 [dependencies]
 vk = { path = "../vk", capabilities = ["unsafe"], native_libs = ["vulkan", "wayland-client"] }
 ```
 
-Regler:
+Rules:
 
-- Standardvärdet för `native_libs` på ett beroende är `[]` (inga nativa
-  bibliotek tillåtna).
-- `native_libs = ["*"]` beviljar uttryckligen obegränsad nativ länkning till
-  beroendet.
-- Rotpaketet och det inbyggda standardbiblioteket (`std`/`sys`) är obegränsade.
-- För transitiva beroenden gäller snittet längs beroendekedjan: en nyckel
-  måste vara godkänd (explicit eller via `"*"`) i varje led från rotprojektet
-  ned till det länkande paketet.
-- Om ett beroende innehåller en nåbar `@link("<nyckel>")`-deklaration som inte
-  finns i dess beviljade `native_libs` stoppas bygget med felmeddelande som
-  pekar ut beroendet och den otillåtna biblioteksnyckeln.
+- The default value of `native_libs` on a dependency is `[]` (no native
+  libraries allowed).
+- `native_libs = ["*"]` explicitly grants unrestricted native linking to the
+  dependency.
+- The root package and the built-in standard library (`std`/`sys`) are
+  unrestricted.
+- For transitive dependencies, the intersection along the dependency chain
+  applies: a key must be approved (explicitly or via `"*"`) at every step from
+  the root project down to the linking package.
+- If a dependency contains a reachable `@link("<key>")` declaration that is not
+  in its granted `native_libs`, the build stops with an error message pointing
+  out the dependency and the disallowed library key.
 
-### Objektminne och privata stackceller
+### Object memory and private stack slots
 
-- Rå minnesåtkomst måste avse ett levande källobjekt eller en externt
-  tillhandahållen region och hålla sig inom objektets giltiga intervall. En
-  rundresa via `usize` ger ingen ny åtkomsträtt till andra lokala objekt.
-- Kompilatorns spillceller, oexponerade lokaler och FP/LR-länkage är privat
-  implementationslagring som främmande kod inte får läsa eller skriva. Ett
-  uttryckligt `addr_of(&place)` exponerar endast det angivna objektet under dess
-  livstid och låneregel.
-- Rekursion och återanrop skapar separata aktiveringar. Vanliga externa anrop
-  returnerar en gång eller avslutar processen; stackbyte, `longjmp` och
-  `returns-twice` ingår inte i ett vanligt `extern`-kontrakt.
+- Raw memory access must refer to a live source object or an externally
+  provided region and stay within the object's valid range. A round-trip
+  through `usize` grants no new access right to other local objects.
+- Compiler spill slots, unexposed locals, and FP/LR linkage are private
+  implementation storage that foreign code must not read or write. An explicit
+  `addr_of(&place)` exposes only the specified object during its lifetime and
+  borrowing rule.
+- Recursion and callbacks create separate activations. Ordinary external calls
+  return once or terminate the process; stack switching, `longjmp`, and
+  `returns-twice` are not part of an ordinary `extern` contract.
 
-### Filåtkomst genom delegerade handtag
+## File access through delegated handles
 
-För högre OS-privilegier kompletteras `capability unsafe` av
-`capability filesystem`, `network`, `process` och `stdio` samt delegerade
-handtag (`fs.ReadFile`, `fs.WriteFile`, `fs.ReadDir`, `process.Executable`).
-En modul med `capability filesystem` väljer sökvägar med `grant(path)` och kan
-sedan lämna över det opaka handtaget till oprivilegierade moduler som anropar
-dess metoder utan att själva äga `capability filesystem`. Handtagen lagrar en
-sökväg som operativsystemet slår upp vid varje operation (inklusive
-symboliska länkar och relativa sökvägar) och kan öppnas till strömmande
-`@resource(dispose)`-handtag (`FileReader`, `FileWriter`, `File`).
+For higher OS privileges, `capability unsafe` is complemented by
+`capability filesystem`, `network`, `process`, and `stdio` as well as delegated
+handles (`fs.ReadFile`, `fs.WriteFile`, `fs.ReadDir`, `process.Executable`). A
+module with `capability filesystem` selects paths using `grant(path)` and can
+then hand the opaque handle over to unprivileged modules that call its methods
+without themselves possessing `capability filesystem`. The handles store a path
+that the operating system resolves on each operation (including symbolic links
+and relative paths) and can be opened into streaming `@resource(dispose)` handles
+(`FileReader`, `FileWriter`, `File`).
 
 ---
 
-## 4. Manifestpolicy (`dunder.toml`), biblioteksregister och binäremittrar
+## 4. Manifest policy (`dunder.toml`), library registry, and binary emitters
 
-### 4.1 Schema i `dunder.toml` och CLI-flaggor
+### 4.1 Schema in `dunder.toml` and CLI flags
 
-Följande sektioner och nycklar styr nativ länkning och applikationspaketering
-i `dunder.toml`:
+The following sections and keys control native linking and application packaging
+in `dunder.toml`:
 
 ```toml
 name = "studio"
@@ -696,45 +703,45 @@ entitlements = "macos/entitlements.plist"
 frameworks = ["vendor/MoltenVK.framework"]
 ```
 
-Sammanfattning av schemafälten:
+Summary of schema fields:
 
-| Sektion / Nyckel | Typ / Värden | Beskrivning |
+| Section / Key | Type / Values | Description |
 | --- | --- | --- |
-| `[dependencies.<namn>].native_libs` | `[]string` (standard `[]`) | Tillåtna logiska biblioteksnycklar eller `["*"]`. |
-| `[native].rpath` / `[target.<t>.native].rpath` | `[]string` | Sökvägar för `LC_RPATH` (Mach-O) eller `DT_RUNPATH` (ELF64). |
-| `[native].libc` / `[target.<t>.native].libc` | `"glibc"` \| `"musl"` \| `"bionic"` | Linux väljer dynamisk laddare och libc-SONAME (standard `"glibc"`). `"bionic"` är Androids standard och kan anges i Androids målsektion. |
-| `[native.libs.<key>]` / `[target.<t>.native.libs.<key>]` | Tabell | Åsidosätter nyckeln `<key>` med fälten `path`, `framework`, `soname`, `dll` (strängar) samt `weak`, `delay` (booleska). |
-| `[app].subsystem` | `"console"` \| `"gui"` | Windows PE32+ subsystem (`CUI = 3` standard, `GUI = 2`). |
-| `[app].dpi_aware` | `bool` | Bäddar in `PerMonitorV2` DPI-medvetenhet i Windows `.rsrc`-manifestet. |
-| `[app].utf8` | `bool` | Bäddar in `<activeCodePage>UTF-8</activeCodePage>` i Windows `.rsrc`-manifestet. |
-| `[app].icon` | `string` | Relativ sökväg till `.ico`-fil (accepteras i `dunder.toml`/byggkvitto; inbäddning i Windows `.rsrc` ännu ej inkopplad). |
-| `[app].bundle_id` | `string` | Eget `CFBundleIdentifier` för `.app` på macOS och iOS. |
-| `[app].entitlements` | `string` | Relativ sökväg till XML-entitlements som förseglas i Mach-O `CodeDirectory`. |
-| `[app].frameworks` | `[]string` | Lokala `.framework`/`.dylib`-paket som kopieras till `Contents/Frameworks/` på macOS eller `Frameworks/` på iOS. |
+| `[dependencies.<name>].native_libs` | `[]string` (default `[]`) | Allowed logical library keys or `["*"]`. |
+| `[native].rpath` / `[target.<t>.native].rpath` | `[]string` | Paths for `LC_RPATH` (Mach-O) or `DT_RUNPATH` (ELF64). |
+| `[native].libc` / `[target.<t>.native].libc` | `"glibc"` \| `"musl"` \| `"bionic"` | Linux selects dynamic linker and libc SONAME (default `"glibc"`). `"bionic"` is Android's default and may be specified in Android's target section. |
+| `[native.libs.<key>]` / `[target.<t>.native.libs.<key>]` | Table | Overrides the key `<key>` with fields `path`, `framework`, `soname`, `dll` (strings) as well as `weak`, `delay` (booleans). |
+| `[app].subsystem` | `"console"` \| `"gui"` | Windows PE32+ subsystem (`CUI = 3` default, `GUI = 2`). |
+| `[app].dpi_aware` | `bool` | Embeds `PerMonitorV2` DPI awareness in the Windows `.rsrc` manifest. |
+| `[app].utf8` | `bool` | Embeds `<activeCodePage>UTF-8</activeCodePage>` in the Windows `.rsrc` manifest. |
+| `[app].icon` | `string` | Relative path to `.ico` file (accepted in `dunder.toml`/build receipt; embedding in Windows `.rsrc` not yet wired up). |
+| `[app].bundle_id` | `string` | Custom `CFBundleIdentifier` for `.app` on macOS and iOS. |
+| `[app].entitlements` | `string` | Relative path to XML entitlements sealed into Mach-O `CodeDirectory`. |
+| `[app].frameworks` | `[]string` | Local `.framework`/`.dylib` bundles copied into `Contents/Frameworks/` on macOS or `Frameworks/` on iOS. |
 
-**Prioritetsordning för upplösning av en logisk nyckel**:
-1. `[target.<exakt-mål>.native.libs.<key>]` (t.ex. `x86_64-linux`, `arm64-macos`)
-2. `[target.<familj>.native.libs.<key>]` (t.ex. `macos`, `ios`, `darwin`, `android`, `linux`, `windows`)
+**Resolution priority order for a logical key**:
+1. `[target.<exact-target>.native.libs.<key>]` (e.g., `x86_64-linux`, `arm64-macos`)
+2. `[target.<family>.native.libs.<key>]` (e.g., `macos`, `ios`, `darwin`, `android`, `linux`, `windows`)
 3. `[native.libs.<key>]`
-4. Kompilatorns inbyggda biblioteksregister (avsnitt 4.2)
+4. The compiler's built-in library registry (Section 4.2)
 
-**CLI-flaggor** (åsidosätter respektive manifestvärde för bygget):
+**CLI flags** (override the respective manifest value for the build):
 
-- `--subsystem console|gui` — väljer Windows PE32+ subsystem.
-- `--rpath <sökväg>` — lägger till en `LC_RPATH`/`DT_RUNPATH`-post (kan upprepas).
-- `--libc gnu|musl` — väljer Linux libc-ABI och `PT_INTERP`.
+- `--subsystem console|gui` — selects the Windows PE32+ subsystem.
+- `--rpath <path>` — adds an `LC_RPATH`/`DT_RUNPATH` entry (repeatable).
+- `--libc gnu|musl` — selects the Linux libc ABI and `PT_INTERP`.
 
-Alla `[native]`-, `[app]`-, `native_libs`- och CLI-länkinställningar inkluderas
-i byggkvittot (`build_receipt`) så att ett ändrat länk- eller paketval alltid
-ogiltigförklarar ett tidigare cachat bygge.
+All `[native]`, `[app]`, `native_libs`, and CLI linking settings are included in
+the build receipt (`build_receipt`) so that a changed link or packaging choice
+always invalidates a previously cached build.
 
-### 4.2 Inbyggt logiskt biblioteksregister
+### 4.2 Built-in logical library registry
 
-Kompilatorn innehåller en inbyggd upplösningstabell för kända OS- och
-grafikbibliotek. Källkod behöver därmed inte hårdkoda plattformsspecifika
-filnamn eller `/System/Library/Frameworks/...`-sökvägar.
+The compiler includes a built-in resolution table for known OS and graphics
+libraries. Source code therefore does not need to hardcode platform-specific
+filenames or `/System/Library/Frameworks/...` paths.
 
-| Logisk nyckel | `arm64-macos` | `arm64-linux` / `x86_64-linux` (`glibc`) | `arm64-linux` / `x86_64-linux` (`musl`) | `x86_64-windows` |
+| Logical key | `arm64-macos` | `arm64-linux` / `x86_64-linux` (`glibc`) | `arm64-linux` / `x86_64-linux` (`musl`) | `x86_64-windows` |
 | --- | --- | --- | --- | --- |
 | `c` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `msvcrt.dll` |
 | `dl` | `/usr/lib/libSystem.B.dylib` | `libdl.so.2` | `libc.musl-<arch>.so.1` | `kernel32.dll` |
@@ -765,90 +772,92 @@ filnamn eller `/System/Library/Frameworks/...`-sökvägar.
 | `shell32` | — | — | — | `shell32.dll` |
 | `ucrt` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `ucrtbase.dll` |
 
-Utöver tabellen ovan stöder macOS ramverksformen `@link(framework = "<Namn>")`
-(intern nyckel `framework:<Namn>`), som automatiskt löses till
-`/System/Library/Frameworks/<Namn>.framework/Versions/<ver>/<Namn>` (`C` för
-`Foundation`/`AppKit`, `B` för `Message`/`System`, annars `A`). På Linux
-ersätts `<arch>` med `aarch64` respektive `x86_64`. På Windows känns även
-nyckeln `"msvcrt"` igen (som `msvcrt.dll`), och okända nycklar utan punkt
-normaliseras till gemener med tillägget `.dll`. För MoltenVK på macOS
-åsidosätts nyckeln `vulkan` vid behov via `[target.arm64-macos.native.libs.vulkan]`.
+In addition to the table above, macOS supports the framework form
+`@link(framework = "<Name>")` (internal key `framework:<Name>`), which
+automatically resolves to
+`/System/Library/Frameworks/<Name>.framework/Versions/<ver>/<Name>` (`C` for
+`Foundation`/`AppKit`, `B` for `Message`/`System`, otherwise `A`). On Linux,
+`<arch>` is replaced by `aarch64` and `x86_64`, respectively. On Windows, the key
+`"msvcrt"` is also recognized (as `msvcrt.dll`), and unknown keys without a dot
+are normalized to lowercase with the `.dll` extension. For MoltenVK on macOS,
+the `vulkan` key is overridden as needed via `[target.arm64-macos.native.libs.vulkan]`.
 
-### 4.3 Garantier hos de inbyggda binäremittrarna
+### 4.3 Guarantees of the built-in binary emitters
 
 #### Mach-O (`arm64-macos`)
 
-- **Dyld Shared Cache**: Systembibliotek och ramverk löses direkt ur macOS
-  dyld shared cache via sina kanoniska installationsnamn i `LC_LOAD_DYLIB`,
-  utan `.tbd`-filer eller installerad Xcode SDK.
-- **Bindning och segment**: Importerade funktions- och datapekare binds med
-  `LC_DYLD_CHAINED_FIXUPS` i det skrivskyddade segmentet `__DATA_CONST`
-  (kompatibelt med moderna dyld-krav och `codesign --verify --strict`).
-- **Load commands**: Emitterar `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB` (med
-  `BIND_SYMBOL_FLAGS_WEAK_IMPORT` för mjuka symboler) och `LC_RPATH`.
-- **Dynamisk `text_off`**: Startoffset för `__text` beräknas dynamiskt och
-  sidjusteras till `16 384` byte oberoende av antal load commands (ingen övre
-  16 KiB-gräns); DWARF-basadressen och `adrp`-relokeringar följer samma
-  `text_off`.
-- **Signering och `.app`-paket**: Den inbyggda ad hoc-signeraren stöder
-  entitlements i `CodeDirectory` (`CSSLOT_ENTITLEMENTS`) när
-  `[app].entitlements` anges. `.app`-paketeraren stöder inbäddade ramverk i
-  `Contents/Frameworks/` inklusive relativa symlänkar som
-  `Versions/Current -> A` (och avvisar hängande eller utbrytande
-  symlänkar).
+- **Dyld Shared Cache**: System libraries and frameworks are resolved directly
+  from the macOS dyld shared cache via their canonical install names in
+  `LC_LOAD_DYLIB`, without `.tbd` files or an installed Xcode SDK.
+- **Binding and segments**: Imported function and data pointers are bound using
+  `LC_DYLD_CHAINED_FIXUPS` in the read-only `__DATA_CONST` segment (compatible
+  with modern dyld requirements and `codesign --verify --strict`).
+- **Load commands**: Emits `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB` (with
+  `BIND_SYMBOL_FLAGS_WEAK_IMPORT` for weak symbols), and `LC_RPATH`.
+- **Dynamic `text_off`**: The start offset for `__text` is computed dynamically
+  and page-aligned to `16,384` bytes regardless of the number of load commands
+  (no 16 KiB upper limit); the DWARF base address and `adrp` relocations follow
+  the same `text_off`.
+- **Signing and `.app` bundles**: The built-in ad hoc signer supports
+  entitlements in `CodeDirectory` (`CSSLOT_ENTITLEMENTS`) when
+  `[app].entitlements` is specified. The `.app` bundler supports embedded
+  frameworks in `Contents/Frameworks/`, including relative symlinks such as
+  `Versions/Current -> A` (and rejects dangling or escaping symlinks).
 
 #### ELF64 (`arm64-linux`, `x86_64-linux`)
 
-- **Statisk standard för ren Dunder**: Program utan nåbara `extern`-symboler
-  emitteras som 100 % statiska, libc-fria ELF-binärer med direkta systemanrop.
-- **Dynamiska ELF-binärer**: Emitterar som standard `ET_EXEC` (fast basadress)
-  med `PT_GNU_RELRO` och `DT_BIND_NOW` så att GOT-tabellen skrivskyddas direkt
-  efter startbindning (`elf.ddr` innehåller även ett opt-in `pie`-läge för
-  `ET_DYN` som ännu inte aktiveras av `driver.ddr`).
-- **Tabeller och symboler**: Emitterar `DT_NEEDED` (alltid versionerade
-  SONAMEs, aldrig `-dev`-länkar), `DT_RUNPATH`, `DT_GNU_HASH` samt SysV
-  `DT_HASH`, `STT_FUNC` för funktioner, generella `STT_OBJECT`-poster
-  för `extern static`-datasymboler samt `STB_WEAK` för mjuka symboler.
-- **Symbolversionering**: `elf.ddr` stöder `DT_VERSYM`, `DT_VERNEED` och
-  `DT_VERNEEDNUM` i sitt lågnivågränssnitt (`SymbolSpec.version_name`), men
-  det är ännu inte kopplat till attribut i `.ddr`-källkod.
-- **Valbar libc-ABI (`glibc` / `musl`)**: Sätter korrekt `PT_INTERP`
-  (`/lib/ld-linux-aarch64.so.1` eller `/lib64/ld-linux-x86-64.so.2` för glibc;
-  `/lib/ld-musl-aarch64.so.1` eller `/lib/ld-musl-x86_64.so.1` för musl) samt
-  motsvarande standard-SONAMEs.
+- **Static default for pure Dunder**: Programs without reachable `extern`
+  symbols are emitted as 100% static, libc-free ELF binaries with direct system
+  calls.
+- **Dynamic ELF binaries**: Emits `ET_EXEC` (fixed base address) by default with
+  `PT_GNU_RELRO` and `DT_BIND_NOW` so that the GOT table is made read-only
+  immediately after startup binding (`elf.ddr` also includes an opt-in `pie` mode
+  for `ET_DYN` that is not yet enabled by `driver.ddr`).
+- **Tables and symbols**: Emits `DT_NEEDED` (always versioned SONAMEs, never
+  `-dev` symlinks), `DT_RUNPATH`, `DT_GNU_HASH` and SysV `DT_HASH`, `STT_FUNC`
+  for functions, general `STT_OBJECT` entries for `extern static` data symbols,
+  and `STB_WEAK` for weak symbols.
+- **Symbol versioning**: `elf.ddr` supports `DT_VERSYM`, `DT_VERNEED`, and
+  `DT_VERNEEDNUM` in its low-level interface (`SymbolSpec.version_name`), though
+  it is not yet wired to attributes in `.ddr` source code.
+- **Selectable libc ABI (`glibc` / `musl`)**: Sets the appropriate `PT_INTERP`
+  (`/lib/ld-linux-aarch64.so.1` or `/lib64/ld-linux-x86-64.so.2` for glibc;
+  `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1` for musl) along with
+  the corresponding default SONAMEs.
 
 #### PE32+ (`x86_64-windows`)
 
-- **Dynamiska huvuden**: `SizeOfHeaders` beräknas utifrån faktiskt antal
-  sektioner (ingen 512-byte-begränsning).
-- **Subsystem**: Stöder både `IMAGE_SUBSYSTEM_WINDOWS_CUI` (`3`, standard) och
-  `IMAGE_SUBSYSTEM_WINDOWS_GUI` (`2`, via `[app] subsystem = "gui"` eller
-  `--subsystem gui`) utan oönskat konsolfönster för grafikprogram.
-- **Resurser (`.rsrc`, DataDir 2)**: När `[app].dpi_aware` eller `[app].utf8`
-  aktiveras bäddas ett Win32 XML-applikationsmanifest in (`PerMonitorV2`,
-  `UTF-8` activeCodePage, Windows 10/11 `supportedOS`-GUID). (`pe.ddr` har även
-  stöd för `.pdata`/`.xdata` och `.reloc`/ASLR på API-nivå, men `driver.ddr`
-  aktiverar inte `aslr` eller `unwind` ännu; `__chkstk` och `.ico`-inbäddning
-  emitteras inte i 1.0.0.)
-- **Importtabeller**: Skriver direkt IAT i skrivskyddad `.rdata`, stöder
-  Delay-Load Import Directory (DataDir 13) för `delay = true`-bibliotek
-  och använder `ucrtbase.dll` som standard-UCRT. (Ordinalimport stöds i
-  `pe.ddr` men ännu inte från källattribut.)
+- **Dynamic headers**: `SizeOfHeaders` is computed from the actual number of
+  sections (no 512-byte limit).
+- **Subsystem**: Supports both `IMAGE_SUBSYSTEM_WINDOWS_CUI` (`3`, default) and
+  `IMAGE_SUBSYSTEM_WINDOWS_GUI` (`2`, via `[app] subsystem = "gui"` or
+  `--subsystem gui`) without an unwanted console window for graphics programs.
+- **Resources (`.rsrc`, DataDir 2)**: When `[app].dpi_aware` or `[app].utf8` is
+  enabled, a Win32 XML application manifest is embedded (`PerMonitorV2`, `UTF-8`
+  activeCodePage, Windows 10/11 `supportedOS` GUID). (`pe.ddr` also supports
+  `.pdata`/`.xdata` and `.reloc`/ASLR at the API level, though `driver.ddr` does
+  not enable `aslr` or `unwind` yet; `__chkstk` and `.ico` embedding are not
+  emitted in 1.0.0.)
+- **Import tables**: Writes the IAT directly into read-only `.rdata`, supports
+  the Delay-Load Import Directory (DataDir 13) for `delay = true` libraries, and
+  uses `ucrtbase.dll` as the default UCRT. (Ordinal import is supported in
+  `pe.ddr` but not yet from source attributes.)
 
 #### WebAssembly (`wasm32`, `wasm32-wasi`)
 
-- Nåbara `extern`-block blir typade Wasm-funktionsimporter under angiven
-  importmodul (`@link("wasi_snapshot_preview1")`, `@link("env")` osv.).
-- `@repr(C)`-structar och -unioner använder 32-bitars pekare och skickas via
-  pekare i linjärt minne.
-- `extern "C" fn`-callbacks läggs i den exporterade tabellen
-  `__indirect_function_table` så att värden kan anropa dem via `call_indirect`.
+- Reachable `extern` blocks become typed Wasm function imports under the
+  specified import module (`@link("wasi_snapshot_preview1")`, `@link("env")`,
+  etc.).
+- `@repr(C)` structs and unions use 32-bit pointers and are passed via pointers
+  in linear memory.
+- `extern "C" fn` callbacks are placed in the exported
+  `__indirect_function_table` table so the host can call them via `call_indirect`.
 
 ---
 
-## 5. Exempel för verkliga OS- och grafik-API:er
+## 5. Examples for real-world OS and graphics APIs
 
-### 5.1 Metal och Objective-C (macOS)
+### 5.1 Metal and Objective-C (macOS)
 
 ```dunder
 capability unsafe
@@ -894,11 +903,12 @@ extern "C" {
 }
 ```
 
-`MTLClearColor` (fyra `f64`, HFA) skickas direkt i `d0..d3` enligt Apple
-ARM64-ABI utan manuell pekaromskrivning, och `NSDefaultRunLoopMode` importeras
-direkt som datasymbol ur `Foundation.framework` i dyld shared cache.
+`MTLClearColor` (four `f64`s, HFA) is passed directly in `d0..d3` according to
+the Apple ARM64 ABI without manual pointer rewriting, and
+`NSDefaultRunLoopMode` is imported directly as a data symbol from
+`Foundation.framework` in the dyld shared cache.
 
-### 5.2 Vulkan (Linux, Windows och macOS)
+### 5.2 Vulkan (Linux, Windows, and macOS)
 
 ```dunder
 capability unsafe
@@ -943,7 +953,7 @@ struct VkInstanceFns {
 }
 ```
 
-### 5.3 DirectX 12 och COM (Windows)
+### 5.3 DirectX 12 and COM (Windows)
 
 ```dunder
 capability unsafe
@@ -969,7 +979,7 @@ struct ID3D12DescriptorHeapVtbl {
     QueryInterface: extern "system" fn(*mut ID3D12DescriptorHeap, *const GUID, *mut *mut ffi.c_void) -> i32,
     AddRef: extern "system" fn(*mut ID3D12DescriptorHeap) -> u32,
     Release: extern "system" fn(*mut ID3D12DescriptorHeap) -> u32,
-    // ... mellanliggande COM-metoder ...
+    // ... intermediate COM methods ...
     GetCPUDescriptorHandleForHeapStart: extern "msvc-com" fn(*mut ID3D12DescriptorHeap) -> D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
@@ -984,12 +994,12 @@ extern "system" {
 }
 ```
 
-`delay = true` fördröjer laddningen av `d3d12.dll`. *(Notera: `"msvc-com"`
-accepteras i syntaxen, men sänks i 1.0.0 ännu som vanligt Win64 C-ABI —
-COM-metoder med `<= 8`-bytes structretur behöver därför i nuläget anropas
-med explicit dold returpekare i parametrarna.)*
+`delay = true` delays loading of `d3d12.dll`. *(Note: `"msvc-com"` is accepted
+in syntax, but in 1.0.0 it is still lowered as the regular Win64 C ABI — COM
+methods returning structs `<= 8` bytes therefore currently need to be called
+with an explicit hidden return pointer in the parameters.)*
 
-### 5.4 Win32-fönster och callback (Windows)
+### 5.4 Win32 window and callback (Windows)
 
 ```dunder
 capability unsafe
@@ -1036,7 +1046,7 @@ unsafe fn register_window(inst: *mut HINSTANCE_T) -> u16 {
 }
 ```
 
-### 5.5 Wayland-klient (Linux)
+### 5.5 Wayland client (Linux)
 
 ```dunder
 capability unsafe
@@ -1077,22 +1087,23 @@ extern "C" {
 
 ---
 
-## 6. Migrering från äldre FFI-syntax
+## 6. Migration from legacy FFI syntax
 
-Den äldre högnivåytan (`@extern`, `@c_layout`, `@c_variadic`, `callback(...)`,
-`cstr` och `ref_at`) har tagits bort helt inför 1.0.0 och ersatts av följande
-konstruktioner (de äldre lågnivåprimitiven `ptr`, `addr(&x)`, `load_*`, `store_*`
-och `ffi_fn` finns fortfarande kvar i språket för kompatibilitet i `std.ffi`/`std.dl`,
-men bör i ny kod ersättas av typade pekare):
+The older high-level surface (`@extern`, `@c_layout`, `@c_variadic`,
+`callback(...)`, `cstr`, and `ref_at`) has been completely removed for 1.0.0 and
+replaced by the following constructs (the older low-level primitives `ptr`,
+`addr(&x)`, `load_*`, `store_*`, and `ffi_fn` still remain in the language for
+compatibility in `std.ffi`/`std.dl`, but should be replaced by typed pointers in
+new code):
 
-| Äldre konstruktion | Ny specifikation |
+| Legacy construct | New specification |
 | --- | --- |
-| `@c_layout struct S { ... }` | `@repr(C) struct S { ... }` (plus `packed`, `align(N)`, `union` och `@repr(<heltal>) enum`) |
-| `@extern("lib", "sym") unsafe fn f(...)` | `@link("nyckel") extern "C" { [@link_name("sym")] fn f(...) }` |
-| `@c_variadic(N) @extern(...)` | Variadisk parameter `...` inne i `extern "<abi>" { ... }` |
-| `ptr`, `addr(&x)`, `load_*`, `store_*` *(kvarstående primitiv)* | `*const T`, `*mut T`, `addr_of(&x)`, `.read()`, `.write()`, `.read_unaligned()`, `.write_unaligned()` |
-| `ref_at(p)` (oankrad) | `p.as_ref(&owner)` / `p.as_mut(&mut owner)` eller `p.read()` / `p.write(v)` |
-| Manuell `dlopen`/`dlsym`-hantering | Resurssäker `std.dl.Library`, `ProcResolver` och `ProcChain` |
-| `cstr("...")` | `c"..."` (`&ffi.CStr`) och `w"..."` (`&ffi.WStr`) |
-| `callback(fn_namn)` | Toppnivå `extern "<abi>" fn fn_namn(...)` |
-| `zeroed()` med heapallokering | Stackallokerad `ffi.zeroed<T>()` och `S { f: v, ..zeroed() }` |
+| `@c_layout struct S { ... }` | `@repr(C) struct S { ... }` (plus `packed`, `align(N)`, `union`, and `@repr(<int>) enum`) |
+| `@extern("lib", "sym") unsafe fn f(...)` | `@link("key") extern "C" { [@link_name("sym")] fn f(...) }` |
+| `@c_variadic(N) @extern(...)` | Variadic parameter `...` inside `extern "<abi>" { ... }` |
+| `ptr`, `addr(&x)`, `load_*`, `store_*` *(remaining primitives)* | `*const T`, `*mut T`, `addr_of(&x)`, `.read()`, `.write()`, `.read_unaligned()`, `.write_unaligned()` |
+| `ref_at(p)` (unanchored) | `p.as_ref(&owner)` / `p.as_mut(&mut owner)` or `p.read()` / `p.write(v)` |
+| Manual `dlopen`/`dlsym` handling | Resource-safe `std.dl.Library`, `ProcResolver`, and `ProcChain` |
+| `cstr("...")` | `c"..."` (`&ffi.CStr`) and `w"..."` (`&ffi.WStr`) |
+| `callback(fn_name)` | Top-level `extern "<abi>" fn fn_name(...)` |
+| `zeroed()` with heap allocation | Stack-allocated `ffi.zeroed<T>()` and `S { f: v, ..zeroed() }` |

@@ -1,125 +1,125 @@
-# Dunderkompilatorn
+# The Dunder Compiler
 
-Kör från projektets rot för att bygga kompilatorn och köra ett program.
+Run from the project root to build the compiler and run a program.
 
 ```sh
 dunder_bin="$(./tools/bootstrap.sh)"
 "$dunder_bin" run examples/hello.ddr
 ```
 
-[Bootstrap](../bootstrap/README.md) beskriver de frysta kompilatorerna och hur
-självbyggena jämförs. Alla tre värdar bygger [samma kompilator](main.ddr).
+[Bootstrap](../bootstrap/README.md) describes the frozen compilers and how
+self-builds are compared. All three hosts build [the same compiler](main.ddr).
 
-## Från källfil till program
+## From source file to program
 
-1. [Drivrutinen](driver/driver.ddr) läser [manifest](driver/manifest.ddr),
-   löser beroenden och väljer mål. [Modulladdaren](driver/modules.ddr) löser
-   importer och bevarar källpositionerna så att ett fel pekar på rätt fil, rad
-   och kolumn. För oförändrade projektbyggen kontrollerar
-   [byggkvittot](driver/build_receipt.ddr) inmatningarnas och kompilatorns SHA-256.
-2. [Lexern](frontend/lexer.ddr) och [parsern](frontend/parser.ddr) bygger ett
-   förlustfritt [AST](frontend/ast.ddr) och expanderar
-   [`@derive`](frontend/derive.ddr). Vid syntaxfel synkroniserar parsern mot
-   nästa sats så att flera diagnostikmeddelanden kan samlas i samma körning.
-   [Diagnostiken](frontend/diagnostics.ddr) och
-   [felkodsförklaringarna](frontend/explain.ddr) ger sekundära `note:`-spann,
-   `help:`-råd och `dunder explain`. [Riktlinjer för diagnostik](../docs/diagnostics.md)
-3. [HIR-sänkningen](hir/hir_lower.ddr) löser deklarationer, metoder och traits
-   in i den gemensamma [typtabellen](hir/hir_types.ddr) och
-   [HIR-representationen](hir/hir_body.ddr), och
-   [monomorfiseraren](hir/hir_mono.ddr) specialiserar generiska funktioner och
-   typer innan typinformationen fryses.
-4. [MIR2-kedjan](mir2/mir_check.ddr) sänker varje funktionskropp via
-   [`mir_build.ddr`](mir2/mir_build.ddr) till högnivå-CFG ([`mir_body.ddr`](mir2/mir_body.ddr))
-   med delade `defer`-block och kör [`mir_verify.ddr`](mir2/mir_verify.ddr),
-   [definitiv initiering](mir2/mir_init.ddr), [CFG-lånekontroll](mir2/mir_borrowck.ddr),
-   [råpekarkontroll](mir2/mir_escape.ddr) och
-   [drop-elaborering](mir2/mir_drop_elab.ddr). [Minnesmodellen](../docs/memory.md)
-   beskriver språkreglerna.
-5. [SSA-sänkningen](ssa/ssa_lower.ddr) omvandlar post-drop MIR2 till måloberoende
-   typad [SSA MIR](ssa/ssa_ir.ddr), där [SSA-optimeraren](ssa/ssa_opt.ddr)
-   optimerar nåbara funktioner och [SSA-verifieraren](ssa/ssa_verify.ddr) kan
-   kontrollera invarianterna.
-6. [SSA-drivrutinen](backend/ssa_driver.ddr) styr respektive måls
-   instruktionsväljare ([`arm64_isel.ddr`](backend/arm64_isel.ddr),
+1. The [driver](driver/driver.ddr) reads the [manifest](driver/manifest.ddr),
+   resolves dependencies, and selects the target. The [module loader](driver/modules.ddr) resolves
+   imports and preserves source locations so errors point to the right file, line,
+   and column. For unchanged project builds, the
+   [build receipt](driver/build_receipt.ddr) checks the SHA-256 of the inputs and the compiler.
+2. The [lexer](frontend/lexer.ddr) and [parser](frontend/parser.ddr) build a
+   lossless [AST](frontend/ast.ddr) and expand
+   [`@derive`](frontend/derive.ddr). On syntax errors, the parser synchronizes to
+   the next statement so multiple diagnostics can be collected in a single run.
+   [Diagnostics](frontend/diagnostics.ddr) and
+   [error explanations](frontend/explain.ddr) provide secondary `note:` spans,
+   `help:` hints, and `dunder explain`. [Diagnostics guidelines](../docs/diagnostics.md)
+3. [HIR lowering](hir/hir_lower.ddr) resolves declarations, methods, and traits
+   into the shared [type table](hir/hir_types.ddr) and
+   [HIR representation](hir/hir_body.ddr), and the
+   [monomorphizer](hir/hir_mono.ddr) specializes generic functions and
+   types before type information is frozen.
+4. The [MIR2 pipeline](mir2/mir_check.ddr) lowers each function body via
+   [`mir_build.ddr`](mir2/mir_build.ddr) to high-level CFG ([`mir_body.ddr`](mir2/mir_body.ddr))
+   with shared `defer` blocks and runs [`mir_verify.ddr`](mir2/mir_verify.ddr),
+   [definite initialization](mir2/mir_init.ddr), [CFG borrow checking](mir2/mir_borrowck.ddr),
+   [raw-pointer escape checking](mir2/mir_escape.ddr), and
+   [drop elaboration](mir2/mir_drop_elab.ddr). The [memory model](../docs/memory.md)
+   describes the language rules.
+5. [SSA lowering](ssa/ssa_lower.ddr) transforms post-drop MIR2 into target-independent
+   typed [SSA MIR](ssa/ssa_ir.ddr), where the [SSA optimizer](ssa/ssa_opt.ddr)
+   optimizes reachable functions and the [SSA verifier](ssa/ssa_verify.ddr) can
+   check the invariants.
+6. The [SSA driver](backend/ssa_driver.ddr) drives each target's
+   instruction selector ([`arm64_isel.ddr`](backend/arm64_isel.ddr),
    [`x86_isel.ddr`](backend/x86_isel.ddr), [`wasm_isel.ddr`](backend/wasm_isel.ddr))
-   och tillståndslösa kodare ([`arm64_enc.ddr`](backend/arm64_enc.ddr),
+   and stateless encoders ([`arm64_enc.ddr`](backend/arm64_enc.ddr),
    [`x86_enc.ddr`](backend/x86_enc.ddr), [`wasm_bytes.ddr`](backend/wasm_bytes.ddr))
-   in i [`object_module.ddr`](backend/object_module.ddr) och formatemittrarna
+   into [`object_module.ddr`](backend/object_module.ddr) and the format emitters
    ([`macho.ddr`](backend/macho.ddr), [`elf.ddr`](backend/elf.ddr),
-   [`pe.ddr`](backend/pe.ddr), [`dwarf.ddr`](backend/dwarf.ddr)). Drivrutinen
-   publicerar programfilen först efter ett lyckat bygge.
-   [`ssa_fragments.ddr`](backend/ssa_fragments.ddr) tillhandahåller
-   per-funktionscachning via `ssa_driver`-API:t (CLI `--incremental` passerar
-   ännu `""` som `cache_dir` i [`driver.ddr`](driver/driver.ddr) och använder
-   i stället [byggkvittot](../docs/incremental.md)).
+   [`pe.ddr`](backend/pe.ddr), [`dwarf.ddr`](backend/dwarf.ddr)). The driver
+   publishes the executable only after a successful build.
+   [`ssa_fragments.ddr`](backend/ssa_fragments.ddr) provides
+   per-function caching via the `ssa_driver` API (CLI `--incremental` still passes
+   `""` as `cache_dir` in [`driver.ddr`](driver/driver.ddr) and instead uses
+   the [build receipt](../docs/incremental.md)).
 
-## Tasks i kompilatorn
+## Tasks in the compiler
 
-Kompilatorn använder `task scope` för parallell bearbetning över flera arbetare i
-[modullexning](tasks/lex_modules.ddr), parsning ([`driver.ddr`](driver/driver.ddr)),
-[HIR-sänkning](hir/hir_lower.ddr), [MIR2-kontroll](mir2/mir_check.ddr),
-[SSA-sänkning](ssa/ssa_lower.ddr) och [SSA-optimering](ssa/ssa_opt.ddr) via
-[`ssa_driver.ddr`](backend/ssa_driver.ddr), nativ kodgenerering i
-[`arm64_isel.ddr`](backend/arm64_isel.ddr) och [`x86_isel.ddr`](backend/x86_isel.ddr)
-samt [Mach-O-sidhashning](tasks/sign_macho.ddr). Arbetarna delar den frysta
-`TypeTable`- och `HirProgram`-bilden och returnerar resultat i deterministisk
-ordning. `--jobs 1`, `-g`/`--debug` och `--profile-compiler` kör kedjan på en tråd.
-`check` stannar efter semantisk kontroll och MIR2-verifiering.
-[Arbetsbudget och funktionsjobb](../docs/tasks.md#kompilatorn-som-taskkonsument) ·
-[SSA-pass och verifiering](../docs/optimization.md#gemensam-helfunktionskedja)
+The compiler uses `task scope` for parallel processing across multiple workers in
+[module lexing](tasks/lex_modules.ddr), parsing ([`driver.ddr`](driver/driver.ddr)),
+[HIR lowering](hir/hir_lower.ddr), [MIR2 checking](mir2/mir_check.ddr),
+[SSA lowering](ssa/ssa_lower.ddr), and [SSA optimization](ssa/ssa_opt.ddr) via
+[`ssa_driver.ddr`](backend/ssa_driver.ddr), native code generation in
+[`arm64_isel.ddr`](backend/arm64_isel.ddr) and [`x86_isel.ddr`](backend/x86_isel.ddr),
+and [Mach-O page hashing](tasks/sign_macho.ddr). Workers share the frozen
+`TypeTable` and `HirProgram` image and return results in deterministic
+order. `--jobs 1`, `-g`/`--debug`, and `--profile-compiler` run the pipeline on a single thread.
+`check` stops after semantic checking and MIR2 verification.
+[Work budget and function jobs](../docs/tasks.md#the-compiler-as-a-task-consumer) ·
+[SSA passes and verification](../docs/optimization.md#unified-whole-function-pipeline)
 
-## Inbäddat standardbibliotek
+## Bundled standard library
 
-Ändra källfilerna i [stdlib](../stdlib/), [preludiet](../runtime/prelude/) eller
-[flyttalsformatteraren](../runtime/float.ddr).
-[Modullistan](../stdlib/modules.txt) anger vilka standardmoduler som följer med
-kompilatorn. Regenerera [bundled.ddr](bundled.ddr) innan kompilatorn byggs om.
+Edit the source files in [stdlib](../stdlib/), the [prelude](../runtime/prelude/), or the
+[floating-point formatter](../runtime/float.ddr).
+The [module list](../stdlib/modules.txt) specifies which standard modules are bundled with
+the compiler. Regenerate [bundled.ddr](bundled.ddr) before rebuilding the compiler.
 
 ```sh
 "$dunder_bin" run selfhost/embed.ddr
 ```
 
-## Verifiering
+## Verification
 
-`./tools/dev.sh` gör ett inkrementellt bygge och kör kärnsviterna.
-`./tools/verify-selfhost.sh` börjar med ett nytt självbygge från värdens frö.
+`./tools/dev.sh` runs an incremental build and executes the core suites.
+`./tools/verify-selfhost.sh` starts with a fresh self-build from the host's seed.
 
-Testverktygen i Dunder kör bland annat Node.js för Wasm och en C-kompilator för
-ABI-proven. DWARF-proven använder `/usr/bin/dwarfdump` på macOS och
-`/usr/bin/llvm-dwarfdump` på Linux (Debianpaketet `llvm`).
-Git, curl, gzip och openssl används också. Biblioteksproven
-använder libcurl, SQLite, OpenSSL 3 och Argon2. [HTTP](../docs/http.md) · [SQLite](../docs/sqlite.md)
-· [Kryptobibliotek per plattform](../docs/crypto.md)
+The Dunder test tools run Node.js for Wasm and a C compiler for the
+ABI tests, among others. The DWARF tests use `/usr/bin/dwarfdump` on macOS and
+`/usr/bin/llvm-dwarfdump` on Linux (the Debian `llvm` package).
+Git, curl, gzip, and openssl are also used. The library tests
+use libcurl, SQLite, OpenSSL 3, and Argon2. [HTTP](../docs/http.md) · [SQLite](../docs/sqlite.md)
+· [Crypto libraries per platform](../docs/crypto.md)
 
 ```sh
 ./tools/dev.sh --filter isel
 ./tools/verify-selfhost.sh
 ```
 
-`--fast` kör kärnsviterna. Utan nivåflagga (eller med `--full` / `--exhaustive`)
-körs den ordinarie verifieringen (på ARM64 väljer `--filter ssa` dessutom
-`unit:ssa_all_units`). `--release` och `--all` lägger till releaseproven på
-macOS. `--filter` väljer sviter med matchande namn.
+`--fast` runs the core suites. Without a level flag (or with `--full` / `--exhaustive`),
+standard verification is run (on ARM64, `--filter ssa` also selects
+`unit:ssa_all_units`). `--release` and `--all` add the release tests on
+macOS. `--filter` selects suites with matching names.
 
-På macOS bygger skriptet Dunder från det lokala fröet och korskompilerar
-Linuxkompilatorn, verifieraren och kompilatorns API-fixtur. Öppna Kiri och
-välj arkitektur. Alla efterföljande flaggor går till verifieringen.
+On macOS, the script builds Dunder from the local seed and cross-compiles
+the Linux compiler, verifier, and compiler API fixture. Open Kiri and
+select the architecture. All subsequent flags are passed to the verifier.
 
 ```sh
 ./tools/verify-selfhost.sh --linux arm64 --all --jobs 2
 ./tools/verify-selfhost.sh --linux x86_64 --filter test-io
 ```
 
-Kiri bygger testbilden från Debians `bookworm-slim` för den valda
-arkitekturen och systempaketen i `tools/verify-selfhost.sh`. Oförändrade byggsteg återanvänds ur cachen. Med
-`DUNDER_KIRI_IMAGE` kan du välja en förberedd bild för samma arkitektur.
-Gästen läser källträdet och de färdigbyggda ELF-filerna skrivskyddat.
-CLI-proven kompilerar sina testprogram i gästen med en egen tillfällig
-byggvolym. Releasepaketeringen provas på macOS. På en Linuxvärd körs
-`./tools/verify-selfhost.sh` direkt med värdens frö.
+Kiri builds the test image from Debian's `bookworm-slim` for the chosen
+architecture and the system packages in `tools/verify-selfhost.sh`. Unchanged build steps are reused from the cache. With
+`DUNDER_KIRI_IMAGE`, you can select a prepared image for the same architecture.
+The guest reads the source tree and the prebuilt ELF files read-only.
+The CLI tests compile their test programs inside the guest using their own temporary
+build volume. Release packaging is tested on macOS. On a Linux host,
+`./tools/verify-selfhost.sh` runs directly with the host's seed.
 
-Enskilda testgrupper kan listas, byggas och köras från projektets rot.
+Individual test groups can be listed, built, and run from the project root.
 
 ```sh
 "$dunder_bin" build-tests tests/suite.ddr --list
@@ -127,8 +127,8 @@ Enskilda testgrupper kan listas, byggas och köras från projektets rot.
 ./build/group0
 ```
 
-[Låneproven](../tests/suites/test_local_borrows.ddr)
-korsbygger de tre nativa målen och kör värdens bilder. Med
-`--runner TARGET=COMMAND` kan testerna även köra en korsbyggd bild i en lokal
-målmiljö. Kommandot får bildens absoluta sökväg som sista argument.
-[Målplattformar och körmiljöer](../docs/targets.md)
+The [borrow tests](../tests/suites/test_local_borrows.ddr)
+cross-build the three native targets and run the host's binaries. With
+`--runner TARGET=COMMAND`, the tests can also run a cross-built binary in a local
+target environment. The command receives the binary's absolute path as its last argument.
+[Target platforms and runtimes](../docs/targets.md)

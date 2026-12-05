@@ -1,52 +1,52 @@
 # Dunder ⚡
 
 <p align="center">
-  <img src="docs/dunder.jpg" width="320" alt="Dunders logga med ett stentroll och en gyllene blixt">
+  <img src="docs/dunder.jpg" width="320" alt="Dunder's logo with a stone troll and a golden lightning bolt">
 </p>
 
-Dunder är ett statiskt typat språk med filändelsen `.ddr`. Kompilatorn är
-skriven i Dunder och bygger program för ARM64/macOS, ARM64/Linux, x86-64/Linux,
-Windows x86-64, WebAssembly, WASI, iOS på enhet och simulator,
-Android på ARM64 och ESP32 med Xtensa LX6.
-Kompilatorn länkar nativa program och signerar macOS-binärer. På macOS och Linux
-kan bygget bädda in DWARF-debuginformation med `-g`. Verktygskedjan innehåller
-också en formaterare (`dunder fmt`) och en språkserver (`dunder lsp`).
+Dunder is a statically typed language with the `.ddr` file extension. The compiler is
+written in Dunder and builds programs for ARM64/macOS, ARM64/Linux, x86-64/Linux,
+Windows x86-64, WebAssembly, WASI, iOS on device and simulator,
+Android on ARM64, and ESP32 with Xtensa LX6.
+The compiler links native executables and signs macOS binaries. On macOS and Linux,
+builds can embed DWARF debug information with `-g`. The toolchain also includes
+a formatter (`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **1.3.1** finns för ARM64/macOS, ARM64/Linux, x86-64/Linux och
-som förhandsversion för x86-64/Windows. `1.3.1` lyfter x86-64-prestandan
-kraftigt (bättre registerallokering utan onödigt spill runt bit-/SIMD-intrinsiker,
-immediate-folding, konstantskift, grenfritt `cmov`, out-of-line traps,
-snabb `Map<u32/u64>`-uppslagning och SSE2 `mem_copy`/`mem_zero`) och rättar
-djupkloning vid `Map::get()` på `[]T` samt `u8`/`u16`-rotation på ARM64.
-Utöver detta ger 1.3-serien snabba säkra block-,
-sök- och endian-operationer i `std.bytes`, trådsäkra `Once`-primitiv i
+Dunder **1.3.1** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+as a preview for x86-64/Windows. `1.3.1` boosts x86-64 performance
+significantly (better register allocation without unnecessary spills around bit/SIMD intrinsics,
+immediate folding, constant shifts, branchless `cmov`, out-of-line traps,
+fast `Map<u32/u64>` lookup, and SSE2 `mem_copy`/`mem_zero`) and fixes
+deep cloning on `Map::get()` for `[]T` as well as `u8`/`u16` rotation on ARM64.
+In addition, the 1.3 series brings fast, safe block,
+search, and endian operations in `std.bytes`, thread-safe `Once` primitives in
 `std.sync` (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, `StaticOnce*`),
-automatisk `&mut`-återlåning, disjunkta fältlån, `type`-alias för
-`extern "C" fn`-funktionspekare, `static`/`static mut`-globaler i `.bss`,
-nativa bit- och endian-intrinsiker med `@inline`-stöd och säker
-loop-gränskontrollseliminering (BCE), samt `dunder test --filter`,
-tydligare `assert`-diagnostik och `dunder build --symbols`.
-[Installation och kompatibilitet](docs/releases.md)
+automatic `&mut` reborrowing, disjoint field borrows, `type` aliases for
+`extern "C" fn` function pointers, `static`/`static mut` globals in `.bss`,
+native bit and endian intrinsics with `@inline` support and safe
+loop bounds-check elimination (BCE), as well as `dunder test --filter`,
+clearer `assert` diagnostics, and `dunder build --symbols`.
+[Installation and compatibility](docs/releases.md)
 
 ```dunder
 @test {
-    ("Ada") -> "Hej, Ada!"
+    ("Ada") -> "Hello, Ada!"
 }
 fn greet(name: string) -> string {
-    f"Hej, {name}!"
+    f"Hello, {name}!"
 }
 
 fn main() {
-    print(greet("världen"))
+    print(greet("world"))
 }
 ```
 
-## Installera och kör
+## Install and run
 
-Agenter som skriver Dunder kan läsa projektets portabla skill. Kopiera katalogen till `.agents/skills/dunder/` i ett annat projekt för att ge dess agenter samma syntaxguide och körbara exempel. [Dunder-skill](.agents/skills/dunder/SKILL.md)
+Agents writing Dunder can read the project's portable skill. Copy the directory to `.agents/skills/dunder/` in another project to give its agents the same syntax guide and runnable examples. [Dunder skill](.agents/skills/dunder/SKILL.md)
 
-Installera den senaste stabila kompilatorn på ARM64/macOS, ARM64/Linux eller
-x86-64/Linux. Standardbiblioteket ingår i binären.
+Install the latest stable compiler on ARM64/macOS, ARM64/Linux, or
+x86-64/Linux. The standard library is bundled in the binary.
 
 ```sh
 curl -fsSLo install-dunder.sh https://raw.githubusercontent.com/Mik-pe/dunder/main/tools/install.sh && sh install-dunder.sh --release
@@ -56,25 +56,25 @@ dunder test
 dunder run
 ```
 
-`dunder init demo` skapar programmet `src/main.ddr` och en separat
-testrot i `tests/suite.ddr`. Vill du prova hälsningen ovan, spara den i
-`src/main.ddr`. Kör `dunder test src/main.ddr` för att testa `greet` och
-`dunder run` för att skriva ut `Hej, världen!`.
+`dunder init demo` creates the program `src/main.ddr` and a separate
+test root in `tests/suite.ddr`. To try the greeting above, save it in
+`src/main.ddr`. Run `dunder test src/main.ddr` to test `greet` and
+`dunder run` to print `Hello, world!`.
 
-`dunder run program.ddr` bygger och kör en källfil. Med `dunder build program.ddr -o program`
-får du en körbar fil att distribuera. `dunder install` installerar ett projekt eller
-exempel, `dunder clean` rensar byggartefakter och `dunder upgrade` uppdaterar kompilatorn.
-[Installationskrav och val av release](docs/releases.md#installera-en-kompilator) · [Bygg-, installations- och rensningskommandon](docs/dependencies.md#körning-installation-och-tester)
+`dunder run program.ddr` builds and runs a source file. With `dunder build program.ddr -o program`
+you get an executable binary for distribution. `dunder install` installs a project or
+example, `dunder clean` removes build artifacts, and `dunder upgrade` updates the compiler.
+[Installation requirements and release selection](docs/releases.md#installing-a-compiler) · [Build, install, and clean commands](docs/dependencies.md#running-installing-and-testing)
 
-För Windows x86-64 finns en separat `.exe` med kontrollsumma. Releasen
-korsbyggs på macOS. Verifiering av hela kompilatorn på Windows återstår.
-[Hämta Windowskompilatorn](docs/releases.md#windows-x86-64)
+For Windows x86-64, a separate `.exe` with a checksum is available. The release
+is cross-built on macOS. Verification of the full compiler on Windows remains to be done.
+[Download the Windows compiler](docs/releases.md#windows-x86-64)
 
-## Bygg från källkod
+## Build from source
 
-Projektets release byggs från fröet på ARM64/macOS. Macens kompilator bygger
-även Linuxbinärerna, som körs i Kiri. För egna offlinebyggen finns frön
-för ARM64/macOS, ARM64/Linux och x86-64/Linux. Kör från repots rot.
+The project's release is built from the seed on ARM64/macOS. The Mac compiler also
+builds the Linux binaries, which run in Kiri. For offline builds, seeds are included
+for ARM64/macOS, ARM64/Linux, and x86-64/Linux. Run from the repository root.
 
 ```sh
 dunder_bin="$(./tools/bootstrap.sh)"
@@ -83,45 +83,45 @@ dunder_bin="$(./tools/bootstrap.sh)"
 "$dunder_bin" test
 ```
 
-`examples/hello.ddr` skriver `42` och `true` på varsin rad. Utan filargument använder
-`build` och `test` närmaste `dunder.toml`. I det här projektet anger
-manifestet det programmet och `tests/suite.ddr` som testrot.
-[Projektmanifest och beroenden](docs/dependencies.md)
+`examples/hello.ddr` prints `42` and `true` on separate lines. Without file arguments,
+`build` and `test` use the nearest `dunder.toml`. In this project, the
+manifest specifies that program and `tests/suite.ddr` as the test root.
+[Project manifest and dependencies](docs/dependencies.md)
 
-`dunder run --example` visar projektets exempelnamn. För att få förslag med
-Tab i zsh, lägg `eval "$(dunder shim zsh)"` i `~/.zshrc`.
-[Körbara exempel och Tab-komplettering](docs/dependencies.md#körbara-exempel)
+`dunder run --example` lists the project's example names. To get Tab completion
+suggestions in zsh, add `eval "$(dunder shim zsh)"` to `~/.zshrc`.
+[Runnable examples and Tab completion](docs/dependencies.md#runnable-examples)
 
 ```sh
 "$dunder_bin" check examples/modules/math.ddr
 "$dunder_bin" build examples/hello.ddr --target x86_64-linux -o build/hello-linux
 ```
 
-`check` typkontrollerar snabbt med flera fel, varningar och `--agent`-diagnos.
-Kör `dunder explain <KOD>` (t.ex. `dunder explain E4003`) för att få förklaring och kodexempel till en felkod. [Riktlinjer för diagnostik och felkoder](docs/diagnostics.md)
-Samma kompilator kan korsbygga för alla målen. [Målplattformar och körmiljöer](docs/targets.md)
-`build --app` paketerar ett program för macOS eller iOS som en `.app`.
-[App-paket för macOS](docs/app-bundles.md)
+`check` performs fast type checking with multiple errors, warnings, and `--agent` diagnostics.
+Run `dunder explain <CODE>` (e.g., `dunder explain E4003`) to get an explanation and code example for an error code. [Diagnostics guidelines and error codes](docs/diagnostics.md)
+The same compiler can cross-compile for all targets. [Target platforms and runtimes](docs/targets.md)
+`build --app` packages a program for macOS or iOS as a `.app`.
+[App bundles for macOS](docs/app-bundles.md)
 
-Kör `./tools/install.sh` för att installera den självbyggda versionen i
-`$DUNDER_HOME/bin` (förvalt `~/.dunder/bin`).
+Run `./tools/install.sh` to install the self-built version in
+`$DUNDER_HOME/bin` (default `~/.dunder/bin`).
 
-## Språket och biblioteken
+## Language and libraries
 
-- [Syntax](docs/syntax.md) beskriver funktioner, moduler, traits, råa/flerradiga strängar, `@embed_file`, `&str` och tester. [Små körbara exempel](examples/)
-- [Minnesmodellen](docs/memory.md) beskriver ägarskap, flyttar, dynamiska slabs och begränsade lån (`&[]T`, `&str`).
-- [Standardbiblioteket](docs/standard.md) innehåller samlingar, strömmar, matematik, serialisering och åtkomst till operativsystemet. [API-nivåer](docs/standard.md#välj-api-nivå) · [Systembibliotek](docs/sys.md) · [TOML](docs/toml.md) · [Kryptografi](docs/crypto.md)
-- [Paketen](packages/) ger applikationen [SQLite](docs/sqlite.md), [HTTP-server och HTTP-klient](docs/http.md), [kommandoradsparser](packages/cli/), [strukturerad loggning](packages/log/) och [zlib-avkodning](packages/zlib/).
-- [C-FFI](docs/ffi.md) beskriver externa anrop och datalayout. [Parallella uppgifter och synkronisering](docs/tasks.md)
+- [Syntax](docs/syntax.md) describes functions, modules, traits, raw/multiline strings, `@embed_file`, `&str`, and tests. [Small runnable examples](examples/)
+- [Memory model](docs/memory.md) describes ownership, moves, dynamic slabs, and bounded borrows (`&[]T`, `&str`).
+- [Standard library](docs/standard.md) contains collections, streams, math, serialization, and OS access. [API levels](docs/standard.md#choosing-an-api-level) · [System library](docs/sys.md) · [TOML](docs/toml.md) · [Cryptography](docs/crypto.md)
+- [Packages](packages/) provide [SQLite](docs/sqlite.md), [HTTP server and HTTP client](docs/http.md), [command-line parser](packages/cli/), [structured logging](packages/log/), and [zlib decoding](packages/zlib/) for applications.
+- [C FFI](docs/ffi.md) describes external calls and data layout. [Parallel tasks and synchronization](docs/tasks.md)
 
-Hundmat är Dunders testbädd. Tabell, HTTP-servern och grafikexemplen för
-Metal, Vulkan och WebGPU låter oss prova språket, kompilatorn och
-standardbiblioteket i riktiga program. [dunder-hundmat](https://github.com/Mik-pe/dunder-hundmat)
+Hundmat is Dunder's testbed. Tabell, the HTTP server, and the graphics examples for
+Metal, Vulkan, and WebGPU let us test the language, compiler, and
+standard library in real programs. [dunder-hundmat](https://github.com/Mik-pe/dunder-hundmat)
 
-## Kompilatorutveckling
+## Compiler development
 
-`./tools/dev.sh` gör ett inkrementellt bygge och kör kärntesterna. Kör
-`./tools/verify-selfhost.sh` för ett bygge från fröet och kompilatorns ordinarie
-verifiering. Testverktygen är skrivna i Dunder. [Testnivåer och systemverktyg](selfhost/README.md#verifiering)
+`./tools/dev.sh` runs an incremental build and executes the core tests. Run
+`./tools/verify-selfhost.sh` for a build from the seed and the compiler's standard
+verification. The test tools are written in Dunder. [Test levels and system tools](selfhost/README.md#verification)
 
-[Guide till kompilatorkoden](selfhost/README.md) · [Arkitekturöversikt](docs/arkitektur.md) · [Bootstrap från frö](bootstrap/README.md) · [Inkrementell kompilering](docs/incremental.md) · [Utvecklingsområden](docs/next-steps.md)
+[Guide to the compiler code](selfhost/README.md) · [Architecture overview](docs/architecture.md) · [Bootstrapping from seed](bootstrap/README.md) · [Incremental compilation](docs/incremental.md) · [Development areas](docs/next-steps.md)

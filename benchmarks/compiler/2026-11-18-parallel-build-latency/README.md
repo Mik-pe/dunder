@@ -1,32 +1,32 @@
-# Parallell byggtid på Apple M5
+# Parallel Build Time on Apple M5
 
-Båda kompilatorerna byggdes från det frysta fröet med `tools/bootstrap.sh`.
-Baslinjen och självbyggets källor är låsta vid `c6773583e4fa`.
-Tabell är låst vid `d0c9dbc8903b` i dunder-hundmat.
-Mätningen kördes på Apple M5 med 10 CPU-kärnor.
+Both compilers were built from the frozen seed with `tools/bootstrap.sh`.
+The baseline and self-build sources are locked at `c6773583e4fa`.
+Tabell is locked at `d0c9dbc8903b` in dunder-hundmat.
+The benchmark was run on an Apple M5 with 10 CPU cores.
 
-| Program | Mål | Jobbudget | Före, median ms | Efter, median ms | Kortare byggtid |
+| Program | Target | Job budget | Before, median ms | After, median ms | Shorter build time |
 | --- | --- | --- | ---: | ---: | ---: |
-| Låst självbygge | `arm64-macos` | 4 | 1039,52 | 598,16 | 42,46 % |
-| Låst självbygge | `arm64-macos` | auto | 675,42 | 510,08 | 24,48 % |
-| Låst självbygge | `arm64-macos` | 2 | 1448,62 | 876,57 | 39,49 % |
-| Låst självbygge | `x86_64-linux` | auto | 705,61 | 564,40 | 20,01 % |
-| Tabell | `arm64-macos` | auto | 18,07 | 17,65 | 2,35 % |
-| Genererat program med blandade uttryck | `arm64-macos` | 4 | 321,56 | 249,45 | 22,43 % |
-| Genererat program med blandade uttryck | `arm64-macos` | auto | 308,33 | 237,20 | 23,07 % |
+| Locked self-build | `arm64-macos` | 4 | 1039.52 | 598.16 | 42.46% |
+| Locked self-build | `arm64-macos` | auto | 675.42 | 510.08 | 24.48% |
+| Locked self-build | `arm64-macos` | 2 | 1448.62 | 876.57 | 39.49% |
+| Locked self-build | `x86_64-linux` | auto | 705.61 | 564.40 | 20.01% |
+| Tabell | `arm64-macos` | auto | 18.07 | 17.65 | 2.35% |
+| Generated program with mixed expressions | `arm64-macos` | 4 | 321.56 | 249.45 | 22.43% |
+| Generated program with mixed expressions | `arm64-macos` | auto | 308.33 | 237.20 | 23.07% |
 
-Med automatisk jobbudget gick modulladdning, lexning och namnupplösning från 188,0 till 152,5 ms. Kompileringsfasen gick från 436,7 till 341,8 ms och Mach-O-formatering inklusive signering från 44,6 till 9,0 ms.
+With the automatic job budget, module loading, lexing, and name resolution went from 188.0 to 152.5 ms. The compilation phase went from 436.7 to 341.8 ms, and Mach-O formatting including signing went from 44.6 to 9.0 ms.
 
-Varje värde bygger på tolv alternerande mätpar efter ett uppvärmningspar.
-Varje prov startade en ny process med varm filsystemscache och avstängd
-inkrementell cache. Körkommandot var `dunder build <källa> --target <mål> --timings=json -o <ny fil>`,
-med `--jobs 2` eller `--jobs 4` för serierna med explicit jobbudget.
-Tiden omfattar hela processen. Alla bilder var byteidentiska mellan
-kompilatorerna och mellan prov i samma serie. De självbyggda macOS-kompilatorerna
-byggde och körde hello. Tabell och det genererade programmet kördes med
-kontrollerad standardutdata. ELF-bildernas format och arkitektur kontrollerades.
-[Råvärden](samples.csv) · [Kompilatorer, källrevisioner och SHA-256](metadata.json)
+Each value is based on twelve alternating measurement pairs after one warm-up pair.
+Each sample started a new process with a warm filesystem cache and disabled
+incremental cache. The run command was `dunder build <source> --target <target> --timings=json -o <new file>`,
+with `--jobs 2` or `--jobs 4` for the series with an explicit job budget.
+The time covers the entire process. All images were byte-identical between
+compilers and between samples in the same series. The self-built macOS compilers
+built and ran hello. Tabell and the generated program were run with
+verified standard output. The format and architecture of the ELF images were verified.
+[Raw values](samples.csv) · [Compilers, source revisions, and SHA-256](metadata.json)
 
-Det genererade programmet bygger på `corpus()` i `tools/performance.py`
-och `make_unique(..., True)` i det tidigare mätverktyget för funktionslokalt MIR.
-[Generator för blandade uttryck i Git](https://github.com/Mik-pe/dunder/blob/a771000d9dc813884a1ab3b1b6ca390ed5c0d7ac/benchmarks/compiler/2026-11-15-worker-lift/corpus.ddr)
+The generated program is based on `corpus()` in `tools/performance.py`
+and `make_unique(..., True)` in the earlier benchmark tool for function-local MIR.
+[Mixed-expression generator in Git](https://github.com/Mik-pe/dunder/blob/a771000d9dc813884a1ab3b1b6ca390ed5c0d7ac/benchmarks/compiler/2026-11-15-worker-lift/corpus.ddr)

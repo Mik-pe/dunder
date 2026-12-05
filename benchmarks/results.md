@@ -1,40 +1,40 @@
-# Mätresultat
+# Benchmark Results
 
-Samla nya mätresultat här med revision, arbetslast och mätvärden.
-Tidigare körrecept finns i Git-historiken. *(Mätserierna nedan från 10–26 november
-2026 gäller revisioner före Dunder 1.0.0 och växlingen till HIR/MIR2/SSA-pipelinen.)*
+Collect new benchmark results here with revision, workload, and measured values.
+Earlier run recipes are preserved in Git history. *(The benchmark series below from November 10–26,
+2026 apply to revisions before Dunder 1.0.0 and the switch to the HIR/MIR2/SSA pipeline.)*
 
-Den 26 november jämfördes formattering, en loop med kontrollerad dubblering
-och två rena byggen på Apple M5. [Mätvärden och råprover](compiler/2026-11-26-parser-och-dubblering/README.md)
+On November 26, formatting, a loop with checked doubling, and two clean builds were
+compared on Apple M5. [Measurements and raw samples](compiler/2026-11-26-parser-and-doubling/README.md)
 
-Den 25 november mättes arrayminne och JSON-kodning i körtid på Apple M5 samt
-översatt Linux x86-64.
-[Arrayminne och nollning](runtime/2026-11-25-array-memory/README.md) ·
-[JSON-kodning och avkodning](runtime/2026-11-25-json/README.md)
+On November 25, array memory and JSON encoding at runtime were measured on Apple M5 and
+translated Linux x86-64.
+[Array memory and zeroing](runtime/2026-11-25-array-memory/README.md) ·
+[JSON encoding and decoding](runtime/2026-11-25-json/README.md)
 
-Den 25 november mättes rena och oförändrade byggen av Tabell, HTTP-servern
-och en terminalräknare. Serien omfattar även privata ändringar, ett blandat
-korpus på 123 188 rader och kompilatorns självbygge.
-[Projektbyggen med median, p95 och råprover](compiler/2026-11-25-project-builds/README.md)
+On November 25, clean and unchanged builds of Tabell, the HTTP server,
+and a terminal counter were measured. The series also covers private edits, a mixed
+corpus of 123,188 lines, and the compiler's self-build.
+[Project builds with median, p95, and raw samples](compiler/2026-11-25-project-builds/README.md)
 
-Den 24 november mättes tidiga projektbyggen av blandat korpus och självbygge.
-[Projektbyggen 24 november](compiler/2026-11-24-project-builds/README.md)
+On November 24, early project builds of the mixed corpus and self-build were measured.
+[Project builds November 24](compiler/2026-11-24-project-builds/README.md)
 
-Rader och kolumner kördes med samma kompilatorrevision på Apple M5 samt i
-en lokal, översatt Linux-gäst för x86-64. [Mätvärden och råprover](layout/2026-11-22/README.md)
+Rows and columns were run with the same compiler revision on Apple M5 and in
+a local, translated Linux guest for x86-64. [Measurements and raw samples](layout/2026-11-22/README.md)
 
-[Parallell byggtid på Apple M5](compiler/2026-11-18-parallel-build-latency/README.md) mäter modullexning, funktionsschemaläggning och Mach-O-signering mot samma låsta källor.
+[Parallel build time on Apple M5](compiler/2026-11-18-parallel-build-latency/README.md) measures module lexing, function scheduling, and Mach-O signing against the same locked sources.
 
-[Byggtid, körprestanda och schemaläggning med den gemensamma funktionsrepresentationen](compiler/2026-11-15-shared-frontend/README.md) jämför sju byggkorpusar, fem native-program och tre schemaläggningsändringar på Apple M5.
+[Build time, runtime performance, and scheduling with the shared function representation](compiler/2026-11-15-shared-frontend/README.md) compares seven build corpora, five native programs, and three scheduling changes on Apple M5.
 
-[Funktionspipelinens mätning under samtidig verifieringslast](compiler/2026-11-15-function-pipeline-load/README.md) omfattar sju byggkorpusar, maximalt resident minne och fem native-program med Tabell.
+[Function pipeline benchmark under concurrent verification load](compiler/2026-11-15-function-pipeline-load/README.md) covers seven build corpora, peak resident memory, and five native programs including Tabell.
 
-Funktionslokalt MIR på Apple M5 med källorna låsta till `6dffea8` och Tabell till `978af73`. Byggmedianen gick från 505,2 till 92,4 ms för referenskorpuset och från 641,2 till 541,4 ms för självbygget. [Resultat och rådata](compiler/2026-11-15-worker-lift/README.md)
+Function-local MIR on Apple M5 with sources locked to `6dffea8` and Tabell to `978af73`. The build median went from 505.2 to 92.4 ms for the reference corpus and from 641.2 to 541.4 ms for the self-build. [Results and raw data](compiler/2026-11-15-worker-lift/README.md)
 
-På Apple M5 tog ett självbygge med den nya kompilatorn 458,91 ms. Kontrollserien med oförändrad kompilatorkälla isolerar vinsten från den genererade maskinkoden. [Nativ maskinkod och självbygge, 2026-11-15](compiler/2026-11-15-native-code/README.md)
+On Apple M5, a self-build with the new compiler took 458.91 ms. The control series with unchanged compiler source isolates the gain from the generated machine code. [Native machine code and self-build, 2026-11-15](compiler/2026-11-15-native-code/README.md)
 
-På Apple M5 gick självbygget från 677,5 till 625,8 ms efter ändringarna i lexern, parsern och MIR. [Mätserie för tre rena byggen, 2026-11-15](compiler/2026-11-15-build-latency/README.md)
+On Apple M5, the self-build went from 677.5 to 625.8 ms after changes in the lexer, parser, and MIR. [Benchmark series for three clean builds, 2026-11-15](compiler/2026-11-15-build-latency/README.md)
 
-Mätserierna från 10–12 november samt tidigare mätverktyg finns bevarade i Git-historiken.
-För att reproducera ett äldre resultat, använd verktygen och källkopiorna som
-hör till mätningen. [Historiskt resultatregister med körunderlag](https://github.com/Mik-pe/dunder/blob/e67fa3d887be84a99707c20d5266105c43edb93a/benchmarks/results.md)
+The benchmark series from November 10–12 and earlier benchmarking tools are preserved in Git history.
+To reproduce an older result, use the tools and source copies belonging to that
+measurement. [Historical results register with run records](https://github.com/Mik-pe/dunder/blob/e67fa3d887be84a99707c20d5266105c43edb93a/benchmarks/results.md)

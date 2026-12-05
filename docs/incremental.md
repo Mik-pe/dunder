@@ -1,4 +1,4 @@
-# Snabba återbyggen och agentutdata
+# Fast Rebuilds and Agent Output
 
 ```sh
 dunder check examples/functions.ddr --agent
@@ -7,112 +7,117 @@ dunder check examples/functions.ddr --agent --timings=json
 dunder test --affected
 ```
 
-## Läs kontrollresultat som JSON
+## Reading check results as JSON
 
-`dunder check --unused-functions` varnar med W1003 för privata toppnivåfunktioner som saknar referenser i paketet. Publika funktioner, metoder och funktioner med attribut undantas. En referens i ett test eller som funktionsvärde räknas också.
+`dunder check --unused-functions` warns with `W1003` for private top-level
+functions that have no references in the package. Public functions, methods,
+and functions with attributes are excluded. A reference in a test or as a
+function value also counts.
 
-`check --agent` (liksom `build --agent`) skriver ett JSON-objekt per rad på
-stdout. En lyckad kontroll rapporterar namn och typ för parametrar och lokala
-bindningar, sedan en post med `kind: "ok"` och antal moduler. Varningar emitteras
-som poster med `kind: "warning"`. Ett källfel ger en post med `kind: "error"`,
-felkod, sökväg, meddelande och spann (samt valfria `note`-, `note_path`-,
-`note_start`- och `note_end`-fält), följt av `kind: "failed"` med modul-, fel-
-och varningsantal samt exitkod 1. `start` och `end` är nollbaserade
-UTF-8-byteoffset i den angivna filen. Slutpositionen är exklusiv.
-`--target wasm32` eller `wasm32-wasi` väljer Wasms pekarbredd även vid
-typkontrollen.
+`check --agent` (as well as `build --agent`) writes one JSON object per line to
+stdout. A successful check reports the name and type of parameters and local
+bindings, followed by a record with `kind: "ok"` and the module count. Warnings
+are emitted as records with `kind: "warning"`. A source error produces a record
+with `kind: "error"`, error code, path, message, and span (plus optional
+`note`, `note_path`, `note_start`, and `note_end` fields), followed by
+`kind: "failed"` with module, error, and warning counts and exit code 1. `start`
+and `end` are zero-based UTF-8 byte offsets in the specified file. The end
+position is exclusive. `--target wasm32` or `wasm32-wasi` selects Wasm's
+pointer width during type checking as well.
 
-## Bygg om ett projekt och återanvänd check/run
+## Rebuilding a project and reusing check/run
 
-Vanlig `dunder build` från ett projekt, `dunder run` (oavsett argument efter
-`--`) samt `dunder check` återanvänder tidigare resultat när kompilatorn,
-byggargumenten, de upplösta källorna och inbäddade resurser är identiska.
-Kompilatorn läser projektet på nytt och kontrollerar inmatningarnas (samt för
-`build`/`run` den publicerade binärens) SHA-256. En ändrad eller borttagen
-binär byggs om. Lyckade byggen och körningar sparar ett kvitto i användarens
-cachekatalog under `dunder/builds`, och lyckade `check`-körningar sparar ett
-kvitto under `dunder/checks`. Vid en träff skrivs eventuella varningar ut igen.
+Regular `dunder build` from a project, `dunder run` (regardless of arguments
+after `--`), and `dunder check` reuse previous results when the compiler, build
+arguments, resolved sources, and embedded resources are identical. The compiler
+rereads the project and checks the SHA-256 of the inputs (and, for `build`/`run`,
+the published binary). A modified or deleted binary is rebuilt. Successful
+builds and runs save a receipt in the user's cache directory under
+`dunder/builds`, and successful `check` runs save a receipt under
+`dunder/checks`. On a cache hit, any warnings are printed again.
 
-Byggen med `--timings`, `--agent`, `--debug`, `--app`, `--runtime-profile` eller
-`--incremental` (och för `build` med explicit källfil) kör hela kedjan.
-`dunder check` hoppar över kvittot vid `--timings`, `--agent` och
-`--profile-compiler`.
+Builds with `--timings`, `--agent`, `--debug`, `--app`, `--runtime-profile`, or
+`--incremental` (as well as `build` with an explicit source file) run the full
+pipeline. `dunder check` skips the receipt when `--timings`, `--agent`, or
+`--profile-compiler` is passed.
 
-## Återanvänd maskinkod
+## Reusing machine code
 
-Modulen [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) implementerar
-en innehållshashad fragmentcache per funktion via `ssa_driver`s `cache_dir`-API
-(lagrad som `.frag`-filer under `.dunder-ssa-cache`). Nyckeln i `ssa_fragments.ddr`
-omfattar `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`, målet, optimeringsläget
-(`run_opt`), startflagga, funktionens kanoniska HIR, refererade typer, direkta
-anropssignaturer och konstanter (däremot inte kompilatorbinärens identitet).
-Återställda fragment innehåller färdiggenererade `ObjectModule`-delar med
-rodata, importer och debuginformation som inte går genom SSA-optimeraren eller
-ISel en andra gång.
+The module [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr)
+implements a content-hashed per-function fragment cache via `ssa_driver`'s
+`cache_dir` API (stored as `.frag` files under `.dunder-ssa-cache`). The key in
+`ssa_fragments.ddr` covers `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`, the
+target, optimization mode (`run_opt`), entry flag, the function's canonical HIR,
+referenced types, direct call signatures, and constants (though not the identity
+of the compiler binary). Restored fragments contain pre-generated
+`ObjectModule` parts with rodata, imports, and debug info that do not go
+through the SSA optimizer or ISel a second time.
 
-I Dunder 1.0:s CLI-drivrutin (`selfhost/driver/driver.ddr`) skickas för
-närvarande en tom `cache_dir` (`""`) till `ssa_driver`, så `--incremental`
-hoppar över projektkvittot i `dunder/builds` och gör ett fullständigt
-v2-bygge i stället för att aktivera per-funktionscachen.
+In Dunder 1.0's CLI driver (`selfhost/driver/driver.ddr`), an empty `cache_dir`
+(`""`) is currently passed to `ssa_driver`, so `--incremental` skips the project
+receipt in `dunder/builds` and performs a full v2 build instead of enabling the
+per-function cache.
 
-## Mät byggkedjans faser
+## Measuring build pipeline phases
 
-`--timings` skriver en sammanfattningsrad i textformat på stdout för `check`
-(`check-v2 timings: load=... parse=... lower=... mono=... mir2=... total=...`) och för `build`
-eller `install` (`build-v2 timings: load=... parse=... lower=... mono=... mir2=... emit=... image=... total=...`),
-inklusive antal typer, funktioner och sänkta kroppar. Flaggan ger ingen
-tidsutskrift för `run` eller `test` och redovisar inga återanvändningsantal.
+`--timings` writes a summary line in text format to stdout for `check`
+(`check-v2 timings: load=... parse=... lower=... mono=... mir2=... total=...`)
+and for `build` or `install`
+(`build-v2 timings: load=... parse=... lower=... mono=... mir2=... emit=... image=... total=...`),
+including counts of types, functions, and lowered bodies. The flag produces no
+timing output for `run` or `test` and does not report reuse counts.
 
-Flaggorna `--timings=json` och `--profile-compiler` är ännu inte inkopplade
-mot 1.0-drivrutinen: `--timings=json` dämpar textutskriften utan att ge någon
-JSON-tidsrapport, och `--profile-compiler` tvingar enbart enkeltrådad
-kompilering (`--jobs 1`) tillsammans med `--timings` (utan `compiler_detail`
-eller `slowest_mir_functions`, som tillhörde det äldre gränssnittet i
-`timings.ddr` och `compiler_profile.ddr`).
+The `--timings=json` and `--profile-compiler` flags are not yet wired into the
+1.0 driver: `--timings=json` suppresses the text output without producing a
+JSON timing report, and `--profile-compiler` only forces single-threaded
+compilation (`--jobs 1`) together with `--timings` (without `compiler_detail`
+or `slowest_mir_functions`, which belonged to the older interface in
+`timings.ddr` and `compiler_profile.ddr`).
 
-`--mir=off` stänger av SSA-optimeringspassen (`ssa_opts.run_opt = false`),
-medan `--mir-opt=off` enbart påverkar kvittopolicyn för `test --affected`.
-Även `-g` / `--debug` stänger av SSA-optimering och tvingar `--jobs 1`.
+`--mir=off` disables the SSA optimization passes (`ssa_opts.run_opt = false`),
+while `--mir-opt=off` only affects the receipt policy for `test --affected`.
+`-g` / `--debug` also disables SSA optimization and forces `--jobs 1`.
 
-### Räkna allokeringar i det byggda programmet
+### Counting allocations in the built program
 
 ```sh
 dunder build examples/hello.ddr --runtime-profile -o build/profiled-hello
 ./build/profiled-hello
 ```
 
-Efter en normal retur från `main` skriver programmet en `runtime_profile`
-v1-JSON-post på stderr. Den räknar utförda allokeringar, begärda och
-storleksklassade payloadbyte, nya och återanvända block, retain/release-anrop,
-arraykloner, strängsnitt, postkonstruktion, postkloner och kopierade byte.
-Heltalsräknarna är modulo 2^64. Retain/release räknar även anrop med noll och
-odödliga strängar. Dessa trafikmått mäter inte levande minne eller toppminne.
-Rapportformatet allokerar inget och dess poolinitiering räknas inte som en
-vanlig allokering. Vanlig stdout och programmets exitstatus bevaras, även om
-stderr är stängd. Fällor och explicita processavslut har ingen slutrapport.
+After a normal return from `main`, the program writes a `runtime_profile` v1
+JSON record to stderr. It counts completed allocations, requested and
+size-classed payload bytes, new and reused blocks, retain/release calls, array
+clones, string slices, struct construction, struct clones, and copied bytes.
+Integer counters are modulo 2^64. Retain/release also counts null calls and
+immortal strings. These traffic metrics do not measure live memory or peak
+memory. The report formatter allocates nothing, and its pool initialization is
+not counted as a regular allocation. Normal stdout and the program's exit
+status are preserved, even if stderr is closed. Traps and explicit process
+exits produce no final report.
 
-Flaggan stöds för de tre POSIX-nativa målen (`arm64-macos`, `arm64-linux`,
-`x86_64-linux`), inte för `x86_64-windows` eller WebAssembly. `check` accepterar
-inte flaggan, och kompilatorn avvisar program vars kompilerade funktionskroppar
-innehåller `task scope`. `test --affected` skiljer profilerade och vanliga byggen åt.
-Kör allokering och kompilatorns fastider i separata observationer:
-klockans egna temporära värden skulle annars ingå i allokeringstrafiken.
-[Oberoende dogfood-fall](../benchmarks/dogfood/README.md) har ett verktyg för
-validerad allokeringsattribuering och en separat vanlig tidsserie.
+The flag is supported for the three POSIX native targets (`arm64-macos`,
+`arm64-linux`, `x86_64-linux`), not for `x86_64-windows` or WebAssembly.
+`check` does not accept the flag, and the compiler rejects programs whose
+compiled function bodies contain `task scope`. `test --affected` distinguishes
+profiled and regular builds. Measure allocation counts and compiler phase
+timings in separate runs: the clock's own temporary values would otherwise be
+included in the allocation traffic.
+[Standalone dogfood cases](../benchmarks/dogfood/README.md) provides a tool for
+validated allocation attribution and a separate regular timing series.
 
-## Kör berörda tester
+## Running affected tests
 
-`test --affected` kör alla grupper första gången. Därefter återanvänder den
-godkända resultat för grupper vars transitivt nåbara funktionskroppar och
-typkontext matchar. Beroendena omfattar även funktionsvärden, jämförelsemetoder,
-`for`-loopars `next`, `Display.str` vid utskrift och resursers städmetoder.
-Om flera typer har en metod med samma namn kan en ändring köra om extra tester. En ändrad
-tidsgräns eller ett ändrat skaläroptimeringsläge ger en ny körning.
-Tester med nåbara systemanrop, råpekare eller
-externa anrop körs varje gång eftersom omvärlden kan ha ändrats.
-Misslyckade grupper behöver en ny godkänd körning. Vanlig `dunder test` kör
-alltid hela sviten.
+`test --affected` runs all groups on the first invocation. Thereafter, it
+reuses passing results for groups whose transitively reachable function bodies
+and type context match. Dependencies also include function values, comparison
+methods, `for`-loop `next`, `Display.str` when printing, and resource cleanup
+methods. If multiple types share a method name, a change may rerun additional
+tests. A changed timeout or scalar optimization mode triggers a rerun. Tests
+with reachable system calls, raw pointers, or external calls run every time
+because the outside environment may have changed. Failing groups require a new
+passing run. Regular `dunder test` always runs the entire suite.
 
-Resultatkvitton sparas under `.affected/` i den valda testutdatakatalogen
-(`-o`). Sammanfattningen anger hur många grupper som hoppades över och hur
-många som gick igenom eller misslyckades.
+Result receipts are saved under `.affected/` in the chosen test output
+directory (`-o`). The summary reports how many groups were skipped and how many
+passed or failed.

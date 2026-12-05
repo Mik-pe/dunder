@@ -1,7 +1,7 @@
-# TOML-konfiguration
+# TOML configuration
 
-`std.toml` läser konfiguration i Dunder och returnerar JSON för samma typade
-läsare som övriga dataformat. Ingen extern parser eller process körs.
+`std.toml` parses configuration in Dunder and returns JSON for the same typed
+reader as other data formats. No external parser or process is executed.
 
 ```dunder
 import std.toml as toml
@@ -17,100 +17,100 @@ fn main() {
 }
 ```
 
-## API och fel
+## API and errors
 
 ```dunder
 pub struct ParseResult { ok: bool, error: string, json: string }
 pub fn parse(input: string) -> ParseResult
 ```
 
-Ett lyckat resultat har `ok = true`, tom `error` och ett JSON-objekt i
-`json`. Ett fel har `ok = false`, en diagnostik och tom `json`; ett delvis
-tolkat dokument publiceras aldrig. Syntax- och tabellfel anger rad och
-bytekolumn, båda räknade från ett. Storleksfel kan avvisas innan någon
-källposition har lästs.
+A successful result has `ok = true`, an empty `error`, and a JSON object in
+`json`. An error has `ok = false`, a diagnostic, and an empty `json`; a
+partially parsed document is never exposed. Syntax and table errors report
+1-based line and byte column numbers. Size errors may be rejected before any
+source position has been read.
 
-Anroparen läser filer och validerar sitt eget schema: tillåtna fältnamn,
-timeoutgränser, sökvägar, obligatoriska fält och liknande. En giltig
-TOML-konfiguration behöver alltså inte vara giltig för en viss applikation.
+The caller reads files and validates its own schema: allowed field names,
+timeout limits, paths, required fields, and the like. A valid TOML configuration
+therefore need not be valid for a given application.
 
-## Syntax och tabellidentitet
+## Syntax and table identity
 
-Grammatiken utgår från [TOML 1.0](https://toml.io/en/v1.0.0). Parsern stöder
-nakna och citerade nycklar, punktnotation, tabeller, arrays av tabeller,
-inline-tabeller, nästlade arrayer, kommentarer och de fyra strängformerna.
-Unicode-escapes avkodas innan nycklar jämförs. Tomma citerade nycklar och
-nycklar som innehåller punkt, kolon eller escaped NUL behåller sin identitet.
-LF och CRLF stöds; CRLF normaliseras till LF i flerradiga strängar.
+The grammar is based on [TOML 1.0](https://toml.io/en/v1.0.0). The parser
+supports bare and quoted keys, dotted keys, tables, arrays of tables, inline
+tables, nested arrays, comments, and the four string forms. Unicode escapes are
+decoded before keys are compared. Empty quoted keys and keys containing dots,
+colons, or escaped NUL retain their identity. LF and CRLF are supported; CRLF is
+normalized to LF in multiline strings.
 
-Dubbletter och typkonflikter avvisas. Implicita överordnade tabeller kan
-deklareras senare, medan tabeller som skapats genom punktnotation inte kan
-omdeklareras med en tabellrubrik. Inline-tabeller stängs rekursivt efter
-värdet. En efterföljande punktnyckel eller tabellrubrik får inte utöka dem.
-Nästlade arrays av tabeller använder det senaste elementet på varje nivå.
-Elementordning och fältens insättningsordning bevaras.
+Duplicates and type conflicts are rejected. Implicit parent tables can be
+declared later, whereas tables created via dotted keys cannot be redeclared
+with a table header. Inline tables are closed recursively after the value. A
+subsequent dotted key or table header may not extend them. Nested arrays of
+tables use the most recent element at each level. Element order and field
+insertion order are preserved.
 
-Projektets `dunder.toml` använder fortfarande den separat dokumenterade,
-avgränsade [manifestgrammatiken](dependencies.md). `std.toml` ersätter inte
-manifestets schema eller ändrar beroendeupplösningen.
+The project's `dunder.toml` still uses the separately documented, scoped
+[manifest grammar](dependencies.md). `std.toml` does not replace the manifest
+schema or alter dependency resolution.
 
-## JSON-projektion och exakta tal
+## JSON projection and exact numbers
 
-Strängar, booleans, arrayer och tabeller blir motsvarande JSON-värden.
-Heltal går aldrig genom flyttal. Decimalers plustecken och understreck tas
-bort; binära, oktala och hexadecimala heltal skrivs som exakta decimaltal.
-Heltalen `0`, `+0` och `-0` ger alla JSON-heltalet `0`; flyttalet `-0.0`
-behåller sitt tecken och sin flyttalstyp.
-Negativa heltal stöder hela `i64`-intervallet. Som uttrycklig utökning stöds
-positiva heltal till och med `18446744073709551615`, hela `u64`-intervallet.
-Överskridanden ger fel.
+Strings, booleans, arrays, and tables become the corresponding JSON values.
+Integers never pass through floating-point. Leading plus signs and underscores
+in decimals are stripped; binary, octal, and hexadecimal integers are written as
+exact decimal numbers. The integers `0`, `+0`, and `-0` all produce the JSON
+integer `0`; the float `-0.0` preserves its sign and floating-point type.
+Negative integers support the full `i64` range. As an explicit extension,
+positive integers are supported up to `18446744073709551615`, the full `u64`
+range. Out-of-range values produce an error.
 
-Flyttal behåller en giltig JSON-stavning med decimalpunkt eller exponent.
-`1.0` och `1e0` blir alltså inte heltalet `1`. Inga binära flyttalskonverteringar
-eller avrundningar görs; stora exponenter förblir text i JSON-talet.
-Använd `json.Doc.raw_span` när den exakta talstavningen behövs.
-`as_i64` och `as_u64` avvisar flyttalsstavningar även när talvärdet är helt.
+Floats retain a valid JSON spelling with a decimal point or exponent. `1.0` and
+`1e0` therefore do not become the integer `1`. No binary floating-point
+conversions or roundings are performed; large exponents remain text in the JSON
+number. Use `json.Doc.raw_span` when the exact number spelling is needed.
+`as_i64` and `as_u64` reject floating-point spellings even when the numeric
+value is integral.
 
-JSON saknar vissa TOML-typer. Dessa får märkta objekt i stället för att
-förväxlas med vanliga strängar, null eller heltal:
+JSON lacks certain TOML types. These receive tagged objects instead of being
+confused with plain strings, null, or integers:
 
-| TOML-värde | JSON-projektion |
+| TOML value | JSON projection |
 | --- | --- |
 | `inf`, `+inf` | `{"$toml_float":"inf"}` |
 | `-inf` | `{"$toml_float":"-inf"}` |
 | `nan`, `+nan`, `-nan` | `{"$toml_float":"nan"}` |
-| Lokalt datum | `{"$toml_date":"1979-05-27"}` |
-| Lokal tid | `{"$toml_time":"07:32:00.123456789"}` |
-| Lokal datumtid | `{"$toml_datetime":"1979-05-27T07:32:00"}` |
-| Datumtid med offset | `{"$toml_datetime":"1979-05-27T07:32:00Z"}` |
+| Local date | `{"$toml_date":"1979-05-27"}` |
+| Local time | `{"$toml_time":"07:32:00.123456789"}` |
+| Local date-time | `{"$toml_datetime":"1979-05-27T07:32:00"}` |
+| Offset date-time | `{"$toml_datetime":"1979-05-27T07:32:00Z"}` |
 
-Datum och tider valideras, inklusive månadslängd, skottår och offset.
-Datumtidens mellanslag eller `t` normaliseras till `T`, och `z` till `Z`.
-Alla bråkdelssiffror behålls. År `0000` behålls lexikalt; skottsekund `:60`
-avvisas uttryckligen. Märkningarna är en projektion för konfigurationsläsning,
-inte en återställbar serialisering av TOML-källtexten. Ett vanligt TOML-objekt
-kan ha samma fältnamn; en framtida generell writer behöver ett rikare
-typkontrakt för att återskapa sådana skillnader.
+Dates and times are validated, including month lengths, leap years, and offsets.
+The date-time space or `t` separator is normalized to `T`, and `z` to `Z`. All
+fractional digits are preserved. Year `0000` is preserved lexically; leap second
+`:60` is explicitly rejected. The tags are a projection for configuration
+reading, not a round-trip serialization of the TOML source text. An ordinary
+TOML object can have the same field name; a future general writer will need a
+richer type contract to reconstruct such distinctions.
 
-## Gränser och implementation
+## Limits and implementation
 
-- Högst 4 MiB indata.
-- Högst 100 000 noder inklusive rot och implicita tabeller.
-- Högst 64 nivåer under roten; både en array av tabeller och dess element
-  räknas som nivåer.
-- Högst 64 MiB genererad JSON, kontrollerat före utdataallokeringen.
+- At most 4 MiB of input.
+- At most 100,000 nodes including root and implicit tables.
+- At most 64 levels below the root; both an array of tables and its elements
+  count as levels.
+- At most 64 MiB of generated JSON, checked before allocating output.
 
-TOML 1.1-utökningar som `\e`, `\xNN` och tider utan sekunder ingår inte.
-Strängparametern följer Dunders UTF-8-kontrakt; `sys.read_text` avvisar en
-fil med ogiltig UTF-8 före parseranropet.
+TOML 1.1 extensions such as `\e`, `\xNN`, and times without seconds are not
+included. The string parameter follows Dunder's UTF-8 contract; `sys.read_text`
+rejects a file with invalid UTF-8 before the parser call.
 
-`toml.ddr` samordnar källposition och statementgrammatik. `toml/values.ddr`
-läser strängar och skalärer. Den opaque tabellarenan i `toml/tree.ddr` äger
-nyckelidentitet, tabellernas definitionstillstånd, syskonlänkar och JSON-
-skrivning. Fält indexeras per förälder och avkodad nyckel; rendering följer
-syskonlänkar och behöver inte söka igenom hela arenan för varje nod.
+`toml.ddr` coordinates source position and statement grammar. `toml/values.ddr`
+parses strings and scalars. The opaque table arena in `toml/tree.ddr` owns key
+identity, table definition state, sibling links, and JSON emission. Fields are
+indexed per parent and decoded key; rendering follows sibling links and does not
+need to scan the entire arena for every node.
 
-`dunder run tests/suites/test_toml.ddr -- KOMPILATOR` kontrollerar publika resultat mot
-oberoende dataorakel. `--runner TARGET=COMMAND` kan lägga till lokala
-Linuxkörningar, och `--toml-test DIR` använder ett separat uppackat
-`toml-test`-korpus.
+`dunder run tests/suites/test_toml.ddr -- COMPILER` checks public results
+against independent data oracles. `--runner TARGET=COMMAND` can add local Linux
+runs, and `--toml-test DIR` uses a separately unpacked `toml-test` corpus.

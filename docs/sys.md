@@ -1,15 +1,16 @@
-# sys på macOS, Linux och Windows
+# sys on macOS, Linux, and Windows
 
-`import sys` laddar Dunders medföljande systembibliotek. Implementationen
-stöder ARM64/macOS, ARM64/Linux, x86-64/Linux och x86-64/Windows med Dunders
-egen native-backend. Källfiler har ändelsen `.ddr`; importer skrivs utan suffix.
+`import sys` loads Dunder's bundled system library. The implementation supports
+ARM64/macOS, ARM64/Linux, x86-64/Linux, and x86-64/Windows with Dunder's own
+native backend. Source files have the `.ddr` extension; imports are written
+without a suffix.
 
 ```dunder
 capability filesystem
 import sys
 
 fn greeting(path: string) -> Result<string, sys.IoError> {
-    sys.write(path, "Hej från Dunder 🌍")?
+    sys.write(path, "Hello from Dunder 🌍")?
     sys.read(path)
 }
 
@@ -21,61 +22,62 @@ fn main() -> i32 {
 }
 ```
 
-Biblioteket är inbäddat i kompilatorn. Projektet behöver ingen lokal
-`sys.ddr`, installerad standardbibliotekskatalog eller nätverksåtkomst.
-Programmet behöver inte kompilatorn eller bibliotekets källfiler vid körning.
-API:t finns i [stdlib/sys.ddr](../stdlib/sys.ddr); den lilla OS-gränsen
-implementeras i [SSA-runtimen och nativa ISel-stubbar](../selfhost/ssa/ssa_runtime.ddr).
+The library is embedded in the compiler. A project needs no local `sys.ddr`,
+installed standard library directory, or network access. The compiled program
+needs neither the compiler nor the library's source files at runtime. The API is
+defined in [stdlib/sys.ddr](../stdlib/sys.ddr); the small OS boundary is
+implemented in the
+[SSA runtime and native ISel stubs](../selfhost/ssa/ssa_runtime.ddr).
 
-## Funktioner och resultat
+## Functions and results
 
-| Funktion | Returtyp | Beteende |
+| Function | Return type | Behavior |
 | --- | --- | --- |
-| `sys.read(path)`, `sys.read_limit(path, max_bytes)` | `Result<string, IoError>` | Läser en UTF-8-fil. Den andra formen sätter en bytegräns. |
-| `sys.read_bytes(path)`, `sys.read_bytes_limit(path, max_bytes)` | `Result<[]u8, IoError>` | Läser filens byte. Den andra formen sätter en bytegräns. |
-| `sys.write(path, text)`, `sys.write_bytes(path, &data)` | `Result<(), IoError>` | Skapar filen eller ersätter innehållet. |
-| `sys.read_text(path)` | `sys.TextResult` | Läser en vanlig fil och validerar UTF-8. |
-| `sys.write_text(path, text)` | `sys.Status` | Skapar filen eller ersätter hela dess innehåll. |
-| `sys.write_stderr(text)` | `sys.Status` | Skriver textens exakta UTF-8-byte till stderr, utan radbrytning. |
-| `sys.eprint(text)` | `sys.Status` | Skriver text till stderr följd av en radbrytning. |
-| `sys.append_text(path, text)` | `sys.Status` | Skapar filen eller lägger till text sist. |
-| `sys.metadata(path)` | `sys.Metadata` | Storlek och fil-/katalogtyp; följer symboliska länkar. |
-| `sys.mkdir(path)` | `sys.Status` | Skapar en katalog, ett steg åt gången. |
-| `sys.rename(from, to)` | `sys.Status` | Döper om/flyttar enligt operativsystemets regler. Kan ersätta en befintlig destination. |
-| `sys.remove_file(path)` | `sys.Status` | Tar bort en fil eller själva den symboliska länken. |
-| `sys.remove_dir(path)` | `sys.Status` | Tar bort en tom katalog. |
-| `sys.pid()` | `i32` | Processens ID. |
-| `sys.error_message(error)` | `string` | Kort meddelande för vanliga fel; annars `"OS error N"`. |
-| `sys.file_kind(info)` | `sys.FileKind` | `Other`, `File`, `Directory` eller `Symlink` från en `Metadata`. Kontrollera först `info.ok`. |
-| `sys.error_from_code(code)` | `sys.IoError` | Namngivet fel eller `Other(code)` för en okänd kod. |
-| `sys.error_code(error)` | `i32` | Dunders felkod, även för `Other(code)`. |
-| `sys.io_error_message(error)` | `string` | Feltext för ett typat `IoError`. |
-| `sys.write_u8(path, &bytes)` | `sys.Status` | Skriver `[]u8` som råa byte till fil. |
-| `sys.read_u8(path)` / `read_u8_limit(path, max)` | `sys.BytesResult` | Läser upp till 1 GiB (`1 073 741 823` byte) som `[]u8`. |
-| `sys.read_text_limit(path, max_bytes)` | `sys.TextResult` | Läser UTF-8-fil med explicit bytegräns. |
-| `sys.decode_u8(&bytes)` / `decode_u8_range(&bytes, start, length)` | `sys.TextResult` | Validerar byteintervallet (`start` + `length: i64`) i `[]u8` och avkodar giltig UTF-8. |
-| `sys.arg_count()` | `i32` | Antal programargument, inklusive programnamnet. |
-| `sys.arg(index)` | `string` | Kopierar och UTF-8-validerar ett argument; `arg(0)` är programnamnet. |
-| `sys.same_file(first, second)` | `bool` | Jämför device/inode, följer länkar. Falskt om stat eller sökvägskontroll misslyckas. |
-| `sys.make_executable(path)` | `sys.Status` | Sätter läge 0755; används för färdigbyggda program. |
-| `sys.now_ms()` | `i64` | Monoton klocka i millisekunder. |
-| `sys.sleep_ms(ms)` | `()` | Pausar aktuell tråd minst `ms` millisekunder. |
-| `unsafe sys.envp()` | `ptr` | Aktuell miljövektor på Linux: libc:s levande `environ` när programmet importerar libc, annars startstackens `envp`. `null` på macOS och Windows. |
-| `unsafe sys.linux_syscall(nr, a0..a5)` | `i64` | Rått Linux-systemanrop via ARM64-kanoniskt anropsnummer (`nr: i64, a0..a5: i64`; översätts automatiskt på `x86_64-linux`). |
-| `unsafe sys.memory_copy(destination, source, count)` | `()` | Kopierar `count: usize` byte mellan giltiga minnesområden; överlappning är tillåten. |
-| `unsafe sys.memory_equal(lhs, rhs, count)` | `bool` | Jämför `count: usize` byte i giltiga minnesområden. |
-| `unsafe sys.memory_zero(dst, count)` | `()` | Nollställer `count: usize` byte säkert med kompilatorbarriär. |
-| `unsafe sys.atomic_*_i64` | `i64` / `()` | Hårdvaruatomiska `atomic_load_i64`, `atomic_cas_i64` och `atomic_fetch_add_i64` (returnerar `i64`), samt `atomic_store_i64` (returnerar `()`). |
+| `sys.read(path)`, `sys.read_limit(path, max_bytes)` | `Result<string, IoError>` | Reads a UTF-8 file. The second form sets a byte limit. |
+| `sys.read_bytes(path)`, `sys.read_bytes_limit(path, max_bytes)` | `Result<[]u8, IoError>` | Reads the file's bytes. The second form sets a byte limit. |
+| `sys.write(path, text)`, `sys.write_bytes(path, &data)` | `Result<(), IoError>` | Creates the file or replaces its contents. |
+| `sys.read_text(path)` | `sys.TextResult` | Reads a regular file and validates UTF-8. |
+| `sys.write_text(path, text)` | `sys.Status` | Creates the file or replaces all of its contents. |
+| `sys.write_stderr(text)` | `sys.Status` | Writes the text's exact UTF-8 bytes to stderr, without a newline. |
+| `sys.eprint(text)` | `sys.Status` | Writes text to stderr followed by a newline. |
+| `sys.append_text(path, text)` | `sys.Status` | Creates the file or appends text at the end. |
+| `sys.metadata(path)` | `sys.Metadata` | Size and file/directory type; follows symbolic links. |
+| `sys.mkdir(path)` | `sys.Status` | Creates a directory, one step at a time. |
+| `sys.rename(from, to)` | `sys.Status` | Renames/moves according to OS rules. May replace an existing destination. |
+| `sys.remove_file(path)` | `sys.Status` | Removes a file or the symbolic link itself. |
+| `sys.remove_dir(path)` | `sys.Status` | Removes an empty directory. |
+| `sys.pid()` | `i32` | The process ID. |
+| `sys.error_message(error)` | `string` | Short message for common errors; otherwise `"OS error N"`. |
+| `sys.file_kind(info)` | `sys.FileKind` | `Other`, `File`, `Directory`, or `Symlink` from a `Metadata`. Check `info.ok` first. |
+| `sys.error_from_code(code)` | `sys.IoError` | Named error or `Other(code)` for an unknown code. |
+| `sys.error_code(error)` | `i32` | Dunder's error code, including for `Other(code)`. |
+| `sys.io_error_message(error)` | `string` | Error text for a typed `IoError`. |
+| `sys.write_u8(path, &bytes)` | `sys.Status` | Writes `[]u8` as raw bytes to a file. |
+| `sys.read_u8(path)` / `read_u8_limit(path, max)` | `sys.BytesResult` | Reads up to 1 GiB (`1,073,741,823` bytes) as `[]u8`. |
+| `sys.read_text_limit(path, max_bytes)` | `sys.TextResult` | Reads a UTF-8 file with an explicit byte limit. |
+| `sys.decode_u8(&bytes)` / `decode_u8_range(&bytes, start, length)` | `sys.TextResult` | Validates the byte range (`start` + `length: i64`) in `[]u8` and decodes valid UTF-8. |
+| `sys.arg_count()` | `i32` | Number of program arguments, including the program name. |
+| `sys.arg(index)` | `string` | Copies and UTF-8-validates an argument; `arg(0)` is the program name. |
+| `sys.same_file(first, second)` | `bool` | Compares device/inode, following links. False if stat or path check fails. |
+| `sys.make_executable(path)` | `sys.Status` | Sets mode 0755; used for built executables. |
+| `sys.now_ms()` | `i64` | Monotonic clock in milliseconds. |
+| `sys.sleep_ms(ms)` | `()` | Pauses the current thread for at least `ms` milliseconds. |
+| `unsafe sys.envp()` | `ptr` | Current environment vector on Linux: libc's live `environ` when the program imports libc, otherwise the startup stack's `envp`. `null` on macOS and Windows. |
+| `unsafe sys.linux_syscall(nr, a0..a5)` | `i64` | Raw Linux syscall via ARM64-canonical syscall number (`nr: i64, a0..a5: i64`; automatically translated on `x86_64-linux`). |
+| `unsafe sys.memory_copy(destination, source, count)` | `()` | Copies `count: usize` bytes between valid memory regions; overlap is allowed. |
+| `unsafe sys.memory_equal(lhs, rhs, count)` | `bool` | Compares `count: usize` bytes in valid memory regions. |
+| `unsafe sys.memory_zero(dst, count)` | `()` | Zeroes `count: usize` bytes securely with a compiler barrier. |
+| `unsafe sys.atomic_*_i64` | `i64` / `()` | Hardware atomics `atomic_load_i64`, `atomic_cas_i64`, and `atomic_fetch_add_i64` (return `i64`), plus `atomic_store_i64` (returns `()`). |
 
-Samtliga sökvägar och textargument har typen `string`:
+All paths and text arguments have type `string`:
 
 ```dunder
 pub enum FileKind { Other = 0, File = 1, Directory = 2, Symlink = 3 }
 ```
 
-`IoError` har bland annat `NotFound`, `PermissionDenied`, `InvalidUtf8` och
-`Other(i32)`. Den sistnämnda bevarar fel som ännu saknar ett eget namn.
-Hela deklarationen finns i [sys.ddr](../stdlib/sys.ddr).
+`IoError` includes `NotFound`, `PermissionDenied`, `InvalidUtf8`, and
+`Other(i32)`. The last preserves errors that do not yet have their own name.
+The full declaration is in [sys.ddr](../stdlib/sys.ddr).
 
 ```dunder
 capability filesystem
@@ -86,12 +88,12 @@ fn append_line(path: string, line: string) -> Result<(), sys.IoError> {
 }
 ```
 
-Vid migrering från `sys.read_text(path)` till `sys.read(path)?` följer
-fel och läsgränser med. Motsvarande skrivning är `sys.write(path, text)?`.
-`Status`, `TextResult` och `BytesResult` kan också omvandlas med
-`.into_result()`. UTF-8-avkodning med `bytes.decode(&data)?` ger
-`.InvalidUtf8` direkt till anroparen. Text- och byteresultaten
-överför sina ägda värden. Följande poster används vid systemgränsen.
+When migrating from `sys.read_text(path)` to `sys.read(path)?`, errors and
+read limits carry over. The corresponding write is `sys.write(path, text)?`.
+`Status`, `TextResult`, and `BytesResult` can also be converted with
+`.into_result()`. UTF-8 decoding with `bytes.decode(&data)?` returns
+`.InvalidUtf8` directly to the caller. The text and byte results transfer
+their owned values. The following records are used at the system boundary.
 
 ```dunder
 pub struct Status { ok: bool, error: i32 }
@@ -114,252 +116,253 @@ pub struct Metadata {
 }
 ```
 
-`.ok` är sant exakt när `.error` är noll. `Metadata` har även metoderna
-`.kind() -> FileKind` och `.permissions() -> u32`. Vid fel är `TextResult.value`
-tom och metadatafält noll/falska. Det skiljer en tom fil som lästes korrekt
-från ett misslyckat anrop. `.size` räknar byte, inte Unicode-kodpunkter.
-Ett normalt I/O-fel är ett resultat; det avbryter inte processen.
-Koden väljer själv hur felet hanteras. För generella typade fel finns
-`Result<T, E>` i det fördefinierade biblioteket tillsammans med
-`?`-operatorn; se [typade fel med Result](enums.md#typade-fel-med-result).
-Konkreta enums och `match` fungerar också; se [enumreglerna](enums.md).
+`.ok` is true if and only if `.error` is zero. `Metadata` also has the methods
+`.kind() -> FileKind` and `.permissions() -> u32`. On error, `TextResult.value`
+is empty and metadata fields are zero/false. This distinguishes an empty file
+that was read successfully from a failed call. `.size` counts bytes, not Unicode
+code points. A normal I/O error is a result value; it does not abort the
+process. The code itself chooses how to handle the error. For general typed
+errors, `Result<T, E>` is available in the prelude together with the `?`
+operator; see [typed errors with Result](enums.md#typed-errors-with-result).
+Concrete enums and `match` also work; see [enum rules](enums.md).
 
-`write_stderr` och `eprint` låter ett CLI-program skilja diagnostik från
-maskinläsbar stdout. Båda returnerar `Status`; bind resultatet och kontrollera
-`.ok` när programmet behöver hantera ett skrivfel. De använder processens
-befintliga filhandtag 2, öppnar eller stänger det inte och bevarar inbäddad NUL.
-Korta skrivningar fortsätter från rätt byte och avbrott försöks igen.
-Ett stängt handtag ger fel 9; ett fullt icke-blockerande handtag ger fel 35.
-Vid ett senare fel kan en del av texten redan ha skrivits. `eprint` använder
-den vanliga strängarenan för att lägga till radbrytningen.
+`write_stderr` and `eprint` allow a CLI program to separate diagnostics from
+machine-readable stdout. Both return `Status`; bind the result and check `.ok`
+when the program needs to handle a write error. They use the process's existing
+file descriptor 2, do not open or close it, and preserve embedded NUL bytes.
+Short writes continue from the right byte, and interrupts are retried. A closed
+handle yields error 9; a full non-blocking handle yields error 35. On a later
+error, part of the text may already have been written. `eprint` uses the
+ordinary string arena to append the newline.
 
-`write_u8` (och `write_bytes` med `Result`) följer samma fil-/skrivregler som
-`write_text`, men UTF-8 krävs inte för innehållet eftersom `[]u8` skrivs som
-råa byte. `decode_u8`/`decode_u8_range` har samma intervallkontroll, ger 92
-för ogiltig UTF-8 och har tom `.value` vid fel.
-Sökvägar är fortsatt UTF-8 även vid binär utdata.
+`write_u8` (and `write_bytes` returning `Result`) follows the same file/write
+rules as `write_text`, except UTF-8 is not required for the contents since
+`[]u8` is written as raw bytes. `decode_u8`/`decode_u8_range` share the same
+bounds checks, return 92 for invalid UTF-8, and leave `.value` empty on error.
+Paths remain UTF-8 even for binary output.
 
-Argument exponeras som vanliga oföränderliga Dunder-strängar. Felaktigt
-index ger status 103; ett argument med ogiltig UTF-8 ger 106. Vid `dunder run`
-skickas programargument efter `--`, exempelvis `dunder run main.ddr -- hello`.
+Arguments are exposed as ordinary immutable Dunder strings. An invalid index
+exits with status 103; an argument with invalid UTF-8 exits with 106. With
+`dunder run`, program arguments are passed after `--`, for example
+`dunder run main.ddr -- hello`.
 
-## Bytebuffertar och rått minne
+## Byte buffers and raw memory
 
-`std.bytes.equal(&lhs, &rhs)` jämför packade bytebuffertar och lånade
-delvyer direkt i befintlig lagring. Båda argumenten kan vara intervall
-i andra vyer, exempelvis `bytes.equal(&data[1..4], &part[..3])`.
-`equal_ranges(&lhs, lstart, lend, &rhs, rstart, rend)` jämför halvöppna
-intervall och ger `false` för ogiltiga gränser eller olika längd. Tomma,
-giltiga intervall är lika. Funktionerna kräver ingen `unsafe`-behörighet.
-`extend`, `extend_range` och `append_utf8` reserverar utrymme en gång och
-kopierar byte i bulk; `extend_range` avbryter vid ogiltiga intervall.
+`std.bytes.equal(&lhs, &rhs)` compares packed byte buffers and borrowed
+subviews directly in existing storage. Both arguments can be slices of other
+views, for example `bytes.equal(&data[1..4], &part[..3])`.
+`equal_ranges(&lhs, lstart, lend, &rhs, rstart, rend)` compares half-open
+intervals and returns `false` for invalid bounds or differing lengths. Empty,
+valid intervals are equal. These functions require no `unsafe` capability.
+`extend`, `extend_range`, and `append_utf8` reserve capacity once and copy bytes
+in bulk; `extend_range` aborts on invalid intervals.
 
-`unsafe sys.memory_copy`, `unsafe sys.memory_equal` och `unsafe sys.memory_zero`
-tar råa pekare och ett antal byte av typen `usize`. Anroparen ansvarar för
-läsbart källminne och, vid kopiering eller nollställning, skrivbart målminne
-under hela anropet. Överlappande kopiering fungerar i båda riktningarna. Noll
-byte läser eller skriver inget minne och tillåter därför nullpekare; jämförelsen
-ger då `true`. Jämförelsen har inget kontrakt om konstant körtid. `memory_copy`
-och `memory_equal` finns även som `std.bytes.copy_memory` och
-`std.bytes.equal_memory`. Samtliga stöds av alla native-mål och WebAssembly utan
-en C-biblioteksimport.
+`unsafe sys.memory_copy`, `unsafe sys.memory_equal`, and
+`unsafe sys.memory_zero` take raw pointers and a byte count of type `usize`. The
+caller is responsible for readable source memory and, for copying or zeroing,
+writable destination memory for the duration of the call. Overlapping copies
+work in both directions. Zero bytes reads or writes no memory and therefore
+allows null pointers; the comparison then returns `true`. The comparison makes
+no constant-time guarantee. `memory_copy` and `memory_equal` are also available
+as `std.bytes.copy_memory` and `std.bytes.equal_memory`. All are supported by
+all native targets and WebAssembly without a C library import.
 
-För generell allokering finns dessutom `unsafe sys.pool_alloc_try(size)` och
-`unsafe sys.pool_free(pointer)`. Till skillnad från automatiska array- och
-strängtillväxter fäller `pool_alloc_try` aldrig: på ARM64 och x86-64/Linux
-allokerar den via `mmap`/`munmap` och returnerar null vid `size <= 0`,
-storleksöverflöd eller OS-minnesbrist; på x86-64/Windows returnerar
-`pool_alloc_try` för närvarande alltid null (`pool_free` är en no-op); och i
-WebAssembly avrundas `0` byte uppåt till `8` byte (icke-null) upp till cirka
-`2 GiB` (`2 147 483 632` byte) innan `memory.grow`-gränsen ger null.
-[Generell allokering](standard.md#generell-allokering).
+For general-purpose allocation, `unsafe sys.pool_alloc_try(size)` and
+`unsafe sys.pool_free(pointer)` are also provided. Unlike automatic array and
+string growth, `pool_alloc_try` never traps: on ARM64 and x86-64/Linux it
+allocates via `mmap`/`munmap` and returns null on `size <= 0`, size overflow,
+or OS out-of-memory; on x86-64/Windows `pool_alloc_try` currently always returns
+null (`pool_free` is a no-op); and in WebAssembly `0` bytes is rounded up to `8`
+bytes (non-null) up to roughly `2 GiB` (`2,147,483,632` bytes) before the
+`memory.grow` limit returns null.
+[General-purpose allocation](standard.md#general-purpose-allocation).
 
-## Sökvägar och filer
+## Paths and files
 
-Relativa sökvägar utgår från programmets arbetskatalog, inte källfilens
-katalog. Absoluta sökvägar fungerar också. Sökvägar måste vara giltig UTF-8;
-filnamn med andra byteföljder kan inte uttryckas med denna första API-version.
-Inbäddad NUL avvisas före OS-anropet så att en sökväg aldrig tyst kapas
-(skrivning ger fel `22`; `read_all` på ARM64 ger för närvarande `63`). På ARM64
-ryms högst 4095 UTF-8-byte i en sökväg (fel `63`), medan x86-64/Linux överlåter
-`ENAMETOOLONG` direkt till kärnan; OS:et kontrollerar också komponenter.
+Relative paths are resolved from the program's working directory, not the
+source file's directory. Absolute paths also work. Paths must be valid UTF-8;
+filenames with other byte sequences cannot be expressed in this initial API
+version. Embedded NUL is rejected before the OS call so a path is never silently
+truncated (writing returns error `22`; `read_all` on ARM64 currently returns
+`63`). On ARM64, at most 4095 UTF-8 bytes fit in a path (error `63`), whereas
+x86-64/Linux delegates `ENAMETOOLONG` directly to the kernel; the OS also
+validates path components.
 
-`read_text`, `write_text` och `append_text` hanterar vanliga filer.
-Kataloger, enheter och FIFO:er används inte som textströmmar. Öppning är
-icke-blockerande, filtypen kontrolleras och filhandtaget stängs både vid
-lyckat anrop och vid fel. Råa filbeskrivare stöds på låg nivå genom `unsafe`
-funktionerna `fd_read`, `fd_write`, `fd_close`, `fd_poll` och
-`fd_set_nonblocking`, som ligger till grund för ägda strömhandtag som
-`Stdin`/`Stdout`/`Stderr` i `std.io`, `FileReader`/`FileWriter`/`File` i
-`std.fs` samt `ChildStdin`/`ChildStdout`/`ChildStderr` i `std.process`; se
-[Strömmar och standardinmatning](standard.md#strömmar-och-standardinmatning).
-Textinnehåll får innehålla NUL. Byteföljden måste vara giltig UTF-8 vid läsning.
+`read_text`, `write_text`, and `append_text` operate on regular files.
+Directories, devices, and FIFOs are not used as text streams. Opening is
+non-blocking, the file type is checked, and the file handle is closed on both
+success and error. Raw file descriptors are supported at a low level through the
+`unsafe` functions `fd_read`, `fd_write`, `fd_close`, `fd_poll`, and
+`fd_set_nonblocking`, which underlie owned stream handles such as
+`Stdin`/`Stdout`/`Stderr` in `std.io`, `FileReader`/`FileWriter`/`File` in
+`std.fs`, and `ChildStdin`/`ChildStdout`/`ChildStderr` in `std.process`; see
+[Streams and standard input](standard.md#streams-and-standard-input). Text
+contents may contain NUL. The byte sequence must be valid UTF-8 when reading.
 
-`write_text` trunkerar en befintlig vanlig fil innan skrivningen. Den är
-inte en atomisk publicering; ett senare skrivfel kan lämna delvis data.
-`append_text` använder OS:ets append-läge. Skrivloopar hanterar korta
-skrivningar och avbrott, men hela strängen är inte en transaktion gentemot
-andra processer. Nya filer begär läge 0644 och nya kataloger 0755,
-begränsat av processens umask. Befintliga filers behörigheter bevaras.
+`write_text` truncates an existing regular file before writing. It is not an
+atomic publication; a subsequent write error may leave partial data.
+`append_text` uses the OS append mode. Write loops handle short writes and
+interrupts, but the whole string is not a transaction with respect to other
+processes. New files request mode 0644 and new directories 0755, masked by the
+process's umask. Existing files preserve their permissions.
 
-Läsning/skrivning och metadata följer symboliska länkar. `remove_file`
-tar bort länken själv. Borttagning är inte rekursiv. `rename` kan misslyckas
-över filsystemsgränser och följer målplattformens regler för befintliga destinationer.
+Reading/writing and metadata follow symbolic links. `remove_file` removes the
+link itself. Removal is not recursive. `rename` can fail across filesystem
+boundaries and follows the target platform's rules for existing destinations.
 
-## Gränser och fel
+## Limits and errors
 
-`read_text`, `read_u8` och `read_u8_limit`/`read_bytes_limit` tillåter högst
-**1 GiB per fil** (`1 073 741 823` byte, så intern buffert + NUL ryms inom 1 GiB),
-baserat på filens storlek efter öppning. En större fil ger fel 27. En fil som
-krymper kan ge ett kortare lyckat resultat. Växer den utöver den uppmätta
-storleken under läsningen försöker läsningen igen (upp till fyra gånger) och
-ger till slut fel 35 i stället för tyst trunkering. Läsningen är inte
-en atomisk snapshot gentemot samtidiga skribenter.
+`read_text`, `read_u8`, and `read_u8_limit`/`read_bytes_limit` allow at most
+**1 GiB per file** (`1,073,741,823` bytes, so internal buffer + NUL fits within
+1 GiB), based on the file's size after opening. A larger file returns error 27.
+A file that shrinks may produce a shorter successful result. If it grows beyond
+the measured size while being read, the read retries (up to four times) and
+eventually returns error 35 instead of silent truncation. Reading is not an
+atomic snapshot with respect to concurrent writers.
 
-Lästa strängar använder samma återanvändbara heap som andra strängar och arrayer.
-[Allokering och ägarskap](memory.md).
+Read strings use the same reusable heap as other strings and arrays.
+[Allocation and ownership](memory.md).
 
-`.error` använder Dunders ursprungliga Darwin-kompatibla felkoder. På Linux
-översätts de vanligaste errno-värdena till samma koder i `sys`-runtimen
-(och i högnivåmodulerna `std.fs`, `std.net` och `std.process` representeras
-övriga okända Linuxfel som `10000 + errno` så att de blir `Other(code)` och
-inte råkar få betydelsen av ett annat Darwinfel; `sys`-runtimens lågnivåhjälpare
-släpper övriga Linux-errno igenom oförändrade). Vanliga värden:
+`.error` uses Dunder's original Darwin-compatible error codes. On Linux, the
+most common `errno` values are translated to the same codes in the `sys` runtime
+(and in the higher-level modules `std.fs`, `std.net`, and `std.process`, other
+unknown Linux errors are represented as `10000 + errno` so they become
+`Other(code)` instead of colliding with another Darwin error; the `sys`
+runtime's low-level helpers pass remaining Linux `errno` values through
+unchanged). Common values:
 
-| Fel | Betydelse |
+| Error | Meaning |
 | --- | --- |
-| 2 | Fil eller katalog saknas. |
-| 4 | Avbruten (`Interrupted`, EINTR). |
-| 12 | Minne/strängarena räcker inte. |
-| 13 | Åtkomst nekad. |
-| 17 | Finns redan. |
-| 21 | En katalog användes som textfil. |
-| 22 | Ogiltigt argument, bland annat NUL i sökvägen. |
-| 27 | Filen är för stor. |
-| 28 | Slut på utrymme (`NoSpace`, ENOSPC). |
-| 35 | Tillfälligt otillgänglig (`WouldBlock`); kan också betyda tillväxt under läsningen. |
-| 45 | Filtypen stöds inte för text-I/O. |
-| 63 | Sökvägen är för lång. |
-| 66 | Katalogen är inte tom. |
-| 92 | Filinnehållet är inte giltig UTF-8. |
-| 93 | Oväntat filslut (`UnexpectedEof`). |
-| 94 | Skrivning skrev noll byte (`WriteZero`). |
+| 2 | File or directory not found. |
+| 4 | Interrupted (`Interrupted`, EINTR). |
+| 12 | Memory/string arena exhausted. |
+| 13 | Permission denied. |
+| 17 | Already exists. |
+| 21 | A directory was used as a text file. |
+| 22 | Invalid argument, including NUL in path. |
+| 27 | File is too large. |
+| 28 | Out of space (`NoSpace`, ENOSPC). |
+| 35 | Temporarily unavailable (`WouldBlock`); can also mean growth while reading. |
+| 45 | File type not supported for text I/O. |
+| 63 | Path is too long. |
+| 66 | Directory is not empty. |
+| 92 | File contents are not valid UTF-8. |
+| 93 | Unexpected end of file (`UnexpectedEof`). |
+| 94 | Write wrote zero bytes (`WriteZero`). |
 
-`IoError::would_block()` konstruerar motsvarande fel och `.is_would_block()`
-provar om felet betyder att anropet skulle ha blockerat. OS:et kan ge andra
-felkoder; `error_message` är en liten Dunder-tabell, inte hela systemets
-lokaliserade felkatalog.
+`IoError::would_block()` constructs the corresponding error and
+`.is_would_block()` tests whether the error means the call would have blocked.
+The OS may produce other error codes; `error_message` is a small Dunder table,
+not the entire localized system error catalog.
 
-## Importer och verifiering
+## Imports and verification
 
-Det exakta importnamnet `sys` väljer det medföljande biblioteket och kan
-aliaseras med `import sys as os`. Flera importer laddar det en gång och
-delar samma typidentitet, också genom `import std.sys as os`.
-För en egen lokal fil med samma namn används
-exempelvis `import .sys as local`. Vanliga moduler söks fortsatt relativt
-den importerande filen. De privata `__sys_*`-intrinsics är endast tillgängliga
-inne i det medföljande biblioteket.
+The exact import name `sys` selects the bundled library and can be aliased with
+`import sys as os`. Multiple imports load it once and share the same type
+identity, including via `import std.sys as os`. For a local file of your own
+with the same name, use for example `import .sys as local`. Regular modules are
+still resolved relative to the importing file. The private `__sys_*` intrinsics
+are only accessible inside the bundled library.
 
 ```sh
 dunder test tests/net_loopback.ddr
 ```
 
-Testsviten `tests/net_loopback.ddr` provar klocka (`sys.now_ms`), begränsade
-byte-läsningar (`ReadFile.read_bytes_limit`, `fs.ReadDir` + `.resolve_read`),
-filflöde, felkoder och icke-blockerande TCP-sockets. [Filhandtagsprov](../tests/suites/test_files.ddr).
+The test suite `tests/net_loopback.ddr` exercises the clock (`sys.now_ms`),
+bounded byte reads (`ReadFile.read_bytes_limit`, `fs.ReadDir` +
+`.resolve_read`), file flow, error codes, and non-blocking TCP sockets.
+[File handle tests](../tests/suites/test_files.ddr).
 
-Implementationens syscallnummer och stat-layout är verifierade mot
-[Apples XNU-anrop](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master)
-och [stat-definitioner](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/stat.h),
-samt tidigare macOS-körningar. Linux använder direkta systemanrop och respektive
-arkitekturs stat-layout; `sys.linux_syscall` tar Linux ARM64-kanoniska
-systemanropsnummer (som mappas om till x86-64 i x86-backend och returnerar
-`-38` för okända nummer på Linux samt `-78` på macOS). På Linux följer
-`sys.envp` libc:s aktuella `environ` när programmet redan importerar
-libc som `c` eller `libc.so.6`. Därmed ser `std.process.env`, `spawn`, `replace` och PATH-sökning
-också ändringar genom `setenv`, `unsetenv` och `clearenv`. En nullpekare
-betyder tom miljö; tidigare borttagna variabler återinförs inte från
-startstacken. Program som enbart använder systemanrop använder startstackens
-bevarade `envp` och behåller sitt statiska ELF-format. `sys.envp` ger fortsatt null
-på macOS och Windows, där `std.process` använder plattformens miljö-API. Se
-[målplattformarnas verifiering](targets.md).
-Systemanropen är en plattformsdetalj som anpassas per mål.
-Binärläsning finns som `sys.read_u8`/`read_u8_limit`/`read_u8_into` och
-katalogverktyg, länkfri öppning, metadata (`lstat`/`fstat`), `sync_dir`,
-atomiska privata filer (`temp_file`, `write_private_atomic`) samt rättighetsändringar
-(`chmod`/`set_permissions`) finns i [`std.fs`](standard.md#moduler).
+The implementation's syscall numbers and stat layout are verified against
+[Apple's XNU syscalls](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master)
+and [stat definitions](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/stat.h),
+as well as prior macOS runs. Linux uses direct syscalls and each architecture's
+stat layout; `sys.linux_syscall` takes Linux ARM64-canonical syscall numbers
+(which are remapped to x86-64 in the x86 backend and return `-38` for unknown
+numbers on Linux and `-78` on macOS). On Linux, `sys.envp` tracks libc's
+current `environ` when the program already imports libc such as `c` or
+`libc.so.6`. Consequently `std.process.env`, `spawn`, `replace`, and PATH lookup
+also observe changes made via `setenv`, `unsetenv`, and `clearenv`. A null
+pointer means an empty environment; previously removed variables are not
+restored from the startup stack. Programs that use syscalls exclusively use the
+startup stack's preserved `envp` and keep their static ELF format. `sys.envp`
+still returns null on macOS and Windows, where `std.process` uses the platform
+environment API. See [target platform verification](targets.md). Syscalls are a
+platform detail adapted per target. Binary reading is available as
+`sys.read_u8`/`read_u8_limit`/`read_u8_into`, and directory utilities, link-free
+opening, metadata (`lstat`/`fstat`), `sync_dir`, atomic private files
+(`temp_file`, `write_private_atomic`), and permission changes
+(`chmod`/`set_permissions`) are in [`std.fs`](standard.md#modules).
 
-### Filrättigheter på Windows
+### File permissions on Windows
 
-Win32-porten använder UTF-16 för sökvägar och binära fildeskriptorer.
-En vanlig fil som skapas med standardinställningen för `OpenOptions`
-(`mode` 0644) får katalogens ärvda Windows-ACL. Om `create` eller
-`create_new` kombineras med ett annat `mode` returneras
-`IoError.Unsupported` före skapandet. Detta omfattar `temp_file`,
-`write_private_atomic` och `write_private_text_atomic`, som begär 0600.
+The Win32 port uses UTF-16 for paths and binary file descriptors. A regular
+file created with the default `OpenOptions` (`mode` 0644) receives the
+directory's inherited Windows ACL. If `create` or `create_new` is combined with
+any other `mode`, `IoError.Unsupported` is returned before creation. This
+includes `temp_file`, `write_private_atomic`, and `write_private_text_atomic`,
+which request 0600.
 
-`fs.chmod`, filhandtagens `set_permissions` och `fs.sync_dir` returnerar
-också `Unsupported` på Windows. `sys.make_executable` kontrollerar att
-sökvägen finns. Windows använder filformatet när en PE-binär startas.
-Vanliga källfiler och körbara Windows-program kan läsas och skrivas med
-`sys.read_text`, `sys.write_u8` och motsvarande filhandtag.
+`fs.chmod`, file handle `set_permissions`, and `fs.sync_dir` also return
+`Unsupported` on Windows. `sys.make_executable` checks that the path exists.
+Windows uses the file format when launching a PE binary. Regular source files
+and Windows executables can be read and written with `sys.read_text`,
+`sys.write_u8`, and the corresponding file handles.
 
-Ett privat Windowskontrakt behöver en skyddad DACL vid skapandet som ger
-den skapande användarens SID läs- och skrivrätt. Innan kontraktet aktiveras
-behöver ett andra vanligt konto prova både den öppna temporära filen och
-den publicerade filen i en katalog där det kontot annars har åtkomst.
+A private Windows contract requires a protected DACL at creation time granting
+the creating user's SID read and write access. Before enabling that contract, a
+second standard account must test both the open temporary file and the
+published file in a directory where that account otherwise has access.
 [File security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
 
-Dunders Windowsbyte använder `MoveFileExW` med `MOVEFILE_REPLACE_EXISTING`
-och `MOVEFILE_WRITE_THROUGH`. Microsoft beskriver uttryckligen spolning
-för byten som utförs genom kopiering följd av borttagning.
-`REPLACEFILE_WRITE_THROUGH` saknar stöd i `ReplaceFileW`. Dunder lämnar
-därför tills vidare ingen garanti om att katalognamnet överlever strömavbrott.
+Dunder's Windows replacement uses `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`
+and `MOVEFILE_WRITE_THROUGH`. Microsoft explicitly documents flushing for
+replacements performed via copy followed by delete. `REPLACEFILE_WRITE_THROUGH`
+lacks support in `ReplaceFileW`. Dunder therefore makes no guarantee for now
+that the directory entry survives power loss.
 [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) · [ReplaceFileW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)
 
-En Apple-bundle kräver att utdatafilsystemet kan lagra POSIX-lägena
-0755 för programmet och 0644 för resurserna. Bygg bundlen på en värd
-och ett filsystem som kan sätta de rättigheterna. Windows-porten
-rapporterar fel när publiceringen begär privat mellanlagring eller
-POSIX-rättigheter.
+An Apple bundle requires the output filesystem to be able to store POSIX modes
+0755 for the executable and 0644 for resources. Build the bundle on a host and
+filesystem capable of setting those permissions. The Windows port reports an
+error when publication requests private staging or POSIX permissions.
 
-## Kapabilitetsöversikt
+## Capability overview
 
-Moduler i Dunder deklarerar använda privilegier med `capability ...` högst upp
-i källfilen, och publika funktioner kan dessutom märkas `@requires(...)`: en
-anropande modul måste då själv deklarera kapabiliteten. Själva `sys`-modulen
-deklarerar `capability unsafe, filesystem, stdio`, och dess funktioner är
-märkta därefter. Fil-, text- och klockfunktionerna i `sys` kräver alltså
-kapabiliteter: fil-I/O kräver `filesystem`, stderr kräver `stdio`, medan
-klocka, argument och process-ID inte kräver någon kapabilitet.
-Råa filbeskrivare (`sys.fd_*` och `io.fd_*_chunk`) samt råa socketanrop med
-filbeskrivare (`sys.net_read`, `sys.net_write`, `sys.net_poll`, `sys.net_close`)
-kräver `capability unsafe`, medan nätverksanropen (`sys.net_*`) kräver
-`capability network`.
-Högre standardmoduler skyddar bredare OS-operationer med uttryckliga kapabiliteter
-(`@requires(...)`) så att beroendebibliotek inte tyst kan skaffa behörighet.
+Modules in Dunder declare used privileges with `capability ...` at the top of
+the source file, and public functions can additionally be marked
+`@requires(...)`: a calling module must then also declare that capability. The
+`sys` module itself declares `capability unsafe, filesystem, stdio`, and its
+functions are annotated accordingly. Thus the file, text, and clock functions in
+`sys` require capabilities: file I/O requires `filesystem`, stderr requires
+`stdio`, whereas clock, arguments, and process ID require no capability. Raw
+file descriptors (`sys.fd_*` and `io.fd_*_chunk`) and raw socket calls taking
+file descriptors (`sys.net_read`, `sys.net_write`, `sys.net_poll`,
+`sys.net_close`) require `capability unsafe`, while the network calls
+(`sys.net_*`) require `capability network`. Higher-level standard modules guard
+broader OS operations with explicit capabilities (`@requires(...)`) so
+dependency libraries cannot silently acquire privileges.
 
-| Modul / API | Krävd kapabilitet | Exempel på operationer |
+| Module / API | Required capability | Example operations |
 | --- | --- | --- |
-| `sys` (fil-I/O) | `capability filesystem` | `sys.read`, `sys.read_text`, `sys.write_text`, `sys.append_text`, `sys.metadata`, `sys.mkdir`, `sys.rename`, `sys.remove_file`, `sys.remove_dir`, `sys.same_file`, `sys.read_u8`, `sys.write_u8`, `sys.make_executable` |
-| `sys` (stderr, klocka, argument) | `capability stdio` för `write_stderr`/`eprint`; ingen för klocka/argument | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count` |
-| `sys` & `std.io` (råa FD, råminne & systemanrop) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free` |
-| `sys` (låg-nivå-sockets) | `capability network` (samt `capability unsafe` för `net_read`/`net_write`/`net_poll`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
-| `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, samt skapande av handtagen `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create` och `File::open` |
-| `std.io` (standardströmmar) | `capability stdio` | `io.stdin()`, `io.stdout()`, `io.stderr()`, `io.read_stdin`, `io.read_stdin_bytes`, `io.read_stdin_limit` |
+| `sys` (file I/O) | `capability filesystem` | `sys.read`, `sys.read_text`, `sys.write_text`, `sys.append_text`, `sys.metadata`, `sys.mkdir`, `sys.rename`, `sys.remove_file`, `sys.remove_dir`, `sys.same_file`, `sys.read_u8`, `sys.write_u8`, `sys.make_executable` |
+| `sys` (stderr, clock, arguments) | `capability stdio` for `write_stderr`/`eprint`; none for clock/arguments | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count` |
+| `sys` & `std.io` (raw FDs, raw memory & syscalls) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free` |
+| `sys` (low-level sockets) | `capability network` (plus `capability unsafe` for `net_read`/`net_write`/`net_poll`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
+| `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, and creating handles `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create`, and `File::open` |
+| `std.io` (standard streams) | `capability stdio` | `io.stdin()`, `io.stdout()`, `io.stderr()`, `io.read_stdin`, `io.read_stdin_bytes`, `io.read_stdin_limit` |
 | `std.net` | `capability network` | `TcpListener::listen`/`listen_addr`, `TcpStream::connect*`, `UdpSocket::bind`, `net.resolve` |
 | `std.process` | `capability process` | `Command::spawn`/`exec`, `Executable::grant`, `process.run`, `process.replace`, `process.env` |
 | `std.dl`, `std.alloc.RawAllocator`, FFI | `capability unsafe` | `dl.open`/`dl.symbol` (`Library::open`/`symbol`), `RawAllocator::alloc`/`dealloc`, `extern`, `addr`, `ptr`, `bytes_view` |
 
-Observera att även `sys.read_text` och `sys.write_text` nu kräver
-`capability filesystem` hos anroparen (`@requires(filesystem)` i
-`sys.ddr`): filåtkomst är inte längre fri bara för att den sker som ett
-öppna/stäng-engångsanrop. `std.fs` exponerar dessutom katalogtraversering,
-rekursiv radering och delegeringsbara fil-/kataloghandtag
-(`ReadFile`, `WriteFile`, `ReadDir`). För att välja sökväg med `grant`
-behöver modulen `capability filesystem`. En annan modul kan sedan ta
-emot handtaget och använda dess läs- eller skrivmetoder direkt. Dessa
-returnerar `Result<T, sys.IoError>`. Byt exempelvis `input.read().value`
-mot `input.read()?` och `output.write(text).ok` mot
-`output.write(text).is_ok()` eller `output.write(text)?`.
-[Filhandtag och deras sökvägssemantik](ffi.md#filåtkomst-genom-delegerade-handtag)
+Note that `sys.read_text` and `sys.write_text` now also require
+`capability filesystem` in the caller (`@requires(filesystem)` in `sys.ddr`):
+file access is no longer free simply because it occurs as a one-shot open/close
+call. `std.fs` additionally exposes directory traversal, recursive deletion,
+and delegatable file/directory handles (`ReadFile`, `WriteFile`, `ReadDir`). To
+choose a path with `grant`, the module needs `capability filesystem`. Another
+module can then receive the handle and call its read or write methods directly.
+These return `Result<T, sys.IoError>`. For example, replace `input.read().value`
+with `input.read()?` and `output.write(text).ok` with `output.write(text).is_ok()`
+or `output.write(text)?`.
+[File handles and their path semantics](ffi.md#file-access-through-delegated-handles)

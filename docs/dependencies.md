@@ -1,6 +1,6 @@
-# Beroenden i `dunder.toml`
+# Dependencies in `dunder.toml`
 
-Ett projekt anger importerbara källbibliotek under `[dependencies]`:
+A project declares importable source libraries under `[dependencies]`:
 
 ```toml
 name = "app"
@@ -9,87 +9,88 @@ root = "src/main.ddr"
 test_root = "tests/suite.ddr"
 
 [dependencies]
-matematik = { git = "https://github.com/ditt-team/dunder-matematik.git" }
-verktyg = { path = "../verktyg" }
+math = { git = "https://github.com/your-team/dunder-math.git" }
+tools = { path = "../tools" }
 ```
 
-Byt exempeladressen mot ett riktigt repo. Källan kan ligga på GitHub eller en
-annan Git-server; HTTPS och SSH använder den installerade Git-klientens vanliga
-autentisering. Git måste finnas i `PATH` när projektet har Git-beroenden.
-Projekt med enbart lokala beroenden behöver inte Git.
+Replace the example URL with a real repository. The source can be hosted on
+GitHub or another Git server; HTTPS and SSH use the installed Git client's
+standard authentication. Git must be in `PATH` when the project has Git
+dependencies. Projects with only local dependencies do not require Git.
 
-Importnamnet är nyckeln i manifestet, exempelvis `import matematik`. Det måste
-vara en Dunder-identifierare och får inte vara `std` eller `sys`. Bibliotekets
-`dunder.toml` anger dess `root`, som kan vara en biblioteksmodul utan `main`:
+The import name is the key in the manifest, for example `import math`. It must
+be a Dunder identifier and must not be `std` or `sys`. The library's
+`dunder.toml` specifies its `root`, which can be a library module without `main`:
 
 ```toml
 root = "src/lib.ddr"
 ```
 
-Biblioteksmanifest behöver inget `name`. Det valfria toppnivåfältet `version`
-(skapas också av `dunder init`) används bland annat i `Info.plist` för macOS
-`.app`-paket. `import matematik` läser rotmodulen;
-`import matematik.algebra` läser `algebra.ddr` i rotmodulens katalog. Saknas
-manifest kan katalogens moduler användas genom explicita submodulimporter.
+Library manifests do not need a `name`. The optional top-level `version` field
+(also created by `dunder init`) is used, among other places, in `Info.plist` for
+macOS `.app` bundles. `import math` reads the root module; `import math.algebra`
+reads `algebra.ddr` in the root module's directory. If a manifest is absent, the
+directory's modules can be used via explicit submodule imports.
 
-## Kapabiliteter
+## Capabilities
 
-Ett paket som deklarerar en kapabilitet i en importerad modul behöver få den
-beviljad i det importerande paketets manifest. Ange den under `capabilities`
-på beroendet. Exemplet ger biblioteket rätt att använda filsystemet.
+A package that declares a capability in an imported module must have it granted
+in the importing package's manifest. Specify it under `capabilities` on the
+dependency. The example grants the library permission to use the filesystem.
 
 ```toml
 [dependencies]
-bildlasare = { path = "../bildlasare", capabilities = ["filesystem"] }
+imageloader = { path = "../imageloader", capabilities = ["filesystem"] }
 ```
 
-Tillåtna namn är `filesystem`, `network`, `process`, `stdio` och `unsafe`.
-En utelämnad lista ger en tom uppsättning. För en transitiv import måste
-kapabiliteten vara beviljad längs hela beroendekedjan.
+Allowed names are `filesystem`, `network`, `process`, `stdio`, and `unsafe`. An
+omitted list yields an empty set. For a transitive import, the capability must
+be granted along the entire dependency chain.
 
-För beroenden som länkar nativa bibliotek via `@link(...)` krävs dessutom en
-uttrycklig tillåtelselista i `native_libs` (standard `[]`, eller `["*"]` för
-obegränsad länkning):
+Dependencies that link native libraries via `@link(...)` also require an
+explicit allowlist in `native_libs` (default `[]`, or `["*"]` for unrestricted
+linking):
 
 ```toml
 [dependencies]
 sqlite = { path = "../dunder/packages/sqlite", capabilities = ["filesystem", "unsafe"], native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"] }
 ```
 
-Se [FFI och manifestpolicy](ffi.md) för `[native]`-, `[native.libs.*]`-,
-`[target.<mål>.native]`- och `[app]`-sektionerna.
+See [FFI and manifest policy](ffi.md) for the `[native]`, `[native.libs.*]`,
+`[target.<target>.native]`, and `[app]` sections.
 
-## Välj en Git-version
+## Selecting a Git version
 
-En Git-källa får ha högst en av `branch`, `tag` och `rev`:
+A Git source may have at most one of `branch`, `tag`, and `rev`:
 
 ```toml
 [dependencies]
-gren = { git = "https://github.com/ditt-team/bibliotek.git", branch = "main" }
-utgava = { git = "https://github.com/ditt-team/annat.git", tag = "v1.2.0" }
-exakt = { git = "https://github.com/ditt-team/tredje.git", rev = "0123456789abcdef0123456789abcdef01234567" }
-underpaket = { git = "https://github.com/ditt-team/monorepo.git", branch = "main", subdir = "packages/http" }
+branch = { git = "https://github.com/your-team/library.git", branch = "main" }
+release = { git = "https://github.com/your-team/other.git", tag = "v1.2.0" }
+exact = { git = "https://github.com/your-team/third.git", rev = "0123456789abcdef0123456789abcdef01234567" }
+subpkg = { git = "https://github.com/your-team/monorepo.git", branch = "main", subdir = "packages/http" }
 ```
 
-För monorepon kan `subdir` ange en relativ underkatalog inom Git-utcheckningen
-där beroendets `dunder.toml` och källkod ligger (utan `..` eller ledande `/`).
-Låset lagrar den lösta commiten och katalogen för samma Git-källa.
-Utan väljare används repots standardgren. `rev` kan vara en Git-revision, men
-en full commitidentifierare ger en bestämd källa redan i manifestet.
-`path` och `git` kan inte kombineras. Lokala sökvägar är relativa till
-manifestets katalog; den korta formen `verktyg = "../verktyg"` fungerar också.
-Inline-tabeller skrivs på en rad. Värden kan vara vanliga dubbelt citerade
-TOML-strängar eller enkelt citerade litterala strängar. Kommentarer utanför
-strängarna börjar med `#`.
+For monorepos, `subdir` can specify a relative subdirectory within the Git
+checkout where the dependency's `dunder.toml` and source code reside (without
+`..` or a leading `/`). The lockfile stores the resolved commit and directory
+for the same Git source. Without a selector, the repository's default branch is
+used. `rev` can be any Git revision, though a full commit identifier fixes the
+source already in the manifest. `path` and `git` cannot be combined. Local paths
+are relative to the manifest's directory; the short form `tools = "../tools"`
+also works. Inline tables are written on one line. Values can be standard
+double-quoted TOML strings or single-quoted literal strings. Comments outside
+strings begin with `#`.
 
-## Låsfil och uppdatering
+## Lockfile and updates
 
-Första lyckade upplösningen av hela beroendegrafen skriver `dunder.lock` i
-rotprojektet. Låset innehåller Git-adress, väljare och full commitidentifierare
-för varje direkt och transitiv Git-källa. Checka in filen tillsammans med
-`dunder.toml`. Bibliotekens egna låsfiler används inte av konsumentprojektet.
+The first successful resolution of the entire dependency graph writes
+`dunder.lock` in the root project. The lockfile contains the Git URL, selector,
+and full commit identifier for every direct and transitive Git source. Check the
+file in alongside `dunder.toml`. A library's own lockfiles are not used by the
+consuming project.
 
-Vanliga byggen behåller låsta commits även om grenen eller taggen flyttas:
+Normal builds preserve locked commits even if the branch or tag moves:
 
 ```sh
 dunder build
@@ -98,59 +99,61 @@ dunder test --offline --locked
 dunder update
 ```
 
-`dunder update` löser källorna på nytt och uppdaterar låsfilen utan att
-kompilera programmet. En fixerad `rev` fortsätter peka på samma commit.
-Ändrade eller borttagna krav återspeglas i låsfilen vid nästa upplösning.
-Fel i manifest, saknade källor, beroendecykler eller namnkonflikter lämnar den
-tidigare låsfilen orörd. Programutdata publiceras först efter ett lyckat bygge.
+`dunder update` resolves sources again and updates the lockfile without
+compiling the program. A pinned `rev` continues to point to the same commit.
+Changed or removed requirements are reflected in the lockfile on the next
+resolution. Manifest errors, missing sources, dependency cycles, or name
+conflicts leave the previous lockfile untouched. Program output is published
+only after a successful build.
 
-`--locked` avvisar en upplösning som behöver ändra låsfilen. En saknad låsfil
-med Git-beroenden är också ett fel. Flaggan förbjuder inte nätverk; en låst
-commit kan behöva hämtas om den inte redan finns lokalt.
+`--locked` rejects a resolution that needs to modify the lockfile. A missing
+lockfile with Git dependencies is also an error. The flag does not forbid
+network access; a locked commit may need to be fetched if it is not already
+present locally.
 
-`--offline` förbjuder hämtning och kräver att källan finns i den lokala cachen.
-Flaggan kan kombineras med `--locked` och användas med `build`, `run`, `check`,
-`test`, `build-tests`, `install` och `update`.
+`--offline` forbids fetching and requires the source to be in the local cache.
+The flag can be combined with `--locked` and used with `build`, `run`, `check`,
+`test`, `build-tests`, `install`, and `update`.
 
-## Cache och transitiva beroenden
+## Cache and transitive dependencies
 
-Git-källorna lagras i en delad cache under `$DUNDER_HOME/git` (eller
-`~/.dunder/git` när `DUNDER_HOME` saknas, respektive `%USERPROFILE%/.dunder/git`
-på Windows när `HOME` saknas); utan någon av miljövariablerna används
-rotprojektets `build/.dunder/git`. Varje checkout har en bestämd,
-frikopplad commit. Källorna ska inte redigeras där; använd
-`path` för ett bibliotek som du utvecklar lokalt. En ändrad cache-checkout
-avvisas. Cachen kan tas bort och återskapas från manifest och låsfil.
-Samtidiga upplösningar i samma projekt samordnas innan cachen och låsfilen
-publiceras.
+Git sources are stored in a shared cache under `$DUNDER_HOME/git` (or
+`~/.dunder/git` when `DUNDER_HOME` is unset, or `%USERPROFILE%/.dunder/git` on
+Windows when `HOME` is unset); when none of those environment variables are set,
+the root project's `build/.dunder/git` is used. Each checkout is at a fixed,
+detached commit. Sources must not be edited there; use `path` for a library you
+are developing locally. A modified cache checkout is rejected. The cache can be
+deleted and recreated from the manifest and lockfile. Concurrent resolutions in
+the same project are coordinated before the cache and lockfile are published.
 
-Ett bibliotek kan ha egna `[dependencies]`, även blandningar av Git-källor
-och lokala underkataloger. Lokala beroenden och manifestets `root` i en
-Git-checkout måste stanna inom samma checkout, även genom symboliska länkar.
-Alla importer går genom Dunders vanliga modul- och kapabilitetskontroll.
-Upplösningen kör inga byggskript, Git-hooks eller submodulbyggen.
+A library can have its own `[dependencies]`, including mixtures of Git sources
+and local subdirectories. Local dependencies and the manifest's `root` inside a
+Git checkout must stay within the same checkout, even through symbolic links.
+All imports go through Dunder's regular module and capability checks.
+Resolution executes no build scripts, Git hooks, or submodule builds.
 
-Varje paket har en egen isolerad beroendenamnrymd och ser endast de namn som
-deklareras i det egna `[dependencies]`. Två olika paket kan binda samma
-importnamn till olika källor eller versioner i samma bygge utan att kollidera,
-och transitiva beroenden läcker inte in i rotpaketets namnrymd. Däremot ger
-dubbla nycklar inom samma `dunder.toml` och cykler mellan paket fel innan
-kompileringen börjar.
+Each package has its own isolated dependency namespace and sees only the names
+declared in its own `[dependencies]`. Two different packages can bind the same
+import name to different sources or versions in the same build without
+colliding, and transitive dependencies do not leak into the root package's
+namespace. However, duplicate keys within the same `dunder.toml` and cycles
+between packages cause errors before compilation begins.
 
-## Körbara exempel
+## Runnable examples
 
-Kör `dunder --list-examples` för att visa ett namn per rad. Kommandot utgår
-från närmaste `dunder.toml` och kan köras offline. Även `dunder run --example`
-utan namn visar vilka exempel du kan välja.
+Run `dunder --list-examples` to display one name per line. The command starts
+from the nearest `dunder.toml` and can be run offline. `dunder run --example`
+without a name also lists the available examples.
 
-Ett eget projekt under `examples/<namn>/dunder.toml` kan köras direkt från
-huvudprojektet med `dunder run --example <namn>`. Katalognamnet är namnet
-på kommandoraden. Dunder använder exempelprojektets `root`, beroenden,
-kapabiliteter och låsfil. Argument efter `--` skickas till programmet.
+A standalone project under `examples/<name>/dunder.toml` can be run directly
+from the main project with `dunder run --example <name>`. The directory name is
+the name on the command line. Dunder uses the example project's `root`,
+dependencies, capabilities, and lockfile. Arguments after `--` are passed to the
+program.
 
-För exempel som delar huvudprojektets manifest, ange rotfilerna under
-`[examples]`. En uttrycklig post har företräde om en exempelprojektkatalog
-har samma namn.
+For examples that share the main project's manifest, specify the root files
+under `[examples]`. An explicit entry takes precedence if an example project
+directory has the same name.
 
 ```toml
 name = "app"
@@ -158,14 +161,14 @@ root = "src/main.ddr"
 test_root = "tests/suite.ddr"
 
 [dependencies]
-verktyg = { path = "../verktyg" }
+tools = { path = "../tools" }
 
 [examples]
 atlas = "examples/atlas.ddr"
 ```
 
-Välj exempel med `--example <namn>` eller `--example=<namn>` vid `build`, `run`,
-`check` och `install`.
+Select an example with `--example <name>` or `--example=<name>` during `build`,
+`run`, `check`, and `install`.
 
 ```sh
 dunder run --example atlas -- arg1
@@ -173,51 +176,64 @@ dunder build --example atlas
 dunder check --example atlas
 ```
 
-En sökväg i `[examples]` tolkas relativt manifestets katalog och använder
-det projektets beroendegraf och `dunder.lock` (inklusive `--offline` och `--locked`). Utan
-`-o` skrivs utdata till `build/<mål>/examples/<namn>` (med `.wasm` för
-`wasm32`/`wasm32-wasi`, `.exe` för `x86_64-windows` och `.app` med `--app`), så exempel med samma filnamn inte kolliderar
-med varandra eller med huvudprogrammet. `root` och `test_root` fortsätter att
-vara standardvalen när `--example` utelämnas.
+A path in `[examples]` is resolved relative to the manifest's directory and uses
+that project's dependency graph and `dunder.lock` (including `--offline` and
+`--locked`). Without `-o`, output is written to
+`build/<target>/examples/<name>` (with `.wasm` for `wasm32`/`wasm32-wasi`,
+`.exe` for `x86_64-windows`, and `.app` with `--app`), so examples with the same
+filename do not collide with each other or with the main program. `root` and
+`test_root` remain the defaults when `--example` is omitted.
 
-Exempelnamn består av ASCII-bokstäver, siffror, `_` och `-` utan inledande
-`-`. `--example` kan inte kombineras med en positionell `.ddr`-fil.
+Example names consist of ASCII letters, digits, `_`, and `-` without a leading
+`-`. `--example` cannot be combined with a positional `.ddr` file.
 
-### Tab-komplettering i zsh
+### Tab completion in zsh
 
-Lägg raden i `~/.zshrc`, eller kör den direkt i zsh för att aktivera
-komplettering i det öppna skalet.
+Add this line to `~/.zshrc`, or run it directly in zsh to enable completion in
+the current shell:
 
 ```zsh
 eval "$(dunder shim zsh)"
 ```
 
-Tryck Tab efter `dunder ` för att se kommandon. Efter `dunder run --example `
-föreslår Tab exempel från projektet där du står. Skriv början av ett namn
-och tryck Tab för att fylla i det. Samma komplettering finns för `build`,
-`check` och `install`. Om `$SHELL` pekar på zsh kan du utelämna `zsh`
-från `dunder shim zsh`.
+Press Tab after `dunder ` to see commands. After `dunder run --example `, Tab
+suggests examples from the project in the current directory. Type the beginning
+of a name and press Tab to complete it. The same completion is available for
+`build`, `check`, and `install`. If `$SHELL` points to zsh, you can omit `zsh`
+from `dunder shim zsh`.
 
-## Körning, installation och tester
+## Running, installing, and testing
 
-- **Binärnamn i `build/` från `dunder.toml`:** Utan `-o` döps projektets
-  färdigbyggda binär under `build/<mål>/<namn>` efter paketets `name` i
-  `dunder.toml` (med `.wasm` för `wasm32`/`wasm32-wasi`, `.exe` för
-  `x86_64-windows` och `.app` med `--app`) i stället
-  för källfilens stamnamn (`main`).
-- **Arbetskatalog vid `dunder run`:** När `dunder run` startar den byggda
-  binären körs programmet alltid i anroparens aktuella arbetskatalog (även vid
-  körning av `dunder.toml`, `--example` eller en fil i en annan katalog), så
-  relativa filsökvägar och argument tolkas likadant som när binären körs direkt.
-- **`dunder init [namn] [--lib]`:** Skapar ett nytt projekt (eller ett bibliotek med `--lib`) med `dunder.toml`, `src/main.ddr` (respektive `src/lib.ddr`) och `tests/suite.ddr`.
-- **`dunder clean [--all]`:** Tar bort byggartefakter under `build/`. Utan flagga sparas cachen i `build/.dunder`; `--all` tar bort hela `build/`.
-- **`dunder install`:** Bygger projektets binär (eller ett valt `--example`
-  respektive en positionell `.ddr`-fil) för värdplattformen och installerar den
-  atomiskt som `<namn>` i målkatalogen. Utan `--dir` eller `--prefix` används
-  samma katalog som `dunder`-binären (när den startats via `PATH` eller sökväg);
-  med `--dir=KATALOG` (eller `--dir KATALOG`) respektive `--prefix=PREFIX`
-  (eller `--prefix PREFIX`) installeras den i `KATALOG` eller `PREFIX/bin`.
-- `dunder test` kör varje test i det importerade källträdet en gång per kanonisk fil. Tester i importerade tredjepartspaket ingår och rapporteras med sin sökväg. Standardbibliotekets egna tester körs när biblioteket testas direkt.
-- Paketet `packages/zlib` avkodar en zlib-ström med `decompress(input, max_bytes) -> Result<[]u8, string>`. Gränsen gäller antalet okomprimerade byte. Ett tomt resultat ryms vid gränsen noll. Avkodaren kontrollerar Adler-32 och avvisar förinställda ordlistor. [Paket och tester](../packages/zlib)
+- **Binary name in `build/` from `dunder.toml`:** Without `-o`, the project's
+  built binary under `build/<target>/<name>` is named after the package's `name`
+  in `dunder.toml` (with `.wasm` for `wasm32`/`wasm32-wasi`, `.exe` for
+  `x86_64-windows`, and `.app` with `--app`) instead of the source file's stem
+  (`main`).
+- **Working directory during `dunder run`:** When `dunder run` launches the
+  built binary, the program always runs in the caller's current working
+  directory (even when running `dunder.toml`, `--example`, or a file in another
+  directory), so relative file paths and arguments are interpreted the same way
+  as when the binary is run directly.
+- **`dunder init [name] [--lib]`:** Creates a new project (or a library with
+  `--lib`) with `dunder.toml`, `src/main.ddr` (or `src/lib.ddr`), and
+  `tests/suite.ddr`.
+- **`dunder clean [--all]`:** Removes build artifacts under `build/`. Without
+  flags, the cache in `build/.dunder` is preserved; `--all` removes all of
+  `build/`.
+- **`dunder install`:** Builds the project's binary (or a selected `--example`
+  or positional `.ddr` file) for the host platform and installs it atomically as
+  `<name>` in the target directory. Without `--dir` or `--prefix`, the same
+  directory as the `dunder` binary is used (when launched via `PATH` or path);
+  with `--dir=DIR` (or `--dir DIR`) or `--prefix=PREFIX` (or `--prefix PREFIX`),
+  it is installed into `DIR` or `PREFIX/bin`.
+- `dunder test` runs every test in the imported source tree once per canonical
+  file. Tests in imported third-party packages are included and reported with
+  their path. The standard library's own tests run when the library is tested
+  directly.
+- The `packages/zlib` package decodes a zlib stream with
+  `decompress(input, max_bytes) -> Result<[]u8, string>`. The limit applies to
+  the number of uncompressed bytes. An empty result fits at a limit of zero. The
+  decoder checks Adler-32 and rejects preset dictionaries.
+  [Package and tests](../packages/zlib)
 
-[`Manifestparser`](../selfhost/driver/manifest.ddr) · [`CLI`](../selfhost/driver/cli.ddr)
+[`Manifest parser`](../selfhost/driver/manifest.ddr) · [`CLI`](../selfhost/driver/cli.ddr)

@@ -1,13 +1,13 @@
-# Isolerade uppgifter
+# Isolated tasks
 
-`task scope`, `.spawn` och `.join()` använder OS-trådar (`pthread_create` /
-`pthread_join`). På ARM64/macOS (`libc`, med 8 MiB stack per arbetartråd),
-ARM64/Linux (`libpthread`) och x86-64/Linux (`libpthread`) skapas en ny tråd
-per `.spawn(...)`-anrop. Flertrådig `task scope`-kodgenerering för
-`x86_64-windows` är ännu inte inkopplad i backend (`!ctx.is_win64`). Nåbara
-taskoperationer på wasm-målen (`wasm32`, `wasm32-wasi`) avvisas före
-kodemission, och `--runtime-profile` avvisar varje kompilerad funktionskropp
-som innehåller `task scope`.
+`task scope`, `.spawn`, and `.join()` use OS threads (`pthread_create` /
+`pthread_join`). On ARM64/macOS (`libc`, with an 8 MiB stack per worker thread),
+ARM64/Linux (`libpthread`), and x86-64/Linux (`libpthread`), a new thread is
+created per `.spawn(...)` call. Multithreaded `task scope` code generation for
+`x86_64-windows` is not yet wired into the backend (`!ctx.is_win64`). Reachable
+task operations on the Wasm targets (`wasm32`, `wasm32-wasi`) are rejected before
+code emission, and `--runtime-profile` rejects any compiled function body that
+contains `task scope`.
 
 ```dunder
 fn sum(values: []i64) -> i64 {
@@ -26,24 +26,24 @@ fn main() {
 }
 ```
 
-Programmet skriver `6` och `30`. Om kapaciteten utelämnas i `task scope jobs { ... }`
-(eller `task scope jobs(shared cfg) { ... }`) används standardvärdet `4`;
-med explicit parameter anges ett positivt `i32`-värde `task scope jobs(N)`
-(värden under `1` ger fällan `112`). Kapaciteten dimensionerar scopets
-arbetsyteplatser (`clamp(N, 1, 16)`), medan varje `.spawn(...)` allokerar en
-egen `TaskNode` och startar en arbetartråd som sedan inväntas vid `.join()`
-eller vid scopets stängning (`TaskScopeJoin`). Ett fristående uttryckssatsanrop
-`jobs.spawn(worker, arg)` (eller `jobs.spawn(worker)`) där `worker` returnerar
-`()` körs utan resultat­handtag och inväntas vid `TaskScopeJoin`.
-`jobs.wait_any(&tasks)` tar en `[]Task<T>` (eller lån därav) och returnerar
-indexet för första färdiga jobbet, eller `-1` för en tom lista.
+The program prints `6` and `30`. If the capacity is omitted in
+`task scope jobs { ... }` (or `task scope jobs(shared cfg) { ... }`), the default
+value `4` is used; with an explicit parameter, a positive `i32` value is given as
+`task scope jobs(N)` (values below `1` trigger trap `112`). The capacity sizes
+the scope's workspace slots (`clamp(N, 1, 16)`), while each `.spawn(...)`
+allocates its own `TaskNode` and starts a worker thread that is later joined by
+`.join()` or when the scope closes (`TaskScopeJoin`). A standalone expression
+statement call `jobs.spawn(worker, arg)` (or `jobs.spawn(worker)`) where
+`worker` returns `()` runs without a result handle and is awaited at
+`TaskScopeJoin`. `jobs.wait_any(&tasks)` takes a `[]Task<T>` (or a borrow of it)
+and returns the index of the first completed job, or `-1` for an empty list.
 
-### Kapabilitetsstyrda I/O-scopes och konfigurerbar arenastorlek
+### Capability-gated I/O scopes and configurable arena size
 
-Rena beräkningsscopes (`task scope jobs`) förbjuder I/O och osäkra anrop.
-Ett scope kan i stället uttryckligen bevilja delmängder av modulens egna
-kapabiliteter (`filesystem`, `network`, `process`, `stdio`) och valfri
-arenastorlek per arbetare med:
+Pure computation scopes (`task scope jobs`) forbid I/O and unsafe calls. A scope
+can instead explicitly grant subsets of the module's own capabilities
+(`filesystem`, `network`, `process`, `stdio`) and an optional per-worker arena
+size with:
 
 ```dunder
 capability network, filesystem
@@ -58,48 +58,52 @@ fn main() {
 }
 ```
 
-Granskade bindningar i `std.net`, `std.fs`, `std.crypto`, `std.time`,
-`std.sync` och paketet `sqlite` är märkta `@thread_safe` så de får anropas från
-arbetare med motsvarande beviljade kapabilitet, medan godtycklig C-FFI fortfarande
-avvisas utan `unsafe`. `arena <storlek>` kontrolleras av frontenden men fungerar
-i 1.0.0 som en rådgivande klausul (varje arbetartråd allokerar i stället sin
-egen `ThreadArena` vid behov). För koordinering i minnet utan delad muterbar heap
-erbjuder [`std.sync`](standard.md#moduler) begränsade kanaler via `channel<T>(kapacitet)`
-(`Sender<T>`/`Receiver<T>` samt `select2`/`select2_cancel`), uppdaterbara frysta
-ögonblicksbilder (`Published<T>` och `ReadGuard<T>`), `Semaphore`, `CancelToken`
-(kopplad till [`std.signal`](standard.md#moduler)) samt skalära `AtomicI64` och `AtomicBool`.
+Audited bindings in `std.net`, `std.fs`, `std.crypto`, `std.time`, `std.sync`,
+and the `sqlite` package are marked `@thread_safe` so they may be called from
+workers with the corresponding granted capability, whereas arbitrary C FFI is
+still rejected without `unsafe`. `arena <size>` is checked by the frontend, but
+in 1.0.0 acts as an advisory clause (each worker thread allocates its own
+`ThreadArena` on demand instead). For in-memory coordination without a shared
+mutable heap, [`std.sync`](standard.md#modules) provides bounded channels via
+`channel<T>(capacity)` (`Sender<T>`/`Receiver<T>` and `select2`/`select2_cancel`),
+updatable frozen snapshots (`Published<T>` and `ReadGuard<T>`), `Semaphore`,
+`CancelToken` (integrated with [`std.signal`](standard.md#modules)), and scalar
+`AtomicI64` and `AtomicBool`.
 
-Resultatvärden sparas tills scopet avslutas eller tas över en gång av `.join()`.
+Result values are retained until the scope ends or are taken over once by
+`.join()`.
 
-## Ägare och resultathandtag
+## Owners and result handles
 
-Scopet äger jobbens dispatchgrupper, workerarenor och väntande resultat.
-Det väntar alltid in alla aktiva jobb och avmappar workerarenorna i strikt
-**LIFO-upprullningsordning** — **innan** yttre `defer`-block och yttre
-`@resource(dispose)`-metoder körs eller föräldraägda värden släpps.
-Detta gäller vanlig blockutgång, `return`, `?`, `break` och `continue`. Ett
-resultat som aldrig efterfrågas behöver inte kopieras tillbaka från arbetaren.
+The scope owns the jobs' dispatch groups, worker arenas, and pending results.
+It always waits for all active jobs and unmaps worker arenas in strict **LIFO
+unwinding order** — **before** outer `defer` blocks and outer
+`@resource(dispose)` methods run or parent-owned values are dropped. This applies
+to normal block exit, `return`, `?`, `break`, and `continue`. A result that is
+never requested does not need to be copied back from the worker.
 
-`Task<R>` är ett typat, 8 byte stort flyttbart handtag (`move_only`, ej `Clone`).
-Det kräver ingen egen heapallokering, kan lagras i arrayer (`[]Task<R>`) och `Option<Task<R>>`
-och flyttas in i funktioner som tar `move Task<R>`, medan `for t in move tasks` flyttar ut elementen ett i taget.
-`task.join()` konsumerar handtaget enligt Dunders vanliga ägarskaps- och flyttregler:
-ett andra `.join()`, försök att anropa `.join()` via `&Task<R>`, `tasks[i].join()` utan `.remove(i)`
-eller `task.clone()` stoppas redan vid kompilering.
-Resultatvärdet flyttas till anroparen och överlever scopet precis som andra ägda värden.
+`Task<R>` is a typed, 8-byte movable handle (`move_only`, not `Clone`). It
+requires no heap allocation of its own, can be stored in arrays (`[]Task<R>`)
+and `Option<Task<R>>`, and can be moved into functions taking `move Task<R>`,
+while `for t in move tasks` moves elements out one at a time. `task.join()`
+consumes the handle under Dunder's ordinary ownership and move rules: a second
+`.join()`, attempting to call `.join()` through `&Task<R>`, `tasks[i].join()`
+without `.remove(i)`, or `task.clone()` is stopped at compile time. The result
+value is moved to the caller and outlives the scope just like other owned
+values.
 
-Om ett `Task<R>`-handtag lämnas tillbaka ut ur ett redan stängt `task scope` kontrollerar
-`.join()` stängningsflaggan i scopehuvudet (`[scope_hdr + 72]`) och avslutar kontrollerat med status `112`
-i stället för att läsa friat minne. Scope-namnet är en lexikal kapabilitet som bara får
-användas med `.spawn(...)` och `.wait_any(...)`; det får inte kopieras, lånas eller
-lämna sitt block.
+If a `Task<R>` handle is returned out of an already-closed `task scope`,
+`.join()` checks the closed flag in the scope header (`[scope_hdr + 72]`) and
+exits cleanly with status `112` instead of reading freed memory. The scope name
+is a lexical capability that may only be used with `.spawn(...)` and
+`.wait_any(...)`; it cannot be copied, borrowed, or escape its block.
 
-Vanliga workerparametrar läser lånade snapshots. `move`-parametrar tar över
-sin jobbägda indata. `.spawn` och delade taskdata är uttryckliga gränser för
-isolering: runtime kan behöva kopiera data mellan separata workerarenor.
-Dessa isoleringskopior är skilda från vanliga funktionsanrop, som lånar.
+Ordinary worker parameters read borrowed snapshots. `move` parameters take over
+their job-owned input. `.spawn` and shared task data are explicit isolation
+boundaries: the runtime may need to copy data between separate worker arenas.
+These isolation copies are distinct from ordinary function calls, which borrow.
 
-## Återanvändbar arbetsyta
+## Reusable workspace
 
 ```dunder
 struct Workspace { values: []i32 }
@@ -120,67 +124,69 @@ fn main() {
 }
 ```
 
-Det andra argumentet till scopet är en namngiven säker funktion utan
-parametrar som returnerar ett ägt record. Runtimen anropar den en gång per
-skapad workerarena. När ett jobb i samma scope får en ledig arena får det
-också exklusiv tillgång till dess arbetsyta genom sin andra parameter.
-Fältens värden och arraykapacitet finns kvar när nästa jobb börjar. Vilken
-arena ett jobb får beror på kapacitet och insamlingsordning. Beräkningar som
-ska ge samma svar vid olika workerantal behöver återställa sitt lokala
-analystillstånd inför jobbet.
+The second argument to the scope is a named safe function with no parameters
+that returns an owned record. The runtime calls it once per created worker
+arena. When a job in the same scope receives a free arena, it also gains
+exclusive access to its workspace through its second parameter. Field values and
+array capacity persist when the next job begins. Which arena a job receives
+depends on capacity and collection order. Computations that must produce the
+same answer across different worker counts need to reset their local analysis
+state before the job.
 
-Arbetsytan skapas och stannar i workerarenan. Kompilatorn kontrollerar
-initialiserarens transitiva effekter och alla lagrade typer, även i opaque
-records. Tal, lokala strängar, enums (inklusive payload-enums som `Result`),
-tillåtna arrayer, recordfält samt `@resource(dispose)`-fält som ägs per
-arbetare (exempelvis en egen `sqlite.Database`-koppling) stöds — de sistnämnda
-får sin `dispose()` körd på ägartråden när scopet stängs. Däremot avvisas
-adresser, lokala lån, callbacks och taskhandtag. Separata scope äger separata arbetsytor.
+The workspace is created and stays in the worker arena. The compiler checks the
+initializer's transitive effects and all stored types, even in opaque records.
+Numbers, local strings, enums (including payload enums such as `Result`),
+allowed arrays, record fields, and `@resource(dispose)` fields owned per worker
+(for example, a dedicated `sqlite.Database` connection) are supported — the
+latter have their `dispose()` run on the owner thread when the scope closes. By
+contrast, addresses, local borrows, callbacks, and task handles are rejected.
+Separate scopes own separate workspaces.
 
-## Gemensam läsbar indata
+## Shared readable input
 
-`task scope jobs(limit, shared world)` (eller `task scope jobs(shared world)` med
-standardkapacitet `4`) tar en egen isolerad snapshot av `world`
-när scopet öppnas. Värdet måste uppfylla **`Sendable + Sync`** (exempelvis en
-transparent post eller en `opaque struct` med verifierad `impl Sendable`/`impl Sync`,
-som `Map<string, []string>`). Samma krav **`T: Sendable + Sync`** gäller
-`std.sync.Published<T>` så att icke-trådsäkra resurser som `fs.File`, `TcpStream`
-eller `sqlite.Database` aldrig kan delas via samtidiga `&T`-lån.
-Varje worker får samma snapshot som sista parametern `world: &World`. För ett
-scope med arbetsyta skrivs `task scope jobs(limit, initialize, shared world)`
-och parametrarna blir `(input: Job, workspace: &mut Workspace, world: &World)`.
+`task scope jobs(limit, shared world)` (or `task scope jobs(shared world)` with
+default capacity `4`) takes its own isolated snapshot of `world` when the scope
+opens. The value must satisfy **`Sendable + Sync`** (for example, a transparent
+record or an `opaque struct` with verified `impl Sendable`/`impl Sync`, such as
+`Map<string, []string>`). The same **`T: Sendable + Sync`** requirement applies
+to `std.sync.Published<T>` so that non-thread-safe resources such as `fs.File`,
+`TcpStream`, or `sqlite.Database` can never be shared via concurrent `&T`
+borrows. Each worker receives the same snapshot as its final parameter
+`world: &World`. For a scope with a workspace, write
+`task scope jobs(limit, initialize, shared world)` and the parameters become
+`(input: Job, workspace: &mut Workspace, world: &World)`.
 
-Föräldern kan ändra sitt ursprungliga värde efter öppningen. I den vanliga
-nativa kodgenereringen (`arm64_isel.ddr` / `x86_isel.ddr`) djupklonas den
-delade snapshoten isolerat vid `TaskScopeEnter` (och i den valfria
-SSA-syntetiserade runtimen `ssa_runtime.ddr` fryses nåbara RC-huvuden via
-`TYPE_DESC_TABLE` enligt tabellen nedan). På nativa mål uppdateras strängars
-`rc > 0` atomärt (`ldaxr`/`stlxr` på ARM64, `lock xadd` på x86-64); i
-runtimen används dessutom följande sentineltillstånd:
+The parent may modify its original value after opening. In standard native code
+generation (`arm64_isel.ddr` / `x86_isel.ddr`), the shared snapshot is
+deep-cloned in isolation at `TaskScopeEnter` (and in the optional
+SSA-synthesized runtime `ssa_runtime.ddr`, reachable RC headers are frozen via
+`TYPE_DESC_TABLE` as shown in the table below). On native targets, string
+`rc > 0` is updated atomically (`ldaxr`/`stlxr` on ARM64, `lock xadd` on
+x86-64); the runtime also uses the following sentinel states:
 
-| RC-värde (`[ptr - 8]`) | Betydelse | `retain` | `release` |
+| RC value (`[ptr - 8]`) | Meaning | `retain` | `release` |
 | --- | --- | --- | --- |
-| `rc > 0` | Aktiv referensräkning (atomär för strängar på nativa mål) | `rc += 1` | `rc -= 1`, frigör vid `0` |
-| `rc == 0` | Statisk/odödlig literal | no-op | no-op |
-| `rc == -1` | Frigjord-objekt-fälla (UAF/dubbel-free-skydd) | fälla (`110`) | fälla (`110`) |
-| `rc == -2` | Fryst oföränderlig sträng (`ssa_runtime.ddr`) | `string_isolated_clone` till anroparens lokala arena | no-op |
-| `rc <= -3` | Fryst sammansatt nyttolast (`desc_id = (-rc) - 3`) | gränskontrollerat uppslag i skrivskyddad `.rodata`-tabell `TYPE_DESC_TABLE[desc_id]` (status `112` vid ogiltigt index) | no-op |
+| `rc > 0` | Active reference count (atomic for strings on native targets) | `rc += 1` | `rc -= 1`, free at `0` |
+| `rc == 0` | Static/immortal literal | no-op | no-op |
+| `rc == -1` | Freed-object trap (UAF/double-free protection) | trap (`110`) | trap (`110`) |
+| `rc == -2` | Frozen immutable string (`ssa_runtime.ddr`) | `string_isolated_clone` into caller's local arena | no-op |
+| `rc <= -3` | Frozen compound payload (`desc_id = (-rc) - 3`) | bounds-checked lookup in read-only `.rodata` table `TYPE_DESC_TABLE[desc_id]` (status `112` on invalid index) | no-op |
 
-**`Sync`- och isoleringsförutsättning:** `string`, `[]T`, `Map` och `Set` är
-`Sync` därför att `Published<T>` och `task scope (shared ...)` isolerar eller
-fryser delade ögonblicksbilder innan andra trådar observerar `&T`. Varje
-`unsafe`-primitiv som exponerar `&T` över trådgränser för `T: Sync` måste
-antingen isolera/frysa `T` först eller förhindra osynkroniserad kloning. När
-scopet stängs inväntas alla jobb innan snapshoten frigörs.
+**`Sync` and isolation precondition:** `string`, `[]T`, `Map`, and `Set` are
+`Sync` because `Published<T>` and `task scope (shared ...)` isolate or freeze
+shared snapshots before other threads observe `&T`. Any `unsafe` primitive that
+exposes `&T` across thread boundaries for `T: Sync` must either isolate/freeze
+`T` first or prevent unsynchronized cloning. When the scope closes, all jobs are
+awaited before the snapshot is freed.
 
-## Vad en worker får använda
+## What a worker may use
 
-Spawn kräver en namngiven säker Dunder-funktion (inklusive specialiserade
-generiska funktioner som `jobs.spawn(work<string>, arg)`). Utöver eventuell
-`workspace: &mut Workspace` och `world: &World` från scopet tar en worker och
-därmed `.spawn` **högst ett** säkert (`Sendable`) värdeargument (en vanlig
-läsparameter `T` eller en ägande `move T`). När en uppgift behöver flera
-indata samlas de i en `Sendable`-struct (eller en `Sendable`-tupel):
+Spawning requires a named safe Dunder function (including specialized generic
+functions such as `jobs.spawn(work<string>, arg)`). Beyond any
+`workspace: &mut Workspace` and `world: &World` from the scope, a worker — and
+therefore `.spawn` — takes **at most one** safe (`Sendable`) value argument (an
+ordinary read parameter `T` or an owning `move T`). When a task needs multiple
+inputs, they are grouped in a `Sendable` struct (or a `Sendable` tuple):
 
 ```dunder
 struct JobInput {
@@ -200,101 +206,104 @@ fn example() {
 }
 ```
 
-Indata och returtyp måste uppfylla den inbyggda kompilatorbevisade traiten
-[`Sendable`](syntax.md#traits-och-impl-trait-for-type) (ägarskapsöverföring mellan
-trådar), medan delade referenser över trådgränser (`Published<T>` och
-`task scope (shared ...)`) dessutom kräver [`Sync`](syntax.md#traits-och-impl-trait-for-type):
+Input and return types must satisfy the built-in compiler-proven trait
+[`Sendable`](syntax.md#traits-and-impl-trait-for-type) (ownership transfer
+between threads), while shared references across thread boundaries
+(`Published<T>` and `task scope (shared ...)`) additionally require
+[`Sync`](syntax.md#traits-and-impl-trait-for-type):
 
-- Primitiva tal, `bool`, `rune`, `()`, `string` och enums utan payload är både `Sendable` och `Sync`.
-- Payload-enums (inklusive `Result<T, E>`), ägda/fasta arrayer (`[]T`, `[T; N]`), transparenta structar och tupler ärver `Sendable` respektive `Sync` strukturellt från sina delar.
-- **Verifierad säker `impl Sendable / Sync for Typ {}`**: tillåts i säkra moduler (utan `capability unsafe`) för icke-`@resource` `opaque struct`-typer (t.ex. `Map<K, V>`, `Set<K>`, `MethodIndex`, `toml.Tree`, `alloc.Pool<T>`) och generiska omslag (`Reverse<T>`); kompilatorn kontrollerar strukturellt varje privat fält och avvisar `@resource` och råpekare (`ptr`).
-- **`unsafe impl Sendable / Sync for Typ {}`** (kräver `capability unsafe`): krävs för okontrollerade åsidosättningar (`@resource`, råpekare eller interiör muterbarhet). Flyttbara handtagsresurser som `TcpStream`, `TcpListener`, `UdpSocket`, `fs.File` och `sqlite.Database` har `unsafe impl Sendable` med strikt `move`-överföring (sändarens ägarslot nollställs) men är **inte** `Sync`, medan trådsäkra synkroniseringshandtag som `sync.Sender<T>`, `sync.Receiver<T>`, `sync.Published<T>`, `sync.Semaphore`, `sync.CancelToken`, `sync.AtomicI64`, `sync.AtomicBool` och `net.Waker` deklarerar både `unsafe impl Sendable` och `unsafe impl Sync`.
+- Primitive numbers, `bool`, `rune`, `()`, `string`, and payloadless enums are both `Sendable` and `Sync`.
+- Payload enums (including `Result<T, E>`), owned/fixed arrays (`[]T`, `[T; N]`), transparent structs, and tuples inherit `Sendable` and `Sync` structurally from their parts.
+- **Verified safe `impl Sendable / Sync for Type {}`**: allowed in safe modules (without `capability unsafe`) for non-`@resource` `opaque struct` types (e.g., `Map<K, V>`, `Set<K>`, `MethodIndex`, `toml.Tree`, `alloc.Pool<T>`) and generic wrappers (`Reverse<T>`); the compiler structurally checks every private field and rejects `@resource` and raw pointers (`ptr`).
+- **`unsafe impl Sendable / Sync for Type {}`** (requires `capability unsafe`): required for unchecked overrides (`@resource`, raw pointers, or interior mutability). Movable handle resources such as `TcpStream`, `TcpListener`, `UdpSocket`, `fs.File`, and `sqlite.Database` have `unsafe impl Sendable` with strict `move` transfer (the sender's ownership slot is zeroed) but are **not** `Sync`, whereas thread-safe synchronization handles such as `sync.Sender<T>`, `sync.Receiver<T>`, `sync.Published<T>`, `sync.Semaphore`, `sync.CancelToken`, `sync.AtomicI64`, `sync.AtomicBool`, and `net.Waker` declare both `unsafe impl Sendable` and `unsafe impl Sync`.
 
-Lån, råpekare (`ptr`), funktionsvärden/closures, scratch-vyer, `Task<R>`
-och oklassificerade `@resource`- eller `opaque struct`-typer är varken `Sendable`
-eller `Sync` och avvisas statiskt. Strängar, payload-enums och sammansatta arrayer går genom dedikerad
-isolerad djupkloning så att varje tråd får helt egna allokeringar med egen
-referensräkning i sin arena utan delade icke-atomära räknare.
-Samtliga tvärtrådsprimitiver i `std.sync` (`AtomicI64`, `AtomicBool`, `Semaphore`,
-`CancelToken`, `channel<T>` med `Sender`/`Receiver`, `Published`) och `std.net.Waker` allokerar sitt delade
-tillstånd direkt från operativsystemets sidor (`mmap`/`munmap` på macOS/Linux,
-`VirtualAlloc`/`VirtualFree` på `x86_64-windows`) — aldrig från en trådlokal
-minnespool.
+Borrows, raw pointers (`ptr`), function values/closures, scratch views,
+`Task<R>`, and unclassified `@resource` or `opaque struct` types are neither
+`Sendable` nor `Sync` and are statically rejected. Strings, payload enums, and
+compound arrays go through dedicated isolated deep cloning so each thread gets
+completely separate allocations with its own reference counting in its arena
+without shared non-atomic counters. All cross-thread primitives in `std.sync`
+(`AtomicI64`, `AtomicBool`, `Semaphore`, `CancelToken`, `channel<T>` with
+`Sender`/`Receiver`, `Published`) and `std.net.Waker` allocate their shared
+state directly from OS pages (`mmap`/`munmap` on macOS/Linux,
+`VirtualAlloc`/`VirtualFree` on `x86_64-windows`) — never from a thread-local
+memory pool.
 
-Arbetaren får använda lokala lån, strängar, scratch och allokering i sin
-egen runtime samt de kapabiliteter som uttryckligen beviljats via scopets
-`with (...)`-klausul. I övrigt avvisar den transitiva effektanalysen unsafe, FFI,
-muterbar global lagring, callbacks, obeviljad I/O/argv,
-okända indirekta anrop och nästlad task-scheduling. Även hjälpfunktionernas
-anrop och semantiskt kontrollerad död kod ingår. Enbart en funktionssignatur
-bevisar inte att en worker är tillåten.
+The worker may use local borrows, strings, scratch, and allocation in its own
+runtime as well as the capabilities explicitly granted via the scope's
+`with (...)` clause. Otherwise, the transitive effect analysis rejects unsafe,
+FFI, mutable global storage, callbacks, ungranted I/O/argv, unknown indirect
+calls, and nested task scheduling. Calls inside helper functions and
+semantically checked dead code are also included. A function signature alone does
+not prove that a worker is permitted.
 
-Vid `.spawn` klonas (eller, för flyttbara `Sendable`-`@resource`, flyttas med
-`move`) den typgodkända indatan till jobbnoden. Varje arbetartråd startas med
-`pthread_create` (`libc` med 8 MiB stack på ARM64/macOS; `libpthread` på
-ARM64/Linux och x86-64/Linux) med tomma arenaregister (`X19..X21 = 0` respektive
-`R15 = 0`) och allokerar sin egen trådlokala `ThreadArena` vid behov.
-Skalärer och upp till fyra flyttalsargument (`d0`–`d3` på ARM64) skickas
-via jobbnoden. Efter avslutat jobb inväntas tråden med `pthread_join`, det
-efterfrågade resultatet överförs till anroparen och `.join()` tar över
-ägarskapet. `arena <storlek>` är för närvarande en rådgivande klausul utan
-fast förallokerad 16 MiB-reservation eller 64-arenapool.
+At `.spawn`, the type-approved input is cloned (or, for movable
+`Sendable` `@resource`, moved via `move`) into the job node. Each worker thread
+is started with `pthread_create` (`libc` with an 8 MiB stack on ARM64/macOS;
+`libpthread` on ARM64/Linux and x86-64/Linux) with empty arena registers
+(`X19..X21 = 0` and `R15 = 0`, respectively) and allocates its own thread-local
+`ThreadArena` on demand. Scalars and up to four floating-point arguments
+(`d0`–`d3` on ARM64) are passed via the job node. After the job finishes, the
+thread is joined with `pthread_join`, the requested result is transferred to the
+caller, and `.join()` takes ownership. `arena <size>` is currently an advisory
+clause without a fixed pre-allocated 16 MiB reservation or 64-arena pool.
 
-## Fel och kompilering
+## Errors and compilation
 
-Felaktig kapacitet (`< 1`), stängt eller felaktigt scope vid `.join()`, ogiltigt
-`TYPE_DESC_TABLE`-index samt fel vid `pthread_create` eller `pthread_join`
-avslutar processen med status 112. En misslyckad inväntan bevisar inte att arbetaren
-har avslutats; felvägen får därför inte läsa eller frigöra dess lagring.
-Vanliga runtimefällor och `panic()` i en worker följer Dunder 1.0:s abort-only-kontrakt
-(processavslut utan stackupprullning eller `defer`/`dispose`);
-återhämtningsbara fel returneras via `Result<T, E>` och kooperativ avbrytning sker med `std.sync.CancelToken` och `std.signal`.
+Invalid capacity (`< 1`), closed or invalid scope at `.join()`, invalid
+`TYPE_DESC_TABLE` index, and errors from `pthread_create` or `pthread_join`
+exit the process with status 112. A failed join does not prove that the worker
+has exited; the error path must therefore neither read nor free its storage.
+Ordinary runtime traps and `panic()` inside a worker follow Dunder 1.0's
+abort-only contract (process exit without stack unwinding or
+`defer`/`dispose`); recoverable errors are returned via `Result<T, E>` and
+cooperative cancellation uses `std.sync.CancelToken` and `std.signal`.
 
-Typkontrollen registrerar direkta effekter, anrop och spawnplatser under
-den vanliga kroppsvandringen. Både build och check certifierar grafen när
-även onåbara kroppar har kontrollerats. Ett bygge binder taskruntimens
-symboler efter godkänd certifiering, före publicering.
+Type checking records direct effects, calls, and spawn sites during the normal
+body walk. Both `build` and `check` certify the graph once unreachable bodies
+have also been checked. A build binds the task runtime's symbols after
+certification succeeds, prior to emission.
 
-### Taskruntimens minneslayout
+### Task runtime memory layout
 
-I standardbyggen emitterar [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr)
-och [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) två poster för varje
-`task scope` och jobb (medan den valfria SSA-syntetiserade runtimen i
-[`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr) använder en 64-bytes
-`TASK_DESC_BYTES`-post):
+In standard builds, [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) and
+[`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) emit two records for each
+`task scope` and job (while the optional SSA-synthesized runtime in
+[`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr) uses a 64-byte
+`TASK_DESC_BYTES` record):
 
-| Post | Storlek | Fält vid byteoffset |
+| Record | Size | Fields at byte offset |
 | --- | ---: | --- |
 | `ScopeHdr` | 80 | 0 `task_head`, 8 `cap`, 16 `shared_val`, 24 `has_shared`, 32 `ws_slots`, 40 `ws_count`, 48 `next_ticket`, 56 `cur_ticket`, 64 `ws_drop_fn`, 72 `closed` |
-| `TaskNode` | 208 | 0 `pthread_t`, 8 `joined`, 16 `fn`, 24–80 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 `res_fp`, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `ticket`, 152 `res_drop_fn`, 160–184 flyttalsargument `D0`–`D3`, 192 `done` |
+| `TaskNode` | 208 | 0 `pthread_t`, 8 `joined`, 16 `fn`, 24–80 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 `res_fp`, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `ticket`, 152 `res_drop_fn`, 160–184 floating-point arguments `D0`–`D3`, 192 `done` |
 
-## Kompilatorn som taskkonsument
+## The compiler as a task consumer
 
-Kompilatorn utnyttjar språkets egna `task scope`-primitiver på alla tre nativa
-värdar (ARM64/macOS, ARM64/Linux och x86-64/Linux). Utan `--jobs` väljs
-arbetsbudgeten från värddatorns tillgängliga CPU-kapacitet via
-[`budget.ddr`](../selfhost/driver/budget.ddr); `--jobs N` eller `--jobs=N`
-väljer ett explicit tak på 1–256. Värddatorns kompilatorjobb kör på trådar även
-vid korskompilering till andra mål eller Wasm, medan `--jobs 1`, `-g`/`--debug`
-och `--profile-compiler` kör i enkelspår utan arbetartrådar.
+The compiler leverages the language's own `task scope` primitives on all three
+native hosts (ARM64/macOS, ARM64/Linux, and x86-64/Linux). Without `--jobs`, the
+worker budget is chosen from the host's available CPU capacity via
+[`budget.ddr`](../selfhost/driver/budget.ddr); `--jobs N` or `--jobs=N` selects
+an explicit cap of 1–256. Host compiler jobs run on threads even when
+cross-compiling to other targets or Wasm, whereas `--jobs 1`, `-g`/`--debug`,
+and `--profile-compiler` run single-threaded without worker threads.
 
-1. **Parallell modullexning ([`lex_modules.ddr`](../selfhost/tasks/lex_modules.ddr)):**
-   Lexar upptäckta moduler parallellt och bevarar diagnostikordningen.
-2. **Parallell parsning ([`driver.ddr`](../selfhost/driver/driver.ddr)):**
-   Parsar modulerna parallellt in i förlustfria AST:er.
-3. **Parallell HIR-sänkning ([`hir_lower.ddr`](../selfhost/hir/hir_lower.ddr)):**
-   Sänker funktionskroppar till typad HIR parallellt över den delade deklarationsbilden.
-4. **Parallell MIR2-kontroll ([`mir_check.ddr`](../selfhost/mir2/mir_check.ddr)):**
-   Kör `mir_build`, definitiv initiering, `mir_borrowck`, `mir_escape` och drop-elaborering parallellt per funktion.
-5. **Parallell SSA-sänkning och -optimering ([`ssa_lower.ddr`](../selfhost/ssa/ssa_lower.ddr), [`ssa_opt.ddr`](../selfhost/ssa/ssa_opt.ddr), [`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr)):**
-   Sänker och optimerar nåbara SSA-funktioner parallellt (inklusive sammanslagen lower+fold+Mem2Reg) och stödjer per-funktionscache via `ssa_fragments.ddr` när `cache_dir` anges i `ssa_driver`-API:t (CLI `driver.ddr` skickar för närvarande `""`).
-6. **Parallell nativ kodgenerering ([`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr), [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr)):**
-   Genererar målets maskinkod parallellt per funktion innan objekten länkas i deterministisk ordning.
-7. **Parallell Mach-O-sidhashning ([`sign_macho.ddr`](../selfhost/tasks/sign_macho.ddr)):**
-   Hashar kodsidorna i större Mach-O-bilder parallellt inom samma `--jobs`-budget och skriver digesterna i strikt sidordning för både fristående binärer och `.app`-paket.
+1. **Parallel module lexing ([`lex_modules.ddr`](../selfhost/tasks/lex_modules.ddr)):**
+   Lexes discovered modules in parallel and preserves diagnostic ordering.
+2. **Parallel parsing ([`driver.ddr`](../selfhost/driver/driver.ddr)):**
+   Parses modules in parallel into lossless ASTs.
+3. **Parallel HIR lowering ([`hir_lower.ddr`](../selfhost/hir/hir_lower.ddr)):**
+   Lowers function bodies to typed HIR in parallel over the shared declaration image.
+4. **Parallel MIR2 checking ([`mir_check.ddr`](../selfhost/mir2/mir_check.ddr)):**
+   Runs `mir_build`, definite initialization, `mir_borrowck`, `mir_escape`, and drop elaboration in parallel per function.
+5. **Parallel SSA lowering and optimization ([`ssa_lower.ddr`](../selfhost/ssa/ssa_lower.ddr), [`ssa_opt.ddr`](../selfhost/ssa/ssa_opt.ddr), [`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr)):**
+   Lowers and optimizes reachable SSA functions in parallel (including fused lower+fold+Mem2Reg) and supports per-function caching via `ssa_fragments.ddr` when `cache_dir` is supplied in the `ssa_driver` API (CLI `driver.ddr` currently passes `""`).
+6. **Parallel native code generation ([`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr), [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr)):**
+   Generates target machine code in parallel per function before linking objects in deterministic order.
+7. **Parallel Mach-O page hashing ([`sign_macho.ddr`](../selfhost/tasks/sign_macho.ddr)):**
+   Hashes code pages in larger Mach-O images in parallel within the same `--jobs` budget and writes digests in strict page order for both standalone binaries and `.app` bundles.
 
-Fulluttryckets exakt identifierade, unikt ägda recordtemporär kan överföras
-utan en extra djupkopia inom samma runtime. Isoleringskopiorna vid spawn/join
-behövs fortfarande mellan workerarenorna.
+The precisely identified, uniquely owned record temporary of a full expression
+can be transferred without an extra deep copy within the same runtime. Isolation
+copies on spawn/join are still needed between worker arenas.
 
-[Mätning av taskprogram](../benchmarks/tasks/README.md) · [Kompilatormätningar](../benchmarks/results.md)
+[Task program benchmarks](../benchmarks/tasks/README.md) · [Compiler benchmarks](../benchmarks/results.md)

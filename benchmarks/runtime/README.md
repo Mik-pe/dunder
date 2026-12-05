@@ -1,14 +1,14 @@
-# Körtidsmätningar
+# Runtime Benchmarks
 
-Sviten jämför två kompilatorer med samma fyra program. `numeric` använder
-kontrollerad heltalsaritmetik, `scan` läser och ändrar en array, `text`
-går igenom UTF-8 och `sort` sorterar heltal. Varje programs resultat
-kontrolleras före tidsjämförelsen. `--c-compiler` lägger till
-[C-referensen](reference.c).
+The suite compares two compilers using the same four programs. `numeric` uses
+checked integer arithmetic, `scan` reads and modifies an array, `text`
+traverses UTF-8, and `sort` sorts integers. Each program's result is
+verified before the timing comparison. `--c-compiler` adds the
+[C reference](reference.c).
 
 ```sh
-dunder run tools/performance.ddr -- /sökväg/till/baseline /sökväg/till/kandidat \
+dunder run tools/performance.ddr -- /path/to/baseline /path/to/candidate \
   build/runtime-report --suite runtime --rounds 30 --c-compiler /usr/bin/clang
 ```
 
-[Mätmetod och mål](../../docs/prestanda.md) · [Rapporten från 10 november med rådata och ursprungliga verktyg](https://github.com/Mik-pe/dunder/blob/e67fa3d887be84a99707c20d5266105c43edb93a/benchmarks/runtime/README.md)
+[Measurement method and targets](../../docs/performance.md) · [November 10 report with raw data and original tools](https://github.com/Mik-pe/dunder/blob/e67fa3d887be84a99707c20d5266105c43edb93a/benchmarks/runtime/README.md)

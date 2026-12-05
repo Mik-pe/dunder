@@ -1,8 +1,8 @@
-# Flyttal i Dunder
+# Floating-point in Dunder
 
-`f32` och `f64` är IEEE 754 binary32 respektive binary64. De fungerar i
-lokala bindningar, parametrar, returvärden, callbacks, arrayer, iteratorer,
-structfält och moduler. Källfiler har filändelsen `.ddr`.
+`f32` and `f64` are IEEE 754 binary32 and binary64, respectively. They work in
+local bindings, parameters, return values, callbacks, arrays, iterators, struct
+fields, and modules. Source files use the `.ddr` extension.
 
 ```dunder
 @test {
@@ -21,18 +21,18 @@ fn main() {
 }
 ```
 
-## Literaler och typer
+## Literals and types
 
-Decimaler skrivs `1.25`, exponentform `1e3`, `1.25e-3` eller `1.25E+3`.
-Understreck får separera siffror. Decimalpunkten behöver siffror på båda
-sidor; använd `0.5`, inte `.5`. Ett intervall skrivs fortfarande `1..3`.
-Ett okontextualiserat flyttalsuttryck får typen `f64`.
+Decimals are written `1.25`, exponent form `1e3`, `1.25e-3`, or `1.25E+3`.
+Underscores may separate digits. The decimal point requires digits on both
+sides; use `0.5`, not `.5`. A range is still written `1..3`. An uncontextualized
+floating-point expression gets the type `f64`.
 
-En förväntad typ från deklaration, parameter, returvärde eller en annan
-operand kan ge literalen typen `f32`. Heltalsliteraler kan också få en
-flyttalstyp i sådan kontext: `x: f32 = 1` och `x + 1` fungerar.
-`1 + 0.5` ger `f64`. Ett befintligt heltals- eller flyttalsvärde konverteras
-aldrig implicit till en annan numerisk typ.
+An expected type from a declaration, parameter, return value, or another operand
+can give a literal the type `f32`. Integer literals can also receive a
+floating-point type in such context: `x: f32 = 1` and `x + 1` work. `1 + 0.5`
+gives `f64`. An existing integer or floating-point value is never implicitly
+converted to another numeric type.
 
 ```dunder
 x: f32 = 1.25
@@ -42,98 +42,97 @@ count := 10
 scaled := f64(count) * 0.25
 ```
 
-En f32-literal avrundas direkt från decimalstavningen till binary32; den
-passerar inte genom binary64 först. En literal i ett `const`-uttryck som blir
-oändlig i sin typ avvisas med `E3003`. Mycket små literaler kan avrundas till noll. Använd
-exponentform för mycket stora/små tal; syntaxen utan decimalpunkt eller
-exponent använder fortfarande lexerns heltalsgräns.
+An `f32` literal is rounded directly from its decimal spelling to binary32; it
+does not pass through binary64 first. A literal in a `const` expression that
+becomes infinite in its type is rejected with `E3003`. Very small literals can
+round to zero. Use exponent form for very large or very small numbers; syntax
+without a decimal point or exponent still uses the lexer's integer limit.
 
-## Aritmetik och IEEE-värden
+## Arithmetic and IEEE values
 
-`+`, `-`, `*`, `/`, unärt minus och samtliga jämförelser fungerar för båda
-typerna. `%` är än så länge bara en heltalsoperation. Operanderna måste ha
-samma typ efter att literaler fått sin kontext. Varje operation avrundas i
-sin egen typ med närmaste värde och jämna sista biten vid lika avstånd.
-Ingen reassociering eller automatisk sammanslagning till FMA görs.
+`+`, `-`, `*`, `/`, unary minus, and all comparisons work for both types. `%` is
+so far only an integer operation. Operands must have the same type after
+literals receive their context. Every operation rounds in its own type to
+nearest, ties to even. No reassociation or automatic fusion into FMA is
+performed.
 
-Runtimeöverspill ger oändlighet; `1.0 / 0.0` ger positiv oändlighet och
-`0.0 / 0.0` ger NaN. Underflöde stöder subnormala tal och därefter signerad
-noll. Flyttal använder inte heltalens spill- eller division-med-noll-fällor.
-NaN är olikt allt, även sig självt; `<`, `<=`, `>` och `>=` är falska om
-någon operand är NaN. `0.0 == -0.0` är sant, men teckenbiten finns kvar.
+Runtime overflow yields infinity; `1.0 / 0.0` yields positive infinity and
+`0.0 / 0.0` yields NaN. Underflow supports subnormal numbers and then signed
+zero. Floating-point does not use the integer overflow or division-by-zero traps.
+NaN is not equal to anything, not even itself; `<`, `<=`, `>`, and `>=` are false
+if either operand is NaN. `0.0 == -0.0` is true, though the sign bit is preserved.
 
-| Metod | Resultat |
+| Method | Result |
 | --- | --- |
-| `x.abs()` | Absolutvärde med samma typ. |
-| `x.sin()`, `x.cos()`, `x.tan()` | Vinkel i radianer. Importera `std.math` för metoderna på `f32` och `f64`. Resultatet har mottagarens typ. |
-| `x.sqrt()` | Kvadratrot; negativt ändligt argument ger NaN. |
-| `x.floor()`, `x.ceil()` | Avrundning nedåt respektive uppåt, med samma flyttalstyp. |
-| `x.trunc()` | Avrundning mot noll, med samma flyttalstyp. |
-| `x.round()` | Närmaste heltalsvärde; halva steg avrundas bort från noll. |
-| `x.round_ties_even()` | Närmaste heltalsvärde; halva steg avrundas till jämnt. |
-| `x.is_nan()`, `x.is_finite()`, `x.is_infinite()` | Klassificering som bool. |
-| `x.is_sign_negative()` | Teckenbiten, även för negativ noll. |
-| `x.to_bits()` | Råbitar som signerad i32 för f32 eller i64 för f64. |
-| `f32.from_bits(bits)`, `f64.from_bits(bits)` | Tolkar heltalets råbitar, utan numerisk konvertering. |
-| `x.str()`, `print(x)` | Decimalutskrift enligt avsnittet nedan. |
+| `x.abs()` | Absolute value of the same type. |
+| `x.sin()`, `x.cos()`, `x.tan()` | Angle in radians. Import `std.math` for the methods on `f32` and `f64`. The result has the receiver's type. |
+| `x.sqrt()` | Square root; a negative finite argument yields NaN. |
+| `x.floor()`, `x.ceil()` | Rounding down and up, respectively, with the same floating-point type. |
+| `x.trunc()` | Rounding toward zero, with the same floating-point type. |
+| `x.round()` | Nearest integer value; halfway cases round away from zero. |
+| `x.round_ties_even()` | Nearest integer value; halfway cases round to even. |
+| `x.is_nan()`, `x.is_finite()`, `x.is_infinite()` | Classification as `bool`. |
+| `x.is_sign_negative()` | The sign bit, including for negative zero. |
+| `x.to_bits()` | Raw bits as signed `i32` for `f32` or `i64` for `f64`. |
+| `f32.from_bits(bits)`, `f64.from_bits(bits)` | Reinterprets the integer's raw bits without numeric conversion. |
+| `x.str()`, `print(x)` | Decimal formatting according to the section below. |
 
-NaN:s exakta payload efter aritmetik är inte ett portabelt språkresultat.
-`from_bits`/`to_bits` bevarar råbitar när inga beräkningar görs på värdet.
-För ett little-endian-fält i en bytebuffert läser
-`f32.from_bits(bytes.i32_le(&data, offset))` även negativa tal och negativ noll.
-För ungefärliga jämförelser behöver programmet välja tolerans uttryckligt;
-`==` använder vanlig IEEE-likhet.
+The exact payload of NaN after arithmetic is not a portable language guarantee.
+`from_bits`/`to_bits` preserve raw bits when no computations are performed on
+the value. For a little-endian field in a byte buffer,
+`f32.from_bits(bytes.i32_le(&data, offset))` also reads negative numbers and
+negative zero. For approximate comparisons, the program must choose a tolerance
+explicitly; `==` uses standard IEEE equality.
 
-## Explicita konverteringar
+## Explicit conversions
 
-`f32(value)` och `f64(value)` tar heltal eller flyttal. Breddning från f32
-till f64 är exakt. Övriga konverteringar kan förlora precision. Smalning
-från f64 kan ge oändlighet eller signerad noll enligt IEEE-reglerna.
+`f32(value)` and `f64(value)` take integers or floats. Widening from `f32` to
+`f64` is exact. Other conversions may lose precision. Narrowing from `f64` can
+yield infinity or signed zero according to IEEE rules.
 
-Heltalskonverteringar (`i8`..`i64`, `isize`, `u8`..`u64`, `usize`) trunkerar
-först mot noll och kräver sedan att resultatet ryms. NaN, oändlighet och ett
-trunkerat värde utanför intervallet avslutar processen med status **107**.
-Exempelvis ger `i32(3.9)` värdet 3, `i32(-3.9)` värdet -3 och
-`i32(-2147483648.9)` värdet -2147483648. Bool och rune konverteras inte direkt
-till flyttal.
+Integer conversions (`i8`..`i64`, `isize`, `u8`..`u64`, `usize`) first truncate
+toward zero and then require the result to fit. NaN, infinity, and a truncated
+value outside the range exit the process with status **107**. For example,
+`i32(3.9)` yields 3, `i32(-3.9)` yields -3, and `i32(-2147483648.9)` yields
+-2147483648. `bool` and `rune` do not convert directly to floating-point.
 
-## Decimalutskrift i Dunder
+## Decimal printing in Dunder
 
-`.str()` använder Dunders decimalformatterare på alla mål. På nativa mål
-och `wasm32-wasi` använder även `print(x)` formatteraren. På `wasm32`
-skickar `print(x)` flyttalet till värdens `print_f32` eller `print_f64`.
-Använd `print(x.str())` för att skicka den färdiga decimaltexten till värden.
-Kompilatorn bäddar in formatteraren i program som använder den.
-[Formatterarens källkod](../runtime/float.ddr)
+`.str()` uses Dunder's decimal formatter on all targets. On native targets and
+`wasm32-wasi`, `print(x)` also uses the formatter. On `wasm32`, `print(x)` sends
+the float to the host's `print_f32` or `print_f64`. Use `print(x.str())` to send
+the formatted decimal text to the host. The compiler embeds the formatter in
+programs that use it. [Formatter source code](../runtime/float.ddr)
 
-Formatteraren bygger exakta decimalgränser för värdets avrundningsintervall
-och söker den kortaste decimalrepresentationen som avrundas tillbaka till
-samma flyttal. `0.1` skrivs som `0.1` för båda typerna. Fast notation får
-`.0` för heltalsvärden, exempelvis `1.0`. Tiopotenser under -4 eller från
-16 använder exponentform, exempelvis `1e-5` och `1e+20`. Specialvärden
-skrivs `nan`, `inf`, `-inf`, `0.0` och `-0.0`.
+The formatter builds exact decimal boundaries for the value's rounding interval
+and searches for the shortest decimal representation that rounds back to the
+same float. `0.1` is printed as `0.1` for both types. Fixed notation gets `.0`
+for integer values, for example `1.0`. Powers of ten below -4 or from 16 onward
+use exponent form, for example `1e-5` and `1e+20`. Special values are printed as
+`nan`, `inf`, `-inf`, `0.0`, and `-0.0`.
 
-Kontraktsprovet läser tillbaka decimaltexten med `strtod` och jämför
-bitmönstret vid den ursprungliga typens precision. [Formateringsprovet](../tests/suites/test_runtime_contracts.ddr)
+The contract test reads back the decimal text with `strtod` and compares the bit
+pattern at the original type's precision.
+[Formatting tests](../tests/suites/test_runtime_contracts.ddr)
 
-Utskriftssträngar använder den delade heapen.
-Direkt utskrift frigör sin formatteringssträng efter skrivningen;
-`.str()` returnerar ett referensräknat värde. Se [minnesmodellen](memory.md).
+Printed strings use the shared heap. Direct printing frees its formatting string
+after writing; `.str()` returns a reference-counted value. See
+[the memory model](memory.md).
 
-## Decimalparsning vid körning
+## Runtime decimal parsing
 
-`std.parse.Float32::parse(text)` och `std.parse.Float64::parse(text)`
-läser decimaler med valfritt tecken, decimaldel och exponent. Understreck
-får stå mellan siffror i samma taldel. `range(text, start, end)` läser ett
-byteintervall och kräver siffror utan understreck. Resultatet har `ok`,
-`value` och `error` (1 vid ogiltig stavning, 2 vid överspill).
-Båda använder samma direktavrundning som källkodsliteralerna och bevarar
-tecknet vid underflöde till noll.
+`std.parse.Float32::parse(text)` and `std.parse.Float64::parse(text)` read
+decimals with an optional sign, fractional part, and exponent. Underscores may
+appear between digits within the same numeric part. `range(text, start, end)`
+reads a byte range and requires digits without underscores. The result has `ok`,
+`value`, and `error` (1 for invalid syntax, 2 for overflow). Both use the same
+direct rounding as source-code literals and preserve the sign on underflow to
+zero.
 
-## Körda program och gränser
+## Executed programs and limits
 
 ```sh
-# I Dunders testbädd dunder-hundmat:
+# In Dunder's testbed dunder-hundmat:
 dunder run dogfood/numeric/main.ddr
 # 5.0
 # 2.0
@@ -142,31 +141,31 @@ dunder test dogfood/numeric/main.ddr
 # 7 passed, 0 failed
 ```
 
-Programmen provar typade vektorer, omskalad hypotenusa, toleransjämförelser,
-kompenserad summering, bisektion med callback och Runge–Kutta-integration.
-Hjälparna ger exempel på hur flyttalsstödet fungerar i Dunder-program.
-Metoderna i `std.math.Trigonometry` använder samma beräkning som de fria
-funktionerna `math.sin`, `math.cos` och `math.tan`. Med `f32` breddas
-vinkeln före beräkningen och resultatet avrundas till `f32`. En modul som använder
-metoderna kan skriva `import std.math`. Skriv `import std.math as _` för att
-ladda metoderna utan ett lokalt modulnamn.
+The programs exercise typed vectors, scaled hypotenuse, tolerance comparisons,
+compensated summation, bisection with a callback, and Runge–Kutta integration.
+The helpers demonstrate how floating-point support works in Dunder programs. The
+methods in `std.math.Trigonometry` use the same computation as the free
+functions `math.sin`, `math.cos`, and `math.tan`. With `f32`, the angle is
+widened before computation and the result is rounded to `f32`. A module using
+the methods can write `import std.math`. Write `import std.math as _` to load
+the methods without a local module name.
 
-I Dunder 1.0:s interna ABI passerar skalära flyttalsargument och flyttalsreturer
-i respektive måls egna flyttalsregister: `d0`–`d7` respektive `d0` på ARM64,
-`xmm0`–`xmm7` respektive `xmm0` på x86-64/Linux (System V) och `xmm0`–`xmm3`
-(delade positionsplatser med `rcx`–`r9`) respektive `xmm0` på x86-64/Windows,
-med överskjutande argument på stacken. Externa C-anrop har ett separat
-[FFI-kontrakt](ffi.md).
-Vanliga struct- och arrayparametrar använder Dunders interna lånekonvention;
-`move`-parametrar och resursägande returer överför ägarskapet.
+In Dunder 1.0's internal ABI, scalar floating-point arguments and returns pass in
+each target's floating-point registers: `d0`–`d7` and `d0` on ARM64,
+`xmm0`–`xmm7` and `xmm0` on x86-64/Linux (System V), and `xmm0`–`xmm3` (sharing
+positional slots with `rcx`–`r9`) and `xmm0` on x86-64/Windows, with excess
+arguments on the stack. External C calls have a separate
+[FFI contract](ffi.md). Ordinary struct and array parameters use Dunder's
+internal borrowing convention; `move` parameters and resource-owning returns
+transfer ownership.
 
-## Osignerade bitrepresentationer, FMA och FPCR/MXCSR (1.2.0)
+## Unsigned bit representations, FMA, and FPCR/MXCSR (1.2.0)
 
-- `x.to_u32_bits() -> u32` och `f32.from_u32_bits(u32) -> f32`, samt
-  `x.to_u64_bits() -> u64` och `f64.from_u64_bits(u64) -> f64` ger direkta
-  osignerade bitkonverteringar utan signaturförlängning.
-- `x.mul_add(a, b)` beräknar sammansatt `x * a + b` med hårdvaru-`fmadd` på
-  ARM64 och libm `fma`/`fmaf` på x86-64.
+- `x.to_u32_bits() -> u32` and `f32.from_u32_bits(u32) -> f32`, as well as
+  `x.to_u64_bits() -> u64` and `f64.from_u64_bits(u64) -> f64` provide direct
+  unsigned bit conversions without sign extension.
+- `x.mul_add(a, b)` computes fused `x * a + b` using hardware `fmadd` on ARM64
+  and libm `fma`/`fmaf` on x86-64.
 - `sys.fp_get_flush_to_zero()`, `sys.fp_set_flush_to_zero(bool)`,
-  `sys.fp_get_rounding()` och `sys.fp_set_rounding(FpRounding)` styr hårdvarans
-  FPCR (ARM64) och MXCSR (x86-64).
+  `sys.fp_get_rounding()`, and `sys.fp_set_rounding(FpRounding)` control hardware
+  FPCR (ARM64) and MXCSR (x86-64).
