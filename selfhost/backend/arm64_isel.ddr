@@ -46,9 +46,11 @@ pub enum ValClass {
 
 pub enum LocKind {
     None,
-    Reg,    // GP reg (or FP reg for ValClass.Fp); Fat uses (reg_lo, reg_hi)
-    Spill,  // negative byte offset from FP: [fp - spill_off]
-    AggHome,// negative byte offset from FP: [fp - spill_off] of agg size bytes
+    Reg,      // GP reg (or FP reg for ValClass.Fp); Fat uses (reg_lo, reg_hi)
+    Spill,    // negative byte offset from FP: [fp - spill_off]
+    AggHome,  // negative byte offset from FP: [fp - spill_off] of agg size bytes
+    ConstInt, // rematerializable integer constant (val_remat_int[v])
+    SlotAddr, // rematerializable stack slot address (FP - slot_offs[val_slot_idx[v]] + val_slot_off[v])
 }
 
 pub struct ValLoc {
@@ -69,6 +71,12 @@ pub struct RegAllocPlan {
     live_starts: []i32,
     live_ends: []i32,
     crosses_call: []bool,
+    val_is_const_int: []bool,
+    val_const_int: []i64,
+    val_remat_int: []i64,
+    val_slot_idx: []i32,
+    val_slot_off: []i32,
+    val_single_use: []bool,
 }
 
 pub fn classify_type(types: &ht.SealedTypeTable, ty: i32) -> ValClass {
@@ -177,10 +185,10 @@ fn arm64_ra_config() -> ra.RegAllocTargetConfig {
         gp_callee_regs: move gp_callee,
         fp_caller_regs: move fp_caller,
         fp_callee_regs: move fp_callee,
-        use_loop_weights: false,
-        remat_const_int: false,
-        remat_slot_addr: false,
-        treat_pure_intrinsics_as_nonclobber: false,
+        use_loop_weights: true,
+        remat_const_int: true,
+        remat_slot_addr: true,
+        treat_pure_intrinsics_as_nonclobber: true,
     }
 }
 
@@ -207,6 +215,10 @@ fn arm64_plan_from_ra(out: &mut ra.RegAllocOut) -> RegAllocPlan {
             .Spill
         } else if l.kind == ra.LOC_MEM_HOME {
             .AggHome
+        } else if l.kind == ra.LOC_CONST_INT {
+            .ConstInt
+        } else if l.kind == ra.LOC_SLOT_ADDR {
+            .SlotAddr
         } else {
             .None
         }
@@ -228,6 +240,12 @@ fn arm64_plan_from_ra(out: &mut ra.RegAllocOut) -> RegAllocPlan {
         live_starts: replace(&mut out.live_starts, []),
         live_ends: replace(&mut out.live_ends, []),
         crosses_call: replace(&mut out.crosses_call, []),
+        val_is_const_int: replace(&mut out.val_is_const_int, []),
+        val_const_int: replace(&mut out.val_const_int, []),
+        val_remat_int: replace(&mut out.val_remat_int, []),
+        val_slot_idx: replace(&mut out.val_slot_idx, []),
+        val_slot_off: replace(&mut out.val_slot_off, []),
+        val_single_use: replace(&mut out.val_single_use, []),
     }
 }
 
@@ -347,6 +365,11 @@ fn emit_str_fp_off(buf: &mut a64.ArmBuf, is_f64: bool, vt: i32, base: i32, off: 
 // Inline small memory copy (dst_reg, src_reg untouched; uses x16, x17) for size <= 64
 fn emit_inline_memcpy(buf: &mut a64.ArmBuf, dst_reg: i32, src_reg: i32, size: i32) {
     mut off := 0
+    while off + 16 <= size {
+        a64.ldr_q(&mut buf, 16, src_reg, off)
+        a64.str_q(&mut buf, 16, dst_reg, off)
+        off += 16
+    }
     while off + 8 <= size {
         emit_ldr_off(&mut buf, a64.X16, src_reg, i64(off), 8, false)
         emit_str_off(&mut buf, a64.X16, dst_reg, i64(off), 8)
@@ -370,6 +393,10 @@ fn emit_inline_memcpy(buf: &mut a64.ArmBuf, dst_reg: i32, src_reg: i32, size: i3
 
 fn emit_inline_memzero(buf: &mut a64.ArmBuf, dst_reg: i32, size: i32) {
     mut off := 0
+    while off + 16 <= size {
+        a64.stp_off(&mut buf, a64.XZR, a64.XZR, dst_reg, off)
+        off += 16
+    }
     while off + 8 <= size {
         emit_str_off(&mut buf, a64.XZR, dst_reg, i64(off), 8)
         off += 8
@@ -1182,24 +1209,52 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.emit_epilogue(&mut b_srel)
     sym_str_release := flush_buf_to_module_g(&mut m, &mut b_srel, &r_srel, &empty_imp, &g_srel, "__dunder_rt_str_release", false)
 
-    // 3. __dunder_rt_memcpy(x0 = dst, x1 = src, x2 = bytes) — overlap-safe (memmove semantics)
+    // 3. __dunder_rt_memcpy(x0 = dst, x1 = src, x2 = bytes) — overlap-safe (memmove semantics), NEON 64B/16B vectorized
     mut b_cpy := a64.new()
     mut r_cpy: []PendingReloc = []
+    lbl_cpy_64 := a64.label(&mut b_cpy)
+    lbl_cpy_16 := a64.label(&mut b_cpy)
     lbl_cpy_w := a64.label(&mut b_cpy)
     lbl_cpy_b := a64.label(&mut b_cpy)
+    lbl_cpy_bw64 := a64.label(&mut b_cpy)
+    lbl_cpy_bw16 := a64.label(&mut b_cpy)
     lbl_cpy_bw := a64.label(&mut b_cpy)
     lbl_cpy_bb := a64.label(&mut b_cpy)
     lbl_cpy_done := a64.label(&mut b_cpy)
     a64.cbz(&mut b_cpy, true, a64.X2, lbl_cpy_done)
     a64.cmp_reg(&mut b_cpy, true, a64.X0, a64.X1)
     a64.b_cond(&mut b_cpy, a64.CC_EQ, lbl_cpy_done)
-    a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_w)
+    a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_64)
     a64.add_reg(&mut b_cpy, true, false, a64.X17, a64.X1, a64.X2)
     a64.cmp_reg(&mut b_cpy, true, a64.X0, a64.X17)
-    a64.b_cond(&mut b_cpy, a64.CC_HS, lbl_cpy_w)
+    a64.b_cond(&mut b_cpy, a64.CC_HS, lbl_cpy_64)
     // Backwards copy: dst = dst + len, src = src + len
     a64.add_reg(&mut b_cpy, true, false, a64.X0, a64.X0, a64.X2)
     a64.mov(&mut b_cpy, a64.X1, a64.X17)
+    a64.mark(&mut b_cpy, lbl_cpy_bw64)
+    a64.cmp_imm(&mut b_cpy, true, a64.X2, 64)
+    a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_bw16)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X0, a64.X0, 64)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X1, a64.X1, 64)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 64)
+    a64.ldr_q(&mut b_cpy, 16, a64.X1, 0)
+    a64.ldr_q(&mut b_cpy, 17, a64.X1, 16)
+    a64.ldr_q(&mut b_cpy, 18, a64.X1, 32)
+    a64.ldr_q(&mut b_cpy, 19, a64.X1, 48)
+    a64.str_q(&mut b_cpy, 16, a64.X0, 0)
+    a64.str_q(&mut b_cpy, 17, a64.X0, 16)
+    a64.str_q(&mut b_cpy, 18, a64.X0, 32)
+    a64.str_q(&mut b_cpy, 19, a64.X0, 48)
+    a64.b(&mut b_cpy, lbl_cpy_bw64)
+    a64.mark(&mut b_cpy, lbl_cpy_bw16)
+    a64.cmp_imm(&mut b_cpy, true, a64.X2, 16)
+    a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_bw)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X0, a64.X0, 16)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X1, a64.X1, 16)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 16)
+    a64.ldr_q(&mut b_cpy, 16, a64.X1, 0)
+    a64.str_q(&mut b_cpy, 16, a64.X0, 0)
+    a64.b(&mut b_cpy, lbl_cpy_bw16)
     a64.mark(&mut b_cpy, lbl_cpy_bw)
     a64.cmp_imm(&mut b_cpy, true, a64.X2, 8)
     a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_bb)
@@ -1208,7 +1263,6 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.ldr(&mut b_cpy, a64.X16, a64.X1, 0, 8, false)
     a64.str(&mut b_cpy, a64.X16, a64.X0, 0, 8)
     a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 8)
-    a64.b(&mut b_cpy, lbl_cpy_bw)
     a64.mark(&mut b_cpy, lbl_cpy_bb)
     a64.cbz(&mut b_cpy, true, a64.X2, lbl_cpy_done)
     a64.sub_imm(&mut b_cpy, true, false, a64.X0, a64.X0, 1)
@@ -1217,6 +1271,31 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.str(&mut b_cpy, a64.X16, a64.X0, 0, 1)
     a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 1)
     a64.b(&mut b_cpy, lbl_cpy_bb)
+    // Forward copy (64B -> 16B -> 8B -> 1B; loads all 4 Q regs before stores for overlap safety)
+    a64.mark(&mut b_cpy, lbl_cpy_64)
+    a64.cmp_imm(&mut b_cpy, true, a64.X2, 64)
+    a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_16)
+    a64.ldr_q(&mut b_cpy, 16, a64.X1, 0)
+    a64.ldr_q(&mut b_cpy, 17, a64.X1, 16)
+    a64.ldr_q(&mut b_cpy, 18, a64.X1, 32)
+    a64.ldr_q(&mut b_cpy, 19, a64.X1, 48)
+    a64.str_q(&mut b_cpy, 16, a64.X0, 0)
+    a64.str_q(&mut b_cpy, 17, a64.X0, 16)
+    a64.str_q(&mut b_cpy, 18, a64.X0, 32)
+    a64.str_q(&mut b_cpy, 19, a64.X0, 48)
+    a64.add_imm(&mut b_cpy, true, false, a64.X0, a64.X0, 64)
+    a64.add_imm(&mut b_cpy, true, false, a64.X1, a64.X1, 64)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 64)
+    a64.b(&mut b_cpy, lbl_cpy_64)
+    a64.mark(&mut b_cpy, lbl_cpy_16)
+    a64.cmp_imm(&mut b_cpy, true, a64.X2, 16)
+    a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_w)
+    a64.ldr_q(&mut b_cpy, 16, a64.X1, 0)
+    a64.str_q(&mut b_cpy, 16, a64.X0, 0)
+    a64.add_imm(&mut b_cpy, true, false, a64.X0, a64.X0, 16)
+    a64.add_imm(&mut b_cpy, true, false, a64.X1, a64.X1, 16)
+    a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 16)
+    a64.b(&mut b_cpy, lbl_cpy_16)
     a64.mark(&mut b_cpy, lbl_cpy_w)
     a64.cmp_imm(&mut b_cpy, true, a64.X2, 8)
     a64.b_cond(&mut b_cpy, a64.CC_LO, lbl_cpy_b)
@@ -1225,7 +1304,6 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.add_imm(&mut b_cpy, true, false, a64.X0, a64.X0, 8)
     a64.add_imm(&mut b_cpy, true, false, a64.X1, a64.X1, 8)
     a64.sub_imm(&mut b_cpy, true, false, a64.X2, a64.X2, 8)
-    a64.b(&mut b_cpy, lbl_cpy_w)
     a64.mark(&mut b_cpy, lbl_cpy_b)
     a64.cbz(&mut b_cpy, true, a64.X2, lbl_cpy_done)
     a64.ldr(&mut b_cpy, a64.X16, a64.X1, 0, 1, false)
@@ -1238,19 +1316,38 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.ret(&mut b_cpy)
     sym_memcpy := flush_buf_to_module(&mut m, &mut b_cpy, &r_cpy, &empty_imp, "__dunder_rt_memcpy", false)
 
-    // 4. __dunder_rt_memzero(x0 = dst, x1 = bytes)
+    // 4. __dunder_rt_memzero(x0 = dst, x1 = bytes) — NEON 64B/16B vectorized
     mut b_zero := a64.new()
     mut r_zero: []PendingReloc = []
+    lbl_z64 := a64.label(&mut b_zero)
+    lbl_z16 := a64.label(&mut b_zero)
     lbl_zw := a64.label(&mut b_zero)
     lbl_zb := a64.label(&mut b_zero)
     lbl_zdone := a64.label(&mut b_zero)
+    a64.neon_3same(&mut b_zero, 0x6e201c00, 16, 16, 16) // eor v16.16b, v16.16b, v16.16b
+    a64.mark(&mut b_zero, lbl_z64)
+    a64.cmp_imm(&mut b_zero, true, a64.X1, 64)
+    a64.b_cond(&mut b_zero, a64.CC_LO, lbl_z16)
+    a64.str_q(&mut b_zero, 16, a64.X0, 0)
+    a64.str_q(&mut b_zero, 16, a64.X0, 16)
+    a64.str_q(&mut b_zero, 16, a64.X0, 32)
+    a64.str_q(&mut b_zero, 16, a64.X0, 48)
+    a64.add_imm(&mut b_zero, true, false, a64.X0, a64.X0, 64)
+    a64.sub_imm(&mut b_zero, true, false, a64.X1, a64.X1, 64)
+    a64.b(&mut b_zero, lbl_z64)
+    a64.mark(&mut b_zero, lbl_z16)
+    a64.cmp_imm(&mut b_zero, true, a64.X1, 16)
+    a64.b_cond(&mut b_zero, a64.CC_LO, lbl_zw)
+    a64.str_q(&mut b_zero, 16, a64.X0, 0)
+    a64.add_imm(&mut b_zero, true, false, a64.X0, a64.X0, 16)
+    a64.sub_imm(&mut b_zero, true, false, a64.X1, a64.X1, 16)
+    a64.b(&mut b_zero, lbl_z16)
     a64.mark(&mut b_zero, lbl_zw)
     a64.cmp_imm(&mut b_zero, true, a64.X1, 8)
     a64.b_cond(&mut b_zero, a64.CC_LO, lbl_zb)
     a64.str(&mut b_zero, a64.XZR, a64.X0, 0, 8)
     a64.add_imm(&mut b_zero, true, false, a64.X0, a64.X0, 8)
     a64.sub_imm(&mut b_zero, true, false, a64.X1, a64.X1, 8)
-    a64.b(&mut b_zero, lbl_zw)
     a64.mark(&mut b_zero, lbl_zb)
     a64.cbz(&mut b_zero, true, a64.X1, lbl_zdone)
     a64.str(&mut b_zero, a64.XZR, a64.X0, 0, 1)
@@ -2994,10 +3091,64 @@ fn find_region_off(fc: &FnCodegen, scope_id: i32) -> i32 {
     -1
 }
 
+fn is_const_int(fc: &FnCodegen, v: i32) -> bool {
+    v >= 0 && v < fc.plan.val_is_const_int.len && fc.plan.val_is_const_int[v]
+}
+
+fn const_int_val(fc: &FnCodegen, v: i32) -> i64 {
+    fc.plan.val_const_int[v]
+}
+
+fn pow2_shift(v: i64) -> i32 {
+    if v <= 0 || v.bit_and(v - 1) != 0 { return -1 }
+    mut s := 0
+    while s < 62 && i64(1).shl(s) < v { s += 1 }
+    if i64(1).shl(s) == v { s } else { -1 }
+}
+
+fn low_mask_bits(v: i64) -> i32 {
+    if v <= 0 { return -1 }
+    if v == 0x7fffffffffffffff { return 63 }
+    pow2_shift(v + 1)
+}
+
+fn emit_arm64_switch_bsearch(buf: &mut a64.ArmBuf, rv: i32, vals: &[]i64, lbls: &[]i32,
+    lo: i32, hi: i32, default_lbl: i32, is_u64: bool) {
+    if hi - lo <= 4 {
+        for i in lo..hi {
+            emit_cmp_imm_any(&mut buf, true, rv, vals[i])
+            a64.b_cond(&mut buf, a64.CC_EQ, lbls[i])
+        }
+        a64.b(&mut buf, default_lbl)
+        return
+    }
+    mid := lo + (hi - lo) / 2
+    emit_cmp_imm_any(&mut buf, true, rv, vals[mid])
+    a64.b_cond(&mut buf, a64.CC_EQ, lbls[mid])
+    left_lbl := a64.label(&mut buf)
+    a64.b_cond(&mut buf, if is_u64 { a64.CC_LO } else { a64.CC_LT }, left_lbl)
+    emit_arm64_switch_bsearch(&mut buf, rv, &vals, &lbls, mid + 1, hi, default_lbl, is_u64)
+    a64.mark(&mut buf, left_lbl)
+    emit_arm64_switch_bsearch(&mut buf, rv, &vals, &lbls, lo, mid, default_lbl, is_u64)
+}
+
+fn slot_addr_fp_off(fc: &FnCodegen, v: i32) -> i64 {
+    si := fc.plan.val_slot_idx[v]
+    -i64(fc.slot_offs[si]) + i64(fc.plan.val_slot_off[v])
+}
+
 // Materialize GP SsaVal `v` into physical GP register `dst` (or return its already-assigned GP reg if `prefer_reg < 0`).
 fn load_gp_val(fc: &mut FnCodegen, v: i32, scratch: i32) -> i32 {
     loc := fc.plan.locs[v]
     if loc.kind == .Reg { return loc.reg_lo }
+    if loc.kind == .ConstInt {
+        a64.imm(&mut fc.buf, scratch, fc.plan.val_remat_int[v])
+        return scratch
+    }
+    if loc.kind == .SlotAddr {
+        emit_add_imm_any(&mut fc.buf, scratch, a64.FP, slot_addr_fp_off(&fc, v))
+        return scratch
+    }
     if loc.kind == .Spill {
         emit_ldr_off(&mut fc.buf, scratch, a64.FP, -i64(loc.spill_off), 8, false)
         return scratch
@@ -3010,6 +3161,10 @@ fn load_gp_into(fc: &mut FnCodegen, v: i32, dst: i32) {
     loc := fc.plan.locs[v]
     if loc.kind == .Reg {
         a64.mov(&mut fc.buf, dst, loc.reg_lo)
+    } else if loc.kind == .ConstInt {
+        a64.imm(&mut fc.buf, dst, fc.plan.val_remat_int[v])
+    } else if loc.kind == .SlotAddr {
+        emit_add_imm_any(&mut fc.buf, dst, a64.FP, slot_addr_fp_off(&fc, v))
     } else if loc.kind == .Spill {
         emit_ldr_off(&mut fc.buf, dst, a64.FP, -i64(loc.spill_off), 8, false)
     } else {
@@ -3258,6 +3413,8 @@ fn emit_edge_copies(fc: &mut FnCodegen, types: &ht.SealedTypeTable, f: &ssa.SsaF
     p_start := f.blocks[target_bb].params_start
     mut gp_moves: []ScalarMove = []
     mut fp_moves: []ScalarMove = []
+    mut remat_dsts: []i32 = []
+    mut remat_srcs: []i32 = []
 
     for i in 0..arg_len {
         src_v := f.val_args[arg_start + i]
@@ -3266,14 +3423,19 @@ fn emit_edge_copies(fc: &mut FnCodegen, types: &ht.SealedTypeTable, f: &ssa.SsaF
         dl := fc.plan.locs[dst_v]
         if dl.cls == .Void || dl.kind == .None { continue }
         if dl.cls == .Gp {
-            gp_moves.push(ScalarMove {
-                src_is_reg: sl.kind == .Reg,
-                src_loc: if sl.kind == .Reg { sl.reg_lo } else { sl.spill_off },
-                dst_is_reg: dl.kind == .Reg,
-                dst_loc: if dl.kind == .Reg { dl.reg_lo } else { dl.spill_off },
-                is_f64: false,
-                done: false,
-            })
+            if sl.kind == .ConstInt || sl.kind == .SlotAddr {
+                remat_dsts.push(dst_v)
+                remat_srcs.push(src_v)
+            } else {
+                gp_moves.push(ScalarMove {
+                    src_is_reg: sl.kind == .Reg,
+                    src_loc: if sl.kind == .Reg { sl.reg_lo } else { sl.spill_off },
+                    dst_is_reg: dl.kind == .Reg,
+                    dst_loc: if dl.kind == .Reg { dl.reg_lo } else { dl.spill_off },
+                    is_f64: false,
+                    done: false,
+                })
+            }
         } else if dl.cls == .Fp {
             fp_moves.push(ScalarMove {
                 src_is_reg: sl.kind == .Reg,
@@ -3312,6 +3474,17 @@ fn emit_edge_copies(fc: &mut FnCodegen, types: &ht.SealedTypeTable, f: &ssa.SsaF
 
     if gp_moves.len > 0 { run_parallel_moves(&mut fc.buf, &mut gp_moves, false) }
     if fp_moves.len > 0 { run_parallel_moves(&mut fc.buf, &mut fp_moves, true) }
+    for ri in 0..remat_dsts.len {
+        dv := remat_dsts[ri]
+        sv := remat_srcs[ri]
+        dl := fc.plan.locs[dv]
+        if dl.kind == .Reg {
+            load_gp_into(&mut fc, sv, dl.reg_lo)
+        } else if dl.kind == .Spill {
+            load_gp_into(&mut fc, sv, a64.X16)
+            emit_str_off(&mut fc.buf, a64.X16, a64.FP, -i64(dl.spill_off), 8)
+        }
+    }
 }
 
 // =========================================================================
@@ -3401,7 +3574,8 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
     if k == .Nop { return }
 
     if k == .ConstInt {
-        if ins.res < 0 || fc.plan.locs[ins.res].cls == .Void { return }
+        if ins.res < 0 || fc.plan.locs[ins.res].cls == .Void ||
+            fc.plan.locs[ins.res].kind == .ConstInt || fc.plan.locs[ins.res].kind == .None { return }
         dst := dst_gp_reg(&fc, ins.res, a64.X0)
         imm := ssa.inst_imm(&ins)
         a64.imm(&mut fc.buf, dst, imm)
@@ -3703,33 +3877,78 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
 
         // Integer / Bool / Ptr / Enum binary ops
         ra := load_gp_val(&mut fc, ins.op_a, a64.X0)
-        rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
         dst := dst_gp_reg(&fc, ins.res, a64.X2)
         is_u := ssa.is_unsigned_int_ty(&types, aty) || ak == .Bool || ak == .Ptr || ak == .Ref || ak == .MutRef || ak == .RawConst || ak == .RawMut
+        b_is_c := is_const_int(&fc, ins.op_b)
+        b_cv := if b_is_c { const_int_val(&fc, ins.op_b) } else { 0 }
         if op == hb.BINOP_ADD {
-            a64.add_reg(&mut fc.buf, true, false, dst, ra, rb)
+            if b_is_c {
+                emit_add_imm_any(&mut fc.buf, dst, ra, b_cv)
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                a64.add_reg(&mut fc.buf, true, false, dst, ra, rb)
+            }
             emit_normalize_int(&mut fc.buf, &types, ins.ty, dst, dst)
         } else if op == hb.BINOP_SUB {
-            a64.sub_reg(&mut fc.buf, true, false, dst, ra, rb)
+            if b_is_c {
+                emit_sub_imm_any(&mut fc.buf, dst, ra, b_cv)
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                a64.sub_reg(&mut fc.buf, true, false, dst, ra, rb)
+            }
             emit_normalize_int(&mut fc.buf, &types, ins.ty, dst, dst)
         } else if op == hb.BINOP_MUL {
-            a64.mul(&mut fc.buf, true, dst, ra, rb)
+            sh := if b_is_c { pow2_shift(b_cv) } else { -1 }
+            if sh >= 0 {
+                if sh == 0 { a64.mov(&mut fc.buf, dst, ra) }
+                else { a64.lsl_imm(&mut fc.buf, true, dst, ra, sh) }
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                a64.mul(&mut fc.buf, true, dst, ra, rb)
+            }
             emit_normalize_int(&mut fc.buf, &types, ins.ty, dst, dst)
         } else if op == hb.BINOP_DIV {
-            if is_u { a64.udiv(&mut fc.buf, true, dst, ra, rb) }
-            else { a64.sdiv(&mut fc.buf, true, dst, ra, rb) }
+            sh := if is_u && b_is_c { pow2_shift(b_cv) } else { -1 }
+            if sh >= 0 {
+                if sh == 0 { a64.mov(&mut fc.buf, dst, ra) }
+                else { a64.lsr_imm(&mut fc.buf, true, dst, ra, sh) }
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                if is_u { a64.udiv(&mut fc.buf, true, dst, ra, rb) }
+                else { a64.sdiv(&mut fc.buf, true, dst, ra, rb) }
+            }
             emit_normalize_int(&mut fc.buf, &types, ins.ty, dst, dst)
         } else if op == hb.BINOP_MOD {
-            if is_u { a64.udiv(&mut fc.buf, true, a64.X16, ra, rb) }
-            else { a64.sdiv(&mut fc.buf, true, a64.X16, ra, rb) }
-            a64.msub(&mut fc.buf, true, dst, a64.X16, rb, ra)
+            sh := if is_u && b_is_c { pow2_shift(b_cv) } else { -1 }
+            if sh == 0 {
+                a64.imm(&mut fc.buf, dst, 0)
+            } else if sh > 0 {
+                a64.bitfield(&mut fc.buf, false, true, dst, ra, 0, sh - 1)
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                if is_u { a64.udiv(&mut fc.buf, true, a64.X16, ra, rb) }
+                else { a64.sdiv(&mut fc.buf, true, a64.X16, ra, rb) }
+                a64.msub(&mut fc.buf, true, dst, a64.X16, rb, ra)
+            }
             emit_normalize_int(&mut fc.buf, &types, ins.ty, dst, dst)
         } else if op == hb.BINOP_AND {
-            a64.and_reg(&mut fc.buf, true, false, dst, ra, rb)
+            mb := if b_is_c { low_mask_bits(b_cv) } else { -1 }
+            if mb > 0 {
+                a64.bitfield(&mut fc.buf, false, true, dst, ra, 0, mb - 1)
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                a64.and_reg(&mut fc.buf, true, false, dst, ra, rb)
+            }
         } else if op == hb.BINOP_OR {
+            rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
             a64.orr_reg(&mut fc.buf, true, dst, ra, rb)
         } else {
-            a64.cmp_reg(&mut fc.buf, true, ra, rb)
+            if b_is_c && b_cv >= -4095 && b_cv <= 4095 && (!is_u || b_cv >= 0) {
+                emit_cmp_imm_any(&mut fc.buf, true, ra, b_cv)
+            } else {
+                rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                a64.cmp_reg(&mut fc.buf, true, ra, rb)
+            }
             cc := if op == hb.BINOP_EQ { a64.CC_EQ }
                 else if op == hb.BINOP_NE { a64.CC_NE }
                 else if op == hb.BINOP_LT { if is_u { a64.CC_LO } else { a64.CC_LT } }
@@ -3965,7 +4184,7 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
     }
 
     if k == .SlotAddr {
-        if ins.res < 0 { return }
+        if ins.res < 0 || fc.plan.locs[ins.res].kind == .SlotAddr || fc.plan.locs[ins.res].kind == .None { return }
         sl_off := fc.slot_offs[ins.aux]
         dst := dst_gp_reg(&fc, ins.res, a64.X0)
         emit_add_imm_any(&mut fc.buf, dst, a64.FP, -i64(sl_off) + ssa.inst_imm(&ins))
@@ -3974,10 +4193,14 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
     }
 
     if k == .FieldAddr {
-        if ins.res < 0 { return }
-        base := load_gp_val(&mut fc, ins.op_a, a64.X0)
+        if ins.res < 0 || fc.plan.locs[ins.res].kind == .None { return }
         dst := dst_gp_reg(&fc, ins.res, a64.X1)
-        emit_add_imm_any(&mut fc.buf, dst, base, ssa.inst_imm(&ins))
+        if fc.plan.locs[ins.op_a].kind == .SlotAddr {
+            emit_add_imm_any(&mut fc.buf, dst, a64.FP, slot_addr_fp_off(&fc, ins.op_a) + ssa.inst_imm(&ins))
+        } else {
+            base := load_gp_val(&mut fc, ins.op_a, a64.X0)
+            emit_add_imm_any(&mut fc.buf, dst, base, ssa.inst_imm(&ins))
+        }
         commit_gp_dst(&mut fc, ins.res, dst)
         return
     }
@@ -4010,8 +4233,9 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
         if ins.res < 0 { return }
         cls := fc.plan.locs[ins.res].cls
         if cls == .Void { return }
-        addr := load_gp_val(&mut fc, ins.op_a, a64.X0)
-        off := ssa.inst_imm(&ins)
+        is_slot_addr := fc.plan.locs[ins.op_a].kind == .SlotAddr
+        addr := if is_slot_addr { a64.FP } else { load_gp_val(&mut fc, ins.op_a, a64.X0) }
+        off := if is_slot_addr { slot_addr_fp_off(&fc, ins.op_a) + ssa.inst_imm(&ins) } else { ssa.inst_imm(&ins) }
         if cls == .Gp {
             sz := type_size(&types, ins.ty)
             w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
@@ -4042,8 +4266,9 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
     if k == .Store {
         cls := fc.plan.locs[ins.op_b].cls
         if cls == .Void { return }
-        addr := load_gp_val(&mut fc, ins.op_a, a64.X0)
-        off := ssa.inst_imm(&ins)
+        is_slot_addr := fc.plan.locs[ins.op_a].kind == .SlotAddr
+        addr := if is_slot_addr { a64.FP } else { load_gp_val(&mut fc, ins.op_a, a64.X0) }
+        off := if is_slot_addr { slot_addr_fp_off(&fc, ins.op_a) + ssa.inst_imm(&ins) } else { ssa.inst_imm(&ins) }
         if cls == .Gp {
             val := load_gp_val(&mut fc, ins.op_b, a64.X1)
             sz := type_size(&types, ins.ty)
@@ -4252,10 +4477,14 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
 
     if k == .BoundsCheck {
         r_idx := load_gp_val(&mut fc, ins.op_a, a64.X0)
-        r_len := load_gp_val(&mut fc, ins.op_b, a64.X1)
         b_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), 91, hb.TRAP_BOUNDS,
             "out of bounds (index)", fc.trap_103)
-        a64.cmp_reg(&mut fc.buf, true, r_idx, r_len)
+        if is_const_int(&fc, ins.op_b) && const_int_val(&fc, ins.op_b) >= 0 && a64.add_sub_imm_field(const_int_val(&fc, ins.op_b)) >= 0 {
+            a64.cmp_imm(&mut fc.buf, true, r_idx, const_int_val(&fc, ins.op_b))
+        } else {
+            r_len := load_gp_val(&mut fc, ins.op_b, a64.X1)
+            a64.cmp_reg(&mut fc.buf, true, r_idx, r_len)
+        }
         if ins.aux == ssa.BOUNDS_LE {
             a64.b_cond(&mut fc.buf, a64.CC_HI, b_lbl)
         } else {
@@ -6368,20 +6597,35 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             return
         }
         if id == hb.INTRINSIC_ARR_PUSH && a_len >= 2 {
-            // Grow if len + 1 > cap
-            a64.ldr(&mut fc.buf, a64.X1, a64.X4, 8, 8, false)
-            a64.add_imm(&mut fc.buf, true, false, a64.X1, a64.X1, 1)
+            // Inline fast path: skip RT_ARR_GROW when len < cap
+            a64.ldr(&mut fc.buf, a64.X6, a64.X4, 8, 8, false)  // len
+            a64.ldr(&mut fc.buf, a64.X5, a64.X4, 16, 8, false) // cap
+            lbl_ap_fast := a64.label(&mut fc.buf)
+            a64.cmp_reg(&mut fc.buf, true, a64.X6, a64.X5)
+            a64.b_cond(&mut fc.buf, a64.CC_LO, lbl_ap_fast)
+            a64.add_imm(&mut fc.buf, true, false, a64.X1, a64.X6, 1)
             a64.mov(&mut fc.buf, a64.X0, a64.X4)
             emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_ARR_GROW])
-            // Reload arr_hdr cleanly
+            // Reload arr_hdr & len cleanly after call
             load_gp_into(&mut fc, av, a64.X4)
             if types.entries[f.vals[av].ty].kind == .Ref || types.entries[f.vals[av].ty].kind == .MutRef {
                 a64.ldr(&mut fc.buf, a64.X4, a64.X4, 0, 8, false)
             }
+            a64.ldr(&mut fc.buf, a64.X6, a64.X4, 8, 8, false)
+            a64.mark(&mut fc.buf, lbl_ap_fast)
             a64.ldr(&mut fc.buf, a64.X5, a64.X4, 0, 8, false) // data_ptr
-            a64.ldr(&mut fc.buf, a64.X6, a64.X4, 8, 8, false) // len
-            a64.imm(&mut fc.buf, a64.X16, i64(stride))
-            a64.madd(&mut fc.buf, true, a64.X5, a64.X6, a64.X16, a64.X5) // &data[len]
+            if stride == 1 {
+                a64.add_reg(&mut fc.buf, true, false, a64.X5, a64.X5, a64.X6)
+            } else if stride == 2 {
+                a64.add_reg_lsl(&mut fc.buf, true, a64.X5, a64.X5, a64.X6, 1)
+            } else if stride == 4 {
+                a64.add_reg_lsl(&mut fc.buf, true, a64.X5, a64.X5, a64.X6, 2)
+            } else if stride == 8 {
+                a64.add_reg_lsl(&mut fc.buf, true, a64.X5, a64.X5, a64.X6, 3)
+            } else {
+                a64.imm(&mut fc.buf, a64.X16, i64(stride))
+                a64.madd(&mut fc.buf, true, a64.X5, a64.X6, a64.X16, a64.X5)
+            }
             a64.add_imm(&mut fc.buf, true, false, a64.X6, a64.X6, 1)
             a64.str(&mut fc.buf, a64.X6, a64.X4, 8, 8) // len += 1
             vv := f.val_args[a_start + 1]
@@ -6408,8 +6652,18 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             a64.sub_imm(&mut fc.buf, true, false, a64.X6, a64.X6, 1)
             a64.str(&mut fc.buf, a64.X6, a64.X4, 8, 8)
             a64.ldr(&mut fc.buf, a64.X5, a64.X4, 0, 8, false)
-            a64.imm(&mut fc.buf, a64.X16, i64(stride))
-            a64.madd(&mut fc.buf, true, a64.X5, a64.X6, a64.X16, a64.X5)
+            if stride == 1 {
+                a64.add_reg(&mut fc.buf, true, false, a64.X5, a64.X5, a64.X6)
+            } else if stride == 2 {
+                a64.add_reg_lsl(&mut fc.buf, true, a64.X5, a64.X5, a64.X6, 1)
+            } else if stride == 4 {
+                a64.add_reg_lsl(&mut fc.buf, true, a64.X5, a64.X5, a64.X6, 2)
+            } else if stride == 8 {
+                a64.add_reg_lsl(&mut fc.buf, true, a64.X5, a64.X5, a64.X6, 3)
+            } else {
+                a64.imm(&mut fc.buf, a64.X16, i64(stride))
+                a64.madd(&mut fc.buf, true, a64.X5, a64.X6, a64.X16, a64.X5)
+            }
             if tm.dest_val >= 0 {
                 if elem_cls == .Gp {
                     w := if elem_sz == 1 || elem_sz == 2 || elem_sz == 4 || elem_sz == 8 { elem_sz } else { 8 }
@@ -7137,13 +7391,16 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         }
         if id == hb.INTRINSIC_INT_SWAP_BYTES {
             ra := load_gp_val(&mut fc, av, a64.X0)
+            dst := dst_gp_reg(&fc, tm.dest_val, a64.X1)
             sz := type_size(&types, f.vals[av].ty)
-            if sz == 8 { a64.rev(&mut fc.buf, true, a64.X1, ra) }
-            else if sz == 4 { a64.rev(&mut fc.buf, false, a64.X1, ra) }
-            else if sz == 2 { a64.rev16(&mut fc.buf, false, a64.X1, ra) }
-            else { a64.mov(&mut fc.buf, a64.X1, ra) }
-            emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X1, a64.X1)
-            store_gp_val(&mut fc, tm.dest_val, a64.X1)
+            if sz == 8 { a64.rev(&mut fc.buf, true, dst, ra) }
+            else if sz == 4 { a64.rev(&mut fc.buf, false, dst, ra) }
+            else if sz == 2 { a64.rev16(&mut fc.buf, false, dst, ra) }
+            else { a64.mov(&mut fc.buf, dst, ra) }
+            if !(sz == 4 && ssa.is_unsigned_int_ty(&types, d_ty)) && sz != 8 {
+                emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+            }
+            commit_gp_dst(&mut fc, tm.dest_val, dst)
             return
         }
         if id == hb.INTRINSIC_INT_POPCNT || id == hb.INTRINSIC_INT_COUNT_ZEROS {
@@ -7268,58 +7525,136 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         if a_len >= 2 {
             bv := f.val_args[a_start + 1]
             ra := load_gp_val(&mut fc, av, a64.X0)
-            rb := load_gp_val(&mut fc, bv, a64.X1)
+            dst := dst_gp_reg(&fc, tm.dest_val, a64.X2)
             is_u := ssa.is_unsigned_int_ty(&types, d_ty)
+            b_is_c := is_const_int(&fc, bv)
+            b_cv := if b_is_c { const_int_val(&fc, bv) } else { 0 }
             if id == hb.INTRINSIC_INT_BIT_OR {
-                a64.orr_reg(&mut fc.buf, true, a64.X2, ra, rb)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                rb := load_gp_val(&mut fc, bv, a64.X1)
+                a64.orr_reg(&mut fc.buf, true, dst, ra, rb)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_BIT_AND {
-                a64.and_reg(&mut fc.buf, true, false, a64.X2, ra, rb)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                mb := if b_is_c { low_mask_bits(b_cv) } else { -1 }
+                if mb > 0 {
+                    a64.bitfield(&mut fc.buf, false, true, dst, ra, 0, mb - 1)
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.and_reg(&mut fc.buf, true, false, dst, ra, rb)
+                }
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_BIT_XOR {
-                a64.eor_reg(&mut fc.buf, true, a64.X2, ra, rb)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                rb := load_gp_val(&mut fc, bv, a64.X1)
+                a64.eor_reg(&mut fc.buf, true, dst, ra, rb)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_SHL {
-                a64.lsl_reg(&mut fc.buf, true, a64.X2, ra, rb)
-                emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X2, a64.X2)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                if b_is_c {
+                    a64.lsl_imm(&mut fc.buf, true, dst, ra, i32(b_cv.bit_and(63)))
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.lsl_reg(&mut fc.buf, true, dst, ra, rb)
+                }
+                emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_SHR {
                 // Dunder .shr() is always logical right shift within the type's bit-width
                 dk := types.entries[d_ty].kind
-                if dk == .I8 || dk == .U8 { a64.imm(&mut fc.buf, a64.X16, 255); a64.and_reg(&mut fc.buf, true, false, a64.X16, ra, a64.X16); a64.lsr_reg(&mut fc.buf, true, a64.X2, a64.X16, rb) }
-                else if dk == .I16 || dk == .U16 { a64.imm(&mut fc.buf, a64.X16, 65535); a64.and_reg(&mut fc.buf, true, false, a64.X16, ra, a64.X16); a64.lsr_reg(&mut fc.buf, true, a64.X2, a64.X16, rb) }
-                else if dk == .I32 || dk == .U32 { a64.lsr_reg(&mut fc.buf, false, a64.X2, ra, rb) }
-                else { a64.lsr_reg(&mut fc.buf, true, a64.X2, ra, rb) }
-                emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X2, a64.X2)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                if b_is_c {
+                    if dk == .I8 || dk == .U8 {
+                        a64.uxtb(&mut fc.buf, a64.X16, ra)
+                        a64.lsr_imm(&mut fc.buf, true, dst, a64.X16, i32(b_cv.bit_and(63)))
+                    } else if dk == .I16 || dk == .U16 {
+                        a64.uxth(&mut fc.buf, a64.X16, ra)
+                        a64.lsr_imm(&mut fc.buf, true, dst, a64.X16, i32(b_cv.bit_and(63)))
+                    } else if dk == .I32 || dk == .U32 {
+                        a64.lsr_imm(&mut fc.buf, false, dst, ra, i32(b_cv.bit_and(31)))
+                    } else {
+                        a64.lsr_imm(&mut fc.buf, true, dst, ra, i32(b_cv.bit_and(63)))
+                    }
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    if dk == .I8 || dk == .U8 { a64.uxtb(&mut fc.buf, a64.X16, ra); a64.lsr_reg(&mut fc.buf, true, dst, a64.X16, rb) }
+                    else if dk == .I16 || dk == .U16 { a64.uxth(&mut fc.buf, a64.X16, ra); a64.lsr_reg(&mut fc.buf, true, dst, a64.X16, rb) }
+                    else if dk == .I32 || dk == .U32 { a64.lsr_reg(&mut fc.buf, false, dst, ra, rb) }
+                    else { a64.lsr_reg(&mut fc.buf, true, dst, ra, rb) }
+                }
+                if dk != .U32 && dk != .U64 && dk != .I64 && dk != .Isize && dk != .Usize {
+                    emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+                }
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
+                return
+            }
+            if id == hb.INTRINSIC_INT_ASHR {
+                // Arithmetic (sign-extending) right shift on signed integers
+                dk := types.entries[d_ty].kind
+                if b_is_c {
+                    if dk == .I8 {
+                        a64.sxtb(&mut fc.buf, a64.X16, ra)
+                        a64.asr_imm(&mut fc.buf, true, dst, a64.X16, i32(b_cv.bit_and(63)))
+                    } else if dk == .I16 {
+                        a64.sxth(&mut fc.buf, a64.X16, ra)
+                        a64.asr_imm(&mut fc.buf, true, dst, a64.X16, i32(b_cv.bit_and(63)))
+                    } else if dk == .I32 {
+                        a64.asr_imm(&mut fc.buf, false, dst, ra, i32(b_cv.bit_and(31)))
+                    } else {
+                        a64.asr_imm(&mut fc.buf, true, dst, ra, i32(b_cv.bit_and(63)))
+                    }
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    if dk == .I8 { a64.sxtb(&mut fc.buf, a64.X16, ra); a64.asr_reg(&mut fc.buf, true, dst, a64.X16, rb) }
+                    else if dk == .I16 { a64.sxth(&mut fc.buf, a64.X16, ra); a64.asr_reg(&mut fc.buf, true, dst, a64.X16, rb) }
+                    else if dk == .I32 { a64.asr_reg(&mut fc.buf, false, dst, ra, rb) }
+                    else { a64.asr_reg(&mut fc.buf, true, dst, ra, rb) }
+                }
+                if dk == .I32 {
+                    emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+                }
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_WRAPPING_ADD {
-                a64.add_reg(&mut fc.buf, true, false, a64.X2, ra, rb)
-                emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X2, a64.X2)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                if b_is_c {
+                    emit_add_imm_any(&mut fc.buf, dst, ra, b_cv)
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.add_reg(&mut fc.buf, true, false, dst, ra, rb)
+                }
+                emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_WRAPPING_SUB {
-                a64.sub_reg(&mut fc.buf, true, false, a64.X2, ra, rb)
-                emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X2, a64.X2)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                if b_is_c {
+                    emit_sub_imm_any(&mut fc.buf, dst, ra, b_cv)
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.sub_reg(&mut fc.buf, true, false, dst, ra, rb)
+                }
+                emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_WRAPPING_MUL {
-                a64.mul(&mut fc.buf, true, a64.X2, ra, rb)
-                emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X2, a64.X2)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                sh := if b_is_c { pow2_shift(b_cv) } else { -1 }
+                if sh >= 0 {
+                    if sh == 0 { a64.mov(&mut fc.buf, dst, ra) }
+                    else { a64.lsl_imm(&mut fc.buf, true, dst, ra, sh) }
+                } else {
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.mul(&mut fc.buf, true, dst, ra, rb)
+                }
+                emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
+            rb := load_gp_val(&mut fc, bv, a64.X1)
             if id == hb.INTRINSIC_INT_MIN || id == hb.INTRINSIC_INT_MAX {
                 a64.cmp_reg(&mut fc.buf, true, ra, rb)
                 cc := if id == hb.INTRINSIC_INT_MIN {
@@ -7327,8 +7662,8 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 } else {
                     if is_u { a64.CC_HI } else { a64.CC_GT }
                 }
-                a64.csel(&mut fc.buf, true, a64.X2, ra, rb, cc)
-                store_gp_val(&mut fc, tm.dest_val, a64.X2)
+                a64.csel(&mut fc.buf, true, dst, ra, rb, cc)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_ROT_L || id == hb.INTRINSIC_INT_ROT_R {
@@ -7508,18 +7843,33 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         pty := f.vals[pv].ty
         elem_ty := if pty >= 0 && pty < types.entries.len { types.entries[pty].inner_a } else { ht.TY_U8 }
         stride: i64 = i64(if type_size(&types, elem_ty) > 0 { align_up_i32(type_size(&types, elem_ty), type_align(&types, elem_ty)) } else { 1 })
-        load_gp_into(&mut fc, pv, a64.X0)
-        load_gp_into(&mut fc, iv, a64.X1)
-        if stride > 1 {
+        rp := load_gp_val(&mut fc, pv, a64.X0)
+        dst := dst_gp_reg(&fc, tm.dest_val, a64.X2)
+        if is_const_int(&fc, iv) {
+            cv := const_int_val(&fc, iv)
+            if cv >= -2147483648 && cv <= 2147483647 && stride <= 65536 {
+                boff := if id == hb.INTRINSIC_PTR_SUB { -(cv * stride) } else { cv * stride }
+                emit_add_imm_any(&mut fc.buf, dst, rp, boff)
+                commit_gp_dst(&mut fc, tm.dest_val, dst)
+                return
+            }
+        }
+        ri := load_gp_val(&mut fc, iv, a64.X1)
+        if id != hb.INTRINSIC_PTR_SUB && (stride == 1 || stride == 2 || stride == 4 || stride == 8) {
+            if stride == 1 { a64.add_reg(&mut fc.buf, true, false, dst, rp, ri) }
+            else if stride == 2 { a64.add_reg_lsl(&mut fc.buf, true, dst, rp, ri, 1) }
+            else if stride == 4 { a64.add_reg_lsl(&mut fc.buf, true, dst, rp, ri, 2) }
+            else { a64.add_reg_lsl(&mut fc.buf, true, dst, rp, ri, 3) }
+        } else if stride > 1 {
             a64.imm(&mut fc.buf, a64.X16, stride)
-            a64.mul(&mut fc.buf, true, a64.X1, a64.X1, a64.X16)
-        }
-        if id == hb.INTRINSIC_PTR_SUB {
-            a64.sub_reg(&mut fc.buf, true, false, a64.X0, a64.X0, a64.X1)
+            a64.mul(&mut fc.buf, true, a64.X1, ri, a64.X16)
+            if id == hb.INTRINSIC_PTR_SUB { a64.sub_reg(&mut fc.buf, true, false, dst, rp, a64.X1) }
+            else { a64.add_reg(&mut fc.buf, true, false, dst, rp, a64.X1) }
         } else {
-            a64.add_reg(&mut fc.buf, true, false, a64.X0, a64.X0, a64.X1)
+            if id == hb.INTRINSIC_PTR_SUB { a64.sub_reg(&mut fc.buf, true, false, dst, rp, ri) }
+            else { a64.add_reg(&mut fc.buf, true, false, dst, rp, ri) }
         }
-        store_gp_val(&mut fc, tm.dest_val, a64.X0)
+        commit_gp_dst(&mut fc, tm.dest_val, dst)
         return
     }
     if (id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED || (id >= hb.INTRINSIC_LOAD_U64 && id <= hb.INTRINSIC_LOAD_PTR)) && a_len >= 1 && tm.dest_val >= 0 {
@@ -9093,7 +9443,30 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
         a64.mark(&mut fc.buf, fc.bb_labels[bb])
         blk := f.blocks[bb]
 
-        for ii in 0..blk.inst_len {
+        // Check if the final instruction in this block can be fused with Branch (cmp + b.<cc>)
+        mut fused_cmp_ii := -1
+        if blk.term_id >= 0 && blk.inst_len > 0 && f.terms[blk.term_id].kind == .Branch {
+            btm := &f.terms[blk.term_id]
+            if btm.arg_len == 0 && btm.arg2_len == 0 && btm.cond_val >= 0 &&
+                btm.cond_val < fc.plan.val_single_use.len && fc.plan.val_single_use[btm.cond_val] {
+                last_ii := blk.inst_len - 1
+                last_ins := &f.insts[f.block_insts[blk.inst_start + last_ii]]
+                if last_ins.kind == .Binary && last_ins.res == btm.cond_val &&
+                    last_ins.op_a >= 0 && last_ins.op_b >= 0 &&
+                    (last_ins.aux == hb.BINOP_EQ || last_ins.aux == hb.BINOP_NE ||
+                     last_ins.aux == hb.BINOP_LT || last_ins.aux == hb.BINOP_LE ||
+                     last_ins.aux == hb.BINOP_GT || last_ins.aux == hb.BINOP_GE) {
+                    cak := types.entries[f.vals[last_ins.op_a].ty].kind
+                    if cak != .String && cak != .FatStr && cak != .F32 && cak != .F64 {
+                        fused_cmp_ii = last_ii
+                    }
+                }
+            }
+        }
+
+        mut ii := 0
+        while ii < blk.inst_len {
+            if ii == fused_cmp_ii { ii += 1; continue }
             iid := f.block_insts[blk.inst_start + ii]
             ins := &f.insts[iid]
             // Skip synthetic zero-init Store into closure capture slots in bb 0
@@ -9101,6 +9474,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                 ci := ins.aux - (1 + f.param_count)
                 if ci >= 0 && ci < cap_cnt && !cap_skipped[ci] {
                     cap_skipped[ci] = true
+                    ii += 1
                     continue
                 }
             }
@@ -9124,7 +9498,82 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                     dbg_col_nums.push(cur_c)
                 }
             }
+            // Peephole 1: fuse OverflowCheck(ADD/SUB) + adjacent Binary(ADD/SUB) on 4B/8B ints
+            if ins.kind == .OverflowCheck && (ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_SUB) &&
+                ii + 1 < blk.inst_len && ii + 1 != fused_cmp_ii {
+                next_iid := f.block_insts[blk.inst_start + ii + 1]
+                nins := &f.insts[next_iid]
+                oty := ssa.inst_aux_ty(&ins)
+                osz := type_size(&types, oty)
+                if nins.kind == .Binary && nins.aux == ins.aux && nins.op_a == ins.op_a &&
+                    nins.op_b == ins.op_b && nins.ty == oty && nins.res >= 0 && (osz == 4 || osz == 8) {
+                    is_u := ssa.is_unsigned_int_ty(&types, oty)
+                    wide := osz == 8
+                    op_s := if ins.aux == hb.BINOP_ADD { "+" } else { "-" }
+                    op_b := if ins.aux == hb.BINOP_ADD { 43 } else { 45 }
+                    ovf_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), op_b, hb.TRAP_OVERFLOW,
+                        "integer overflow (" + op_s + ")", fc.trap_101)
+                    ra := load_gp_val(&mut fc, ins.op_a, a64.X0)
+                    dst := dst_gp_reg(&fc, nins.res, a64.X2)
+                    b_ok_imm := is_const_int(&fc, ins.op_b) && const_int_val(&fc, ins.op_b) >= 0 &&
+                        a64.add_sub_imm_field(const_int_val(&fc, ins.op_b)) >= 0
+                    if ins.aux == hb.BINOP_ADD {
+                        if b_ok_imm {
+                            a64.add_imm(&mut fc.buf, wide, true, dst, ra, const_int_val(&fc, ins.op_b))
+                        } else {
+                            rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                            a64.add_reg(&mut fc.buf, wide, true, dst, ra, rb)
+                        }
+                        a64.b_cond(&mut fc.buf, if is_u { a64.CC_CS } else { a64.CC_VS }, ovf_lbl)
+                    } else {
+                        if b_ok_imm {
+                            a64.sub_imm(&mut fc.buf, wide, true, dst, ra, const_int_val(&fc, ins.op_b))
+                        } else {
+                            rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                            a64.sub_reg(&mut fc.buf, wide, true, dst, ra, rb)
+                        }
+                        a64.b_cond(&mut fc.buf, if is_u { a64.CC_CC } else { a64.CC_VS }, ovf_lbl)
+                    }
+                    if osz == 4 && !is_u {
+                        a64.sxtw(&mut fc.buf, dst, dst)
+                    }
+                    commit_gp_dst(&mut fc, nins.res, dst)
+                    ii += 2
+                    continue
+                }
+            }
+            // Peephole 2: fuse single-use IndexAddr + adjacent Gp Load/Store with matching stride == width in {1,2,4,8}
+            if ins.kind == .IndexAddr && ins.res >= 0 && ins.res < fc.plan.val_single_use.len &&
+                fc.plan.val_single_use[ins.res] && ii + 1 < blk.inst_len && ii + 1 != fused_cmp_ii {
+                next_iid := f.block_insts[blk.inst_start + ii + 1]
+                nins := &f.insts[next_iid]
+                stride := ssa.inst_imm(&ins)
+                if (nins.kind == .Load || nins.kind == .Store) && nins.op_a == ins.res && ssa.inst_imm(&nins) == 0 {
+                    sz := type_size(&types, nins.ty)
+                    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) && i64(sz) == stride {
+                        if nins.kind == .Load && nins.res >= 0 && fc.plan.locs[nins.res].cls == .Gp {
+                            base := load_gp_val(&mut fc, ins.op_a, a64.X0)
+                            idx := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                            dst := dst_gp_reg(&fc, nins.res, a64.X2)
+                            sext := is_signed_int_ty(&types, nins.ty) || types.entries[nins.ty].kind == .Enum
+                            a64.ldr_idx(&mut fc.buf, dst, base, idx, sz, sext)
+                            commit_gp_dst(&mut fc, nins.res, dst)
+                            ii += 2
+                            continue
+                        }
+                        if nins.kind == .Store && fc.plan.locs[nins.op_b].cls == .Gp {
+                            base := load_gp_val(&mut fc, ins.op_a, a64.X0)
+                            idx := load_gp_val(&mut fc, ins.op_b, a64.X1)
+                            val := load_gp_val(&mut fc, nins.op_b, a64.X2)
+                            a64.str_idx(&mut fc.buf, val, base, idx, sz)
+                            ii += 2
+                            continue
+                        }
+                    }
+                }
+            }
             emit_inst(&shared, &f, &mut fc, iid)
+            ii += 1
         }
 
         if blk.term_id < 0 { continue }
@@ -9136,47 +9585,186 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                 a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
             }
         } else if tm.kind == .Branch {
-            rc := load_gp_val(&mut fc, tm.cond_val, a64.X0)
-            if tm.arg_len == 0 && tm.arg2_len == 0 {
-                if tm.target_a == next_rpo_bb {
-                    a64.cbz(&mut fc.buf, true, rc, fc.bb_labels[tm.target_b])
-                } else if tm.target_b == next_rpo_bb {
-                    a64.cbnz(&mut fc.buf, true, rc, fc.bb_labels[tm.target_a])
+            if fused_cmp_ii >= 0 {
+                cins := &f.insts[f.block_insts[blk.inst_start + fused_cmp_ii]]
+                caty := f.vals[cins.op_a].ty
+                cak := types.entries[caty].kind
+                is_u := ssa.is_unsigned_int_ty(&types, caty) || cak == .Bool || cak == .Ptr || cak == .Ref || cak == .MutRef || cak == .RawConst || cak == .RawMut
+                ra := load_gp_val(&mut fc, cins.op_a, a64.X0)
+                if is_const_int(&fc, cins.op_b) && const_int_val(&fc, cins.op_b) >= -4095 && const_int_val(&fc, cins.op_b) <= 4095 &&
+                    (!is_u || const_int_val(&fc, cins.op_b) >= 0) {
+                    emit_cmp_imm_any(&mut fc.buf, true, ra, const_int_val(&fc, cins.op_b))
                 } else {
-                    a64.cbnz(&mut fc.buf, true, rc, fc.bb_labels[tm.target_a])
+                    rb := load_gp_val(&mut fc, cins.op_b, a64.X1)
+                    a64.cmp_reg(&mut fc.buf, true, ra, rb)
+                }
+                cc := if cins.aux == hb.BINOP_EQ { a64.CC_EQ }
+                    else if cins.aux == hb.BINOP_NE { a64.CC_NE }
+                    else if cins.aux == hb.BINOP_LT { if is_u { a64.CC_LO } else { a64.CC_LT } }
+                    else if cins.aux == hb.BINOP_LE { if is_u { a64.CC_LS } else { a64.CC_LE } }
+                    else if cins.aux == hb.BINOP_GT { if is_u { a64.CC_HI } else { a64.CC_GT } }
+                    else { if is_u { a64.CC_HS } else { a64.CC_GE } }
+                if tm.target_a == next_rpo_bb {
+                    a64.b_cond(&mut fc.buf, a64.invert_cc(cc), fc.bb_labels[tm.target_b])
+                } else if tm.target_b == next_rpo_bb {
+                    a64.b_cond(&mut fc.buf, cc, fc.bb_labels[tm.target_a])
+                } else {
+                    a64.b_cond(&mut fc.buf, cc, fc.bb_labels[tm.target_a])
                     a64.b(&mut fc.buf, fc.bb_labels[tm.target_b])
                 }
             } else {
-                else_tramp := a64.label(&mut fc.buf)
-                a64.cbz(&mut fc.buf, true, rc, else_tramp)
-                emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_a, tm.arg_start, tm.arg_len)
-                a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
-                a64.mark(&mut fc.buf, else_tramp)
-                emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_b, tm.arg2_start, tm.arg2_len)
-                if tm.target_b != next_rpo_bb {
-                    a64.b(&mut fc.buf, fc.bb_labels[tm.target_b])
+                rc := load_gp_val(&mut fc, tm.cond_val, a64.X0)
+                if tm.arg_len == 0 && tm.arg2_len == 0 {
+                    if tm.target_a == next_rpo_bb {
+                        a64.cbz(&mut fc.buf, true, rc, fc.bb_labels[tm.target_b])
+                    } else if tm.target_b == next_rpo_bb {
+                        a64.cbnz(&mut fc.buf, true, rc, fc.bb_labels[tm.target_a])
+                    } else {
+                        a64.cbnz(&mut fc.buf, true, rc, fc.bb_labels[tm.target_a])
+                        a64.b(&mut fc.buf, fc.bb_labels[tm.target_b])
+                    }
+                } else {
+                    else_tramp := a64.label(&mut fc.buf)
+                    a64.cbz(&mut fc.buf, true, rc, else_tramp)
+                    emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_a, tm.arg_start, tm.arg_len)
+                    a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
+                    a64.mark(&mut fc.buf, else_tramp)
+                    emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_b, tm.arg2_start, tm.arg2_len)
+                    if tm.target_b != next_rpo_bb {
+                        a64.b(&mut fc.buf, fc.bb_labels[tm.target_b])
+                    }
                 }
             }
         } else if tm.kind == .Switch {
             rv := load_gp_val(&mut fc, tm.cond_val, a64.X0)
+            n_cases := tm.case_len
             mut tramp_lbls: []i32 = []
-            for ci in 0..tm.case_len {
-                c_val := f.switch_vals[tm.case_start + ci]
+            mut target_lbls: []i32 = []
+            tramp_lbls.reserve(n_cases)
+            target_lbls.reserve(n_cases)
+            for ci in 0..n_cases {
                 c_bb := f.switch_bbs[tm.case_start + ci]
                 c_al := f.switch_arg_lens[tm.case_start + ci]
-                emit_cmp_imm_any(&mut fc.buf, true, rv, c_val)
                 if c_al == 0 {
-                    a64.b_cond(&mut fc.buf, a64.CC_EQ, fc.bb_labels[c_bb])
                     tramp_lbls.push(-1)
+                    target_lbls.push(fc.bb_labels[c_bb])
                 } else {
                     tl := a64.label(&mut fc.buf)
-                    a64.b_cond(&mut fc.buf, a64.CC_EQ, tl)
                     tramp_lbls.push(tl)
+                    target_lbls.push(tl)
                 }
             }
-            emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_a, tm.arg_start, tm.arg_len)
-            a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
-            for ci in 0..tm.case_len {
+            def_needs_tramp := tm.arg_len > 0
+            def_lbl := if def_needs_tramp { a64.label(&mut fc.buf) } else { fc.bb_labels[tm.target_a] }
+
+            // Check if dense jump table applies: n_cases >= 6, all values in safe range, span <= max(2*n_cases, 16) and <= 512
+            mut use_jtab := false
+            mut min_v: i64 = 0
+            mut max_v: i64 = 0
+            if n_cases >= 6 {
+                min_v = f.switch_vals[tm.case_start]
+                max_v = min_v
+                for ci in 1..n_cases {
+                    v := f.switch_vals[tm.case_start + ci]
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                if min_v >= -1000000000000 && max_v <= 1000000000000 {
+                    span := max_v - min_v + 1
+                    max_span: i64 = if i64(n_cases) * 2 > 16 { i64(n_cases) * 2 } else { 16 }
+                    if span >= 6 && span <= 512 && span <= max_span {
+                        use_jtab = true
+                    }
+                }
+            }
+
+            if use_jtab {
+                span := i32(max_v - min_v + 1)
+                emit_sub_imm_any(&mut fc.buf, a64.X16, rv, min_v)
+                emit_cmp_imm_any(&mut fc.buf, true, a64.X16, i64(span))
+                a64.b_cond(&mut fc.buf, a64.CC_HS, def_lbl)
+                tbl_lbl := a64.label(&mut fc.buf)
+                a64.adr_imm(&mut fc.buf, a64.X17, 16)
+                a64.ldr_idx(&mut fc.buf, a64.X16, a64.X17, a64.X16, 4, true)
+                a64.add_reg(&mut fc.buf, true, false, a64.X17, a64.X17, a64.X16)
+                a64.br(&mut fc.buf, a64.X17)
+                a64.mark(&mut fc.buf, tbl_lbl)
+                mut tbl_targets: []i32 = []
+                tbl_targets.reserve(span)
+                for _ in 0..span { tbl_targets.push(def_lbl) }
+                // Fill in reverse so earlier case wins if any duplicate exists
+                mut ci := n_cases - 1
+                while ci >= 0 {
+                    idx := i32(f.switch_vals[tm.case_start + ci] - min_v)
+                    tbl_targets[idx] = target_lbls[ci]
+                    ci -= 1
+                }
+                for ti in 0..span {
+                    a64.table_delta32(&mut fc.buf, tbl_targets[ti], tbl_lbl)
+                }
+            } else if n_cases >= 8 {
+                cty := f.vals[tm.cond_val].ty
+                is_u64 := cty >= 0 && cty < types.entries.len &&
+                    (types.entries[cty].kind == .U64 || types.entries[cty].kind == .Usize)
+                // Deduplicate & sort (vals, lbls) ascending for O(log N) binary search
+                mut s_vals: []i64 = []
+                mut s_lbls: []i32 = []
+                s_vals.reserve(n_cases)
+                s_lbls.reserve(n_cases)
+                for ci in 0..n_cases {
+                    s_vals.push(f.switch_vals[tm.case_start + ci])
+                    s_lbls.push(target_lbls[ci])
+                }
+                // Insertion sort (stable; n_cases is typically 8..256)
+                for i in 1..n_cases {
+                    kv := s_vals[i]
+                    kl := s_lbls[i]
+                    mut j := i
+                    while j > 0 {
+                        pv := s_vals[j - 1]
+                        gt := if is_u64 {
+                            if (pv < 0) == (kv < 0) { pv > kv } else { pv < 0 }
+                        } else {
+                            pv > kv
+                        }
+                        if !gt { break }
+                        s_vals[j] = pv
+                        s_lbls[j] = s_lbls[j - 1]
+                        j -= 1
+                    }
+                    s_vals[j] = kv
+                    s_lbls[j] = kl
+                }
+                // Deduplicate sorted entries keeping first occurrence
+                mut u_vals: []i64 = []
+                mut u_lbls: []i32 = []
+                u_vals.reserve(n_cases)
+                u_lbls.reserve(n_cases)
+                for i in 0..n_cases {
+                    if u_vals.len == 0 || u_vals[u_vals.len - 1] != s_vals[i] {
+                        u_vals.push(s_vals[i])
+                        u_lbls.push(s_lbls[i])
+                    }
+                }
+                emit_arm64_switch_bsearch(&mut fc.buf, rv, &u_vals, &u_lbls, 0, u_vals.len, def_lbl, is_u64)
+            } else {
+                for ci in 0..n_cases {
+                    c_val := f.switch_vals[tm.case_start + ci]
+                    emit_cmp_imm_any(&mut fc.buf, true, rv, c_val)
+                    a64.b_cond(&mut fc.buf, a64.CC_EQ, target_lbls[ci])
+                }
+                if !def_needs_tramp && tm.target_a != next_rpo_bb {
+                    a64.b(&mut fc.buf, def_lbl)
+                } else if def_needs_tramp {
+                    a64.b(&mut fc.buf, def_lbl)
+                }
+            }
+            if def_needs_tramp {
+                a64.mark(&mut fc.buf, def_lbl)
+                emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_a, tm.arg_start, tm.arg_len)
+                a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
+            }
+            for ci in 0..n_cases {
                 if tramp_lbls[ci] >= 0 {
                     a64.mark(&mut fc.buf, tramp_lbls[ci])
                     c_bb := f.switch_bbs[tm.case_start + ci]

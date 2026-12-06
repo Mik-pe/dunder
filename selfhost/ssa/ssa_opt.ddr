@@ -417,9 +417,46 @@ fn rename_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTre
     }
 }
 
+fn fold_size_align_intrinsics(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    mut changed := false
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= f.terms.len { continue }
+        tm := f.terms[tid]
+        if tm.kind != .IntrinsicCall || tm.dest_val < 0 || tm.target_a < 0 { continue }
+        if tm.callee != hb.INTRINSIC_SIZE_OF && tm.callee != hb.INTRINSIC_ALIGN_OF { continue }
+        t_id := if tm.sig_ty >= 0 && tm.sig_ty < types.entries.len { tm.sig_ty } else { tm.aux_ty }
+        val_i64: i64 = if tm.callee == hb.INTRINSIC_SIZE_OF {
+            if t_id >= 0 && t_id < types.entries.len { i64(types.entries[t_id].size) } else { 0 }
+        } else {
+            if t_id >= 0 && t_id < types.entries.len && types.entries[t_id].align > 0 { i64(types.entries[t_id].align) } else { 1 }
+        }
+        dty := f.vals[tm.dest_val].ty
+        mut ci := ssa.make_inst(.ConstInt, dty, -1, -1, -1, 0, -1, val_i64, -1, 0, 0)
+        ci.res = tm.dest_val
+        iid := f.insts.len
+        f.insts.push(ci)
+        if tm.span_start != 0 || tm.span_end != 0 || f.inst_spans.len > 0 {
+            ssa.set_inst_span(&mut f, iid, tm.span_start, tm.span_end)
+        }
+        f.vals[tm.dest_val].def_bb = bb
+        f.vals[tm.dest_val].def_inst = iid
+        ssa.append_block_inst_id(&mut f, bb, iid)
+        f.terms[tid].kind = .Goto
+        f.terms[tid].callee = -1
+        f.terms[tid].arg_start = 0
+        f.terms[tid].arg_len = 0
+        f.terms[tid].dest_val = -1
+        changed = true
+    }
+    changed
+}
+
 pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
     n_slots := f.slots.len
-    if n_slots == 0 || f.blocks.len == 0 { return false }
+    if f.blocks.len == 0 { return false }
+    _ := fold_size_align_intrinsics(&types, &mut f)
+    if n_slots == 0 { return false }
 
     // Prune unreachable blocks first so dead blocks cannot hold stale SlotAddrs of promoted slots!
     _ := remove_unreachable_blocks(&mut f)
@@ -1634,11 +1671,12 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, 
 
     rewrite_term_uses(&mut f, f.blocks[bb].term_id, &ctx.rep)
 
-    // If terminator is a call, bump epoch for dominated children
+    // If terminator is a call that may mutate memory, bump epoch for dominated children
     tid := f.blocks[bb].term_id
     if tid >= 0 {
         tk := f.terms[tid].kind
-        if tk == .Call || tk == .IndirectCall || tk == .ExternCall || tk == .IntrinsicCall {
+        if tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+            (tk == .IntrinsicCall && !is_pure_intrinsic_for_bce(f.terms[tid].callee)) {
             ctx.mem_epoch += 1
         }
     }
@@ -1763,9 +1801,16 @@ fn is_safe_bce_idx_cast(types: &ht.SealedTypeTable, src_ty: i32, dst_ty: i32) ->
 }
 
 fn is_pure_intrinsic_for_bce(id: i32) -> bool {
-    (id <= hb.INTRINSIC_INT_BIT_OR && id >= hb.INTRINSIC_INT_CAST_SIGN) ||
-    (id <= hb.INTRINSIC_FLOAT_TO_BITS && id >= hb.INTRINSIC_FLOAT_TRUNC) ||
-    id == hb.INTRINSIC_MATH_ABS
+    (id <= hb.INTRINSIC_INT_BIT_OR && id >= hb.INTRINSIC_INT_ASHR) ||
+    (id <= hb.INTRINSIC_FLOAT_TO_BITS && id >= hb.INTRINSIC_FLOAT_MUL_ADD) ||
+    id == hb.INTRINSIC_MATH_ABS ||
+    id == hb.INTRINSIC_SIZE_OF || id == hb.INTRINSIC_ALIGN_OF || id == hb.INTRINSIC_TARGET_IS ||
+    id == hb.INTRINSIC_AS_PTR || id == hb.INTRINSIC_AS_MUT_PTR ||
+    id == hb.INTRINSIC_PTR_ADDR || id == hb.INTRINSIC_PTR_IS_NULL ||
+    id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_SUB || id == hb.INTRINSIC_PTR_OFFSET ||
+    id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_SUB || id == hb.INTRINSIC_PTR_BYTE_OFFSET ||
+    id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED ||
+    (id >= hb.INTRINSIC_LOAD_U64 && id <= hb.INTRINSIC_LOAD_PTR)
 }
 
 fn is_scalar_non_container_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
@@ -2155,6 +2200,31 @@ fn bce_max_nonneg_const(f: &ssa.SsaFunc, types: &ht.SealedTypeTable, ctx: &Elide
                     else { -1 }
                 if dst_max >= 0 && m <= dst_max {
                     return (true, m)
+                }
+            }
+        } else if ins.kind == .Binary && (ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_MUL) &&
+            ins.op_a >= 0 && ins.op_b >= 0 && ty >= 0 && ty < types.entries.len {
+            (ok_a, ma) := bce_max_nonneg_const(&f, &types, &ctx, ins.op_a, depth + 1)
+            if ok_a && ma >= 0 {
+                (ok_b, mb) := bce_max_nonneg_const(&f, &types, &ctx, ins.op_b, depth + 1)
+                if ok_b && mb >= 0 {
+                    te := &types.entries[ty]
+                    dst_max: i64 = if te.kind == .U8 { 255 }
+                        else if te.kind == .I8 { 127 }
+                        else if te.kind == .U16 { 65535 }
+                        else if te.kind == .I16 { 32767 }
+                        else if te.kind == .I32 { 2147483647 }
+                        else if te.kind == .U32 { 4294967295 }
+                        else if te.kind == .I64 || te.kind == .U64 || te.kind == .Isize || te.kind == .Usize { 2147483647 }
+                        else { -1 }
+                    if dst_max >= 0 {
+                        if ins.aux == hb.BINOP_ADD && ma <= dst_max && mb <= dst_max - ma {
+                            return (true, ma + mb)
+                        }
+                        if ins.aux == hb.BINOP_MUL && ma <= 65535 && mb <= 65535 && ma * mb <= dst_max {
+                            return (true, ma * mb)
+                        }
+                    }
                 }
             }
         }
