@@ -40,7 +40,7 @@ fn main() {
 
 ## Install and run
 
-Agents writing Dunder can read the project's portable skill. Copy the directory to `.agents/skills/dunder/` in another project to give its agents the same syntax guide and runnable examples. [Dunder skill](.agents/skills/dunder/SKILL.md)
+Agents writing Dunder can read the built-in language skill directly from any installed compiler with `dunder --skill` (or `dunder --skill <topic>` / `dunder --skill --list` / `dunder --skill --all`). Run `dunder --skill --write` in another project to materialize `.agents/skills/dunder/` with the syntax, ownership, standard library, concurrency/FFI, and tooling references. [Dunder skill](.agents/skills/dunder/SKILL.md)
 
 Install the latest stable compiler on ARM64/macOS, ARM64/Linux, or
 x86-64/Linux. The standard library is bundled in the binary.

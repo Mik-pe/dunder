@@ -1,24 +1,64 @@
 ---
 name: dunder
-description: Write, review and debug Dunder (.ddr) programs. Use for Dunder syntax, compiler diagnostics, ownership, standard library calls and local tests.
+description: Write, review, and debug Dunder (.ddr) programs. Use for Dunder 2.0 syntax, ownership and borrowing, standard library and packages, concurrency, FFI, compiler diagnostics, and local tests.
 ---
 
 # Dunder
 
-Check the project's compiler version with `dunder --version`. The example below runs with 1.0.0. Look at nearby `.ddr` files for the project's imports and capabilities.
+Dunder is a statically typed, compiled systems and application language with the `.ddr` file extension. Check the installed compiler version with `dunder --version` (this guide targets **2.0.0**) and inspect nearby `.ddr` files and `dunder.toml` to match local project conventions and capabilities.
 
-- Declare a local with `name := value` or `name: Type = value`. Add `mut` when the binding needs reassignment.
-- Convert integers to text with `n.str()`, or interpolate with `f"{n}"`. Widen operands before arithmetic if the result can exceed their original type.
-- A function's final expression supplies its return value. Use `.Some(value)` and `.None` for `Option<T>`, and `.Ok(value)` and `.Err(error)` for `Result<T, E>`. A compatible fallible call can propagate its error with `?`.
-- For a parameter of type `&[]T`, bind the caller's array as `items: []T = [...]` and pass `&items`. An unannotated array literal in a local binding infers a fixed-length array. Use `&mut` for an exclusive writable borrow, `move` to transfer an owned value and `.clone()` when both places need an independent copy.
-- When you encounter an unfamiliar compiler diagnostic code (such as `E4003`), run `dunder explain <CODE>` for examples and fix guidance.
+## Agent workflow
+
+1. **Check fast with structured output**: `dunder check --agent` (or `dunder check path/to/file.ddr --tests --agent`) emits NDJSON diagnostics with `code`, `path`, `start`, `end`, `message`, `note`, and `help`.
+2. **Look up unfamiliar error codes**: run `dunder explain <CODE>` (e.g. `dunder explain E4003`) or `dunder explain --list`.
+3. **Run targeted tests**: `dunder test` (uses `test_root` in `dunder.toml`), `dunder test path/to/file.ddr`, or `dunder test -f <pattern>`. In offline/locked checkouts, add `--offline --locked`.
+4. **Format before finishing**: `dunder fmt` (or `dunder fmt --check`).
+5. **Read deeper references when needed**: run `dunder --skill <topic>` (or `dunder --skill --list` / `dunder --skill --all`).
+
+## Core guidelines (preventing the most common mistakes)
+
+- **Bindings & functions**: Declare locals with `name := value` or `name: Type = value`, and add `mut` when reassignment or `&mut` is needed. There is no `let`, `var`, `func`, `def`, or `loop` (use `while true { ... }`).
+- **Types**: Use `i32` (default int), `i64`, `u8`, `u64`, `usize`, `f64` (default float), `bool`, `string`, `&str`, `rune`, `[]T` (dynamic array), `[T; N]` (fixed stack array), `Option<T>`, `Result<T, E>`, `Map<K, V>`, `Set<K>`. Do not write `int`, `String`, `Vec<T>`, or `boolean`.
+- **Literals**: `"text"` and `'text'` are BOTH `string`. Use backticks `` `å` `` for `rune`, `b'A'` for `u8`, `r#"..."#` for raw strings, `"""..."""` for dedented multiline strings, and `f"hello {name}"` for interpolation (escape braces as `{{` / `}}`).
+- **Explicit conversions & checked math**: Numeric types never convert implicitly — cast explicitly with `i64(x)`, `f64(n)`, `u8(v)`. Arithmetic is overflow-checked (traps with exit `101`); widen before overflow or use `.wrapping_add` / `.saturating_add`. Bitwise operations are methods (`.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`), not infix `|`/`&`/`<<`.
+- **Ownership & parameters**: Plain parameters (`fn f(s: string)`, `fn f(xs: []i32)`) **borrow for reading** without moving the caller's value. Taking ownership requires `move` in **both** the parameter and call site (`fn keep(move xs: []i32)` / `keep(move items)`), except for fresh temporaries/literals. Use `&mut` for exclusive borrows (existing `&mut` bindings auto-reborrow on calls) and `.clone()` for explicit copies.
+- **Arrays, strings, and slices**:
+  - Built-ins (`string`, `&str`, `[]T`, `[T; N]`) have an `i32` `.len` field (`.len()` also works). Library/opaque types (`Map`, `Set`, `ResultSet`, `StringBuilder`) use `.len()`.
+  - Slicing an array requires `&`: `&arr[a..b]` yields `&[]T`; bare `arr[a..b]` is rejected. For `string`, `s[a..b]` allocates a new `string` while `&s[a..b]` and `s.as_str()` yield a zero-copy `&str`.
+  - For a `&[]T` parameter, bind an array literal with an explicit type (`items: []i32 = [1, 2]`) and pass `&items`, or pass `&[1, 2]` directly.
+  - Do not `for` directly over `string`/`&str`; iterate `s.bytes()`, `s.runes()`, `text.lines(s.as_str())`, or `text.graphemes(s.as_str())`.
+- **Enums, associated functions & `?`**: Enum variants use a dot (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`, or bare `.Ok`/`.Err` when payload is `()`). Associated functions use `::` (`Map<string, i32>::new()`). A function's final expression without `;` is its return value. `?` propagates `Option` or `Result` with the **exact same error type `E`** (use `.map_err(...)` to convert).
+- **Closures**: Non-capturing function values have type `fn(A) -> B`. Capturing closures **require an explicit capture list**: `fn[base](x: i32) -> i32 { x + base }` (`Fn`), `fn[mut acc](x: i32) { acc += x }` (`FnMut`), `move fn[h]() { ... }` (`FnOnce`).
+- **Capabilities & modules**: `capability filesystem, network, process, stdio, unsafe` must appear at the very top of any file using those effects (capabilities are never inherited through imports). Imports omit `.ddr` and quotes: `import .sibling`, `import ..shared.util`, `import std.fs as fs`.
+- **RAII `@resource(dispose)`**: `fs.File*`, `io.BufWriter`, `net.Tcp*`, `process.Child`, `process.ChildSet`, `sync.MutexGuard`, `sqlite.Database`/`Transaction`/`Statement`, and `http_client.Client` are `@resource(dispose)` (non-`Clone`, auto-disposed on scope exit). Call explicit `.close()`/`.flush()`/`.commit()` when you need to handle cleanup errors.
+
+## Idiomatic Dunder 2.0 example
 
 ```dunder
-pub fn numbered(label: string, index: i32) -> string {
-    mut number := i64(index)
-    number += 1
-    prefix := number.str() + ". "
-    prefix + label
+import std.text.view as tv
+
+@derive(Eq)
+pub enum ParseError {
+    Empty,
+}
+
+@derive(Eq)
+pub struct Entry {
+    label: string,
+    index: i64,
+}
+
+impl Entry {
+    pub fn format(&self) -> string {
+        f"{self.index}. {self.label}"
+    }
+}
+
+pub fn make_entry(raw_label: &str, index: i32) -> Result<Entry, ParseError> {
+    cleaned := tv.trim(raw_label)
+    if cleaned.len == 0 { return .Err(.Empty) }
+    next_index := i64(index) + 1
+    .Ok(Entry { label: cleaned.clone(), index: next_index })
 }
 
 fn first_positive(values: &[]i32) -> Option<i32> {
@@ -28,14 +68,38 @@ fn first_positive(values: &[]i32) -> Option<i32> {
     .None
 }
 
+@test {
+    ("  item  ", 2147483647) -> .Ok(Entry { label: "item", index: 2147483648 })
+    ("   ", 0) -> .Err(.Empty)
+}
+fn make_entry_cases(raw_label: &str, index: i32) -> Result<Entry, ParseError> {
+    make_entry(raw_label, index)
+}
+
 @test fn labels_and_values() {
-    assert(numbered("item", 2147483647) == "2147483648. item")
+    entry := make_entry("  hello  ", 0).unwrap()
+    assert(entry.format() == "1. hello")
+
     values: []i32 = [-2, 5, 3]
     assert(first_positive(&values).unwrap() == 5)
     assert(first_positive(&[-2, 0]).is_none())
 }
 ```
 
-Run `dunder test path/to/test.ddr` for a standalone test module, or `dunder test` for the package test root in `dunder.toml`. In a locked checkout with cached dependencies, add `--offline --locked`. Import a sibling module with `import .module_name` and call its public declarations through that name.
+## Built-in reference guides
 
-For an unfamiliar operation, look up its actual declaration under `stdlib/` or `packages/` in the compiler revision the project uses. The language reference covers expressions, borrowing and standard APIs. [Syntax](https://github.com/Mik-pe/dunder/blob/v1.0.0/docs/syntax.md) · [Ownership](https://github.com/Mik-pe/dunder/blob/v1.0.0/docs/memory.md) · [Standard library](https://github.com/Mik-pe/dunder/blob/v1.0.0/docs/standard.md)
+Run `dunder --skill <topic>` to read any reference guide offline directly from the compiler binary, or open the corresponding file under `references/`:
+
+| Topic | Command | Covers |
+| --- | --- | --- |
+| `syntax` | `dunder --skill syntax` | Declarations, primitives, strings, traits, `@derive`, generics, closures, control flow, modules, `@test` |
+| `ownership` | `dunder --skill ownership` | Copy/move, borrows, auto-reborrowing, disjoint fields, returned borrows (`from`), `@resource`, `region`, `@no_alloc`, DOD |
+| `stdlib` | `dunder --skill stdlib` | Prelude (`Option`, `Result`, `Map`, `Set`), `std.*` modules, `sys`, 2.0.0 API updates |
+| `concurrency-ffi` | `dunder --skill concurrency-ffi` | `task scope`, `Task<T>`, `Sendable`/`Sync`, `std.sync`, `unsafe`, `*const`/`*mut`, `@repr(C)`, `@link`, `extern "C"` |
+| `packages-tooling` | `dunder --skill packages-tooling` | `dunder.toml`, bundled packages (`http`, `http_client`, `sqlite`, `cli`, `log`, `zlib`), CLI flags, error & trap codes |
+
+Use `dunder --skill --list` to list topics, `dunder --skill --all` to print the entire skill and all references together, or `dunder --skill --write [dir]` to write `SKILL.md` and `references/` to disk (defaults to `.agents/skills/dunder`).
+
+## Upstream documentation (v2.0.0)
+
+[Syntax](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/syntax.md) · [Ownership](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/memory.md) · [Standard library](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/standard.md) · [Tasks](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/tasks.md) · [FFI](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/ffi.md) · [Dependencies](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/dependencies.md) · [Diagnostics](https://github.com/Mik-pe/dunder/blob/v2.0.0/docs/diagnostics.md)

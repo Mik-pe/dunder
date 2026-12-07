@@ -69,10 +69,10 @@ order. `--jobs 1`, `-g`/`--debug`, and `--profile-compiler` run the pipeline on 
 [Work budget and function jobs](../docs/tasks.md#the-compiler-as-a-task-consumer) ·
 [SSA passes and verification](../docs/optimization.md#unified-whole-function-pipeline)
 
-## Bundled standard library
+## Bundled standard library and skill
 
-Edit the source files in [stdlib](../stdlib/), the [prelude](../runtime/prelude/), or the
-[floating-point formatter](../runtime/float.ddr).
+Edit the source files in [stdlib](../stdlib/), the [prelude](../runtime/prelude/), the
+[floating-point formatter](../runtime/float.ddr), or the [Dunder skill](../.agents/skills/dunder/).
 The [module list](../stdlib/modules.txt) specifies which standard modules are bundled with
 the compiler. Regenerate [bundled.ddr](bundled.ddr) before rebuilding the compiler.
 

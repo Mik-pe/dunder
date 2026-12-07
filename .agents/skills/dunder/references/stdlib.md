@@ -1,0 +1,86 @@
+# Dunder Standard Library, Prelude & `sys` Reference (2.0.0)
+
+## Prelude (available everywhere without `import`)
+
+### Core enums & collections
+- **`Ordering`**: `.Less`, `.Equal`, `.Greater` (`Eq`, `Ord`, `Hash`, `Display`, `Default`).
+- **`ReserveStatus`**: `.Ok`, `.InvalidCapacity`, `.OutOfMemory` (from `arr.try_reserve(cap)`).
+- **`Option<T>`** (`.Some(v)`, `.None`):
+  - `.is_some()`, `.is_none()`, `.unwrap()`, `.expect(msg)`, `.unwrap_or(fallback)`, `.unwrap_or_else(&mut FnMut() -> T)`, `.unwrap_or_default()`
+  - `.map(&mut FnMut(move T) -> U)`, `.and_then(&mut FnMut(move T) -> Option<U>)`, `.ok_or(err)`, `.ok_or_else(&mut FnMut() -> E)`
+- **`Result<T, E>`** (`.Ok(v)`, `.Err(e)` — omit parens `.Ok`/`.Err` when payload is `()`):
+  - `.is_ok()`, `.is_err()`, `.ok() -> Option<T>`, `.err() -> Option<E>`, `.unwrap()`, `.unwrap_err()`, `.expect(msg)`, `.unwrap_or(fallback)`, `.unwrap_or_else(&mut FnMut(move E) -> T)`, `.unwrap_or_default()`
+  - `.map(...)`, `.map_err(...)`, `.and_then(...)`
+- **`Map<K, V>`** (`K: Hash + Storable`, `V: Storable`, SwissTable; also `std.map.Map`):
+  - `Map<K, V>::new()`, `.len()`, `.is_empty()`, `.reserve(n)`, `.clear()`
+  - Borrowed lookups: `.contains(k)`, `.has(k)`, `.contains_ref(&k)`, `.index_of(k) -> i32`, `.find_index(k) -> Option<i32>`, `.get_ref(k) -> Option<&V> from self`, `.get_mut_ref(&k) -> Option<&mut V> from self`, `.at(k) -> &V`, `.at_mut(k)` / `.get_mut(k) -> &mut V`, `.with_value(k, &mut FnMut(&V))`, `.update(k, &mut FnMut(&mut V))`
+  - Cloning lookups: `.get(k) -> Option<V>`, `.get_or(k, move fallback) -> V`, `.get_or_default(k)`, `.keys() -> []K`, `.values() -> []V`
+  - Iteration: `for (k, v) in &m` or `0..m.len()` with `.key_at(i)`, `.value_at(i)`, `.value_at_mut(i)`
+  - Mutation: `.put(move k, move v)`, `.put_new(move k, move v) -> bool`, `.entry_or_insert(move k, move v) -> &mut V`, `.entry_or_insert_with(move k, &mut FnMut() -> V)`, `.entry_modify_or_insert(...)`, `.entry_or_default(move k)`
+  - Removal: `.remove(k) -> bool`, `.remove_ref(&k)`, `.take(k) -> Option<V>`, `.take_at(i)`, `.take_key(k)`, `.take_key_at(i)`
+- **`Set<K>`** (`K: Hash + Storable`; also `std.set.Set`):
+  - `Set<K>::new()`, `.len()`, `.is_empty()`, `.reserve(n)`, `.contains(k)`, `.insert(move k) -> bool`, `.remove(k) -> bool`, `.take(k)`, `.clear()`, `.values() -> []K`, `for v in &set`
+
+### Prelude & structural traits
+- **Prelude traits**: `Eq` (`eq`, `ne`), `Ord: Eq` (`cmp`, `lt`, `le`, `gt`, `ge`), `Hash: Eq` (`hash() -> u64`), `Display` (`str() -> string`), `Default` (`default() -> Self`), `Iterator` (`next(&mut self) -> Option<Item>`).
+- **Compiler structural traits** (do not manually impl `Copy`/`Clone`): `Copy`, `Clone`, `Storable`, `Sendable`, `Sync`.
+- **Serialization traits**: `std.json.{Encode, Decode}` and `std.wire.{Encode, Decode}`.
+
+### Built-in methods
+- **`string` & `&str`**: `.len` / `.len()` (`i32` bytes), `s[i]` (`u8`), `s[a..b]` (owned `string`), `&s[a..b]` / `s.as_str()` (`&str`), `v.as_bytes()` (`&[]u8`), `s.bytes()`, `s.runes()`, `v.clone()`/`v.str()`/`v.to_string()` -> `string`.
+- **`[]T` & `[T; N]`**: `.len` (`i32`), `a[i]`, `&a[a..b]` (`&[]T`), `.swap(i, j)`, `.clone()`, `.iter()`, `.enumerate()`. Dynamic `[]T` adds: `.cap()`, `.push(v)`, `.try_push(v)`, `.pop()`, `.remove(i)`, `.reserve(n)`, `.try_reserve(n)`, `.clear()`.
+- **Floats (`f32`, `f64`)**: `.str()`, `.abs()`, `.sqrt()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.round_ties_even()`, `.mul_add(a, b)`, `.is_nan()`, `.is_finite()`, `.is_infinite()`, `.is_sign_negative()`, `.to_bits()`, `f64.from_bits(...)`, `.to_u64_bits()`. Import `std.math` for `.sin()`, `.cos()`, `.tan()`.
+
+## Standard library modules (`import std.<mod>`)
+
+### Pure / capability-free modules
+- **`std.array`**: `sum(&[]i64)`, `swap_remove`, `reverse`, `sort`, `sort_by(&mut a, &Fn(&T, &T) -> Ordering)`, `is_sorted`, `binary_search -> Result<i32, i32>`, `contains`, `index_of -> Option<i32>`, `equal`, `min_index`/`max_index`, `dedup`, `append`, `append_move`, `fill`, `resize`, `resize_with(&mut a, n, &mut FnMut() -> T)`, `repeat(move v, n)`, `join(&[]T, sep)`.
+- **`std.bytes`**: `from_text`, `append_utf8(&mut out, string)`, `append_str(&mut out, &str)`, `extend`/`append_slice`/`extend_from_slice`, `copy_range`, `copy_within`, `fill`, `fill_range`, `truncate`, `pad`, `zeroed`, `equal`, `equals_text`, `equals_ascii_ci`, `decode`/`decode_range -> Result<string, sys.IoError>`, `find_byte`/`find_byte_from`/`find_crlf`/`find_double_crlf -> Option<i32>`, typed endian `read_u{16,32,64}_{le,be}` / `write_u{16,32,64}_{le,be}`, decimal/hex `append_i64`/`append_u64`/`append_hex_u64*`/`hex`. Types: `ByteQueue`, `StringBuilder` (`new`, `with_capacity`, `append_str`, `append_string`, `append_line`, `append_i64`, `append_u64`, `to_string`, `into_string`).
+- **`std.bytes.utf8`**: `decode`, `decode_range`, `decode_prefix -> Prefix`, `validate_range`, `append_scalar`.
+- **`std.text`**: `starts_with`, `ends_with`, `find -> Option<i32>`, `contains`, `replace`, `lower`, `upper`, `lower_unicode` (Unicode 17), `pad_left`, `pad_right`, `split -> []string`, `trim`. Streaming on `&str`: `graphemes(&str)`, `lines(&str)` (`.advance()` / `.current() -> &str`).
+- **`std.text.view`**: zero-alloc `&str` helpers: `scalar_at`, `starts_with`, `ends_with`, `find`, `contains`, `trim_start`, `trim_end`, `trim`, `strip_prefix`, `strip_suffix`, `before`, `after`.
+- **`std.parse`**: `FromStr` trait + `parse.value<T: FromStr + Storable>(string) -> Result<T, string>`; low-level `Integer::parse`/`hex`/`range`, `Unsigned::range`, `Float32::parse`, `Float64::parse`.
+- **`std.path`**: lexical ops: `is_absolute`, `join`, `basename`, `dirname`, `stem`, `extension -> Option<string>`, `with_extension`, `normalize`.
+- **`std.cmp` / `std.mem` / `std.hash`**: `cmp.{min, max, clamp, Reverse}`, `mem.{swap, replace, take}`, `hash.{of, Hasher, combine}`.
+- **`std.math`**: `PI`, `min`/`max`/`clamp`, `sin`/`cos`/`tan`, `exp`, `log`, `pow`, `atan2`, `total_cmp_f64`/`total_cmp_f32`, trap-free `checked_{add,sub,mul,div,rem}_{i32,i64,u32,u64,usize}`.
+- **`std.base64`**: `encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`.
+- **`std.json`**:
+  - Typed: `@derive(Encode, Decode)`, `to_string<T>`, `to_bytes<T>`, `from_str<T>`, `from_bytes<T>`.
+  - Streaming `Writer::new()`: `object`, `array`, `key`, `end`, `string`, `integer`, `unsigned`, `decimal`, `boolean`, `null`, `finish() -> Result<string, JsonError>`, `finish_bytes()`, `into_bytes(move self)`.
+  - Compact DOM `Doc`: `Doc::parse(text)` / `Doc::parse_utf8(move bytes) -> Result<Doc, JsonError>`, `kind`, `count`, `field(obj, key) -> i32`, `at(arr, idx) -> i32`, `children(node)`, `members(node)`, `as_{bool,i64,u64,f64,str}` / `get_* -> Option<T>`, `raw_span(node)`, `raw_json(node)`.
+- **`std.toml`**: `toml.parse(input: string) -> ParseResult { ok, error, json }` (TOML 1.0 -> JSON string for `std.json`).
+- **`std.wire`**: compact binary `Reader`, `put_*`, `Encode`/`Decode`, `wire.encode<T>`/`wire.decode<T>`.
+- **`std.sha256`**: `digest_bytes(&[]u8)`, `digest_text(string)`, `digest_range(&[]u8, start, len)`, `hex_bytes`, `hex_text`.
+- **`std.random`**: OS CSPRNG: `bytes(count) -> Result<[]u8, sys.IoError>` (max 1 MiB), `fill(&mut []u8)`.
+- **`std.crypto`**: `random`, `equal` (constant-time), `hmac_sha256`, `hkdf_sha256`, `argon2id_hash`/`argon2id_verify`, `aes256_gcm_seal`/`aes256_gcm_open`, `ed25519_{keygen,public_key,sign,verify}`, `zeroize`, `@resource(dispose) SecretBytes`.
+- **`std.time`**: `monotonic_ns()`, `monotonic_ms()`, `MonotonicClock` (`.Deadline`, `.Raw`), `unix_now()`, `unix_now_secs()`, `unix_now_ms()`, `utc_from_unix`, `local_from_unix -> Option<DateTime>`, `unix_from_utc`, `format_rfc3339`, `format_rfc3339_ms`, `format_http_date`.
+- **`std.utf16`**: `append(&mut []u16, &str)`, `terminated(string) -> []u16`.
+- **`std.simd`**: 16B-aligned 128-bit vectors (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) lowered to NEON/SSE.
+- **`std.sync`**: see `dunder --skill concurrency-ffi`.
+
+### Effectful & systems modules (require `capability ...`)
+- **`std.io`** (`stdio` for `stdin/stdout/stderr`): traits `Read`, `Write`, `BufRead`, `Seek`; `@resource` `Stdin`/`Stdout`/`Stderr`; wrappers `BufReader<R>`, **2.0 `@resource(dispose)` `BufWriter<W>`** (auto-flushes on drop; `into_inner(move self)`), `Limited<R>`, `Cursor`, `Empty`, `Sink`; algos `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`, `copy`, `copy_limit`.
+- **`std.fs`** (`filesystem` to open/grant; delegated handles work anywhere):
+  - Delegated: `ReadFile::grant(move p)`, `WriteFile::grant(move p)`, `ReadDir::grant(move root)`.
+  - Streaming `@resource(dispose)` (`io.Read`/`Write`/`Seek`, `Sendable`): `FileReader`, `FileWriter`, `File` (`OpenOptions`), `TempFile` (`temp_file`, `persist`, `keep`, `sync`).
+  - Helpers: `cwd`, `realpath`, `mkdir_all`, `temp_dir`, `list_dir`, `remove_all`, `symlink`, `hard_link`, `is_symlink`, `metadata`, `lstat`, `chmod`, `sync_dir`, `write_private_atomic`, `write_private_text_atomic`.
+- **`std.net`** (`network`): `IpAddr`, `SocketAddr`, `resolve(host, port)`, `@resource(dispose)` `TcpListener`, `TcpStream` (`io.Read`/`Write`), `UdpSocket`, `StreamSet` (`insert(move s)`), `Waker`, **2.0 `opaque struct PollSet`** (use `poll.revents(i)`, NOT `poll.revents[i]`).
+- **`std.process`** (`process`, except `host_os/arch/target/cpus`): `Command::new(move prog, move args)` (`.add_arg`, `.set_cwd`, `.set_env`, `.set_stdin`, `.set_timeout`, `.exec() -> Output`, `.spawn() -> Result<Child, IoError>`), `Executable::grant`, **2.0 `@resource(dispose)` `Child`** (`.pid`, `.take_stdin/stdout/stderr`, `.read_stdout_line(timeout_ms)`, `.wait`, `.try_wait`, `.kill`), **2.0 `@resource(dispose)` `ChildSet`** (`insert(move child)`), free `run`, `run_in`, `status`, `replace`, `env`, `env_or`.
+- **`std.signal`** (no cap; `unsafe` for `close_raw_watcher`): `Signal` (`.Int`, `.Pipe`, `.Term`), `@resource(dispose) SignalWatcher`, `ignore_sigpipe`, `install_shutdown_handler`, `shutdown_requested`.
+- **`std.terminal`** (`stdio`; `columns(&str)` needs no cap; `unsafe` for raw handle fns): `columns(&str) -> Option<i32>`, `size()`, `window_size_of(&fs.FileReader)`, `@resource(dispose) RawMode` (`enter()`, `enter_on_file(&fs.FileReader)`, `restore()`).
+- **`std.alloc` / `std.vm` / `std.dl` / `std.ffi` / `std.thread`**: low-level allocator, virtual memory, dynamic loading, C FFI, and raw OS threads (`capability unsafe`).
+
+## `sys` vs `std.*`
+
+Prefer `std.*` for streaming I/O, networking, processes, clocks, and sync. Use `import sys` for:
+- CLI args & process info: `sys.arg_count()`, `sys.arg(i)`, `sys.pid()`, `sys.now_ms()`, `sys.sleep_ms(ms)`.
+- Stderr (`capability stdio`): `sys.eprint(text)`, `sys.write_stderr(text)`.
+- Quick one-shot regular-file I/O (`capability filesystem`): `sys.read(path)`, `sys.read_bytes(path)`, `sys.write(path, text)`, `sys.write_bytes(path, &bytes)` (returning `Result<..., sys.IoError>`), plus `read_text`, `write_text`, `metadata`, `mkdir`, `rename`, `remove_file`, `remove_dir`, `same_file`.
+- Common error type: `sys.IoError` (`.NotFound`, `.PermissionDenied`, `.WouldBlock`, `.Interrupted`, `.NoSpace`, `.InvalidUtf8`, `.UnexpectedEof`, `.WriteZero`, `.Unsupported`, `.Other(i32)`).
+- Note (2.0): raw FD/socket functions (`fd_read`/`fd_write`/`fd_close`/`fd_poll`, `net_set_nonblocking`/`net_set_nodelay`/`net_shutdown_write`, etc.) are `unsafe fn`.
+
+## Key `&str` vs `string` conventions
+
+- Core helpers (`std.text.*`, `std.path.*`, `std.parse.*`, `std.json.*`, `std.fs.*`, `sys.*`) take `string` (borrowing without moving).
+- Zero-copy view APIs (`std.text.view.*`, `std.text.lines`/`graphemes`, `std.bytes.append_str`, `StringBuilder.append_str`, `std.terminal.columns`, `packages/{cli,log,http,sqlite}`) take `&str`.
+- Convert `string -> &str` with `s.as_str()` (O(1)) and `&str -> string` with `v.clone()` or `v.str()`.

@@ -1,0 +1,132 @@
+# Dunder Concurrency (`task scope`, `std.sync`) & FFI Reference (2.0.0)
+
+## Structured concurrency (`task scope`)
+
+Prefer `task scope` over raw OS threads (`std.thread`). Every spawned task is guaranteed to finish before the scope exits (in strict LIFO order, before outer `defer`/`dispose`):
+
+```dunder
+capability network
+
+struct Job { url: string, id: i32 }
+struct Workspace { scratch: []u8 }
+
+fn init_ws() -> Workspace { Workspace { scratch: [] } }
+
+fn worker(job: Job, ws: &mut Workspace, prefix: &string) -> i64 {
+    ws.scratch.clear()
+    i64(job.id + prefix.len)
+}
+
+fn run_batch(jobs: []Job, prefix: string) -> i64 {
+    task scope pool(4, init_ws, shared prefix) with (network) arena 4 * 1024 * 1024 {
+        mut handles: []Task<i64> = []
+        for j in move jobs {
+            handles.push(pool.spawn(worker, move j))
+        }
+        mut sum: i64 = 0
+        for h in move handles {
+            sum += h.join() // .join() consumes Task<i64>
+        }
+        sum
+    }
+}
+```
+
+- **Scope forms**: `task scope name` (default 4 workers), `name(N)`, `name(N, init_ws)`, `name(shared x)`, `name(N, init_ws, shared x)`. Optional `with (filesystem, network, process, stdio)` delegates a subset of the module's capabilities; optional `arena <bytes>` sets per-worker arena size.
+- **Worker constraints**:
+  - Must be a named safe function (no closures across task boundaries; generic specialization like `work<string>` is allowed).
+  - Takes at most **one** `Sendable` input argument (group multiple fields into a struct/tuple), plus optional `ws: &mut Workspace` and `shared_arg: &SharedType`.
+  - Unit-returning workers may be spawned without storing a handle.
+  - `pool.wait_any(&handles) -> i32` returns the index of the first completed task (or `-1`).
+- **`Task<R>`**: 8-byte move-only handle (non-`Clone`, non-`Sendable`); `.join()` consumes `move self`.
+- **`Sendable` & `Sync`**:
+  - Derived structurally for transparent structs/enums/tuples/arrays.
+  - Non-`@resource` `opaque struct`: safe `impl Sendable for T {}` / `impl Sync for T {}` allowed (verified by compiler).
+  - `@resource`, raw pointers, or interior mutability: requires `capability unsafe` and `unsafe impl Sendable for T {}` / `unsafe impl Sync for T {}`.
+- `task scope` is supported on native targets (not Wasm or `--runtime-profile`).
+
+## `std.sync` primitives (2.0.0: futex + `SyncSlab`, 0-FD channels)
+
+```dunder
+import std.sync as sync
+
+// 2.0 Mutex<T> owns its protected value (T: Sendable + Storable)
+m := sync.Mutex<i64>::new(0)
+{
+    mut g := m.lock()        // RAII MutexGuard<i64> (@resource(dispose))
+    cur: i64 = g.get()
+    r := g.get_mut()         // &mut i64; for structs, `g.get_mut().field = val` works directly
+    r = cur + 1
+} // unlocked automatically on scope exit (or call g.unlock())
+```
+
+- **`Mutex<T>` / `MutexGuard<T>`**: `Mutex<T>::new(move v)`, `.clone_handle()`, `.lock() -> MutexGuard<T> from self`, `.try_lock() -> Option<MutexGuard<T>> from self`; guard methods `.get() -> &T`, `.get_mut() -> &mut T`, `.unlock(move self)`.
+- **`Condvar`** (non-generic struct with generic wait methods): `Condvar::new()`, `.clone_handle()`, `.wait<T>(&mut guard)`, `.wait_timeout_ms<T>(&mut guard, ms) -> bool`, `.notify_one()`, `.notify_all()`.
+- **Channels (`channel<T: Sendable>(cap) -> (Sender<T>, Receiver<T>)`)**:
+  - `Sender`: `.clone_sender()`, `.send(move v)`, `.try_send(move v)`, `.send_timeout`, `.send_cancel`, `.close()`, `.attach_waker`.
+  - `Receiver`: `.clone_receiver()`, `.recv() -> Option<T>`, `.try_recv() -> TryRecv<T>`, `.recv_timeout`, `.recv_cancel`, `.attach_waker`.
+  - `select2` / `select2_cancel`, `select_ready` / `select_ready_cancel`.
+- **`Published<T: Sendable + Sync>`**: lock-free snapshot publication (`.publish(move v)`, `.read() -> ReadGuard<T>`, `.get()`).
+- **`Semaphore` / `CancelToken`**: `Semaphore::new(n)` (`.acquire()`, `.try_acquire()`, `.release()`), `CancelToken::new()` (`.child()`, `.cancel()`, `.is_cancelled()`, `.on_shutdown_signals()`, `.wait()`, `.wait_timeout(ms)`).
+- **Atomics**: `AtomicI64`, `AtomicU32`, `AtomicBool` (`.new`, `.clone_handle`, `.load`, `.store`, `.swap`, `.compare_exchange -> (bool, T)`, `.fetch_add`, `.fetch_sub`).
+- **One-time init**: `Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, plus `.bss`-compatible `StaticOnce`, `StaticOnceU64`, `StaticOncePtr` (valid in module-level `static`).
+
+## Foreign Function Interface (FFI) & `unsafe`
+
+Requires `capability unsafe` at line 1 of the module. Use modern typed FFI syntax (do NOT use legacy `ptr<T>`, `sizeof`, `cstr()`, `@c_layout`, or `@extern`):
+
+```dunder
+capability unsafe
+import std.ffi as ffi
+
+extern type VkDevice_T                      // unsized opaque C type; only behind *const/*mut
+
+@repr(C)
+struct Header {
+    tag: u8,
+    len: u32,
+    data: *const u8,
+}
+
+@repr(C)
+union Value {
+    f: [f32; 4],
+    i: [i32; 4],
+}
+
+@repr(i32)
+enum CStatus {                              // OPEN C enum: match requires `_` arm
+    Ok = 0,
+    Err = -1,
+}
+
+@link("c")                                  // or @link(macos = "...", linux = "...", windows = "..."), @link(framework = "Metal")
+extern "C" {                                // ABI: "C" or "system" (Win64 on Windows, C elsewhere)
+    fn strlen(s: *const ffi.c_char) -> usize
+    @link_name("snprintf")
+    fn c_snprintf(buf: *mut ffi.c_char, cap: usize, fmt: *const ffi.c_char, ...) -> ffi.c_int
+    static mut environ: *mut *mut ffi.c_char
+}
+
+extern "C" fn on_event(ctx: *mut ffi.c_void, code: i32) { ... } // Option<extern "C" fn(...)> is null-optimized
+
+fn demo() {
+    unsafe {
+        h := Header { tag: 1, ..ffi.zeroed() }
+        p: *const Header = addr_of(&h)
+        _ := p.read()
+        view := bytes_view(&h, p.cast<u8>(), size_of(Header)) // owner-bound &[]u8
+        _ := strlen(c"dunder".as_ptr())
+    }
+}
+```
+
+- **Typed raw pointers**: `*const T`, `*mut T`.
+  - Safe methods: `.is_null()`, `.addr()`, `.cast<U>()`, `.cast_const()`, `.cast_mut()`.
+  - Unsafe methods: `.add(n)`, `.sub(n)`, `.offset(n)`, `.byte_add(n)`, `.read()`, `.write(v)`, `.read_unaligned()`, `.write_unaligned(v)`, `.as_ref(&owner)`, `.as_mut(&mut owner)`.
+- **Layout intrinsics**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`.
+- **C strings**: `c"literal"` (`&ffi.CStr`, `.as_ptr()`, `.len()`), `w"literal"` (`&ffi.WStr`), owned `ffi.CString` / `ffi.WString`, `ffi.from_cstr*` / `ffi.from_wstr*`.
+- **Layout attributes**: `@repr(C)`, `@repr(C, packed)`, `@repr(C, packed(N))`, `@repr(C, align(N))`, `@repr(<int>)` for open C enums (`from_raw`/`try_from_raw`/`to_raw`).
+- **`extern` block attributes**: `@link(...)` (`weak = true`, `delay = true`), member attrs `pub`, `@link_name("sym")`, `@weak`, `@delay`, `@thread_safe`, `@requires(...)`. Functions inside `extern` blocks are implicitly unsafe (omit `unsafe` before `fn`); call them inside `unsafe { ... }`.
+- **Dynamic loading**: `std.dl` (`@resource(dispose) Library::open`, `.symbol`, `load_required_symbols`, `load_optional_symbols`).
+- **Dependency policy**: external dependencies using `@link` require explicit `native_libs = ["..."]` in the consumer's `dunder.toml` (`E5003`).
