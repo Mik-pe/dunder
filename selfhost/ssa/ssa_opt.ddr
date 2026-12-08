@@ -1031,13 +1031,227 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
     true
 }
 
-fn pass_inline_tracked(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, fn_inlined: &mut []bool) -> bool {
-    _ := types.entries.len
+struct InlineShared {
+    prog: ssa.SsaProgram,
+    metrics: []FnMetrics,
+    is_copy_drop_ty: []bool,
+}
+
+struct InlineChunkIn {
+    indices: []i32,
+    funcs: []ssa.SsaFunc,
+    verify_each: bool,
+}
+
+struct InlineChunkOut {
+    indices: []i32,
+    funcs: []ssa.SsaFunc,
+    inlined: []bool,
+    changed: bool,
+}
+
+fn is_potential_inline_callee(f: &ssa.SsaFunc, m: &FnMetrics) -> bool {
+    hint := f.inline_hint
+    if hint == hb.INLINE_NEVER || f.is_extern || f.is_closure_body ||
+        f.blocks.len == 0 || m.self_recursive || m.has_scope {
+        return false
+    }
+    if hint == hb.INLINE_ALWAYS {
+        return m.inst_count <= 280 && m.cfg_block_count <= 48 && f.insts.len <= 320 && f.blocks.len <= 256
+    }
+    if hint == hb.INLINE_HINT {
+        return m.inst_count <= 96 && m.cfg_block_count <= 20 && f.insts.len <= 128 && f.blocks.len <= 96
+    }
+    is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && f.insts.len <= 24 && f.blocks.len <= 12
+    is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && f.insts.len <= 44 && f.blocks.len <= 24
+    is_med := (m.call_count == 0 || m.caller_count == 1) &&
+        m.inst_count <= 64 && m.cfg_block_count <= 14 && f.insts.len <= 80 && f.blocks.len <= 40
+    is_tiny || is_small || is_med
+}
+
+fn caller_has_call_or_drop(f: &ssa.SsaFunc) -> bool {
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid >= 0 {
+            tk := f.terms[tid].kind
+            if tk == .Call || (tk == .IntrinsicCall && f.terms[tid].callee == hb.INTRINSIC_DROP) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn inline_into_caller(caller: &mut ssa.SsaFunc, caller_idx: i32, prog: &ssa.SsaProgram,
+    metrics: &[]FnMetrics, is_copy_drop_ty: &[]bool, verify_each: bool) -> (bool, bool) {
+    nf := prog.funcs.len
+    was_preds_dirty := caller.preds_dirty
+    mut inlines_here := 0
+    mut scan_bb := 0
+    mut block_depth: []i32 = []
+    mut trans_cids: []i32 = []
+    mut trans_cnts: []i32 = []
+    mut caller_remap: []i32 = []
+    mut any_remapped := false
+    mut drop_folded := false
+    mut did_inline := false
+
+    while scan_bb < caller.blocks.len && inlines_here < 512 && caller.insts.len < 32000 && caller.blocks.len < 4096 {
+        tid := caller.blocks[scan_bb].term_id
+        if tid >= 0 && caller.terms[tid].kind == .Call {
+            cfid := caller.terms[tid].callee
+            if cfid >= 0 && cfid < prog.fn_id_to_idx.len {
+                cidx := prog.fn_id_to_idx[cfid]
+                if cidx >= 0 && cidx < nf && cidx != caller_idx {
+                    m := metrics[cidx]
+                    hint := prog.funcs[cidx].inline_hint
+                    live_ic := prog.funcs[cidx].insts.len
+                    live_bc := prog.funcs[cidx].blocks.len
+                    caller_ic := caller.insts.len
+                    caller_bc := caller.blocks.len
+                    cur_depth := if scan_bb < block_depth.len { block_depth[scan_bb] } else { 0 }
+
+                    mut trans_ok := true
+                    if cur_depth > 0 {
+                        for ti in 0..trans_cids.len {
+                            if trans_cids[ti] == cidx && trans_cnts[ti] >= 4 {
+                                trans_ok = false
+                                break
+                            }
+                        }
+                    }
+
+                    base_ok := trans_ok && hint != hb.INLINE_NEVER &&
+                        !prog.funcs[cidx].is_extern && !prog.funcs[cidx].is_closure_body &&
+                        live_bc > 0 && !m.self_recursive && !m.has_scope
+
+                    mut eligible := false
+                    if base_ok {
+                        if hint == hb.INLINE_ALWAYS {
+                            eligible = m.inst_count <= 280 && m.cfg_block_count <= 48 &&
+                                live_ic <= 320 && live_bc <= 256 && cur_depth < 6
+                        } else if hint == hb.INLINE_HINT {
+                            eligible = m.inst_count <= 96 && m.cfg_block_count <= 20 &&
+                                live_ic <= 128 && live_bc <= 96 &&
+                                caller_ic < 6000 && caller_bc < 1024 && inlines_here < 128 && cur_depth < 4
+                        } else if inlines_here < 256 && caller_ic < 24000 && caller_bc < 2048 {
+                            is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && live_ic <= 24 && live_bc <= 12
+                            is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && live_ic <= 44 && live_bc <= 24
+                            is_med := (m.call_count == 0 || m.caller_count == 1) &&
+                                m.inst_count <= 64 && m.cfg_block_count <= 14 && live_ic <= 80 && live_bc <= 40
+                            if is_tiny && m.call_count == 0 {
+                                eligible = caller_ic < 16000 && caller_bc < 1536 && inlines_here < 192 && cur_depth < 4
+                            } else if is_tiny {
+                                eligible = caller_ic < 2000 && caller_bc < 256 && inlines_here < 48 && cur_depth < 3
+                            } else if is_small {
+                                eligible = caller_ic < 900 && caller_bc < 128 && inlines_here < 24 && cur_depth < 3
+                            } else if is_med {
+                                eligible = caller_ic < 600 && caller_bc < 96 && inlines_here < 16 && cur_depth < 2
+                            }
+                        }
+                    }
+                    if eligible {
+                        if block_depth.len == 0 {
+                            block_depth.reserve(caller.blocks.len + 16)
+                            for _ in 0..caller.blocks.len { block_depth.push(0) }
+                        }
+                        prev_nbb := caller.blocks.len
+                        if inline_call_site(&mut caller, &prog.funcs[cidx], scan_bb, &mut caller_remap, &mut any_remapped) {
+                            new_nbb := caller.blocks.len
+                            for nb_i in prev_nbb..new_nbb {
+                                if nb_i + 1 == new_nbb {
+                                    block_depth.push(cur_depth)
+                                } else {
+                                    block_depth.push(cur_depth + 1)
+                                }
+                            }
+                            if cur_depth > 0 {
+                                mut found_tc := false
+                                for ti in 0..trans_cids.len {
+                                    if trans_cids[ti] == cidx {
+                                        trans_cnts[ti] += 1
+                                        found_tc = true
+                                        break
+                                    }
+                                }
+                                if !found_tc {
+                                    trans_cids.push(cidx)
+                                    trans_cnts.push(1)
+                                }
+                            }
+                            did_inline = true
+                            inlines_here += 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if tid >= 0 && caller.terms[tid].kind == .IntrinsicCall &&
+            caller.terms[tid].callee == hb.INTRINSIC_DROP {
+            dty := caller.terms[tid].aux_ty
+            mut fold_drop := dty >= 0 && dty < is_copy_drop_ty.len && is_copy_drop_ty[dty]
+            if !fold_drop && dty == ht.TY_STRING && caller.terms[tid].arg_len >= 1 {
+                dv := caller.val_args[caller.terms[tid].arg_start]
+                if dv >= 0 && dv < caller.vals.len && caller.vals[dv].def_inst >= 0 &&
+                    caller.insts[caller.vals[dv].def_inst].kind == .ConstStr {
+                    fold_drop = true
+                }
+            }
+            if fold_drop {
+                next_bb := caller.terms[tid].target_a
+                empty_args: []i32 = []
+                _ := ssa.set_goto(&mut caller, scan_bb, next_bb, &empty_args,
+                    caller.terms[tid].span_start, caller.terms[tid].span_end)
+                drop_folded = true
+            }
+        }
+        scan_bb += 1
+    }
+    if any_remapped {
+        rewrite_all_uses(&mut caller, &caller_remap)
+    }
+    if did_inline {
+        caller.preds_dirty = true
+        if verify_each { ssa.ensure_preds(&mut caller) }
+    } else if drop_folded && !was_preds_dirty {
+        caller.preds_dirty = false
+    }
+    (did_inline || drop_folded, did_inline)
+}
+
+fn inline_chunk_worker(move chunk: InlineChunkIn, sh: &InlineShared) -> InlineChunkOut {
+    mut funcs := move chunk.funcs
+    mut inlined: []bool = []
+    inlined.reserve(funcs.len)
+    mut any_changed := false
+    for k in 0..funcs.len {
+        (ch, inl) := inline_into_caller(&mut funcs[k], chunk.indices[k], &sh.prog, &sh.metrics, &sh.is_copy_drop_ty, chunk.verify_each)
+        if ch { any_changed = true }
+        inlined.push(inl)
+    }
+    InlineChunkOut {
+        indices: move chunk.indices,
+        funcs: move funcs,
+        inlined: move inlined,
+        changed: any_changed,
+    }
+}
+
+fn pass_inline_tracked_jobs(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, fn_inlined: &mut []bool,
+    jobs: i32, verify_each: bool) -> bool {
     nf := prog.funcs.len
     fn_inlined.clear()
     fn_inlined.reserve(nf)
     for _ in 0..nf { fn_inlined.push(false) }
     if nf == 0 { return false }
+
+    mut is_copy_drop_ty: []bool = []
+    is_copy_drop_ty.reserve(types.entries.len)
+    for ty in 0..types.entries.len {
+        k := types.entries[ty].kind
+        is_copy_drop_ty.push(ht.is_copy(&types, ty) && k != .FnPtr && k != .ClosureEnv)
+    }
 
     mut metrics: []FnMetrics = []
     metrics.reserve(nf)
@@ -1047,7 +1261,6 @@ fn pass_inline_tracked(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, fn
             has_scope: false, self_recursive: false,
         })
     }
-    // Single combined pass: measure candidate callees AND count callers across all functions!
     for i in 0..nf {
         f := &prog.funcs[i]
         nb := f.blocks.len
@@ -1069,7 +1282,6 @@ fn pass_inline_tracked(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, fn
                 tm := &f.terms[tid]
                 tk := tm.kind
                 if need_measure {
-                    // Pure inline intrinsics split blocks without introducing real CFG branches
                     if !(tk == .IntrinsicCall && is_pure_intrinsic_for_bce(tm.callee)) {
                         cfg_bc += 1
                     }
@@ -1111,166 +1323,110 @@ fn pass_inline_tracked(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, fn
     }
 
     mut changed := false
+    // Phase 1 (serial, small callees only): finalize all potential inline callees first so Phase 2
+    // sees identical immutable callees in BOTH serial (`--jobs 1`) and parallel (`--jobs N`) builds!
+    mut is_callee: []bool = []
+    is_callee.reserve(nf)
     for i in 0..nf {
-        // Quick scan before extracting caller out of prog.funcs[i]:
-        // still extract unconditionally only if any Call or Copy-Drop exists in caller.
-        mut has_call_or_drop := false
-        for bb in 0..prog.funcs[i].blocks.len {
-            tid := prog.funcs[i].blocks[bb].term_id
-            if tid >= 0 {
-                tk := prog.funcs[i].terms[tid].kind
-                if tk == .Call || (tk == .IntrinsicCall && prog.funcs[i].terms[tid].callee == hb.INTRINSIC_DROP) {
-                    has_call_or_drop = true
-                    break
-                }
-            }
-        }
-        if !has_call_or_drop { continue }
-
-        // Extract caller once so callees in prog.funcs[cidx] (cidx != i) can be borrowed read-only with ZERO clones!
+        is_callee.push(is_potential_inline_callee(&prog.funcs[i], &metrics[i]))
+    }
+    for i in 0..nf {
+        if !is_callee[i] || !caller_has_call_or_drop(&prog.funcs[i]) { continue }
         mut caller := replace(&mut prog.funcs[i], ssa.empty_func())
-        was_preds_dirty := caller.preds_dirty
-        mut inlines_here := 0
-        mut scan_bb := 0
-        // Track per-block inline nesting depth and per-callee transitive inline count
-        // to allow multi-level inlining while strictly preventing mutual-recursion loops.
-        mut block_depth: []i32 = []
-        block_depth.reserve(caller.blocks.len + 16)
-        for _ in 0..caller.blocks.len { block_depth.push(0) }
-        mut trans_cids: []i32 = []
-        mut trans_cnts: []i32 = []
-        mut caller_remap: []i32 = []
-        mut any_remapped := false
-        mut drop_folded := false
-
-        while scan_bb < caller.blocks.len && inlines_here < 512 && caller.insts.len < 32000 && caller.blocks.len < 4096 {
-            tid := caller.blocks[scan_bb].term_id
-            if tid >= 0 && caller.terms[tid].kind == .Call {
-                cfid := caller.terms[tid].callee
-                if cfid >= 0 && cfid < prog.fn_id_to_idx.len {
-                    cidx := prog.fn_id_to_idx[cfid]
-                    if cidx >= 0 && cidx < nf && cidx != i {
-                        m := metrics[cidx]
-                        hint := prog.funcs[cidx].inline_hint
-                        live_ic := prog.funcs[cidx].insts.len
-                        live_bc := prog.funcs[cidx].blocks.len
-                        caller_ic := caller.insts.len
-                        caller_bc := caller.blocks.len
-                        cur_depth := if scan_bb < block_depth.len { block_depth[scan_bb] } else { 0 }
-
-                        // Cap transitive expansions of the same callee to stop mutual recursion / exponential blowup
-                        mut trans_ok := true
-                        if cur_depth > 0 {
-                            for ti in 0..trans_cids.len {
-                                if trans_cids[ti] == cidx && trans_cnts[ti] >= 4 {
-                                    trans_ok = false
-                                    break
-                                }
-                            }
-                        }
-
-                        base_ok := trans_ok && hint != hb.INLINE_NEVER &&
-                            !prog.funcs[cidx].is_extern && !prog.funcs[cidx].is_closure_body &&
-                            live_bc > 0 && !m.self_recursive && !m.has_scope
-
-                        mut eligible := false
-                        if base_ok {
-                            if hint == hb.INLINE_ALWAYS {
-                                eligible = m.inst_count <= 280 && m.cfg_block_count <= 48 &&
-                                    live_ic <= 320 && live_bc <= 256 && cur_depth < 6
-                            } else if hint == hb.INLINE_HINT {
-                                eligible = m.inst_count <= 96 && m.cfg_block_count <= 20 &&
-                                    live_ic <= 128 && live_bc <= 96 &&
-                                    caller_ic < 6000 && caller_bc < 1024 && inlines_here < 128 && cur_depth < 4
-                            } else if inlines_here < 256 && caller_ic < 24000 && caller_bc < 2048 {
-                                is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && live_ic <= 24 && live_bc <= 12
-                                is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && live_ic <= 44 && live_bc <= 24
-                                is_med := (m.call_count == 0 || m.caller_count == 1) &&
-                                    m.inst_count <= 64 && m.cfg_block_count <= 14 && live_ic <= 80 && live_bc <= 40
-                                if is_tiny && m.call_count == 0 {
-                                    eligible = caller_ic < 16000 && caller_bc < 1536 && inlines_here < 192 && cur_depth < 4
-                                } else if is_tiny {
-                                    eligible = caller_ic < 2000 && caller_bc < 256 && inlines_here < 48 && cur_depth < 3
-                                } else if is_small {
-                                    eligible = caller_ic < 900 && caller_bc < 128 && inlines_here < 24 && cur_depth < 3
-                                } else if is_med {
-                                    eligible = caller_ic < 600 && caller_bc < 96 && inlines_here < 16 && cur_depth < 2
-                                }
-                            }
-                        }
-                        if eligible {
-                            prev_nbb := caller.blocks.len
-                            if inline_call_site(&mut caller, &prog.funcs[cidx], scan_bb, &mut caller_remap, &mut any_remapped) {
-                                new_nbb := caller.blocks.len
-                                // Cloned callee blocks get depth+1; trailing merge_bb stays at cur_depth
-                                for nb_i in prev_nbb..new_nbb {
-                                    if nb_i + 1 == new_nbb {
-                                        block_depth.push(cur_depth)
-                                    } else {
-                                        block_depth.push(cur_depth + 1)
-                                    }
-                                }
-                                if cur_depth > 0 {
-                                    mut found_tc := false
-                                    for ti in 0..trans_cids.len {
-                                        if trans_cids[ti] == cidx {
-                                            trans_cnts[ti] += 1
-                                            found_tc = true
-                                            break
-                                        }
-                                    }
-                                    if !found_tc {
-                                        trans_cids.push(cidx)
-                                        trans_cnts.push(1)
-                                    }
-                                }
-                                changed = true
-                                fn_inlined[i] = true
-                                inlines_here += 1
-                                continue
-                            }
-                        }
-                    }
-                }
-            }
-            // Fold no-op INTRINSIC_DROP on Copy types or immortal ConstStr directly into Goto(next_bb)!
-            // Preserves exact bb -> next_bb CFG edge so preds remain unchanged.
-            if tid >= 0 && caller.terms[tid].kind == .IntrinsicCall &&
-                caller.terms[tid].callee == hb.INTRINSIC_DROP {
-                dty := caller.terms[tid].aux_ty
-                mut fold_drop := dty >= 0 && dty < types.entries.len && ht.is_copy(&types, dty) &&
-                    types.entries[dty].kind != .FnPtr && types.entries[dty].kind != .ClosureEnv
-                if !fold_drop && dty == ht.TY_STRING && caller.terms[tid].arg_len >= 1 {
-                    dv := caller.val_args[caller.terms[tid].arg_start]
-                    if dv >= 0 && dv < caller.vals.len && caller.vals[dv].def_inst >= 0 &&
-                        caller.insts[caller.vals[dv].def_inst].kind == .ConstStr {
-                        fold_drop = true
-                    }
-                }
-                if fold_drop {
-                    next_bb := caller.terms[tid].target_a
-                    empty_args: []i32 = []
-                    _ := ssa.set_goto(&mut caller, scan_bb, next_bb, &empty_args,
-                        caller.terms[tid].span_start, caller.terms[tid].span_end)
-                    changed = true
-                    drop_folded = true
-                }
-            }
-            scan_bb += 1
-        }
-        if any_remapped {
-            rewrite_all_uses(&mut caller, &caller_remap)
-        }
-        if fn_inlined[i] {
-            caller.preds_dirty = true
-            ssa.ensure_preds(&mut caller)
-        } else if drop_folded && !was_preds_dirty {
-            // Copy-drop folding preserves exact bb -> next_bb edges
-            caller.preds_dirty = false
-        }
+        (ch, inl) := inline_into_caller(&mut caller, i, &prog, &metrics, &is_copy_drop_ty, verify_each)
+        if ch { changed = true }
+        if inl { fn_inlined[i] = true }
         prog.funcs[i] = move caller
     }
+
+    if jobs <= 1 || verify_each || nf < 64 {
+        for i in 0..nf {
+            if is_callee[i] || !caller_has_call_or_drop(&prog.funcs[i]) { continue }
+            mut caller := replace(&mut prog.funcs[i], ssa.empty_func())
+            (ch, inl) := inline_into_caller(&mut caller, i, &prog, &metrics, &is_copy_drop_ty, verify_each)
+            if ch { changed = true }
+            if inl { fn_inlined[i] = true }
+            prog.funcs[i] = move caller
+        }
+        return changed
+    }
+
+    // Phase 2 (parallel across workers): inline into all remaining non-callee callers (sorted heaviest-first)!
+    mut par_cands: []i32 = []
+    mut par_wts: []i32 = []
+    par_cands.reserve(nf)
+    par_wts.reserve(nf)
+    for i in 0..nf {
+        if !is_callee[i] && caller_has_call_or_drop(&prog.funcs[i]) {
+            par_cands.push(i)
+            par_wts.push(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
+        }
+    }
+    if par_cands.len == 0 { return changed }
+    mut par_ord: []i32 = []
+    par_ord.reserve(par_cands.len)
+    for k in 0..par_cands.len { par_ord.push(k) }
+    opt_sort_desc_by_weight(&mut par_ord, &par_wts)
+
+    mut n_chunks := jobs
+    if n_chunks > par_cands.len { n_chunks = par_cands.len }
+    mut chunks: []InlineChunkIn = []
+    mut loads: []i64 = []
+    chunks.reserve(n_chunks)
+    loads.reserve(n_chunks)
+    for _ in 0..n_chunks {
+        chunks.push(InlineChunkIn { indices: [], funcs: [], verify_each: false })
+        loads.push(0)
+    }
+    for oi in 0..par_ord.len {
+        pk := par_ord[oi]
+        idx := par_cands[pk]
+        w := i64(par_wts[pk])
+        mut best := 0
+        for ci in 1..n_chunks {
+            if loads[ci] < loads[best] { best = ci }
+        }
+        loads[best] += w
+        f := replace(&mut prog.funcs[idx], ssa.empty_func())
+        chunks[best].indices.push(idx)
+        chunks[best].funcs.push(move f)
+    }
+
+    mut sh := InlineShared {
+        prog: replace(&mut prog, ssa.new_program(0, -1)),
+        metrics: move metrics,
+        is_copy_drop_ty: move is_copy_drop_ty,
+    }
+    mut outs: []InlineChunkOut = []
+    outs.reserve(n_chunks)
+    mut ch0 := replace(&mut chunks[0], InlineChunkIn { indices: [], funcs: [], verify_each: false })
+    task scope inl_workers(n_chunks - 1, shared sh) {
+        mut tasks: []Task<InlineChunkOut> = []
+        tasks.reserve(n_chunks - 1)
+        for ci in 1..n_chunks {
+            ch := replace(&mut chunks[ci], InlineChunkIn { indices: [], funcs: [], verify_each: false })
+            tasks.push(inl_workers.spawn(inline_chunk_worker, move ch))
+        }
+        outs.push(inline_chunk_worker(move ch0, &sh))
+        for _ in 1..n_chunks {
+            outs.push(tasks.remove(0).join())
+        }
+    }
+    prog = replace(&mut sh.prog, ssa.new_program(0, -1))
+    for ci in 0..outs.len {
+        if outs[ci].changed { changed = true }
+        for k in 0..outs[ci].indices.len {
+            idx := outs[ci].indices[k]
+            f := replace(&mut outs[ci].funcs[k], ssa.empty_func())
+            prog.funcs[idx] = move f
+            if outs[ci].inlined[k] { fn_inlined[idx] = true }
+        }
+    }
     changed
+}
+
+fn pass_inline_tracked(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, fn_inlined: &mut []bool) -> bool {
+    pass_inline_tracked_jobs(&types, &mut prog, &mut fn_inlined, 1, true)
 }
 
 pub fn pass_inline(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram) -> bool {
@@ -1483,7 +1639,7 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, 
     in0 := f.blocks[bb].inst_len
     for idx in 0..in0 {
         iid := f.block_insts[is0 + idx]
-        rewrite_inst_uses(&mut f, iid, &ctx.rep)
+        if ctx.changed { rewrite_inst_uses(&mut f, iid, &ctx.rep) }
         k := f.insts[iid].kind
 
         if fold_addresses && (k == .Load || k == .Store) && fold_scalar_address(&mut f, &types, &ctx, iid) { ctx.changed = true }
@@ -1594,11 +1750,17 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, 
             ctx.const_val[res] = ssa.inst_imm(&f.insts[iid])
         } else if k == .FatMake {
             res := f.insts[iid].res
+            if ctx.fat_ptr_of.len == 0 {
+                nv_f := f.vals.len
+                ctx.fat_ptr_of.reserve(nv_f)
+                ctx.fat_len_of.reserve(nv_f)
+                for _ in 0..nv_f { ctx.fat_ptr_of.push(-1); ctx.fat_len_of.push(-1) }
+            }
             ctx.fat_ptr_of[res] = f.insts[iid].op_a
             ctx.fat_len_of[res] = f.insts[iid].op_b
         } else if k == .FatPtr {
             oa := f.insts[iid].op_a
-            if oa >= 0 && ctx.fat_ptr_of[oa] >= 0 && f.vals[ctx.fat_ptr_of[oa]].ty == f.insts[iid].ty {
+            if oa >= 0 && oa < ctx.fat_ptr_of.len && ctx.fat_ptr_of[oa] >= 0 && f.vals[ctx.fat_ptr_of[oa]].ty == f.insts[iid].ty {
                 ctx.rep[f.insts[iid].res] = ctx.fat_ptr_of[oa]
                 f.insts[iid].kind = .Nop
                 f.insts[iid].res = -1
@@ -1607,7 +1769,7 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, 
             }
         } else if k == .FatLen {
             oa := f.insts[iid].op_a
-            if oa >= 0 && ctx.fat_len_of[oa] >= 0 && f.vals[ctx.fat_len_of[oa]].ty == f.insts[iid].ty {
+            if oa >= 0 && oa < ctx.fat_len_of.len && ctx.fat_len_of[oa] >= 0 && f.vals[ctx.fat_len_of[oa]].ty == f.insts[iid].ty {
                 ctx.rep[f.insts[iid].res] = ctx.fat_len_of[oa]
                 f.insts[iid].kind = .Nop
                 f.insts[iid].res = -1
@@ -1815,7 +1977,9 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, 
         }
     }
 
-    rewrite_term_uses(&mut f, f.blocks[bb].term_id, &ctx.rep)
+    if ctx.changed {
+        rewrite_term_uses(&mut f, f.blocks[bb].term_id, &ctx.rep)
+    }
 
     // If terminator is a call/concurrency op that may mutate memory, bump epoch for dominated children
     tid := f.blocks[bb].term_id
@@ -1851,16 +2015,14 @@ fn pass_gvn_with_dom(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, dom: &ssa.
     mut rep: []i32 = []
     mut has_c: []bool = []
     mut c_val: []i64 = []
-    mut fp: []i32 = []
-    mut fl: []i32 = []
     rep.reserve(nv)
     has_c.reserve(nv)
     c_val.reserve(nv)
-    fp.reserve(nv)
-    fl.reserve(nv)
     for _ in 0..nv {
-        rep.push(-1); has_c.push(false); c_val.push(0); fp.push(-1); fl.push(-1)
+        rep.push(-1); has_c.push(false); c_val.push(0)
     }
+    mut fp: []i32 = []
+    mut fl: []i32 = []
     mut n_bkts := 64
     while n_bkts < 4096 && n_bkts < f.insts.len { n_bkts = n_bkts * 2 }
     mut buckets: []i32 = []
@@ -3872,19 +4034,44 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
     changed
 }
 
-fn thread_empty_gotos(f: &mut ssa.SsaFunc) -> bool {
+fn subst_forward_args(f: &mut ssa.SsaFunc, m: i32, m_as: i32, m_al: i32, p_as: i32, p_al: i32) -> i32 {
+    if m_al <= 0 { return 0 }
+    m_ps := f.blocks[m].params_start
+    m_pl := f.blocks[m].params_len
+    new_start := f.val_args.len
+    for k in 0..m_al {
+        mut av := f.val_args[m_as + k]
+        for pi in 0..m_pl {
+            if av == f.block_params[m_ps + pi] && pi < p_al {
+                av = f.val_args[p_as + pi]
+                break
+            }
+        }
+        f.val_args.push(av)
+    }
+    new_start
+}
+
+fn thread_empty_gotos(f: &mut ssa.SsaFunc, allow_param_fwd: bool) -> bool {
     nb := f.blocks.len
+    nv := f.vals.len
     if nb <= 2 { return false }
-    // Identify empty trampoline blocks M > 0: 0 block params, no non-Nop insts, terminator is Goto(T, m_args) with T != M.
-    // Requiring params_len == 0 guarantees no SSA block param defined at M can be referenced by blocks dominated by M.
+    // Identify empty trampoline blocks M > 0: no non-Nop insts, terminator is Goto(T, m_args) with T != M.
+    // 0-param blocks are always safe; 1..8-param forwarding blocks are safe iff every param
+    // of M is used ONLY inside M's own Goto terminator (verified via a single bounded [min_pv, max_pv] scan).
     mut is_tramp: []bool = []
     mut any_t := false
+    mut param_cands: []i32 = []
+    mut min_pv := nv
+    mut max_pv := -1
     for m in 1..nb {
-        if f.blocks[m].params_len != 0 { continue }
+        pl := f.blocks[m].params_len
+        if pl > 8 || (pl > 0 && !allow_param_fwd) { continue }
         tid_m := f.blocks[m].term_id
         if tid_m < 0 || f.terms[tid_m].kind != .Goto { continue }
         t := f.terms[tid_m].target_a
         if t < 0 || t >= nb || t == m { continue }
+        if pl > 0 && f.terms[tid_m].arg_len == 0 { continue }
         mut empty := true
         is0 := f.blocks[m].inst_start
         in0 := f.blocks[m].inst_len
@@ -3893,13 +4080,122 @@ fn thread_empty_gotos(f: &mut ssa.SsaFunc) -> bool {
                 empty = false; break
             }
         }
-        if empty {
+        if !empty { continue }
+        if pl == 0 {
             if !any_t {
                 is_tramp.reserve(nb)
                 for _ in 0..nb { is_tramp.push(false) }
                 any_t = true
             }
             is_tramp[m] = true
+        } else if nv > 0 {
+            param_cands.push(m)
+            ps := f.blocks[m].params_start
+            for pi in 0..pl {
+                pv := f.block_params[ps + pi]
+                if pv >= 0 && pv < nv {
+                    if pv < min_pv { min_pv = pv }
+                    if pv > max_pv { max_pv = pv }
+                }
+            }
+        }
+    }
+
+    if param_cands.len > 0 && min_pv <= max_pv {
+        span := max_pv - min_pv + 1
+        mut ext_uses: []i32 = []
+        ext_uses.reserve(span)
+        for _ in 0..span { ext_uses.push(0) }
+        mut is_pcand: []bool = []
+        is_pcand.reserve(nb)
+        for _ in 0..nb { is_pcand.push(false) }
+        for ci in 0..param_cands.len { is_pcand[param_cands[ci]] = true }
+
+        // Count all uses of values in [min_pv, max_pv] OUTSIDE each candidate's own Goto terminator.
+        for bb in 0..nb {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for idx in 0..in0 {
+                ins := &f.insts[f.block_insts[is0 + idx]]
+                if ins.kind == .Nop { continue }
+                oa := ins.op_a
+                if oa >= min_pv && oa <= max_pv { ext_uses[oa - min_pv] += 1 }
+                ob := ins.op_b
+                if ob >= min_pv && ob <= max_pv { ext_uses[ob - min_pv] += 1 }
+                if ins.kind == .Select {
+                    oc := ins.aux
+                    if oc >= min_pv && oc <= max_pv { ext_uses[oc - min_pv] += 1 }
+                } else if ins.kind == .ClosureMake {
+                    as0 := ssa.inst_arg_start(ins)
+                    al0 := ssa.inst_arg_len(ins)
+                    for k in 0..al0 {
+                        v := f.val_args[as0 + k]
+                        if v >= min_pv && v <= max_pv { ext_uses[v - min_pv] += 1 }
+                    }
+                }
+            }
+            tid := f.blocks[bb].term_id
+            if tid >= 0 {
+                tm := &f.terms[tid]
+                cv := tm.cond_val
+                if cv >= min_pv && cv <= max_pv { ext_uses[cv - min_pv] += 1 }
+                ev := tm.env_val
+                if ev >= min_pv && ev <= max_pv { ext_uses[ev - min_pv] += 1 }
+                // Exclude candidate's own Goto args targeting its own params (only count external uses).
+                if !(is_pcand[bb] && tm.kind == .Goto) {
+                    for k in 0..tm.arg_len {
+                        v := f.val_args[tm.arg_start + k]
+                        if v >= min_pv && v <= max_pv { ext_uses[v - min_pv] += 1 }
+                    }
+                } else {
+                    // Still count if bb's Goto uses a param from a DIFFERENT candidate block!
+                    bps := f.blocks[bb].params_start
+                    bpl := f.blocks[bb].params_len
+                    for k in 0..tm.arg_len {
+                        v := f.val_args[tm.arg_start + k]
+                        if v >= min_pv && v <= max_pv {
+                            mut own := false
+                            for pi in 0..bpl { if f.block_params[bps + pi] == v { own = true; break } }
+                            if !own { ext_uses[v - min_pv] += 1 }
+                        }
+                    }
+                }
+                for k in 0..tm.arg2_len {
+                    v := f.val_args[tm.arg2_start + k]
+                    if v >= min_pv && v <= max_pv { ext_uses[v - min_pv] += 1 }
+                }
+                if tm.kind == .Switch {
+                    for sci in 0..tm.case_len {
+                        as0 := f.switch_arg_starts[tm.case_start + sci]
+                        al0 := f.switch_arg_lens[tm.case_start + sci]
+                        for k in 0..al0 {
+                            v := f.val_args[as0 + k]
+                            if v >= min_pv && v <= max_pv { ext_uses[v - min_pv] += 1 }
+                        }
+                    }
+                }
+            }
+        }
+
+        for ci in 0..param_cands.len {
+            m := param_cands[ci]
+            ps := f.blocks[m].params_start
+            pl := f.blocks[m].params_len
+            mut all_local := true
+            for pi in 0..pl {
+                pv := f.block_params[ps + pi]
+                if pv < min_pv || pv > max_pv || ext_uses[pv - min_pv] != 0 {
+                    all_local = false; break
+                }
+            }
+            if all_local {
+                if !any_t {
+                    is_tramp.reserve(nb)
+                    for _ in 0..nb { is_tramp.push(false) }
+                    any_t = true
+                }
+                is_tramp[m] = true
+            }
         }
     }
     if !any_t { return false }
@@ -3917,9 +4213,15 @@ fn thread_empty_gotos(f: &mut ssa.SsaFunc) -> bool {
                 if m > 0 && m != p && m < nb && is_tramp[m] {
                     tid_m := f.blocks[m].term_id
                     t := f.terms[tid_m].target_a
+                    m_pl := f.blocks[m].params_len
                     m_al := f.terms[tid_m].arg_len
-                    if (t != p || pk == .Goto) && (pk == .Goto || m_al == 0) {
-                        new_s := clone_val_args(&mut f, f.terms[tid_m].arg_start, m_al)
+                    p_al := f.terms[tid_p].arg_len
+                    if p_al == m_pl && (t != p || pk == .Goto) && (pk == .Goto || p_al > 0 || m_al == 0) {
+                        new_s := if m_pl == 0 {
+                            clone_val_args(&mut f, f.terms[tid_m].arg_start, m_al)
+                        } else {
+                            subst_forward_args(&mut f, m, f.terms[tid_m].arg_start, m_al, f.terms[tid_p].arg_start, p_al)
+                        }
                         f.terms[tid_p].target_a = t
                         f.terms[tid_p].arg_start = new_s
                         f.terms[tid_p].arg_len = m_al
@@ -3932,9 +4234,15 @@ fn thread_empty_gotos(f: &mut ssa.SsaFunc) -> bool {
                     if m2 > 0 && m2 != p && m2 < nb && is_tramp[m2] {
                         tid_m := f.blocks[m2].term_id
                         t := f.terms[tid_m].target_a
+                        m_pl := f.blocks[m2].params_len
                         m_al := f.terms[tid_m].arg_len
-                        if t != p && m_al == 0 {
-                            new_s := clone_val_args(&mut f, f.terms[tid_m].arg_start, m_al)
+                        p_al2 := f.terms[tid_p].arg2_len
+                        if p_al2 == m_pl && t != p && (p_al2 > 0 || m_al == 0) {
+                            new_s := if m_pl == 0 {
+                                clone_val_args(&mut f, f.terms[tid_m].arg_start, m_al)
+                            } else {
+                                subst_forward_args(&mut f, m2, f.terms[tid_m].arg_start, m_al, f.terms[tid_p].arg2_start, p_al2)
+                            }
                             f.terms[tid_p].target_b = t
                             f.terms[tid_p].arg2_start = new_s
                             f.terms[tid_p].arg2_len = m_al
@@ -3951,12 +4259,407 @@ fn thread_empty_gotos(f: &mut ssa.SsaFunc) -> bool {
     changed
 }
 
+// Match `Branch(Binary(EQ/NE, x, ConstInt(c)))` -> returns (matched, x, c, hit_bb, hit_as, hit_al, cont_bb, cont_as, cont_al, cmp_iid).
+fn match_eq_branch(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, bb: i32) -> (bool, i32, i64, i32, i32, i32, i32, i32, i32, i32) {
+    tid := f.blocks[bb].term_id
+    if tid < 0 || f.terms[tid].kind != .Branch { return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1) }
+    tm := &f.terms[tid]
+    cv := tm.cond_val
+    if cv < 0 || cv >= f.vals.len { return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1) }
+    di := f.vals[cv].def_inst
+    if di < 0 || di >= f.insts.len { return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1) }
+    ins := &f.insts[di]
+    if ins.kind != .Binary || (ins.aux != hb.BINOP_EQ && ins.aux != hb.BINOP_NE) {
+        return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1)
+    }
+    oa := ins.op_a
+    ob := ins.op_b
+    if oa < 0 || ob < 0 || oa >= f.vals.len || ob >= f.vals.len { return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1) }
+    mut x := -1
+    mut cval: i64 = 0
+    da := f.vals[oa].def_inst
+    db := f.vals[ob].def_inst
+    if db >= 0 && db < f.insts.len && f.insts[db].kind == .ConstInt {
+        x = oa; cval = ssa.inst_imm(&f.insts[db])
+    } else if da >= 0 && da < f.insts.len && f.insts[da].kind == .ConstInt {
+        x = ob; cval = ssa.inst_imm(&f.insts[da])
+    } else {
+        return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1)
+    }
+    xty := f.vals[x].ty
+    if !ssa.is_int_ty(&types, xty) { return (false, -1, 0, -1, 0, 0, -1, 0, 0, -1) }
+    if ins.aux == hb.BINOP_EQ {
+        return (true, x, cval, tm.target_a, tm.arg_start, tm.arg_len, tm.target_b, tm.arg2_start, tm.arg2_len, di)
+    }
+    (true, x, cval, tm.target_b, tm.arg2_start, tm.arg2_len, tm.target_a, tm.arg_start, tm.arg_len, di)
+}
+
+fn same_edge_args(f: &ssa.SsaFunc, as1: i32, al1: i32, as2: i32, al2: i32) -> bool {
+    if al1 != al2 { return false }
+    for k in 0..al1 {
+        if f.val_args[as1 + k] != f.val_args[as2 + k] { return false }
+    }
+    true
+}
+
+fn resolve_empty_goto(f: &ssa.SsaFunc, bb: i32, arg_s: i32, arg_l: i32) -> (i32, i32, i32) {
+    mut cur := bb
+    mut cs := arg_s
+    mut cl := arg_l
+    for _ in 0..3 {
+        if cl != 0 || cur <= 0 || cur >= f.blocks.len { break }
+        if f.blocks[cur].params_len != 0 { break }
+        tid := f.blocks[cur].term_id
+        if tid < 0 || f.terms[tid].kind != .Goto { break }
+        t := f.terms[tid].target_a
+        if t < 0 || t >= f.blocks.len || t == cur { break }
+        mut empty := true
+        is0 := f.blocks[cur].inst_start
+        in0 := f.blocks[cur].inst_len
+        for idx in 0..in0 {
+            if f.insts[f.block_insts[is0 + idx]].kind != .Nop { empty = false; break }
+        }
+        if !empty { break }
+        cur = t
+        cs = f.terms[tid].arg_start
+        cl = f.terms[tid].arg_len
+    }
+    (cur, cs, cl)
+}
+
+// Fold 3+ chained equality tests (`x == c0 || x == c1 || x == c2` or `x != c0 && x != c1 && x != c2`)
+// with span < 64 into a single canonical `Switch`, enabling single-bitmask lowering on ARM64 and x86-64.
+fn fold_eq_chains_to_switch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    nb := f.blocks.len
+    if nb <= 3 { return false }
+    // Fast O(nb) check: skip ensure_preds & all allocations unless a 2-step eq-chain exists.
+    mut has_cand := false
+    for b0 in 0..nb {
+        tid0_chk := f.blocks[b0].term_id
+        if tid0_chk < 0 || f.terms[tid0_chk].kind != .Branch { continue }
+        (ok0, x0, _, hit0_raw, h_as0_raw, h_al0_raw, cont0, _, c_al0, _) := match_eq_branch(&types, &f, b0)
+        if !ok0 || c_al0 != 0 || cont0 <= 0 || cont0 == b0 || cont0 == hit0_raw || cont0 >= nb { continue }
+        if f.blocks[cont0].params_len != 0 { continue }
+        tid1_chk := f.blocks[cont0].term_id
+        if tid1_chk < 0 || f.terms[tid1_chk].kind != .Branch { continue }
+        (ok1, x1, _, hit1_raw, h_as1_raw, h_al1_raw, _, _, _, _) := match_eq_branch(&types, &f, cont0)
+        if ok1 && x1 == x0 {
+            (hit0, _, _) := resolve_empty_goto(&f, hit0_raw, h_as0_raw, h_al0_raw)
+            (hit1, _, _) := resolve_empty_goto(&f, hit1_raw, h_as1_raw, h_al1_raw)
+            if hit1 == hit0 {
+                has_cand = true; break
+            }
+        }
+    }
+    if !has_cand { return false }
+
+    ssa.ensure_preds(&mut f)
+    mut changed := false
+    mut consumed: []bool = []
+    consumed.reserve(nb)
+    for _ in 0..nb { consumed.push(false) }
+
+    for b0 in 0..nb {
+        if consumed[b0] { continue }
+        (ok0, x0, v0, hit0_raw, hit_as0_raw, hit_al0_raw, cont0, _, c_al0, _) := match_eq_branch(&types, &f, b0)
+        if !ok0 || c_al0 != 0 || cont0 <= 0 || cont0 == b0 || cont0 == hit0_raw || cont0 >= nb { continue }
+        if f.vals[x0].def_bb < 0 { continue }
+        (hit0, hit_as0, hit_al0) := resolve_empty_goto(&f, hit0_raw, hit_as0_raw, hit_al0_raw)
+        if cont0 == hit0 { continue }
+
+        mut vals: []i64 = [v0]
+        mut chain_bbs: []i32 = []
+        mut cur := cont0
+        mut def_bb := -1
+        mut def_as := 0
+        mut def_al := 0
+        mut min_v := v0
+        mut max_v := v0
+
+        while cur > 0 && cur < nb && cur != b0 && cur != hit0 && !consumed[cur] {
+            if f.blocks[cur].pred_len != 1 || f.blocks[cur].params_len != 0 { break }
+            (okc, xc, vc, hitc_raw, hit_asc_raw, hit_alc_raw, contc, cont_asc, cont_alc, cmp_iid) := match_eq_branch(&types, &f, cur)
+            if !okc || xc != x0 { break }
+            (hitc, hit_asc, hit_alc) := resolve_empty_goto(&f, hitc_raw, hit_asc_raw, hit_alc_raw)
+            if hitc != hit0 || !same_edge_args(&f, hit_as0, hit_al0, hit_asc, hit_alc) { break }
+            // Ensure `cur` contains ONLY Nop, ConstInt, and `cmp_iid` (no side effects or other live values).
+            mut pure_only := true
+            is0 := f.blocks[cur].inst_start
+            in0 := f.blocks[cur].inst_len
+            for idx in 0..in0 {
+                iid := f.block_insts[is0 + idx]
+                ik := f.insts[iid].kind
+                if ik != .Nop && ik != .ConstInt && iid != cmp_iid {
+                    pure_only = false; break
+                }
+            }
+            if !pure_only { break }
+            // Prevent cycles in chain
+            mut in_chain := false
+            for ci in 0..chain_bbs.len { if chain_bbs[ci] == cur { in_chain = true; break } }
+            if in_chain { break }
+
+            mut dup := false
+            for vi in 0..vals.len { if vals[vi] == vc { dup = true; break } }
+            if !dup {
+                vals.push(vc)
+                if vc < min_v { min_v = vc }
+                if vc > max_v { max_v = vc }
+            }
+            chain_bbs.push(cur)
+            def_bb = contc
+            def_as = cont_asc
+            def_al = cont_alc
+            if cont_alc != 0 { break }
+            cur = contc
+        }
+
+        if vals.len < 3 || def_bb < 0 || def_bb == b0 { continue }
+        if min_v < -4611686018427387904 || max_v > 4611686018427387903 || (max_v - min_v) >= 64 { continue }
+        if ssa.is_unsigned_int_ty(&types, f.vals[x0].ty) && min_v < 0 { continue }
+
+        // Verify no value in `def_args` was defined inside any bypassed chain block.
+        mut def_args_ok := true
+        for ak in 0..def_al {
+            av := f.val_args[def_as + ak]
+            if av >= 0 && av < f.vals.len {
+                dbb := f.vals[av].def_bb
+                for ci in 0..chain_bbs.len {
+                    if dbb == chain_bbs[ci] { def_args_ok = false; break }
+                }
+                if !def_args_ok { break }
+            }
+        }
+        if !def_args_ok { continue }
+
+        // Rewrite `b0`'s terminator into `Switch(x0, default=def_bb, cases=[(vals[i], hit0)])`!
+        new_def_as := clone_val_args(&mut f, def_as, def_al)
+        cs := f.switch_vals.len
+        for vi in 0..vals.len {
+            c_as := clone_val_args(&mut f, hit_as0, hit_al0)
+            f.switch_vals.push(vals[vi])
+            f.switch_bbs.push(hit0)
+            f.switch_arg_starts.push(c_as)
+            f.switch_arg_lens.push(hit_al0)
+        }
+        tid0 := f.blocks[b0].term_id
+        f.terms[tid0].kind = .Switch
+        f.terms[tid0].cond_val = x0
+        f.terms[tid0].target_a = def_bb
+        f.terms[tid0].arg_start = new_def_as
+        f.terms[tid0].arg_len = def_al
+        f.terms[tid0].target_b = -1
+        f.terms[tid0].arg2_start = 0
+        f.terms[tid0].arg2_len = 0
+        f.terms[tid0].case_start = cs
+        f.terms[tid0].case_len = vals.len
+        for ci in 0..chain_bbs.len { consumed[chain_bbs[ci]] = true }
+        changed = true
+    }
+    if changed { f.preds_dirty = true }
+    changed
+}
+
+fn is_pure_select_arm_inst(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, ins: &ssa.SsaInst) -> bool {
+    ik := ins.kind
+    if ik == .Nop || ik == .ConstInt || ik == .ConstFloat || ik == .Copy || ik == .Unary || ik == .Select {
+        return true
+    }
+    if ik == .Binary && ins.aux != hb.BINOP_DIV && ins.aux != hb.BINOP_MOD {
+        aty := if ins.op_a >= 0 && ins.op_a < f.vals.len { f.vals[ins.op_a].ty } else { -1 }
+        if aty >= 0 && aty < types.entries.len &&
+            types.entries[aty].kind != .String && types.entries[aty].kind != .FatStr {
+            return true
+        }
+    }
+    false
+}
+
+fn is_scalar_select_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    ssa.is_int_ty(&types, ty) || ty == ht.TY_BOOL || ty == ht.TY_PTR ||
+        k == .RawConst || k == .RawMut || ((k == .Ref || k == .MutRef) && types.entries[ty].size <= 8)
+}
+
+// General if-conversion: fold tiny pure GP-scalar diamonds `Branch(c, T, F)` -> `Select(c, t_v, f_v)` + `Goto(J)`.
+fn fold_pure_diamonds_to_select(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    nb := f.blocks.len
+    if nb <= 3 { return false }
+    // Fast zero-alloc O(nb) pre-check: skip ensure_preds unless a Branch -> (Goto J, Goto J) diamond exists.
+    mut has_cand := false
+    for b in 0..nb {
+        tid := f.blocks[b].term_id
+        if tid < 0 || f.terms[tid].kind != .Branch { continue }
+        if f.terms[tid].arg_len != 0 || f.terms[tid].arg2_len != 0 { continue }
+        t := f.terms[tid].target_a
+        e := f.terms[tid].target_b
+        if t <= 0 || e <= 0 || t == e || t == b || e == b || t >= nb || e >= nb { continue }
+        if f.blocks[t].params_len != 0 || f.blocks[e].params_len != 0 { continue }
+        tid_t := f.blocks[t].term_id
+        tid_e := f.blocks[e].term_id
+        if tid_t < 0 || tid_e < 0 || f.terms[tid_t].kind != .Goto || f.terms[tid_e].kind != .Goto { continue }
+        j := f.terms[tid_t].target_a
+        if j <= 0 || j >= nb || f.terms[tid_e].target_a != j || j == b || j == t || j == e { continue }
+        pl := f.blocks[j].params_len
+        if pl >= 1 && pl <= 4 && f.terms[tid_t].arg_len == pl && f.terms[tid_e].arg_len == pl {
+            has_cand = true; break
+        }
+    }
+    if !has_cand { return false }
+
+    ssa.ensure_preds(&mut f)
+    mut consumed: []bool = []
+    consumed.reserve(nb)
+    for _ in 0..nb { consumed.push(false) }
+    mut changed := false
+    for b in 0..nb {
+        if consumed[b] { continue }
+        tid := f.blocks[b].term_id
+        if tid < 0 || f.terms[tid].kind != .Branch { continue }
+        if f.terms[tid].arg_len != 0 || f.terms[tid].arg2_len != 0 { continue }
+        t := f.terms[tid].target_a
+        e := f.terms[tid].target_b
+        if t <= 0 || e <= 0 || t == e || t == b || e == b || t >= nb || e >= nb { continue }
+        if consumed[t] || consumed[e] { continue }
+        if f.blocks[t].pred_len != 1 || f.blocks[e].pred_len != 1 { continue }
+        if f.blocks[t].params_len != 0 || f.blocks[e].params_len != 0 { continue }
+        tid_t := f.blocks[t].term_id
+        tid_e := f.blocks[e].term_id
+        if tid_t < 0 || tid_e < 0 || f.terms[tid_t].kind != .Goto || f.terms[tid_e].kind != .Goto { continue }
+        j := f.terms[tid_t].target_a
+        if j <= 0 || j >= nb || f.terms[tid_e].target_a != j || j == b || j == t || j == e { continue }
+        pl := f.blocks[j].params_len
+        if pl < 1 || pl > 4 || f.terms[tid_t].arg_len != pl || f.terms[tid_e].arg_len != pl { continue }
+
+        mut tys_ok := true
+        jps := f.blocks[j].params_start
+        for pi in 0..pl {
+            if !is_scalar_select_ty(&types, f.vals[f.block_params[jps + pi]].ty) {
+                tys_ok = false; break
+            }
+        }
+        if !tys_ok { continue }
+
+        // Check both arms have <= 2 pure non-trapping instructions (zero heap allocs).
+        mut t_n := 0
+        mut t_i0 := -1
+        mut t_i1 := -1
+        mut arms_ok := true
+        for idx in 0..f.blocks[t].inst_len {
+            iid := f.block_insts[f.blocks[t].inst_start + idx]
+            if f.insts[iid].kind == .Nop { continue }
+            if t_n >= 2 || !is_pure_select_arm_inst(&types, &f, &f.insts[iid]) { arms_ok = false; break }
+            if t_n == 0 { t_i0 = iid } else { t_i1 = iid }
+            t_n += 1
+        }
+        if !arms_ok { continue }
+        mut e_n := 0
+        mut e_i0 := -1
+        mut e_i1 := -1
+        for idx in 0..f.blocks[e].inst_len {
+            iid := f.block_insts[f.blocks[e].inst_start + idx]
+            if f.insts[iid].kind == .Nop { continue }
+            if e_n >= 2 || !is_pure_select_arm_inst(&types, &f, &f.insts[iid]) { arms_ok = false; break }
+            if e_n == 0 { e_i0 = iid } else { e_i1 = iid }
+            e_n += 1
+        }
+        if !arms_ok { continue }
+
+        // Hoist pure arm instructions into `b` and emit `Select(cond, t_arg, e_arg)`!
+        cond_v := f.terms[tid].cond_val
+        sp_s := f.terms[tid].span_start
+        sp_e := f.terms[tid].span_end
+        if t_n > 0 || e_n > 0 {
+            b_is0 := f.blocks[b].inst_start
+            b_in0 := f.blocks[b].inst_len
+            new_s := f.block_insts.len
+            for k in 0..b_in0 { f.block_insts.push(f.block_insts[b_is0 + k]) }
+            if t_n >= 1 {
+                if f.insts[t_i0].res >= 0 { f.vals[f.insts[t_i0].res].def_bb = b }
+                f.block_insts.push(t_i0)
+            }
+            if t_n >= 2 {
+                if f.insts[t_i1].res >= 0 { f.vals[f.insts[t_i1].res].def_bb = b }
+                f.block_insts.push(t_i1)
+            }
+            if e_n >= 1 {
+                if f.insts[e_i0].res >= 0 { f.vals[f.insts[e_i0].res].def_bb = b }
+                f.block_insts.push(e_i0)
+            }
+            if e_n >= 2 {
+                if f.insts[e_i1].res >= 0 { f.vals[f.insts[e_i1].res].def_bb = b }
+                f.block_insts.push(e_i1)
+            }
+            f.blocks[b].inst_start = new_s
+            f.blocks[b].inst_len = b_in0 + t_n + e_n
+            f.blocks[t].inst_len = 0
+            f.blocks[e].inst_len = 0
+        }
+
+        t_as := f.terms[tid_t].arg_start
+        e_as := f.terms[tid_e].arg_start
+        new_as := f.val_args.len
+        for pi in 0..pl {
+            tv := f.val_args[t_as + pi]
+            ev := f.val_args[e_as + pi]
+            if tv == ev {
+                f.val_args.push(tv)
+            } else {
+                pty := f.vals[f.block_params[jps + pi]].ty
+                s_ins := ssa.make_inst(.Select, pty, cond_v, tv, ev, 0, -1, 0, -1, 0, 0)
+                sv := ssa.emit_inst_span(&mut f, b, s_ins, sp_s, sp_e)
+                f.val_args.push(sv)
+            }
+        }
+        f.terms[tid].kind = .Goto
+        f.terms[tid].cond_val = -1
+        f.terms[tid].target_a = j
+        f.terms[tid].arg_start = new_as
+        f.terms[tid].arg_len = pl
+        f.terms[tid].target_b = -1
+        f.terms[tid].arg2_start = 0
+        f.terms[tid].arg2_len = 0
+        consumed[t] = true
+        consumed[e] = true
+        changed = true
+    }
+    if changed { f.preds_dirty = true }
+    changed
+}
+
 fn simplify_cfg_before_dom(f: &mut ssa.SsaFunc) {
     _ := fold_const_terminators(&mut f)
     _ := thread_bool_branches(&mut f)
-    _ := thread_empty_gotos(&mut f)
+    _ := thread_empty_gotos(&mut f, false)
     _ := remove_unreachable_blocks(&mut f)
     _ := merge_single_pred_blocks(&mut f)
+}
+
+fn pass_cfg_dce_track_cfg_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, fold_diamonds: bool) -> (bool, bool) {
+    (fold_any, edge_removed) := fold_const_terminators_ex(&mut f)
+    mut cfg_changed := fold_any
+    mut dom_changed := edge_removed
+    if thread_bool_branches(&mut f) {
+        cfg_changed = true
+        dom_changed = true
+    }
+    if thread_empty_gotos(&mut f, fold_diamonds) { cfg_changed = true }
+    if remove_unreachable_blocks(&mut f) { cfg_changed = true }
+    if merge_single_pred_blocks(&mut f) { cfg_changed = true }
+    ssa.ensure_preds(&mut f)
+    if fold_diamonds {
+        eq_ch := fold_eq_chains_to_switch(&types, &mut f)
+        dm_ch := fold_pure_diamonds_to_select(&types, &mut f)
+        if eq_ch || dm_ch {
+            cfg_changed = true
+            _ := remove_unreachable_blocks(&mut f)
+            _ := merge_single_pred_blocks(&mut f)
+            ssa.ensure_preds(&mut f)
+        }
+    }
+    dce_changed := eliminate_dead_insts_and_slots(&mut f)
+    (cfg_changed || dce_changed, dom_changed)
 }
 
 fn pass_cfg_dce_track_cfg(f: &mut ssa.SsaFunc) -> (bool, bool) {
@@ -3967,7 +4670,7 @@ fn pass_cfg_dce_track_cfg(f: &mut ssa.SsaFunc) -> (bool, bool) {
         cfg_changed = true
         dom_changed = true
     }
-    if thread_empty_gotos(&mut f) { cfg_changed = true }
+    if thread_empty_gotos(&mut f, false) { cfg_changed = true }
     if remove_unreachable_blocks(&mut f) { cfg_changed = true }
     if merge_single_pred_blocks(&mut f) { cfg_changed = true }
     ssa.ensure_preds(&mut f)
@@ -4543,8 +5246,8 @@ pub fn optimize_func(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, verify_eac
             v_changed := pass_loop_bce_version_with_dom(&types, &mut f, &dom_l)
             if verify_each && !ssa_verify.verify_func(&types, &f, &mut diags) { ok = false }
 
-            // Pass 5: CFG Simplification & DCE
-            (_, cfg_changed) := pass_cfg_dce_track_cfg(&mut f)
+            // Pass 5: CFG Simplification, Pure-Diamond If-Conversion & DCE
+            (_, cfg_changed) := pass_cfg_dce_track_cfg_ex(&types, &mut f, true)
             if verify_each && !ssa_verify.verify_func(&types, &f, &mut diags) { ok = false }
 
             // Post-CFG-merge polish only when CFG actually changed or a loop was versioned
@@ -4732,7 +5435,7 @@ fn opt_stage_c_worker(move chunk: OptChunkIn, types: &ht.SealedTypeTable) -> Opt
                 _ := pass_gvn_with_dom(&types, &mut funcs[i], &dom1)
                 _ := pass_check_elision_with_dom(&types, &mut funcs[i], &dom1)
                 v_changed := pass_loop_bce_version_with_dom(&types, &mut funcs[i], &dom1)
-                (_, cfg_changed) := pass_cfg_dce_track_cfg(&mut funcs[i])
+                (_, cfg_changed) := pass_cfg_dce_track_cfg_ex(&types, &mut funcs[i], true)
                 if (cfg_changed || v_changed) && funcs[i].blocks.len > 0 {
                     dom2 := ssa.compute_doms(&funcs[i])
                     if pass_gvn_with_dom(&types, &mut funcs[i], &dom2) || v_changed {
@@ -4842,7 +5545,7 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
 
     // Stage B: Pass 2 — Unified SSA MIR Inliner
     mut fn_inlined: []bool = []
-    _ := pass_inline_tracked(&types, &mut prog, &mut fn_inlined)
+    _ := pass_inline_tracked_jobs(&types, &mut prog, &mut fn_inlined, jobs, verify_each)
     if verify_each && !ssa_verify.verify_program(&types, &prog, &mut diags) { ok = false }
 
     // Stage C: Per-function full SSA optimization pipeline (re-run Mem2Reg ONLY on functions that inlined!)
@@ -4878,7 +5581,7 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
                     v_changed := pass_loop_bce_version_with_dom(&types, &mut prog.funcs[i], &dom1)
                     if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
 
-                    (_, cfg_changed) := pass_cfg_dce_track_cfg(&mut prog.funcs[i])
+                    (_, cfg_changed) := pass_cfg_dce_track_cfg_ex(&types, &mut prog.funcs[i], true)
                     if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
 
                     // Post-CFG-merge polish (only when CFG actually changed or a loop was versioned!)
@@ -4933,7 +5636,7 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
         mut outs: []OptChunkOut = []
         outs.reserve(n_chunks)
         mut ch0 := replace(&mut chunks[0], OptChunkIn { indices: [], funcs: [], inlined: [], want_summary: false })
-        task scope opt_c(jobs, shared types) {
+        task scope opt_c(jobs - 1, shared types) {
             mut tasks: []Task<OptChunkOut> = []
             for ci in 1..n_chunks {
                 ch := replace(&mut chunks[ci], OptChunkIn { indices: [], funcs: [], inlined: [], want_summary: false })

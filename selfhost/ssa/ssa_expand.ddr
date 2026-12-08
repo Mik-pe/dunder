@@ -890,11 +890,14 @@ fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.Runtime
     bn := f.blocks[bb].inst_len
     for k in 0..bn {
         iid := f.block_insts[bs + k]
-        ins := f.insts[iid]
-        if ins.kind != .Binary || (ins.aux != hb.BINOP_EQ && ins.aux != hb.BINOP_NE) { continue }
-        if ins.op_a < 0 || ins.op_a >= f.vals.len { continue }
-        aty := strip_ref_ty(&types, f.vals[ins.op_a].ty)
+        ins_kind := f.insts[iid].kind
+        ins_aux := f.insts[iid].aux
+        if ins_kind != .Binary || (ins_aux != hb.BINOP_EQ && ins_aux != hb.BINOP_NE) { continue }
+        ins_op_a := f.insts[iid].op_a
+        if ins_op_a < 0 || ins_op_a >= f.vals.len { continue }
+        aty := strip_ref_ty(&types, f.vals[ins_op_a].ty)
         if ht.find_map_inst(&types, aty) < 0 { continue }
+        ins := f.insts[iid]
 
         s := if iid < f.inst_spans.len { f.inst_spans[iid].start } else { 0 }
         e := if iid < f.inst_spans.len { f.inst_spans[iid].end } else { 0 }
@@ -946,19 +949,37 @@ fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.Runtime
     false
 }
 
-fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout, f: &mut ssa.SsaFunc) {
+struct ExpandShared {
+    types: ht.SealedTypeTable,
+    reg: rt.RuntimeRegistry,
+    ml: rt.MapLayout,
+}
+
+struct ExpandChunkIn {
+    indices: []i32,
+    funcs: []ssa.SsaFunc,
+    compute_preds_after: bool,
+}
+
+struct ExpandChunkOut {
+    indices: []i32,
+    funcs: []ssa.SsaFunc,
+}
+
+fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout, f: &mut ssa.SsaFunc, compute_preds_after: bool) {
+    has_maps := types.map_insts.len > 0
     mut changed := false
     mut bb := 0
     while bb < f.blocks.len {
-        if split_and_expand_map_eq_in_block(&types, &reg, &mut f, bb) {
+        if has_maps && split_and_expand_map_eq_in_block(&types, &reg, &mut f, bb) {
             changed = true
             // Re-scan newly split tail block when the loop reaches `bb_cont`
             continue
         }
         tid := f.blocks[bb].term_id
         if tid >= 0 && tid < f.terms.len {
-            tm := f.terms[tid]
-            if tm.kind == .IntrinsicCall {
+            if f.terms[tid].kind == .IntrinsicCall {
+                tm := f.terms[tid]
                 if expand_map_intrinsic(&types, &reg, &ml, &mut f, bb, tm) {
                     changed = true
                 } else if expand_other_intrinsic(&types, &reg, &ml, &mut f, bb, tm) {
@@ -969,8 +990,91 @@ fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.Map
         bb += 1
     }
     if changed {
-        ssa.compute_preds(&mut f)
+        f.preds_dirty = true
+        if compute_preds_after {
+            ssa.compute_preds(&mut f)
+        }
     }
+}
+
+fn expand_chunk_worker(move chunk: ExpandChunkIn, sh: &ExpandShared) -> ExpandChunkOut {
+    mut funcs := move chunk.funcs
+    for i in 0..funcs.len {
+        expand_func(&sh.types, &sh.reg, &sh.ml, &mut funcs[i], chunk.compute_preds_after)
+    }
+    ExpandChunkOut {
+        indices: move chunk.indices,
+        funcs: move funcs,
+    }
+}
+
+pub fn expand_program_jobs_mut(types: &mut ht.SealedTypeTable, prog: &mut ssa.SsaProgram, start_fn_id: i32,
+    jobs: i32, compute_preds_after: bool) -> rt.RuntimeRegistry {
+    n_orig := prog.funcs.len
+    mut reg := rt.synthesize_runtime_for_expand(&types, &mut prog, start_fn_id)
+    ml := rt.map_layout_for_platform(types.platform)
+
+    if jobs <= 1 || n_orig < 64 {
+        for i in 0..n_orig {
+            expand_func(&types, &reg, &ml, &mut prog.funcs[i], compute_preds_after)
+        }
+        return reg
+    }
+
+    mut n_chunks := jobs
+    if n_chunks > n_orig { n_chunks = n_orig }
+    mut chunks: []ExpandChunkIn = []
+    mut loads: []i64 = []
+    chunks.reserve(n_chunks)
+    loads.reserve(n_chunks)
+    for _ in 0..n_chunks {
+        chunks.push(ExpandChunkIn { indices: [], funcs: [], compute_preds_after: compute_preds_after })
+        loads.push(0)
+    }
+    for i in 0..n_orig {
+        w := i64(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
+        mut best := 0
+        for ci in 1..n_chunks {
+            if loads[ci] < loads[best] { best = ci }
+        }
+        loads[best] += w
+        f := replace(&mut prog.funcs[i], ssa.empty_func())
+        chunks[best].indices.push(i)
+        chunks[best].funcs.push(move f)
+    }
+
+    plat := types.platform
+    mut sh := ExpandShared {
+        types: replace(&mut types, ht.empty_sealed(plat)),
+        reg: move reg,
+        ml: ml,
+    }
+    mut outs: []ExpandChunkOut = []
+    outs.reserve(n_chunks)
+    mut ch0 := replace(&mut chunks[0], ExpandChunkIn { indices: [], funcs: [], compute_preds_after: false })
+    task scope expand_workers(n_chunks - 1, shared sh) {
+        mut tasks: []Task<ExpandChunkOut> = []
+        tasks.reserve(n_chunks - 1)
+        for ci in 1..n_chunks {
+            ch := replace(&mut chunks[ci], ExpandChunkIn { indices: [], funcs: [], compute_preds_after: false })
+            tasks.push(expand_workers.spawn(expand_chunk_worker, move ch))
+        }
+        outs.push(expand_chunk_worker(move ch0, &sh))
+        for _ in 1..n_chunks {
+            outs.push(tasks.remove(0).join())
+        }
+    }
+    types = replace(&mut sh.types, ht.empty_sealed(plat))
+    reg = move sh.reg
+
+    for ci in 0..outs.len {
+        for k in 0..outs[ci].indices.len {
+            idx := outs[ci].indices[k]
+            f := replace(&mut outs[ci].funcs[k], ssa.empty_func())
+            prog.funcs[idx] = move f
+        }
+    }
+    reg
 }
 
 pub fn expand_program(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, start_fn_id: i32) -> rt.RuntimeRegistry {
@@ -979,7 +1083,7 @@ pub fn expand_program(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram, sta
     ml := rt.map_layout_for_platform(types.platform)
 
     for i in 0..n_orig {
-        expand_func(&types, &reg, &ml, &mut prog.funcs[i])
+        expand_func(&types, &reg, &ml, &mut prog.funcs[i], true)
     }
 
     reg
