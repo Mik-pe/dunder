@@ -353,6 +353,13 @@ fn rename_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTre
                     f.insts[iid].kind = .Nop
                     f.insts[iid].res = -1
                 }
+            } else if ik == .Copy || (ik == .Cast && ssa.is_addr_ty(&types, f.insts[iid].ty)) {
+                res_v := f.insts[iid].res
+                sl := if res_v >= 0 && res_v < rc.val_addr_slot.len { rc.val_addr_slot[res_v] } else { -1 }
+                if sl >= 0 && rc.promotable[sl] {
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                }
             }
         }
 
@@ -462,15 +469,18 @@ pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
     _ := remove_unreachable_blocks(&mut f)
 
     // Step 1: Identify strictly promotable slots (verify EVERY use of SlotAddr(slot)!)
+    // Closure capture slots are accessed directly via stack offsets in prologue/epilogue and must never be promoted.
+    cap_cnt := if f.is_closure_body && f.sig_ty >= 0 && f.sig_ty < types.entries.len { types.entries[f.sig_ty].count } else { 0 }
     mut promotable: []bool = []
     promotable.reserve(n_slots)
     for s in 0..n_slots {
         sl := &f.slots[s]
-        ok := !sl.dead && !sl.addr_taken && !sl.is_sret && is_promotable_ty(&types, sl.ty)
+        is_cap := f.is_closure_body && s >= 1 + f.param_count && s < 1 + f.param_count + cap_cnt
+        ok := !sl.dead && !is_cap && !sl.is_sret && is_promotable_ty(&types, sl.ty)
         promotable.push(ok)
     }
 
-    // Map each SlotAddr result val -> slot_id
+    // Map each SlotAddr (and transparent pointer Copy/Cast alias) result val -> slot_id
     mut val_addr_slot: []i32 = []
     val_addr_slot.reserve(f.vals.len)
     for _ in 0..f.vals.len { val_addr_slot.push(-1) }
@@ -488,8 +498,26 @@ pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
             }
         }
     }
+    for _ in 0..4 {
+        mut prop_changed := false
+        for bb in 0..f.blocks.len {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                ins := &f.insts[f.block_insts[is0 + i]]
+                if (ins.kind == .Copy || (ins.kind == .Cast && ssa.is_addr_ty(&types, ins.ty))) &&
+                    ins.res >= 0 && val_addr_slot[ins.res] < 0 &&
+                    ins.op_a >= 0 && val_addr_slot[ins.op_a] >= 0 {
+                    val_addr_slot[ins.res] = val_addr_slot[ins.op_a]
+                    prop_changed = true
+                }
+            }
+        }
+        if !prop_changed { break }
+    }
 
-    // Check every use of a SlotAddr val: ONLY direct whole-slot Load(op_a) and Store(op_a) allowed!
+    // Check every use of a SlotAddr val: ONLY direct whole-slot Load(op_a), Store(op_a),
+    // and transparent pointer Copy/Cast aliases are allowed!
     for bb in 0..f.blocks.len {
         is0 := f.blocks[bb].inst_start
         in0 := f.blocks[bb].inst_len
@@ -511,6 +539,11 @@ pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
                 }
                 if ins.op_b >= 0 && val_addr_slot[ins.op_b] >= 0 {
                     promotable[val_addr_slot[ins.op_b]] = false
+                }
+            } else if (ins.kind == .Copy || (ins.kind == .Cast && ssa.is_addr_ty(&types, ins.ty))) &&
+                ins.op_a >= 0 && val_addr_slot[ins.op_a] >= 0 {
+                if ins.res < 0 || val_addr_slot[ins.res] != val_addr_slot[ins.op_a] {
+                    promotable[val_addr_slot[ins.op_a]] = false
                 }
             } else {
                 if ins.op_a >= 0 && val_addr_slot[ins.op_a] >= 0 { promotable[val_addr_slot[ins.op_a]] = false }
@@ -539,6 +572,16 @@ pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
             for ai in 0..tm.arg2_len {
                 v := f.val_args[tm.arg2_start + ai]
                 if v >= 0 && val_addr_slot[v] >= 0 { promotable[val_addr_slot[v]] = false }
+            }
+            if tm.kind == .Switch {
+                for ci in 0..tm.case_len {
+                    cs := f.switch_arg_starts[tm.case_start + ci]
+                    cl := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..cl {
+                        v := f.val_args[cs + ai]
+                        if v >= 0 && val_addr_slot[v] >= 0 { promotable[val_addr_slot[v]] = false }
+                    }
+                }
             }
         }
     }
@@ -1556,12 +1599,24 @@ fn is_container_handle_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
     k == .Array || k == .String
 }
 
+fn is_scalar_unit_enum_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    te := &types.entries[ty]
+    if te.kind != .Enum || te.size <= 0 || te.size > 4 { return false }
+    if ht.is_opt_extern_fn(&types, ty) { return false }
+    for vi in 0..te.count {
+        if types.variants[te.inner_a + vi].payload_count > 0 { return false }
+    }
+    true
+}
+
 fn is_scalar_load_gvn_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
     if ty < 0 || ty >= types.entries.len { return false }
     k := types.entries[ty].kind
     ssa.is_int_ty(types, ty) || ssa.is_float_ty(types, ty) || ty == ht.TY_BOOL || ty == ht.TY_RUNE ||
         ty == ht.TY_PTR || k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut ||
-        k == .FnPtr || k == .ExternFn || k == .Array || k == .String
+        k == .FnPtr || k == .ExternFn || k == .Array || k == .String ||
+        is_scalar_unit_enum_ty(types, ty)
 }
 
 fn fold_scalar_address(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, ctx: &GvnCtx, iid: i32) -> bool {
@@ -1857,13 +1912,27 @@ fn gvn_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, 
                     ctx.changed = true
                 }
             }
+        } else if k == .Discriminant {
+            oa := f.insts[iid].op_a
+            ires := f.insts[iid].res
+            if oa >= 0 && ires >= 0 && ctx.has_const[oa] && is_scalar_unit_enum_ty(&types, f.vals[oa].ty) {
+                cv := ctx.const_val[oa]
+                f.insts[iid].kind = .ConstInt
+                f.insts[iid].op_a = -1
+                f.insts[iid].aux = 0
+                ssa.set_inst_imm(&mut f.insts[iid], cv)
+                ctx.has_const[ires] = true
+                ctx.const_val[ires] = cv
+                ctx.changed = true
+            }
         } else if k == .Binary {
             oa := f.insts[iid].op_a
             ob := f.insts[iid].op_b
             iaux := f.insts[iid].aux
             ires := f.insts[iid].res
             aty := f.vals[oa].ty
-            if (ssa.is_int_ty(&types, aty) || aty == ht.TY_BOOL) &&
+            if (ssa.is_int_ty(&types, aty) || aty == ht.TY_BOOL ||
+                ((iaux == hb.BINOP_EQ || iaux == hb.BINOP_NE) && is_scalar_unit_enum_ty(&types, aty))) &&
                 ctx.has_const[oa] && ctx.has_const[ob] {
                 ev := eval_const_binary(&types, iaux, aty, ctx.const_val[oa], ctx.const_val[ob])
                 if ev.ok {
@@ -2083,6 +2152,7 @@ struct ElideCtx {
     has_const: []bool,
     const_val: []i64,
     non_neg: []bool,    // provably >= 0 globally (unsigned, ConstInt >= 0, or monotonic 0..N loop IV)
+    bounded_i64_acc: []bool, // i64 loop param provably bounded within [-2^57, 2^57]
     facts: []CheckFact,
     fact_prev: []i32,
     fact_head: []i32,   // per-value head index into `facts` (-1 if none) for O(1) fact queries
@@ -2571,6 +2641,48 @@ fn bce_max_nonneg_const(f: &ssa.SsaFunc, types: &ht.SealedTypeTable, ctx: &Elide
                             m := ctx.const_val[a0]
                             if m >= 0 && m <= 2147483647 { return (true, m) }
                         }
+                    } else if tm.callee == hb.INTRINSIC_INT_SHL {
+                        if a1 >= 0 && ctx.has_const[a1] && ty >= 0 && ty < types.entries.len {
+                            sh := ctx.const_val[a1]
+                            if sh >= 0 && sh <= 24 {
+                                te := &types.entries[ty]
+                                dst_max: i64 = if te.kind == .U8 { 255 }
+                                    else if te.kind == .I8 { 127 }
+                                    else if te.kind == .U16 { 65535 }
+                                    else if te.kind == .I16 { 32767 }
+                                    else if te.kind == .I32 { 2147483647 }
+                                    else if te.kind == .U32 { 4294967295 }
+                                    else if te.kind == .I64 || te.kind == .U64 || te.kind == .Isize || te.kind == .Usize { 2147483647 }
+                                    else { -1 }
+                                if dst_max >= 0 {
+                                    (ok0, m0) := bce_max_nonneg_const(&f, &types, &ctx, a0, depth + 1)
+                                    if ok0 && m0 >= 0 && m0 <= dst_max.shr(sh) {
+                                        return (true, m0.shl(sh))
+                                    }
+                                }
+                            }
+                        }
+                    } else if tm.callee == hb.INTRINSIC_INT_BIT_OR {
+                        if ty >= 0 && ty < types.entries.len {
+                            te := &types.entries[ty]
+                            dst_max: i64 = if te.kind == .U8 { 255 }
+                                else if te.kind == .I8 { 127 }
+                                else if te.kind == .U16 { 65535 }
+                                else if te.kind == .I16 { 32767 }
+                                else if te.kind == .I32 { 2147483647 }
+                                else if te.kind == .U32 { 4294967295 }
+                                else if te.kind == .I64 || te.kind == .U64 || te.kind == .Isize || te.kind == .Usize { 2147483647 }
+                                else { -1 }
+                            if dst_max >= 0 {
+                                (ok0, m0) := bce_max_nonneg_const(&f, &types, &ctx, a0, depth + 1)
+                                if ok0 && m0 >= 0 && m0 <= dst_max {
+                                    (ok1, m1) := bce_max_nonneg_const(&f, &types, &ctx, a1, depth + 1)
+                                    if ok1 && m1 >= 0 && m1 <= dst_max - m0 {
+                                        return (true, m0 + m1)
+                                    }
+                                }
+                            }
+                        }
                     } else if tm.callee == hb.INTRINSIC_INT_SHR && ssa.is_unsigned_int_ty(&types, ty) {
                         if a1 >= 0 && ctx.has_const[a1] {
                             sh := ctx.const_val[a1]
@@ -2794,6 +2906,22 @@ fn elide_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree
             } else {
                 push_fact(&mut ctx, mode, a, b)
             }
+            // If `BoundsCheck(base + c, lim, BOUNDS_LT)` holds (with `base >= 0`, `1 <= c <= 63`, same int type),
+            // then `base + (c + 1) <= lim <= MAX(ty)` — proving subsequent `base + k` (1 <= k <= c + 1) cannot overflow!
+            if mode == ssa.BOUNDS_LT && a >= 0 && b >= 0 && f.vals[a].def_inst >= 0 {
+                da := f.vals[a].def_inst
+                if f.insts[da].kind == .Binary && f.insts[da].aux == hb.BINOP_ADD {
+                    base_v := f.insts[da].op_a
+                    off_v := f.insts[da].op_b
+                    if base_v >= 0 && off_v >= 0 && ctx.has_const[off_v] && is_non_neg(&ctx, base_v) {
+                        cv := ctx.const_val[off_v]
+                        bty := f.vals[base_v].ty
+                        if cv >= 1 && cv <= 63 && f.vals[a].ty == bty && f.vals[b].ty == bty {
+                            push_fact(&mut ctx, 100 + i32(cv + 1), base_v, b)
+                        }
+                    }
+                }
+            }
         } else if ik == .OverflowCheck {
             a := f.insts[iid].op_a
             b := f.insts[iid].op_b
@@ -2826,6 +2954,16 @@ fn elide_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree
                     }
                 }
             }
+            // 3. Bounded i64 loop accumulator (`|acc| <= 2^40 + 2^32 * 2^24 < 2^57`, `|delta| <= 2^24`).
+            if !elide && ty == ht.TY_I64 && (op == hb.BINOP_ADD || op == hb.BINOP_SUB) {
+                if a >= 0 && a < ctx.bounded_i64_acc.len && ctx.bounded_i64_acc[a] &&
+                    bce_is_small_i64_delta(&f, &types, &ctx.has_const, &ctx.const_val, b) {
+                    elide = true
+                } else if op == hb.BINOP_ADD && b >= 0 && b < ctx.bounded_i64_acc.len && ctx.bounded_i64_acc[b] &&
+                    bce_is_small_i64_delta(&f, &types, &ctx.has_const, &ctx.const_val, a) {
+                    elide = true
+                }
+            }
             if elide {
                 f.insts[iid].kind = .Nop
                 ctx.changed = true
@@ -2842,10 +2980,12 @@ fn elide_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree
                         ssa.is_int_ty(&types, dst_ty) && dk == .Rune {
                         su := ssa.is_unsigned_int_ty(&types, src_ty)
                         mut rune_ok := sk == .U8
-                        if !rune_ok && (su || is_non_neg(&ctx, src)) {
+                        if !rune_ok {
                             (ok_m, mv) := bce_max_nonneg_const(&f, &types, &ctx, src, 0)
                             if ok_m && mv >= 0 && mv <= 0xd7ff { rune_ok = true }
-                            if !rune_ok && src < ctx.fact_head.len {
+                        }
+                        if !rune_ok && (su || is_non_neg(&ctx, src)) {
+                            if src < ctx.fact_head.len {
                                 mut fi := ctx.fact_head[src]
                                 while fi >= 0 {
                                     ft := ctx.facts[fi]
@@ -2878,13 +3018,13 @@ fn elide_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree
                         else if !du && !su && ssz <= dsz { cast_ok = true }
                         else if du && !su && ssz <= dsz && is_non_neg(&ctx, src) { cast_ok = true }
 
-                        if !cast_ok && (su || is_non_neg(&ctx, src)) {
-                            // Try proving a tight non-negative upper bound from bitmask/shift/dominating `< const`
+                        if !cast_ok {
+                            // Try proving a tight non-negative upper bound from bitmask/shift/bit_or/dominating `< const`
                             mut has_ub := false
                             mut ub: i64 = 0
                             (ok_m, mv) := bce_max_nonneg_const(&f, &types, &ctx, src, 0)
                             if ok_m && mv >= 0 { has_ub = true; ub = mv }
-                            if !has_ub && src < ctx.fact_head.len {
+                            if !has_ub && (su || is_non_neg(&ctx, src)) && src < ctx.fact_head.len {
                                 mut fi := ctx.fact_head[src]
                                 while fi >= 0 {
                                     ft := ctx.facts[fi]
@@ -2929,6 +3069,184 @@ fn elide_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree
         ci -= 1
     }
     }
+}
+
+fn bce_is_small_i64_delta(f: &ssa.SsaFunc, types: &ht.SealedTypeTable, has_c: &[]bool, c_val: &[]i64, v: i32) -> bool {
+    if v < 0 || v >= f.vals.len { return false }
+    if has_c[v] {
+        cv := c_val[v]
+        return cv >= -16777216 && cv <= 16777216
+    }
+    di := f.vals[v].def_inst
+    if di >= 0 && di < f.insts.len && f.insts[di].kind == .Cast {
+        src := f.insts[di].op_a
+        if src >= 0 && src < f.vals.len {
+            sty := f.vals[src].ty
+            if sty >= 0 && sty < types.entries.len {
+                sk := types.entries[sty].kind
+                if sk == .Bool || sk == .U8 || sk == .I8 || sk == .U16 || sk == .I16 || sk == .Rune {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn bce_is_acyclic_join_bb(f: &ssa.SsaFunc, dom: &ssa.DomTree, bb: i32) -> bool {
+    ps := f.blocks[bb].pred_start
+    pn := f.blocks[bb].pred_len
+    if pn <= 0 { return false }
+    for k in 0..pn {
+        pr := f.preds[ps + k]
+        if dom.idom[pr] >= 0 && ssa.dominates(&dom, bb, pr) { return false }
+    }
+    true
+}
+
+fn bce_is_iv_pos_step(f: &ssa.SsaFunc, dom: &ssa.DomTree, has_c: &[]bool, c_val: &[]i64, h: i32, iv: i32, v: i32, depth: i32) -> bool {
+    if v < 0 || v >= f.vals.len || depth > 6 { return false }
+    di := f.vals[v].def_inst
+    if di >= 0 && di < f.insts.len {
+        ins := &f.insts[di]
+        if ins.kind == .Copy {
+            return bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, ins.op_a, depth + 1)
+        }
+        if ins.kind == .Binary && ins.aux == hb.BINOP_ADD && f.vals[v].ty == f.vals[iv].ty {
+            if ins.op_a == iv && ins.op_b >= 0 && has_c[ins.op_b] && c_val[ins.op_b] >= 1 && c_val[ins.op_b] <= 64 {
+                return true
+            }
+            if ins.op_b == iv && ins.op_a >= 0 && has_c[ins.op_a] && c_val[ins.op_a] >= 1 && c_val[ins.op_a] <= 64 {
+                return true
+            }
+        } else if ins.kind == .Select {
+            oc := ssa.inst_op_c(&f, ins)
+            return bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, ins.op_b, depth + 1) &&
+                bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, oc, depth + 1)
+        }
+        return false
+    }
+    if di == ssa.DEF_BLOCK_PARAM {
+        jb := f.vals[v].def_bb
+        if jb < 0 || jb == h || !ssa.dominates(&dom, h, jb) || !bce_is_acyclic_join_bb(&f, &dom, jb) {
+            return false
+        }
+        mut pi := -1
+        jps := f.blocks[jb].params_start
+        jpn := f.blocks[jb].params_len
+        for i in 0..jpn {
+            if f.block_params[jps + i] == v { pi = i; break }
+        }
+        if pi < 0 { return false }
+        preds_s := f.blocks[jb].pred_start
+        preds_n := f.blocks[jb].pred_len
+        for k in 0..preds_n {
+            pr := f.preds[preds_s + k]
+            if dom.idom[pr] < 0 { continue }
+            ptm := &f.terms[f.blocks[pr].term_id]
+            if ptm.kind == .Goto && ptm.target_a == jb {
+                if !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg_start + pi], depth + 1) {
+                    return false
+                }
+            } else if ptm.kind == .Branch {
+                if ptm.target_a == jb && !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg_start + pi], depth + 1) {
+                    return false
+                }
+                if ptm.target_b == jb && !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg2_start + pi], depth + 1) {
+                    return false
+                }
+            } else if ptm.kind == .Switch {
+                if ptm.target_a == jb && !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg_start + pi], depth + 1) {
+                    return false
+                }
+                for ci in 0..ptm.case_len {
+                    if f.switch_bbs[ptm.case_start + ci] == jb {
+                        cas := f.switch_arg_starts[ptm.case_start + ci]
+                        if !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[cas + pi], depth + 1) {
+                            return false
+                        }
+                    }
+                }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn bce_is_acc_small_step(f: &ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree, has_c: &[]bool, c_val: &[]i64, h: i32, acc: i32, v: i32, depth: i32) -> bool {
+    if v == acc { return true }
+    if v < 0 || v >= f.vals.len || depth > 6 { return false }
+    di := f.vals[v].def_inst
+    if di >= 0 && di < f.insts.len {
+        ins := &f.insts[di]
+        if ins.kind == .Copy {
+            return bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, ins.op_a, depth + 1)
+        }
+        if ins.kind == .Binary && (ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_SUB) {
+            if ins.op_a == acc && bce_is_small_i64_delta(&f, &types, &has_c, &c_val, ins.op_b) {
+                return true
+            }
+            if ins.aux == hb.BINOP_ADD && ins.op_b == acc && bce_is_small_i64_delta(&f, &types, &has_c, &c_val, ins.op_a) {
+                return true
+            }
+        } else if ins.kind == .Select {
+            oc := ssa.inst_op_c(&f, ins)
+            return bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, ins.op_b, depth + 1) &&
+                bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, oc, depth + 1)
+        }
+        return false
+    }
+    if di == ssa.DEF_BLOCK_PARAM {
+        jb := f.vals[v].def_bb
+        if jb < 0 || jb == h || !ssa.dominates(&dom, h, jb) || !bce_is_acyclic_join_bb(&f, &dom, jb) {
+            return false
+        }
+        mut pi := -1
+        jps := f.blocks[jb].params_start
+        jpn := f.blocks[jb].params_len
+        for i in 0..jpn {
+            if f.block_params[jps + i] == v { pi = i; break }
+        }
+        if pi < 0 { return false }
+        preds_s := f.blocks[jb].pred_start
+        preds_n := f.blocks[jb].pred_len
+        for k in 0..preds_n {
+            pr := f.preds[preds_s + k]
+            if dom.idom[pr] < 0 { continue }
+            ptm := &f.terms[f.blocks[pr].term_id]
+            if ptm.kind == .Goto && ptm.target_a == jb {
+                if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, f.val_args[ptm.arg_start + pi], depth + 1) {
+                    return false
+                }
+            } else if ptm.kind == .Branch {
+                if ptm.target_a == jb && !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, f.val_args[ptm.arg_start + pi], depth + 1) {
+                    return false
+                }
+                if ptm.target_b == jb && !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, f.val_args[ptm.arg2_start + pi], depth + 1) {
+                    return false
+                }
+            } else if ptm.kind == .Switch {
+                if ptm.target_a == jb && !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, f.val_args[ptm.arg_start + pi], depth + 1) {
+                    return false
+                }
+                for ci in 0..ptm.case_len {
+                    if f.switch_bbs[ptm.case_start + ci] == jb {
+                        cas := f.switch_arg_starts[ptm.case_start + ci]
+                        if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, acc, f.val_args[cas + pi], depth + 1) {
+                            return false
+                        }
+                    }
+                }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    false
 }
 
 fn pass_check_elision_with_dom(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, dom: &ssa.DomTree) -> bool {
@@ -3094,10 +3412,134 @@ fn pass_check_elision_with_dom(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, 
         }
     }
 
+    // Detect bounded i64 loop accumulators in loops with a strictly-increasing 32-bit IV (<= 2^32 iters).
+    mut bounded_i64_acc: []bool = []
+    bounded_i64_acc.reserve(nv)
+    for _ in 0..nv { bounded_i64_acc.push(false) }
+    for bi in 0..cand_bp_bbs.len {
+        h := cand_bp_bbs[bi]
+        pn := f.blocks[h].params_len
+        preds_n := f.blocks[h].pred_len
+        if pn < 2 || preds_n < 2 { continue }
+        preds_s := f.blocks[h].pred_start
+        mut n_back := 0
+        mut n_entry := 0
+        mut preds_ok := true
+        for k in 0..preds_n {
+            pr := f.preds[preds_s + k]
+            if dom.idom[pr] < 0 { continue }
+            ptm := &f.terms[f.blocks[pr].term_id]
+            if ptm.kind != .Goto && ptm.kind != .Branch && ptm.kind != .Switch { preds_ok = false; break }
+            if ssa.dominates(&dom, h, pr) { n_back += 1 } else { n_entry += 1 }
+        }
+        if !preds_ok || n_back == 0 || n_entry == 0 { continue }
+        ps := f.blocks[h].params_start
+        // Step 1: check for a 32-bit strictly-increasing non-wrapping induction param on all backedges.
+        mut has_u32_iv := false
+        for pi in 0..pn {
+            iv := f.block_params[ps + pi]
+            ity := f.vals[iv].ty
+            if ity != ht.TY_I32 && ity != ht.TY_U32 { continue }
+            mut iv_ok := true
+            for k in 0..preds_n {
+                pr := f.preds[preds_s + k]
+                if dom.idom[pr] < 0 || !ssa.dominates(&dom, h, pr) { continue }
+                ptm := &f.terms[f.blocks[pr].term_id]
+                if ptm.kind == .Goto && ptm.target_a == h {
+                    if !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg_start + pi], 0) {
+                        iv_ok = false; break
+                    }
+                } else if ptm.kind == .Branch {
+                    if ptm.target_a == h && !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg_start + pi], 0) {
+                        iv_ok = false; break
+                    }
+                    if ptm.target_b == h && !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg2_start + pi], 0) {
+                        iv_ok = false; break
+                    }
+                } else if ptm.kind == .Switch {
+                    if ptm.target_a == h && !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[ptm.arg_start + pi], 0) {
+                        iv_ok = false; break
+                    }
+                    for ci in 0..ptm.case_len {
+                        if f.switch_bbs[ptm.case_start + ci] == h {
+                            cas := f.switch_arg_starts[ptm.case_start + ci]
+                            if !bce_is_iv_pos_step(&f, &dom, &has_c, &c_val, h, iv, f.val_args[cas + pi], 0) {
+                                iv_ok = false; break
+                            }
+                        }
+                    }
+                    if !iv_ok { break }
+                }
+            }
+            if iv_ok { has_u32_iv = true; break }
+        }
+        if !has_u32_iv { continue }
+        // Step 2: mark any i64 param whose entries are in [-2^40, 2^40] and backedges change by <= 2^24.
+        acc_init_lim: i64 = 1099511627776 // 2^40
+        for pi in 0..pn {
+            av := f.block_params[ps + pi]
+            if f.vals[av].ty != ht.TY_I64 { continue }
+            mut acc_ok := true
+            for k in 0..preds_n {
+                pr := f.preds[preds_s + k]
+                if dom.idom[pr] < 0 { continue }
+                is_back := ssa.dominates(&dom, h, pr)
+                ptm := &f.terms[f.blocks[pr].term_id]
+                if ptm.kind == .Goto && ptm.target_a == h {
+                    ev := f.val_args[ptm.arg_start + pi]
+                    if is_back {
+                        if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, av, ev, 0) { acc_ok = false; break }
+                    } else {
+                        if ev < 0 || !has_c[ev] || c_val[ev] < -acc_init_lim || c_val[ev] > acc_init_lim { acc_ok = false; break }
+                    }
+                } else if ptm.kind == .Branch {
+                    if ptm.target_a == h {
+                        ev := f.val_args[ptm.arg_start + pi]
+                        if is_back {
+                            if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, av, ev, 0) { acc_ok = false; break }
+                        } else {
+                            if ev < 0 || !has_c[ev] || c_val[ev] < -acc_init_lim || c_val[ev] > acc_init_lim { acc_ok = false; break }
+                        }
+                    }
+                    if ptm.target_b == h {
+                        ev := f.val_args[ptm.arg2_start + pi]
+                        if is_back {
+                            if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, av, ev, 0) { acc_ok = false; break }
+                        } else {
+                            if ev < 0 || !has_c[ev] || c_val[ev] < -acc_init_lim || c_val[ev] > acc_init_lim { acc_ok = false; break }
+                        }
+                    }
+                } else if ptm.kind == .Switch {
+                    if ptm.target_a == h {
+                        ev := f.val_args[ptm.arg_start + pi]
+                        if is_back {
+                            if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, av, ev, 0) { acc_ok = false; break }
+                        } else {
+                            if ev < 0 || !has_c[ev] || c_val[ev] < -acc_init_lim || c_val[ev] > acc_init_lim { acc_ok = false; break }
+                        }
+                    }
+                    for ci in 0..ptm.case_len {
+                        if f.switch_bbs[ptm.case_start + ci] == h {
+                            ev := f.val_args[f.switch_arg_starts[ptm.case_start + ci] + pi]
+                            if is_back {
+                                if !bce_is_acc_small_step(&f, &types, &dom, &has_c, &c_val, h, av, ev, 0) { acc_ok = false; break }
+                            } else {
+                                if ev < 0 || !has_c[ev] || c_val[ev] < -acc_init_lim || c_val[ev] > acc_init_lim { acc_ok = false; break }
+                            }
+                        }
+                    }
+                    if !acc_ok { break }
+                }
+            }
+            if acc_ok { bounded_i64_acc[av] = true }
+        }
+    }
+
     mut ctx := ElideCtx {
         has_const: move has_c,
         const_val: move c_val,
         non_neg: move non_neg,
+        bounded_i64_acc: move bounded_i64_acc,
         facts: [],
         fact_prev: [],
         fact_head: move fact_head,
@@ -3811,9 +4253,14 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
     nv := f.vals.len
     if nb <= 2 || nv == 0 { return false }
 
-    // Fast O(nb) zero-allocation check: collect candidate pure boolean branch join blocks J first.
+    // Fast O(nb) zero-allocation check: collect candidate pure boolean / eq-const branch join blocks J first.
+    // join_kind: 0=none, 1=direct bool (pv != 0), 2=(pv == imm), 3=(pv != imm)
     mut cand_bbs: []i32 = []
     mut cand_pvs: []i32 = []
+    mut cand_cvs: []i32 = []
+    mut cand_odis: []i32 = []
+    mut cand_kinds: []i32 = []
+    mut cand_imms: []i64 = []
     mut min_pv := nv
     mut max_pv := -1
     for j in 1..nb {
@@ -3821,123 +4268,172 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
         tid_j := f.blocks[j].term_id
         if tid_j < 0 || f.terms[tid_j].kind != .Branch { continue }
         pv := f.block_params[f.blocks[j].params_start]
-        if pv < 0 || pv >= nv || f.terms[tid_j].cond_val != pv { continue }
+        if pv < 0 || pv >= nv { continue }
         if f.terms[tid_j].target_a == j || f.terms[tid_j].target_b == j { continue }
-        mut empty_body := true
+        cv_j := f.terms[tid_j].cond_val
         is0 := f.blocks[j].inst_start
         in0 := f.blocks[j].inst_len
-        for idx in 0..in0 {
-            if f.insts[f.block_insts[is0 + idx]].kind != .Nop {
-                empty_body = false
-                break
+        if cv_j == pv {
+            mut empty_body := true
+            for idx in 0..in0 {
+                if f.insts[f.block_insts[is0 + idx]].kind != .Nop {
+                    empty_body = false
+                    break
+                }
             }
-        }
-        if empty_body {
-            cand_bbs.push(j)
-            cand_pvs.push(pv)
-            if pv < min_pv { min_pv = pv }
-            if pv > max_pv { max_pv = pv }
+            if empty_body {
+                cand_bbs.push(j)
+                cand_pvs.push(pv)
+                cand_cvs.push(-1)
+                cand_odis.push(-1)
+                cand_kinds.push(1)
+                cand_imms.push(0)
+                if pv < min_pv { min_pv = pv }
+                if pv > max_pv { max_pv = pv }
+            }
+        } else if cv_j >= 0 && cv_j < nv {
+            cdi := f.vals[cv_j].def_inst
+            if cdi >= 0 && f.vals[cv_j].def_bb == j && f.insts[cdi].kind == .Binary &&
+                (f.insts[cdi].aux == hb.BINOP_EQ || f.insts[cdi].aux == hb.BINOP_NE) {
+                ca := f.insts[cdi].op_a
+                cb := f.insts[cdi].op_b
+                mut other := -1
+                if ca == pv { other = cb } else if cb == pv { other = ca }
+                odi := if other >= 0 && other < nv { f.vals[other].def_inst } else { -1 }
+                if odi >= 0 && f.insts[odi].kind == .ConstInt {
+                    mut body_ok := true
+                    for idx in 0..in0 {
+                        iid_j := f.block_insts[is0 + idx]
+                        jk := f.insts[iid_j].kind
+                        if jk != .Nop && iid_j != cdi && !(iid_j == odi && jk == .ConstInt) {
+                            body_ok = false
+                            break
+                        }
+                    }
+                    if body_ok {
+                        cand_bbs.push(j)
+                        cand_pvs.push(pv)
+                        cand_cvs.push(cv_j)
+                        cand_odis.push(if f.vals[other].def_bb == j { odi } else { -1 })
+                        cand_kinds.push(if f.insts[cdi].aux == hb.BINOP_EQ { 2 } else { 3 })
+                        cand_imms.push(ssa.inst_imm(&f.insts[odi]))
+                        if pv < min_pv { min_pv = pv }
+                        if pv > max_pv { max_pv = pv }
+                        if cv_j < min_pv { min_pv = cv_j }
+                        if cv_j > max_pv { max_pv = cv_j }
+                    }
+                }
+            }
         }
     }
     if cand_bbs.len == 0 { return false }
 
-    // Verify each candidate block param is used ONLY by Branch.cond_val (total uses == 1)
-    // using a single bounded range scan over [min_pv, max_pv].
-    mut is_bool_join: []bool = []
-    is_bool_join.reserve(nb)
-    for _ in 0..nb { is_bool_join.push(false) }
+    // Verify each candidate block param (and its local compare result, if any) has total uses == 1,
+    // so making `j` unreachable can never orphan any value used outside `j`.
+    mut join_kind: []i32 = []
+    mut join_imm: []i64 = []
+    join_kind.reserve(nb)
+    join_imm.reserve(nb)
+    for _ in 0..nb { join_kind.push(0); join_imm.push(0) }
     mut any_join := false
+    mut hoist_odis: []i32 = []
 
-    if cand_bbs.len == 1 {
-        pv0 := cand_pvs[0]
-        mut u0 := 0
-        for bb in 0..nb {
-            is0 := f.blocks[bb].inst_start
-            in0 := f.blocks[bb].inst_len
-            for idx in 0..in0 {
-                ins := &f.insts[f.block_insts[is0 + idx]]
-                if ins.kind == .Nop { continue }
-                if ins.op_a == pv0 { u0 += 1 }
-                if ins.op_b == pv0 { u0 += 1 }
-                if ins.kind == .Select && ins.aux == pv0 { u0 += 1 }
-                if u0 > 1 { break }
-            }
-            if u0 > 1 { break }
-            tid := f.blocks[bb].term_id
-            if tid >= 0 {
-                tm := &f.terms[tid]
-                if tm.cond_val == pv0 { u0 += 1 }
-                for k in 0..tm.arg_len { if f.val_args[tm.arg_start + k] == pv0 { u0 += 1 } }
-                for k in 0..tm.arg2_len { if f.val_args[tm.arg2_start + k] == pv0 { u0 += 1 } }
-                if tm.kind == .Switch {
-                    for sci in 0..tm.case_len {
-                        as0 := f.switch_arg_starts[tm.case_start + sci]
-                        al0 := f.switch_arg_lens[tm.case_start + sci]
-                        for k in 0..al0 { if f.val_args[as0 + k] == pv0 { u0 += 1 } }
-                    }
+    span := max_pv - min_pv + 1
+    mut uses: []i32 = []
+    uses.reserve(span)
+    for _ in 0..span { uses.push(0) }
+    for bb in 0..nb {
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for idx in 0..in0 {
+            ins := &f.insts[f.block_insts[is0 + idx]]
+            if ins.kind == .Nop { continue }
+            oa := ins.op_a
+            if oa >= min_pv && oa <= max_pv { uses[oa - min_pv] += 1 }
+            ob := ins.op_b
+            if ob >= min_pv && ob <= max_pv { uses[ob - min_pv] += 1 }
+            if ins.kind == .Select {
+                oc := ins.aux
+                if oc >= min_pv && oc <= max_pv { uses[oc - min_pv] += 1 }
+            } else if ins.kind == .ClosureMake {
+                cas := ssa.inst_arg_start(ins)
+                cal := ssa.inst_arg_len(ins)
+                for k in 0..cal {
+                    v := f.val_args[cas + k]
+                    if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
                 }
-                if u0 > 1 { break }
             }
         }
-        if u0 == 1 {
-            is_bool_join[cand_bbs[0]] = true
+        tid := f.blocks[bb].term_id
+        if tid >= 0 {
+            tm := &f.terms[tid]
+            cv := tm.cond_val
+            if cv >= min_pv && cv <= max_pv { uses[cv - min_pv] += 1 }
+            ev := tm.env_val
+            if ev >= min_pv && ev <= max_pv { uses[ev - min_pv] += 1 }
+            for k in 0..tm.arg_len {
+                v := f.val_args[tm.arg_start + k]
+                if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
+            }
+            for k in 0..tm.arg2_len {
+                v := f.val_args[tm.arg2_start + k]
+                if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
+            }
+            if tm.kind == .Switch {
+                for ci in 0..tm.case_len {
+                    as0 := f.switch_arg_starts[tm.case_start + ci]
+                    al0 := f.switch_arg_lens[tm.case_start + ci]
+                    for k in 0..al0 {
+                        v := f.val_args[as0 + k]
+                        if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
+                    }
+                }
+            }
+        }
+    }
+    for ci in 0..cand_bbs.len {
+        cv_ok := cand_cvs[ci] < 0 || uses[cand_cvs[ci] - min_pv] == 1
+        if uses[cand_pvs[ci] - min_pv] == 1 && cv_ok {
+            join_kind[cand_bbs[ci]] = cand_kinds[ci]
+            join_imm[cand_bbs[ci]] = cand_imms[ci]
+            if cand_odis[ci] >= 0 { hoist_odis.push(cand_odis[ci]) }
             any_join = true
-        }
-    } else {
-        span := max_pv - min_pv + 1
-        mut uses: []i32 = []
-        uses.reserve(span)
-        for _ in 0..span { uses.push(0) }
-        for bb in 0..nb {
-            is0 := f.blocks[bb].inst_start
-            in0 := f.blocks[bb].inst_len
-            for idx in 0..in0 {
-                ins := &f.insts[f.block_insts[is0 + idx]]
-                if ins.kind == .Nop { continue }
-                oa := ins.op_a
-                if oa >= min_pv && oa <= max_pv { uses[oa - min_pv] += 1 }
-                ob := ins.op_b
-                if ob >= min_pv && ob <= max_pv { uses[ob - min_pv] += 1 }
-                if ins.kind == .Select {
-                    oc := ins.aux
-                    if oc >= min_pv && oc <= max_pv { uses[oc - min_pv] += 1 }
-                }
-            }
-            tid := f.blocks[bb].term_id
-            if tid >= 0 {
-                tm := &f.terms[tid]
-                cv := tm.cond_val
-                if cv >= min_pv && cv <= max_pv { uses[cv - min_pv] += 1 }
-                for k in 0..tm.arg_len {
-                    v := f.val_args[tm.arg_start + k]
-                    if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
-                }
-                for k in 0..tm.arg2_len {
-                    v := f.val_args[tm.arg2_start + k]
-                    if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
-                }
-                if tm.kind == .Switch {
-                    for ci in 0..tm.case_len {
-                        as0 := f.switch_arg_starts[tm.case_start + ci]
-                        al0 := f.switch_arg_lens[tm.case_start + ci]
-                        for k in 0..al0 {
-                            v := f.val_args[as0 + k]
-                            if v >= min_pv && v <= max_pv { uses[v - min_pv] += 1 }
-                        }
-                    }
-                }
-            }
-        }
-        for ci in 0..cand_bbs.len {
-            if uses[cand_pvs[ci] - min_pv] == 1 {
-                is_bool_join[cand_bbs[ci]] = true
-                any_join = true
-            }
         }
     }
     if !any_join { return false }
 
-    // Thread chained boolean joins in up to 4 cheap O(nb) passes reusing `is_bool_join` (no instruction rescan!).
+    // Hoist any ConstInt defined inside a threaded join block to block 0 so GVN-shared
+    // uses in blocks dominated by `j` stay dominated even if `j` becomes unreachable!
+    if hoist_odis.len > 0 {
+        for hi in 0..hoist_odis.len {
+            odi := hoist_odis[hi]
+            ov := f.insts[odi].res
+            old_bb := if ov >= 0 && ov < nv { f.vals[ov].def_bb } else { -1 }
+            if old_bb > 0 && old_bb < nb {
+                // Remove `odi` from `old_bb` by replacing its slot with a fresh Nop inst
+                nop_id := f.insts.len
+                f.insts.push(ssa.make_inst(.Nop, ht.TY_UNIT, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+                os0 := f.blocks[old_bb].inst_start
+                on0 := f.blocks[old_bb].inst_len
+                for idx in 0..on0 {
+                    if f.block_insts[os0 + idx] == odi {
+                        f.block_insts[os0 + idx] = nop_id
+                    }
+                }
+                f.vals[ov].def_bb = 0
+            }
+        }
+        // Prepend all hoisted ConstInt insts to block 0
+        b0_s := f.blocks[0].inst_start
+        b0_n := f.blocks[0].inst_len
+        new_b0_s := f.block_insts.len
+        for hi in 0..hoist_odis.len { f.block_insts.push(hoist_odis[hi]) }
+        for idx in 0..b0_n { f.block_insts.push(f.block_insts[b0_s + idx]) }
+        f.blocks[0].inst_start = new_b0_s
+        f.blocks[0].inst_len = hoist_odis.len + b0_n
+    }
+
+    // Thread chained boolean / eq-const joins in up to 4 cheap O(nb) passes reusing `join_kind`.
     mut changed := false
     for _ in 0..4 {
         mut step := false
@@ -3947,7 +4443,8 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
             pk := f.terms[tid_p].kind
             if pk == .Goto {
                 j := f.terms[tid_p].target_a
-                if j <= 0 || j == p || j >= nb || !is_bool_join[j] || f.terms[tid_p].arg_len != 1 { continue }
+                if j <= 0 || j == p || j >= nb || join_kind[j] == 0 || f.terms[tid_p].arg_len != 1 { continue }
+                jk := join_kind[j]
                 arg := f.val_args[f.terms[tid_p].arg_start]
                 if arg < 0 || arg >= nv { continue }
                 tid_j := f.blocks[j].term_id
@@ -3959,7 +4456,9 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
                 jb_l := f.terms[tid_j].arg2_len
                 di := f.vals[arg].def_inst
                 if di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstInt {
-                    if ssa.inst_imm(&f.insts[di]) != 0 {
+                    iv := ssa.inst_imm(&f.insts[di])
+                    take_a := if jk == 1 { iv != 0 } else if jk == 2 { iv == join_imm[j] } else { iv != join_imm[j] }
+                    if take_a {
                         ns := clone_val_args(&mut f, ja_s, ja_l)
                         f.terms[tid_p].target_a = ta
                         f.terms[tid_p].arg_start = ns
@@ -3971,7 +4470,7 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
                         f.terms[tid_p].arg_len = jb_l
                     }
                     step = true
-                } else {
+                } else if jk == 1 {
                     ns_a := clone_val_args(&mut f, ja_s, ja_l)
                     ns_b := clone_val_args(&mut f, jb_s, jb_l)
                     f.terms[tid_p].kind = .Branch
@@ -3986,12 +4485,15 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
                 }
             } else if pk == .Branch {
                 ja := f.terms[tid_p].target_a
-                if ja > 0 && ja != p && ja < nb && is_bool_join[ja] && f.terms[tid_p].arg_len == 1 {
+                if ja > 0 && ja != p && ja < nb && join_kind[ja] != 0 && f.terms[tid_p].arg_len == 1 {
+                    jk := join_kind[ja]
                     arg := f.val_args[f.terms[tid_p].arg_start]
                     di := if arg >= 0 && arg < nv { f.vals[arg].def_inst } else { -1 }
                     if di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstInt {
                         tid_j := f.blocks[ja].term_id
-                        if ssa.inst_imm(&f.insts[di]) != 0 {
+                        iv := ssa.inst_imm(&f.insts[di])
+                        take_a := if jk == 1 { iv != 0 } else if jk == 2 { iv == join_imm[ja] } else { iv != join_imm[ja] }
+                        if take_a {
                             ns := clone_val_args(&mut f, f.terms[tid_j].arg_start, f.terms[tid_j].arg_len)
                             f.terms[tid_p].target_a = f.terms[tid_j].target_a
                             f.terms[tid_p].arg_start = ns
@@ -4006,12 +4508,15 @@ fn thread_bool_branches(f: &mut ssa.SsaFunc) -> bool {
                     }
                 }
                 jb := f.terms[tid_p].target_b
-                if jb > 0 && jb != p && jb < nb && is_bool_join[jb] && f.terms[tid_p].arg2_len == 1 {
+                if jb > 0 && jb != p && jb < nb && join_kind[jb] != 0 && f.terms[tid_p].arg2_len == 1 {
+                    jk := join_kind[jb]
                     arg := f.val_args[f.terms[tid_p].arg2_start]
                     di := if arg >= 0 && arg < nv { f.vals[arg].def_inst } else { -1 }
                     if di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstInt {
                         tid_j := f.blocks[jb].term_id
-                        if ssa.inst_imm(&f.insts[di]) != 0 {
+                        iv := ssa.inst_imm(&f.insts[di])
+                        take_a := if jk == 1 { iv != 0 } else if jk == 2 { iv == join_imm[jb] } else { iv != join_imm[jb] }
+                        if take_a {
                             ns := clone_val_args(&mut f, f.terms[tid_j].arg_start, f.terms[tid_j].arg_len)
                             f.terms[tid_p].target_b = f.terms[tid_j].target_a
                             f.terms[tid_p].arg2_start = ns
@@ -4482,28 +4987,98 @@ fn is_scalar_select_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
         k == .RawConst || k == .RawMut || ((k == .Ref || k == .MutRef) && types.entries[ty].size <= 8)
 }
 
-// General if-conversion: fold tiny pure GP-scalar diamonds `Branch(c, T, F)` -> `Select(c, t_v, f_v)` + `Goto(J)`.
+fn is_val_const_int(f: &ssa.SsaFunc, v: i32, expected: i64) -> bool {
+    if v < 0 || v >= f.vals.len { return false }
+    di := f.vals[v].def_inst
+    di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstInt && ssa.inst_imm(&f.insts[di]) == expected
+}
+
+fn emit_folded_select_arg(f: &mut ssa.SsaFunc, b: i32, cond_v: i32, tv: i32, ev: i32, pty: i32, sp_s: i32, sp_e: i32) -> i32 {
+    if tv == ev { return tv }
+    if pty == ht.TY_BOOL {
+        if tv == cond_v && is_val_const_int(&f, ev, 1) { return ev }
+        if ev == cond_v && is_val_const_int(&f, tv, 0) { return tv }
+        if is_val_const_int(&f, tv, 1) && is_val_const_int(&f, ev, 0) { return cond_v }
+        if is_val_const_int(&f, tv, 0) && is_val_const_int(&f, ev, 1) {
+            n_ins := ssa.make_inst(.Unary, ht.TY_BOOL, cond_v, -1, 0, hb.UNOP_NOT, -1, 0, -1, 0, 0)
+            return ssa.emit_inst_span(&mut f, b, n_ins, sp_s, sp_e)
+        }
+    }
+    // Select(c1, A, Select(c2, A, B)) -> Select(c1 | c2, A, B)
+    if ev >= 0 && ev < f.vals.len && f.vals[ev].def_inst >= 0 {
+        edi := f.vals[ev].def_inst
+        if f.insts[edi].kind == .Select && f.insts[edi].op_b == tv {
+            c2 := f.insts[edi].op_a
+            b2 := ssa.inst_op_c(&f, &f.insts[edi])
+            or_ins := ssa.make_inst(.Binary, ht.TY_BOOL, cond_v, c2, 0, hb.BINOP_OR, -1, 0, -1, 0, 0)
+            or_v := ssa.emit_inst_span(&mut f, b, or_ins, sp_s, sp_e)
+            s_ins := ssa.make_inst(.Select, pty, or_v, tv, b2, 0, -1, 0, -1, 0, 0)
+            return ssa.emit_inst_span(&mut f, b, s_ins, sp_s, sp_e)
+        }
+    }
+    // Select(c1, Select(c2, A, B), B) -> Select(c1 & c2, A, B)
+    if tv >= 0 && tv < f.vals.len && f.vals[tv].def_inst >= 0 {
+        tdi := f.vals[tv].def_inst
+        if f.insts[tdi].kind == .Select && ssa.inst_op_c(&f, &f.insts[tdi]) == ev {
+            c2 := f.insts[tdi].op_a
+            a2 := f.insts[tdi].op_b
+            and_ins := ssa.make_inst(.Binary, ht.TY_BOOL, cond_v, c2, 0, hb.BINOP_AND, -1, 0, -1, 0, 0)
+            and_v := ssa.emit_inst_span(&mut f, b, and_ins, sp_s, sp_e)
+            s_ins := ssa.make_inst(.Select, pty, and_v, a2, ev, 0, -1, 0, -1, 0, 0)
+            return ssa.emit_inst_span(&mut f, b, s_ins, sp_s, sp_e)
+        }
+    }
+    s_ins := ssa.make_inst(.Select, pty, cond_v, tv, ev, 0, -1, 0, -1, 0, 0)
+    ssa.emit_inst_span(&mut f, b, s_ins, sp_s, sp_e)
+}
+
+// General if-conversion: fold tiny pure GP-scalar diamonds `Branch(c, T, F)` and 1-arm triangles
+// `Branch(c, J(a), E)` / `Branch(c, T, J(b))` -> `Select(c, t_v, f_v)` + `Goto(J)`.
 fn fold_pure_diamonds_to_select(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
     nb := f.blocks.len
-    if nb <= 3 { return false }
-    // Fast zero-alloc O(nb) pre-check: skip ensure_preds unless a Branch -> (Goto J, Goto J) diamond exists.
+    if nb <= 2 { return false }
+    // Fast zero-alloc O(nb) pre-check: skip ensure_preds unless a diamond or 1-arm triangle exists.
     mut has_cand := false
     for b in 0..nb {
         tid := f.blocks[b].term_id
         if tid < 0 || f.terms[tid].kind != .Branch { continue }
-        if f.terms[tid].arg_len != 0 || f.terms[tid].arg2_len != 0 { continue }
         t := f.terms[tid].target_a
         e := f.terms[tid].target_b
+        al := f.terms[tid].arg_len
+        a2l := f.terms[tid].arg2_len
         if t <= 0 || e <= 0 || t == e || t == b || e == b || t >= nb || e >= nb { continue }
-        if f.blocks[t].params_len != 0 || f.blocks[e].params_len != 0 { continue }
-        tid_t := f.blocks[t].term_id
-        tid_e := f.blocks[e].term_id
-        if tid_t < 0 || tid_e < 0 || f.terms[tid_t].kind != .Goto || f.terms[tid_e].kind != .Goto { continue }
-        j := f.terms[tid_t].target_a
-        if j <= 0 || j >= nb || f.terms[tid_e].target_a != j || j == b || j == t || j == e { continue }
-        pl := f.blocks[j].params_len
-        if pl >= 1 && pl <= 4 && f.terms[tid_t].arg_len == pl && f.terms[tid_e].arg_len == pl {
-            has_cand = true; break
+        if al == 0 && a2l == 0 {
+            if f.blocks[t].params_len == 0 && f.blocks[e].params_len == 0 {
+                tid_t := f.blocks[t].term_id
+                tid_e := f.blocks[e].term_id
+                if tid_t >= 0 && tid_e >= 0 && f.terms[tid_t].kind == .Goto && f.terms[tid_e].kind == .Goto {
+                    j := f.terms[tid_t].target_a
+                    if j > 0 && j < nb && f.terms[tid_e].target_a == j && j != b && j != t && j != e {
+                        pl := f.blocks[j].params_len
+                        if pl >= 1 && pl <= 12 && f.terms[tid_t].arg_len == pl && f.terms[tid_e].arg_len == pl {
+                            has_cand = true; break
+                        }
+                    }
+                }
+            }
+        } else if al > 0 && a2l == 0 && f.blocks[e].params_len == 0 {
+            // Triangle-Right: Branch(c, J(a_args), E) where E -> Goto J(e_args)
+            tid_e := f.blocks[e].term_id
+            if tid_e >= 0 && f.terms[tid_e].kind == .Goto && f.terms[tid_e].target_a == t {
+                pl := f.blocks[t].params_len
+                if pl >= 1 && pl <= 12 && al == pl && f.terms[tid_e].arg_len == pl {
+                    has_cand = true; break
+                }
+            }
+        } else if al == 0 && a2l > 0 && f.blocks[t].params_len == 0 {
+            // Triangle-Left: Branch(c, T, J(b_args)) where T -> Goto J(t_args)
+            tid_t := f.blocks[t].term_id
+            if tid_t >= 0 && f.terms[tid_t].kind == .Goto && f.terms[tid_t].target_a == e {
+                pl := f.blocks[e].params_len
+                if pl >= 1 && pl <= 12 && a2l == pl && f.terms[tid_t].arg_len == pl {
+                    has_cand = true; break
+                }
+            }
         }
     }
     if !has_cand { return false }
@@ -4517,52 +5092,100 @@ fn fold_pure_diamonds_to_select(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc)
         if consumed[b] { continue }
         tid := f.blocks[b].term_id
         if tid < 0 || f.terms[tid].kind != .Branch { continue }
-        if f.terms[tid].arg_len != 0 || f.terms[tid].arg2_len != 0 { continue }
         t := f.terms[tid].target_a
         e := f.terms[tid].target_b
+        al := f.terms[tid].arg_len
+        a2l := f.terms[tid].arg2_len
         if t <= 0 || e <= 0 || t == e || t == b || e == b || t >= nb || e >= nb { continue }
-        if consumed[t] || consumed[e] { continue }
-        if f.blocks[t].pred_len != 1 || f.blocks[e].pred_len != 1 { continue }
-        if f.blocks[t].params_len != 0 || f.blocks[e].params_len != 0 { continue }
-        tid_t := f.blocks[t].term_id
-        tid_e := f.blocks[e].term_id
-        if tid_t < 0 || tid_e < 0 || f.terms[tid_t].kind != .Goto || f.terms[tid_e].kind != .Goto { continue }
-        j := f.terms[tid_t].target_a
-        if j <= 0 || j >= nb || f.terms[tid_e].target_a != j || j == b || j == t || j == e { continue }
-        pl := f.blocks[j].params_len
-        if pl < 1 || pl > 4 || f.terms[tid_t].arg_len != pl || f.terms[tid_e].arg_len != pl { continue }
 
+        // Mode 0: diamond (t, e -> j); Mode 1: triangle-right (t=j, e -> j); Mode 2: triangle-left (t -> j, e=j)
+        mut mode := -1
+        mut j := -1
+        mut t_as := 0
+        mut e_as := 0
+        if al == 0 && a2l == 0 && !consumed[t] && !consumed[e] &&
+            f.blocks[t].pred_len == 1 && f.blocks[e].pred_len == 1 &&
+            f.blocks[t].params_len == 0 && f.blocks[e].params_len == 0 {
+            tid_t := f.blocks[t].term_id
+            tid_e := f.blocks[e].term_id
+            if tid_t >= 0 && tid_e >= 0 && f.terms[tid_t].kind == .Goto && f.terms[tid_e].kind == .Goto {
+                j0 := f.terms[tid_t].target_a
+                if j0 > 0 && j0 < nb && f.terms[tid_e].target_a == j0 && j0 != b && j0 != t && j0 != e {
+                    pl0 := f.blocks[j0].params_len
+                    if pl0 >= 1 && pl0 <= 12 && f.terms[tid_t].arg_len == pl0 && f.terms[tid_e].arg_len == pl0 {
+                        mode = 0; j = j0
+                        t_as = f.terms[tid_t].arg_start
+                        e_as = f.terms[tid_e].arg_start
+                    }
+                }
+            }
+        } else if al > 0 && a2l == 0 && !consumed[e] &&
+            f.blocks[e].pred_len == 1 && f.blocks[e].params_len == 0 {
+            tid_e := f.blocks[e].term_id
+            if tid_e >= 0 && f.terms[tid_e].kind == .Goto && f.terms[tid_e].target_a == t {
+                pl0 := f.blocks[t].params_len
+                if pl0 >= 1 && pl0 <= 12 && al == pl0 && f.terms[tid_e].arg_len == pl0 {
+                    mode = 1; j = t
+                    t_as = f.terms[tid].arg_start
+                    e_as = f.terms[tid_e].arg_start
+                }
+            }
+        } else if al == 0 && a2l > 0 && !consumed[t] &&
+            f.blocks[t].pred_len == 1 && f.blocks[t].params_len == 0 {
+            tid_t := f.blocks[t].term_id
+            if tid_t >= 0 && f.terms[tid_t].kind == .Goto && f.terms[tid_t].target_a == e {
+                pl0 := f.blocks[e].params_len
+                if pl0 >= 1 && pl0 <= 12 && a2l == pl0 && f.terms[tid_t].arg_len == pl0 {
+                    mode = 2; j = e
+                    t_as = f.terms[tid_t].arg_start
+                    e_as = f.terms[tid].arg2_start
+                }
+            }
+        }
+        if mode < 0 { continue }
+
+        pl := f.blocks[j].params_len
         mut tys_ok := true
+        mut n_diff := 0
         jps := f.blocks[j].params_start
         for pi in 0..pl {
-            if !is_scalar_select_ty(&types, f.vals[f.block_params[jps + pi]].ty) {
-                tys_ok = false; break
+            tv := f.val_args[t_as + pi]
+            ev := f.val_args[e_as + pi]
+            if tv != ev {
+                n_diff += 1
+                if n_diff > 4 || !is_scalar_select_ty(&types, f.vals[f.block_params[jps + pi]].ty) {
+                    tys_ok = false; break
+                }
             }
         }
         if !tys_ok { continue }
 
-        // Check both arms have <= 2 pure non-trapping instructions (zero heap allocs).
+        // Check hoisted arm(s) have <= 2 pure non-trapping instructions (zero heap allocs).
         mut t_n := 0
         mut t_i0 := -1
         mut t_i1 := -1
         mut arms_ok := true
-        for idx in 0..f.blocks[t].inst_len {
-            iid := f.block_insts[f.blocks[t].inst_start + idx]
-            if f.insts[iid].kind == .Nop { continue }
-            if t_n >= 2 || !is_pure_select_arm_inst(&types, &f, &f.insts[iid]) { arms_ok = false; break }
-            if t_n == 0 { t_i0 = iid } else { t_i1 = iid }
-            t_n += 1
+        if mode == 0 || mode == 2 {
+            for idx in 0..f.blocks[t].inst_len {
+                iid := f.block_insts[f.blocks[t].inst_start + idx]
+                if f.insts[iid].kind == .Nop { continue }
+                if t_n >= 2 || !is_pure_select_arm_inst(&types, &f, &f.insts[iid]) { arms_ok = false; break }
+                if t_n == 0 { t_i0 = iid } else { t_i1 = iid }
+                t_n += 1
+            }
         }
         if !arms_ok { continue }
         mut e_n := 0
         mut e_i0 := -1
         mut e_i1 := -1
-        for idx in 0..f.blocks[e].inst_len {
-            iid := f.block_insts[f.blocks[e].inst_start + idx]
-            if f.insts[iid].kind == .Nop { continue }
-            if e_n >= 2 || !is_pure_select_arm_inst(&types, &f, &f.insts[iid]) { arms_ok = false; break }
-            if e_n == 0 { e_i0 = iid } else { e_i1 = iid }
-            e_n += 1
+        if mode == 0 || mode == 1 {
+            for idx in 0..f.blocks[e].inst_len {
+                iid := f.block_insts[f.blocks[e].inst_start + idx]
+                if f.insts[iid].kind == .Nop { continue }
+                if e_n >= 2 || !is_pure_select_arm_inst(&types, &f, &f.insts[iid]) { arms_ok = false; break }
+                if e_n == 0 { e_i0 = iid } else { e_i1 = iid }
+                e_n += 1
+            }
         }
         if !arms_ok { continue }
 
@@ -4593,24 +5216,17 @@ fn fold_pure_diamonds_to_select(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc)
             }
             f.blocks[b].inst_start = new_s
             f.blocks[b].inst_len = b_in0 + t_n + e_n
-            f.blocks[t].inst_len = 0
-            f.blocks[e].inst_len = 0
+            if mode == 0 || mode == 2 { f.blocks[t].inst_len = 0 }
+            if mode == 0 || mode == 1 { f.blocks[e].inst_len = 0 }
         }
 
-        t_as := f.terms[tid_t].arg_start
-        e_as := f.terms[tid_e].arg_start
         new_as := f.val_args.len
         for pi in 0..pl {
             tv := f.val_args[t_as + pi]
             ev := f.val_args[e_as + pi]
-            if tv == ev {
-                f.val_args.push(tv)
-            } else {
-                pty := f.vals[f.block_params[jps + pi]].ty
-                s_ins := ssa.make_inst(.Select, pty, cond_v, tv, ev, 0, -1, 0, -1, 0, 0)
-                sv := ssa.emit_inst_span(&mut f, b, s_ins, sp_s, sp_e)
-                f.val_args.push(sv)
-            }
+            pty := f.vals[f.block_params[jps + pi]].ty
+            sv := emit_folded_select_arg(&mut f, b, cond_v, tv, ev, pty, sp_s, sp_e)
+            f.val_args.push(sv)
         }
         f.terms[tid].kind = .Goto
         f.terms[tid].cond_val = -1
@@ -4620,8 +5236,8 @@ fn fold_pure_diamonds_to_select(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc)
         f.terms[tid].target_b = -1
         f.terms[tid].arg2_start = 0
         f.terms[tid].arg2_len = 0
-        consumed[t] = true
-        consumed[e] = true
+        if mode == 0 || mode == 2 { consumed[t] = true }
+        if mode == 0 || mode == 1 { consumed[e] = true }
         changed = true
     }
     if changed { f.preds_dirty = true }
@@ -4636,6 +5252,154 @@ fn simplify_cfg_before_dom(f: &mut ssa.SsaFunc) {
     _ := merge_single_pred_blocks(&mut f)
 }
 
+// Collapse integer trichotomy branch pairs produced by inlined `Ord::cmp(a, b) == Ordering.*`:
+//   B: Branch(a < b, X, C)  where C: Branch(a > b, Y, X)  =>  B: Branch(a > b, Y, X)
+//   B: Branch(a < b, X, C)  where C: Branch(a > b, X, Y)  =>  B: Branch(a == b, Y, X)
+// (and symmetric LT/GT swap). Only applies to total-order integer/rune/bool types (never NaN floats).
+fn edge_args_equal(f: &ssa.SsaFunc, s1: i32, l1: i32, s2: i32, l2: i32) -> bool {
+    if l1 != l2 { return false }
+    for i in 0..l1 {
+        if f.val_args[s1 + i] != f.val_args[s2 + i] { return false }
+    }
+    true
+}
+
+fn fold_trichotomy_branches(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    nb := f.blocks.len
+    if nb <= 2 { return false }
+    mut changed := false
+    for b in 0..nb {
+        tid := f.blocks[b].term_id
+        if tid < 0 || f.terms[tid].kind != .Branch { continue }
+        c1 := f.terms[tid].cond_val
+        if c1 < 0 || c1 >= f.vals.len { continue }
+        di1 := f.vals[c1].def_inst
+        if di1 < 0 || f.insts[di1].kind != .Binary { continue }
+        op1 := f.insts[di1].aux
+        if op1 != hb.BINOP_LT && op1 != hb.BINOP_GT { continue }
+        a := f.insts[di1].op_a
+        b_v := f.insts[di1].op_b
+        if a < 0 || b_v < 0 || a >= f.vals.len || b_v >= f.vals.len { continue }
+        aty := f.vals[a].ty
+        if !ssa.is_int_ty(&types, aty) && aty != ht.TY_BOOL { continue }
+
+        x_bb := f.terms[tid].target_a
+        c_bb := f.terms[tid].target_b
+        if c_bb <= 0 || c_bb == b || c_bb >= nb || f.blocks[c_bb].params_len != 0 || f.terms[tid].arg2_len != 0 {
+            continue
+        }
+        tid_c := f.blocks[c_bb].term_id
+        if tid_c < 0 || f.terms[tid_c].kind != .Branch { continue }
+        c2 := f.terms[tid_c].cond_val
+        if c2 < 0 || c2 >= f.vals.len { continue }
+        di2 := f.vals[c2].def_inst
+        if di2 < 0 || f.insts[di2].kind != .Binary { continue }
+        op2 := f.insts[di2].aux
+        want_op2 := if op1 == hb.BINOP_LT { hb.BINOP_GT } else { hb.BINOP_LT }
+        if op2 != want_op2 || f.insts[di2].op_a != a || f.insts[di2].op_b != b_v { continue }
+
+        // Ensure C contains no side-effecting instructions other than c2 (and Nops),
+        // and that c2 (if defined in c_bb) has no uses outside tid_c.
+        mut c_clean := true
+        cis := f.blocks[c_bb].inst_start
+        cin := f.blocks[c_bb].inst_len
+        for ci in 0..cin {
+            ciid := f.block_insts[cis + ci]
+            if ciid != di2 && f.insts[ciid].kind != .Nop { c_clean = false; break }
+        }
+        if !c_clean { continue }
+        if f.vals[c2].def_bb == c_bb {
+            mut c2_uses := 0
+            for ubb in 0..nb {
+                uis := f.blocks[ubb].inst_start
+                uin := f.blocks[ubb].inst_len
+                for ui in 0..uin {
+                    uins := &f.insts[f.block_insts[uis + ui]]
+                    if uins.kind == .Nop { continue }
+                    if uins.op_a == c2 { c2_uses += 1 }
+                    if uins.op_b == c2 { c2_uses += 1 }
+                    if uins.kind == .Select && uins.aux == c2 { c2_uses += 1 }
+                    if uins.kind == .ClosureMake {
+                        uas := ssa.inst_arg_start(uins)
+                        ual := ssa.inst_arg_len(uins)
+                        for uk in 0..ual { if f.val_args[uas + uk] == c2 { c2_uses += 1 } }
+                    }
+                    if c2_uses > 1 { break }
+                }
+                if c2_uses > 1 { break }
+                utid := f.blocks[ubb].term_id
+                if utid >= 0 {
+                    utm := &f.terms[utid]
+                    if utm.cond_val == c2 { c2_uses += 1 }
+                    if utm.env_val == c2 { c2_uses += 1 }
+                    for uk in 0..utm.arg_len { if f.val_args[utm.arg_start + uk] == c2 { c2_uses += 1 } }
+                    for uk in 0..utm.arg2_len { if f.val_args[utm.arg2_start + uk] == c2 { c2_uses += 1 } }
+                    if utm.kind == .Switch {
+                        for sci in 0..utm.case_len {
+                            sas := f.switch_arg_starts[utm.case_start + sci]
+                            sal := f.switch_arg_lens[utm.case_start + sci]
+                            for uk in 0..sal { if f.val_args[sas + uk] == c2 { c2_uses += 1 } }
+                        }
+                    }
+                    if c2_uses > 1 { break }
+                }
+            }
+            if c2_uses != 1 { continue }
+        }
+
+        cta := f.terms[tid_c].target_a
+        ctb := f.terms[tid_c].target_b
+        b_xs := f.terms[tid].arg_start
+        b_xl := f.terms[tid].arg_len
+        c_as := f.terms[tid_c].arg_start
+        c_al := f.terms[tid_c].arg_len
+        c_bs := f.terms[tid_c].arg2_start
+        c_bl := f.terms[tid_c].arg2_len
+
+        mut new_op := -1
+        mut y_bb := -1
+        mut y_as := 0
+        mut y_al := 0
+        if ctb == x_bb && edge_args_equal(&f, b_xs, b_xl, c_bs, c_bl) {
+            // (a < b ? X : (a > b ? Y : X)) => (a > b ? Y : X)
+            new_op = op2
+            y_bb = cta
+            y_as = c_as
+            y_al = c_al
+        } else if cta == x_bb && edge_args_equal(&f, b_xs, b_xl, c_as, c_al) {
+            // (a < b ? X : (a > b ? X : Y)) => (a == b ? Y : X)
+            new_op = hb.BINOP_EQ
+            y_bb = ctb
+            y_as = c_bs
+            y_al = c_bl
+        }
+        if new_op < 0 { continue }
+        mut y_args_ok := true
+        for k in 0..y_al {
+            av := f.val_args[y_as + k]
+            if av >= 0 && av < f.vals.len && f.vals[av].def_bb == c_bb { y_args_ok = false; break }
+        }
+        if !y_args_ok { continue }
+
+        sp_s := ssa.inst_span_start(&f, di1)
+        sp_e := ssa.inst_span_end(&f, di1)
+        new_cmp := ssa.emit_inst_span(&mut f, b, ssa.make_inst(
+            .Binary, ht.TY_BOOL, a, b_v, -1, new_op, -1, 0, -1, 0, 0), sp_s, sp_e)
+        new_y_s := clone_val_args(&mut f, y_as, y_al)
+        new_x_s := clone_val_args(&mut f, b_xs, b_xl)
+        f.terms[tid].cond_val = new_cmp
+        f.terms[tid].target_a = y_bb
+        f.terms[tid].arg_start = new_y_s
+        f.terms[tid].arg_len = y_al
+        f.terms[tid].target_b = x_bb
+        f.terms[tid].arg2_start = new_x_s
+        f.terms[tid].arg2_len = b_xl
+        changed = true
+    }
+    if changed { f.preds_dirty = true }
+    changed
+}
+
 fn pass_cfg_dce_track_cfg_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, fold_diamonds: bool) -> (bool, bool) {
     (fold_any, edge_removed) := fold_const_terminators_ex(&mut f)
     mut cfg_changed := fold_any
@@ -4644,14 +5408,34 @@ fn pass_cfg_dce_track_cfg_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, fo
         cfg_changed = true
         dom_changed = true
     }
-    if thread_empty_gotos(&mut f, fold_diamonds) { cfg_changed = true }
+    if fold_trichotomy_branches(&types, &mut f) {
+        cfg_changed = true
+        dom_changed = true
+    }
+    if thread_empty_gotos(&mut f, fold_diamonds) {
+        cfg_changed = true
+        if thread_bool_branches(&mut f) {
+            dom_changed = true
+            _ := thread_empty_gotos(&mut f, fold_diamonds)
+        }
+    }
+    if fold_trichotomy_branches(&types, &mut f) {
+        cfg_changed = true
+        dom_changed = true
+    }
     if remove_unreachable_blocks(&mut f) { cfg_changed = true }
     if merge_single_pred_blocks(&mut f) { cfg_changed = true }
     ssa.ensure_preds(&mut f)
     if fold_diamonds {
         eq_ch := fold_eq_chains_to_switch(&types, &mut f)
+        if eq_ch {
+            cfg_changed = true
+            _ := remove_unreachable_blocks(&mut f)
+            ssa.ensure_preds(&mut f)
+        }
         dm_ch := fold_pure_diamonds_to_select(&types, &mut f)
-        if eq_ch || dm_ch {
+        tri_ch := fold_trichotomy_branches(&types, &mut f)
+        if eq_ch || dm_ch || tri_ch {
             cfg_changed = true
             _ := remove_unreachable_blocks(&mut f)
             _ := merge_single_pred_blocks(&mut f)
@@ -5216,6 +6000,7 @@ fn pass_loop_bce_version_with_dom(types: &ht.SealedTypeTable, f: &mut ssa.SsaFun
         f.preds_dirty = true
         any_changed = true
     }
+    if any_changed { ssa.ensure_preds(&mut f) }
     any_changed
 }
 
@@ -5423,7 +6208,9 @@ fn opt_stage_c_worker(move chunk: OptChunkIn, types: &ht.SealedTypeTable) -> Opt
     }
     for i in 0..funcs.len {
         if i < chunk.inlined.len && chunk.inlined[i] {
-            _ := pass_mem2reg(&types, &mut funcs[i])
+            if pass_mem2reg(&types, &mut funcs[i]) {
+                _ := pass_mem2reg(&types, &mut funcs[i])
+            }
         }
         if funcs[i].blocks.len > 0 {
             // Simplify trivial Goto/Bool-join chains before DomTree so compute_doms, LICM & GVN see clean CFG on pass 1!
@@ -5561,7 +6348,9 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
         }
         for i in 0..prog.funcs.len {
             if i < fn_inlined.len && fn_inlined[i] {
-                _ := pass_mem2reg(&types, &mut prog.funcs[i])
+                if pass_mem2reg(&types, &mut prog.funcs[i]) {
+                    _ := pass_mem2reg(&types, &mut prog.funcs[i])
+                }
                 if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
             }
             if prog.funcs[i].blocks.len > 0 {

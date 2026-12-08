@@ -78,6 +78,7 @@ pub struct RegAllocOut {
     spills_assigned: i32,
     live_starts: []i32,
     live_ends: []i32,
+    inst_use_pt: []i32,
     crosses_call: []bool,
     val_is_const_int: []bool,
     val_const_int: []i64,
@@ -117,6 +118,8 @@ pub struct RegAllocScratch {
     val_weight: []i64,
     val_uses: []i32,
     val_remat_kind: []i32,
+    val_hint_peer: []i32,
+    val_hint_prio: []i32,
     cnt_bins: []i32,
     order: []i32,
     active_gp_v: []i32,
@@ -185,6 +188,8 @@ pub fn new_scratch() -> RegAllocScratch {
         val_weight: [],
         val_uses: [],
         val_remat_kind: [],
+        val_hint_peer: [],
+        val_hint_prio: [],
         cnt_bins: [],
         order: [],
         active_gp_v: [],
@@ -216,6 +221,7 @@ pub fn new_out() -> RegAllocOut {
         spills_assigned: 0,
         live_starts: [],
         live_ends: [],
+        inst_use_pt: [],
         crosses_call: [],
         val_is_const_int: [],
         val_const_int: [],
@@ -268,7 +274,11 @@ pub fn classify_type(mode: i32, types: &ht.SealedTypeTable, ty: i32) -> i32 {
 
 pub fn canonicalize_const_i64(types: &ht.SealedTypeTable, ty: i32, raw: i64) -> i64 {
     if raw >= -2147483648 && raw <= 4294967295 && ty >= 0 && ty < types.entries.len {
-        k := types.entries[ty].kind
+        mut k := types.entries[ty].kind
+        if k == .Enum {
+            rep := ht.repr_ty(&types, ty)
+            if rep >= 0 && rep < types.entries.len { k = types.entries[rep].kind }
+        }
         if k == .I8 {
             b := raw.bit_and(255)
             return if b >= 128 { b - 256 } else { b }
@@ -350,13 +360,38 @@ pub fn intrinsic_is_pure_inline(cfg: &RegAllocTargetConfig, types: &ht.SealedTyp
        id != hb.INTRINSIC_SIMD_U8X16_SWIZZLE {
         return true
     }
+    if id == hb.INTRINSIC_AS_PTR || id == hb.INTRINSIC_AS_MUT_PTR || id == hb.INTRINSIC_MATH_ABS {
+        return true
+    }
+    if cfg.classify_mode != CLASSIFY_ARM64 && id == hb.INTRINSIC_ARR_SWAP && tm.arg_len >= 3 {
+        av := f.val_args[tm.arg_start]
+        if av >= 0 && av < f.vals.len {
+            mut aty := f.vals[av].ty
+            if aty >= 0 && aty < types.entries.len {
+                if types.entries[aty].kind == .Ref || types.entries[aty].kind == .MutRef {
+                    aty = types.entries[aty].inner_a
+                }
+                if aty >= 0 && aty < types.entries.len &&
+                    (types.entries[aty].kind == .Array || types.entries[aty].kind == .FixedArr) {
+                    ety := types.entries[aty].inner_a
+                    if ety >= 0 && ety < types.entries.len {
+                        raw_sz := if types.entries[ety].size > 0 { types.entries[ety].size } else { 1 }
+                        al := if types.entries[ety].align > 1 { types.entries[ety].align } else { 1 }
+                        rem := raw_sz % al
+                        esz := if rem == 0 { raw_sz } else { raw_sz + (al - rem) }
+                        if esz == 4 || esz == 8 || esz == 16 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
     if cfg.classify_mode == CLASSIFY_ARM64 {
         if id == hb.INTRINSIC_INT_POPCNT || id == hb.INTRINSIC_INT_COUNT_ZEROS ||
            id == hb.INTRINSIC_INT_REV_BITS || id == hb.INTRINSIC_INT_SAT_ADD ||
            id == hb.INTRINSIC_INT_SAT_SUB || id == hb.INTRINSIC_INT_SAT_MUL ||
-           id == hb.INTRINSIC_MATH_ABS || id == hb.INTRINSIC_FLOAT_ROUND ||
-           id == hb.INTRINSIC_FLOAT_MUL_ADD || id == hb.INTRINSIC_AS_PTR ||
-           id == hb.INTRINSIC_AS_MUT_PTR ||
+           id == hb.INTRINSIC_FLOAT_ROUND || id == hb.INTRINSIC_FLOAT_MUL_ADD ||
            id == hb.INTRINSIC_SIMD_F32X4_FMA || id == hb.INTRINSIC_SIMD_F64X2_FMA ||
            id == hb.INTRINSIC_SIMD_U8X16_SWIZZLE {
             return true
@@ -368,8 +403,8 @@ pub fn intrinsic_is_pure_inline(cfg: &RegAllocTargetConfig, types: &ht.SealedTyp
 pub fn inst_clobbers_caller_saved(cfg: &RegAllocTargetConfig, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, ins: &ssa.SsaInst) -> bool {
     k := ins.kind
     if k == .AllocHeap || k == .ClosureMake { return true }
-    cpy_lim: i64 = if cfg.classify_mode == CLASSIFY_ARM64 { 128 } else { 64 }
-    zero_lim: i64 = if cfg.classify_mode == CLASSIFY_ARM64 { 256 } else { 64 }
+    cpy_lim: i64 = 128
+    zero_lim: i64 = 256
     if k == .MemCopy && ssa.inst_imm(&ins) > cpy_lim { return true }
     if k == .MemZero && ssa.inst_imm(&ins) > zero_lim { return true }
     if cfg.classify_mode == CLASSIFY_ARM64 {
@@ -420,6 +455,14 @@ fn term_clobbers_caller_saved(cfg: &RegAllocTargetConfig, types: &ht.SealedTypeT
 // Sparse RPO & Backward Liveness + Linear-Scan Allocator
 // =========================================================================
 
+fn is_exit_or_trap_bb(f: &ssa.SsaFunc, bb: i32) -> bool {
+    if bb < 0 || bb >= f.blocks.len { return false }
+    tid := f.blocks[bb].term_id
+    if tid < 0 || tid >= f.terms.len { return false }
+    tk := f.terms[tid].kind
+    tk == .Return || tk == .Trap || tk == .Unreachable
+}
+
 pub fn compute_rpo_into(f: &ssa.SsaFunc, sc: &mut RegAllocScratch, rpo: &mut []i32) {
     rpo.clear()
     n := f.blocks.len
@@ -457,30 +500,33 @@ pub fn compute_rpo_into(f: &ssa.SsaFunc, sc: &mut RegAllocScratch, rpo: &mut []i
                     }
                 }
             } else if tk == .Branch {
+                // Reverse post-order places the SECOND-visited successor immediately after `bb` (fallthrough).
+                // Push exits/traps first so hot paths fall through, and on loop headers (`params_len > 0`)
+                // push `target_b` (loop exit) first so the loop body (`target_a`) falls straight through.
+                a_exit := is_exit_or_trap_bb(&f, tm.target_a)
+                b_exit := is_exit_or_trap_bb(&f, tm.target_b)
+                flip := (b_exit && !a_exit) || (f.blocks[bb].params_len > 0 && !a_exit)
+                first_s := if flip { tm.target_b } else { tm.target_a }
+                second_s := if flip { tm.target_a } else { tm.target_b }
                 if si == 0 {
-                    sa := tm.target_a
-                    if sa >= 0 && sa < n && !sc.visited[sa] {
-                        sc.visited[sa] = true
+                    if first_s >= 0 && first_s < n && !sc.visited[first_s] {
+                        sc.visited[first_s] = true
                         sc.stack_si[top] = 1
-                        sc.stack_bb.push(sa)
+                        sc.stack_bb.push(first_s)
                         sc.stack_si.push(0)
                         pushed = true
-                    } else {
-                        sb := tm.target_b
-                        if sb >= 0 && sb < n && !sc.visited[sb] {
-                            sc.visited[sb] = true
-                            sc.stack_si[top] = 2
-                            sc.stack_bb.push(sb)
-                            sc.stack_si.push(0)
-                            pushed = true
-                        }
+                    } else if second_s >= 0 && second_s < n && !sc.visited[second_s] {
+                        sc.visited[second_s] = true
+                        sc.stack_si[top] = 2
+                        sc.stack_bb.push(second_s)
+                        sc.stack_si.push(0)
+                        pushed = true
                     }
                 } else if si == 1 {
-                    sb := tm.target_b
-                    if sb >= 0 && sb < n && !sc.visited[sb] {
-                        sc.visited[sb] = true
+                    if second_s >= 0 && second_s < n && !sc.visited[second_s] {
+                        sc.visited[second_s] = true
                         sc.stack_si[top] = 2
-                        sc.stack_bb.push(sb)
+                        sc.stack_bb.push(second_s)
                         sc.stack_si.push(0)
                         pushed = true
                     }
@@ -630,6 +676,93 @@ fn record_used_callee_fp(r: i32, sc: &mut RegAllocScratch, out: &mut RegAllocOut
     }
 }
 
+fn record_hint_edge(src_v: i32, dst_v: i32, is_back: bool, sc: &mut RegAllocScratch) {
+    if src_v < 0 || dst_v < 0 || src_v == dst_v || src_v >= sc.val_hint_peer.len || dst_v >= sc.val_hint_peer.len { return }
+    if is_back {
+        // Backedge: dst_v (loop header param) is allocated BEFORE src_v; hint src_v -> dst_v with highest priority!
+        if sc.val_hint_prio[src_v] < 2 {
+            sc.val_hint_peer[src_v] = dst_v
+            sc.val_hint_prio[src_v] = 2
+        }
+    } else {
+        // Forward edge: src_v is allocated BEFORE dst_v; hint dst_v -> src_v if no stronger hint exists.
+        if sc.val_hint_prio[dst_v] < 1 {
+            sc.val_hint_peer[dst_v] = src_v
+            sc.val_hint_prio[dst_v] = 1
+        }
+    }
+}
+
+fn try_hint_gp(v: i32, xc: bool, f: &ssa.SsaFunc, sc: &RegAllocScratch, out: &RegAllocOut) -> i32 {
+    peer := sc.val_hint_peer[v]
+    if peer >= 0 && peer < out.locs.len && out.locs[peer].kind == LOC_GP_REG {
+        r := out.locs[peer].reg
+        if r >= 0 && r < MAX_REGS && sc.gp_is_free[r] && (!xc || sc.gp_is_callee[r]) {
+            return r
+        }
+    }
+    di := f.vals[v].def_inst
+    if di >= 0 && di < f.insts.len {
+        ins := &f.insts[di]
+        ik := ins.kind
+        if ik == .Copy || ik == .Unary || ik == .Cast {
+            op := ins.op_a
+            if op >= 0 && op < out.locs.len && out.locs[op].kind == LOC_GP_REG {
+                r := out.locs[op].reg
+                if r >= 0 && r < MAX_REGS && sc.gp_is_free[r] && (!xc || sc.gp_is_callee[r]) { return r }
+            }
+        } else if ik == .Binary {
+            op := ins.op_a
+            if op >= 0 && op < out.locs.len && out.locs[op].kind == LOC_GP_REG {
+                r := out.locs[op].reg
+                if r >= 0 && r < MAX_REGS && sc.gp_is_free[r] && (!xc || sc.gp_is_callee[r]) { return r }
+            }
+            if ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_MUL || ins.aux == hb.BINOP_AND || ins.aux == hb.BINOP_OR {
+                op2 := ins.op_b
+                if op2 >= 0 && op2 < out.locs.len && out.locs[op2].kind == LOC_GP_REG {
+                    r := out.locs[op2].reg
+                    if r >= 0 && r < MAX_REGS && sc.gp_is_free[r] && (!xc || sc.gp_is_callee[r]) { return r }
+                }
+            }
+        } else if ik == .Select {
+            op := ins.op_b
+            if op >= 0 && op < out.locs.len && out.locs[op].kind == LOC_GP_REG {
+                r := out.locs[op].reg
+                if r >= 0 && r < MAX_REGS && sc.gp_is_free[r] && (!xc || sc.gp_is_callee[r]) { return r }
+            }
+            oc := ssa.inst_op_c(&f, ins)
+            if oc >= 0 && oc < out.locs.len && out.locs[oc].kind == LOC_GP_REG {
+                r := out.locs[oc].reg
+                if r >= 0 && r < MAX_REGS && sc.gp_is_free[r] && (!xc || sc.gp_is_callee[r]) { return r }
+            }
+        }
+    }
+    -1
+}
+
+fn try_hint_fp(v: i32, xc: bool, f: &ssa.SsaFunc, sc: &RegAllocScratch, out: &RegAllocOut) -> i32 {
+    peer := sc.val_hint_peer[v]
+    if peer >= 0 && peer < out.locs.len && out.locs[peer].kind == LOC_FP_REG {
+        r := out.locs[peer].reg
+        if r >= 0 && r < MAX_REGS && sc.fp_is_free[r] && (!xc || sc.fp_is_callee[r]) {
+            return r
+        }
+    }
+    di := f.vals[v].def_inst
+    if di >= 0 && di < f.insts.len {
+        ins := &f.insts[di]
+        ik := ins.kind
+        if ik == .Copy || ik == .Unary || ik == .Binary {
+            op := ins.op_a
+            if op >= 0 && op < out.locs.len && out.locs[op].kind == LOC_FP_REG {
+                r := out.locs[op].reg
+                if r >= 0 && r < MAX_REGS && sc.fp_is_free[r] && (!xc || sc.fp_is_callee[r]) { return r }
+            }
+        }
+    }
+    -1
+}
+
 fn find_free_gp(cfg: &RegAllocTargetConfig, xc: bool, excl: i32, sc: &RegAllocScratch) -> i32 {
     if !xc {
         for i in 0..cfg.gp_caller_regs.len {
@@ -680,6 +813,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
     out.spills_assigned = 0
     out.live_starts.clear()
     out.live_ends.clear()
+    out.inst_use_pt.clear()
     out.crosses_call.clear()
     out.val_is_const_int.clear()
     out.val_const_int.clear()
@@ -854,7 +988,9 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
         }
     }
 
-    // Per-value arrays
+    // Per-value & per-inst arrays
+    out.inst_use_pt.reserve(f.insts.len)
+    for _ in 0..f.insts.len { out.inst_use_pt.push(-1) }
     out.locs.reserve(n_vals)
     out.live_starts.reserve(n_vals)
     out.live_ends.reserve(n_vals)
@@ -874,6 +1010,8 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
     sc.val_weight.clear()
     sc.val_uses.clear()
     sc.val_remat_kind.clear()
+    sc.val_hint_peer.clear()
+    sc.val_hint_prio.clear()
 
     for v in 0..n_vals {
         vty := f.vals[v].ty
@@ -905,6 +1043,8 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
         sc.val_weight.push(0)
         sc.val_uses.push(0)
         sc.val_remat_kind.push(LOC_NONE)
+        sc.val_hint_peer.push(-1)
+        sc.val_hint_prio.push(0)
     }
 
     sc.call_pts.clear()
@@ -949,6 +1089,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
             use_pt := cur_pt
             def_pt := cur_pt + 1
             cur_pt += 2
+            out.inst_use_pt[iid] = use_pt
             if inst_clobbers_caller_saved(cfg, &types, &f, &ins) {
                 sc.call_pts.push(use_pt)
             }
@@ -1150,6 +1291,63 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
         }
     }
 
+    // Collect phi/edge register coalescing hints (backedges prioritized over forward edges).
+    for ri in 0..out.rpo.len {
+        bb := out.rpo[ri]
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= f.terms.len { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Goto {
+            ta := tm.target_a
+            if ta >= 0 && ta < n_bbs && tm.arg_len > 0 && tm.arg_len == f.blocks[ta].params_len {
+                is_back := sc.rpo_pos[ta] >= 0 && sc.rpo_pos[ta] <= ri
+                ps := f.blocks[ta].params_start
+                for pi in 0..tm.arg_len {
+                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                }
+            }
+        } else if tk == .Branch {
+            ta := tm.target_a
+            if ta >= 0 && ta < n_bbs && tm.arg_len > 0 && tm.arg_len == f.blocks[ta].params_len {
+                is_back := sc.rpo_pos[ta] >= 0 && sc.rpo_pos[ta] <= ri
+                ps := f.blocks[ta].params_start
+                for pi in 0..tm.arg_len {
+                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                }
+            }
+            tb := tm.target_b
+            if tb >= 0 && tb < n_bbs && tm.arg2_len > 0 && tm.arg2_len == f.blocks[tb].params_len {
+                is_back := sc.rpo_pos[tb] >= 0 && sc.rpo_pos[tb] <= ri
+                ps := f.blocks[tb].params_start
+                for pi in 0..tm.arg2_len {
+                    record_hint_edge(f.val_args[tm.arg2_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                }
+            }
+        } else if tk == .Switch {
+            ta := tm.target_a
+            if ta >= 0 && ta < n_bbs && tm.arg_len > 0 && tm.arg_len == f.blocks[ta].params_len {
+                is_back := sc.rpo_pos[ta] >= 0 && sc.rpo_pos[ta] <= ri
+                ps := f.blocks[ta].params_start
+                for pi in 0..tm.arg_len {
+                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                }
+            }
+            for ci in 0..tm.case_len {
+                tb := f.switch_bbs[tm.case_start + ci]
+                al := f.switch_arg_lens[tm.case_start + ci]
+                if tb >= 0 && tb < n_bbs && al > 0 && al == f.blocks[tb].params_len {
+                    is_back := sc.rpo_pos[tb] >= 0 && sc.rpo_pos[tb] <= ri
+                    ps := f.blocks[tb].params_start
+                    cas := f.switch_arg_starts[tm.case_start + ci]
+                    for pi in 0..al {
+                        record_hint_edge(f.val_args[cas + pi], f.block_params[ps + pi], is_back, &mut sc)
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Linear Scan Allocation
     for r in 0..MAX_REGS {
         sc.gp_is_callee[r] = false
@@ -1236,7 +1434,8 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
         }
 
         if rp == REPR_FP {
-            fr := find_free_fp(cfg, xc, &sc)
+            mut fr := try_hint_fp(v, xc, &f, &sc, &out)
+            if fr < 0 { fr = find_free_fp(cfg, xc, &sc) }
             if fr >= 0 {
                 sc.fp_is_free[fr] = false
                 out.locs[v].kind = LOC_FP_REG
@@ -1379,7 +1578,8 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
             }
         } else {
             // REPR_GP
-            gr := find_free_gp(cfg, xc, -1, &sc)
+            mut gr := try_hint_gp(v, xc, &f, &sc, &out)
+            if gr < 0 { gr = find_free_gp(cfg, xc, -1, &sc) }
             if gr >= 0 {
                 sc.gp_is_free[gr] = false
                 out.locs[v].kind = LOC_GP_REG

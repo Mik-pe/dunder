@@ -1,0 +1,581 @@
+// Target-Independent Canonical Counted-Loop Auto-Vectorization Analysis
+// (`selfhost/backend/loop_vec.ddr`).
+//
+// Shared by ARM64 NEON (`arm64_neon.ddr`) and x86-64 SSE2 (`x86_sse.ddr`).
+// Recognizes three canonical counted loop shapes (`for i in 0..N`):
+//   1. VEC_I64_SUM: Contiguous `i64` sum reduction (checked or wrapping).
+//   2. VEC_FP_ELEMWISE: Contiguous `f32`/`f64` elementwise arithmetic (`+`, `-`, `*`, `/`, unary `-`)
+//      over up to 6 base buffers and 4 loop-invariant broadcast scalars.
+//   3. VEC_FP_AOS_STRIDED: Contiguous AoS 2-field or 4-field `f32`/`f64` struct loops.
+
+import ..hir.hir_types as ht
+import ..hir.hir_body as hb
+import ..ssa.ssa_ir as ssa
+
+pub const VEC_NONE: i32           = 0
+pub const VEC_I64_SUM: i32        = 1
+pub const VEC_FP_ELEMWISE: i32    = 2
+pub const VEC_FP_AOS_STRIDED: i32 = 3
+
+pub struct VecOp {
+    kind: i32,     // 1=load, 2=store, 3=add, 4=sub, 5=mul, 6=neg, 7=div
+    base_idx: i32, // buffer index (Shape 2) or field index 0..3 (Shape 3)
+    a_vreg: i32,   // >=0: allocated vector reg, <0: broadcast scalar -(si+1)
+    b_vreg: i32,
+    dst_vreg: i32,
+}
+
+pub struct LoopVecPlan {
+    kind: i32,
+    body: i32,
+    idx_v: i32,
+    lim_v: i32,
+    idx_ty: i32,
+    // Shape 1 (i64 sum)
+    acc_v: i32,
+    sum_base_v: i32,
+    checked_sum: bool,
+    // Shapes 2 & 3 (f32/f64 elementwise & AoS strided)
+    is_f64: bool,
+    n_fields: i32,     // 2 or 4 for VEC_FP_AOS_STRIDED
+    bases: []i32,
+    base_written: []bool,
+    scalars: []i32,
+    // Raw SSA-level operation DAG (allocated to target vector regs via `alloc_vec_ops`)
+    raw_kind: []i32,
+    raw_base: []i32,
+    raw_a: []i32,
+    raw_b: []i32,
+    raw_res: []i32,
+}
+
+pub fn empty_plan() -> LoopVecPlan {
+    LoopVecPlan {
+        kind: VEC_NONE,
+        body: -1,
+        idx_v: -1,
+        lim_v: -1,
+        idx_ty: -1,
+        acc_v: -1,
+        sum_base_v: -1,
+        checked_sum: false,
+        is_f64: false,
+        n_fields: 0,
+        bases: [],
+        base_written: [],
+        scalars: [],
+        raw_kind: [],
+        raw_base: [],
+        raw_a: [],
+        raw_b: [],
+        raw_res: [],
+    }
+}
+
+fn find_or_add_i32(arr: &mut []i32, v: i32, max_len: i32) -> i32 {
+    for i in 0..arr.len {
+        if arr[i] == v { return i }
+    }
+    if arr.len >= max_len { return -1 }
+    arr.push(v)
+    arr.len - 1
+}
+
+fn is_const_int_ssa(f: &ssa.SsaFunc, v: i32) -> (bool, i64) {
+    if v < 0 || v >= f.vals.len { return (false, 0) }
+    di := f.vals[v].def_inst
+    if di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstInt {
+        return (true, ssa.inst_imm(&f.insts[di]))
+    }
+    (false, 0)
+}
+
+// Allocate vector registers for `raw_*` ops.
+// When `field_init == true` (Shape 3 AoS), fields 0..n_fields-1 reside permanently in
+// `field_reg_base + 0 .. field_reg_base + n_fields - 1`, and temporary results are
+// allocated from `first_reg .. first_reg + max_regs - 1`.
+pub fn alloc_vec_ops(
+    raw_kind: &[]i32,
+    raw_base: &[]i32,
+    raw_a: &[]i32,
+    raw_b: &[]i32,
+    raw_res: &[]i32,
+    scalars: &[]i32,
+    field_reg_base: i32,
+    first_reg: i32,
+    max_regs: i32,
+    field_init: bool,
+    n_fields: i32,
+) -> (bool, []VecOp) {
+    n_ops := raw_kind.len
+    mut val_ids: []i32 = []
+    mut val_last: []i32 = []
+    for oi in 0..n_ops {
+        if raw_res[oi] >= 0 {
+            val_ids.push(raw_res[oi])
+            val_last.push(oi)
+        }
+        for ui in 0..val_ids.len {
+            if val_ids[ui] == raw_a[oi] || val_ids[ui] == raw_b[oi] {
+                val_last[ui] = oi
+            }
+        }
+    }
+    mut val_reg: []i32 = []
+    for _ in 0..val_ids.len { val_reg.push(-1) }
+    mut reg_busy: []bool = []
+    for _ in 0..max_regs { reg_busy.push(false) }
+
+    mut vops: []VecOp = []
+    for oi in 0..n_ops {
+        rk := raw_kind[oi]
+        mut a_r := -999
+        if raw_a[oi] >= 0 {
+            for ui in 0..val_ids.len {
+                if val_ids[ui] == raw_a[oi] { a_r = val_reg[ui]; break }
+            }
+            if a_r == -999 {
+                for si in 0..scalars.len {
+                    if scalars[si] == raw_a[oi] { a_r = -(si + 1); break }
+                }
+            }
+            if a_r == -999 { return (false, []) }
+        } else {
+            a_r = -1
+        }
+        mut b_r := -999
+        if raw_b[oi] >= 0 {
+            for ui in 0..val_ids.len {
+                if val_ids[ui] == raw_b[oi] { b_r = val_reg[ui]; break }
+            }
+            if b_r == -999 {
+                for si in 0..scalars.len {
+                    if scalars[si] == raw_b[oi] { b_r = -(si + 1); break }
+                }
+            }
+            if b_r == -999 { return (false, []) }
+        } else {
+            b_r = -1
+        }
+        // Release temp regs whose LAST use is this exact operation `oi` (never release permanent AoS field regs).
+        for ui in 0..val_ids.len {
+            if val_reg[ui] >= first_reg && val_last[ui] == oi {
+                reg_busy[val_reg[ui] - first_reg] = false
+            }
+        }
+        mut d_r := -1
+        if raw_res[oi] >= 0 {
+            if field_init && rk == 1 {
+                f_idx := raw_base[oi]
+                mut last_use := oi
+                for ui in 0..val_ids.len {
+                    if val_ids[ui] == raw_res[oi] { last_use = val_last[ui]; break }
+                }
+                mut clobbered := false
+                for oj in (oi + 1)..last_use {
+                    if raw_kind[oj] == 2 && raw_base[oj] == f_idx { clobbered = true; break }
+                }
+                if !clobbered {
+                    d_r = field_reg_base + f_idx
+                } else {
+                    for ri in 0..max_regs {
+                        if !reg_busy[ri] { reg_busy[ri] = true; d_r = first_reg + ri; break }
+                    }
+                    if d_r < 0 { return (false, []) }
+                }
+            } else {
+                for ri in 0..max_regs {
+                    if !reg_busy[ri] { reg_busy[ri] = true; d_r = first_reg + ri; break }
+                }
+                if d_r < 0 { return (false, []) }
+            }
+            for ui in 0..val_ids.len {
+                if val_ids[ui] == raw_res[oi] { val_reg[ui] = d_r; break }
+            }
+        }
+        if field_init && rk == 2 {
+            d_r = field_reg_base + raw_base[oi]
+        }
+        vops.push(VecOp { kind: rk, base_idx: raw_base[oi], a_vreg: a_r, b_vreg: b_r, dst_vreg: d_r })
+    }
+    _ := n_fields
+    (true, move vops)
+}
+
+pub fn analyze_loop(f: &ssa.SsaFunc, h: i32, pred_cnt: &[]i32) -> LoopVecPlan {
+    h_blk := f.blocks[h]
+    if h_blk.params_len != 1 && h_blk.params_len != 2 { return empty_plan() }
+    if h_blk.term_id < 0 { return empty_plan() }
+    h_tm := &f.terms[h_blk.term_id]
+    if h_tm.kind != .Branch || h_tm.arg_len != 0 { return empty_plan() }
+    body := h_tm.target_a
+    if body <= 0 || body == h || body >= f.blocks.len { return empty_plan() }
+    if pred_cnt[body] != 1 { return empty_plan() }
+    b_blk := f.blocks[body]
+    if b_blk.params_len != 0 || b_blk.term_id < 0 { return empty_plan() }
+    b_tm := &f.terms[b_blk.term_id]
+    if b_tm.kind != .Goto || b_tm.target_a != h || b_tm.arg_len != h_blk.params_len { return empty_plan() }
+
+    // Header must contain only the loop exit comparison `idx < lim` (plus optional Nops).
+    cond_v := h_tm.cond_val
+    if cond_v < 0 || cond_v >= f.vals.len { return empty_plan() }
+    cond_di := f.vals[cond_v].def_inst
+    if cond_di < 0 || f.insts[cond_di].kind != .Binary || f.insts[cond_di].aux != hb.BINOP_LT { return empty_plan() }
+    for hi in 0..h_blk.inst_len {
+        hiid := f.block_insts[h_blk.inst_start + hi]
+        hk := f.insts[hiid].kind
+        if hk != .Nop && hiid != cond_di { return empty_plan() }
+    }
+
+    idx_v := f.insts[cond_di].op_a
+    lim_v := f.insts[cond_di].op_b
+    if idx_v < 0 || lim_v < 0 { return empty_plan() }
+    if f.vals[lim_v].def_bb == h || f.vals[lim_v].def_bb == body { return empty_plan() }
+    idx_ty := f.vals[idx_v].ty
+    if idx_ty != ht.TY_I32 && idx_ty != ht.TY_I64 { return empty_plan() }
+    if f.vals[lim_v].ty != idx_ty { return empty_plan() }
+
+    mut idx_pi := -1
+    for pi in 0..h_blk.params_len {
+        if f.block_params[h_blk.params_start + pi] == idx_v {
+            idx_pi = pi; break
+        }
+    }
+    if idx_pi < 0 { return empty_plan() }
+
+    // Verify step is `idx_next = idx + 1`.
+    idx_next_v := f.val_args[b_tm.arg_start + idx_pi]
+    if idx_next_v < 0 || idx_next_v >= f.vals.len { return empty_plan() }
+    step_di := f.vals[idx_next_v].def_inst
+    if step_di < 0 || f.insts[step_di].kind != .Binary || f.insts[step_di].aux != hb.BINOP_ADD { return empty_plan() }
+    if f.insts[step_di].op_a != idx_v { return empty_plan() }
+    one_v := f.insts[step_di].op_b
+    (is_one, one_val) := is_const_int_ssa(&f, one_v)
+    if !is_one || one_val != 1 { return empty_plan() }
+
+    // -----------------------------------------------------------------
+    // Shape 1: Contiguous i64 sum reduction (`for i in 0..N { acc += a[i] }`)
+    // -----------------------------------------------------------------
+    if h_blk.params_len == 2 {
+        acc_pi := 1 - idx_pi
+        acc_v := f.block_params[h_blk.params_start + acc_pi]
+        acc_next_v := f.val_args[b_tm.arg_start + acc_pi]
+        if f.vals[acc_v].ty != ht.TY_I64 || f.vals[acc_next_v].ty != ht.TY_I64 { return empty_plan() }
+        mut base_v := -1
+        mut idx_addr_v := -1
+        mut elem_v := -1
+        mut checked_sum := false
+        mut saw_add := false
+        mut ok_sum := true
+        for bi in 0..b_blk.inst_len {
+            iid := f.block_insts[b_blk.inst_start + bi]
+            ins := &f.insts[iid]
+            ik := ins.kind
+            if ik == .Nop || iid == step_di || ik == .ConstInt { continue }
+            if ik == .OverflowCheck && ins.aux == hb.BINOP_ADD {
+                if ins.op_a == idx_v && ins.op_b == one_v { continue }
+                if elem_v >= 0 && ((ins.op_a == acc_v && ins.op_b == elem_v) || (ins.op_a == elem_v && ins.op_b == acc_v)) {
+                    checked_sum = true
+                    continue
+                }
+                ok_sum = false; break
+            }
+            if ik == .IndexAddr && idx_addr_v < 0 && ins.op_b == idx_v && ssa.inst_imm(ins) == 8 &&
+                ins.op_a >= 0 && f.vals[ins.op_a].def_bb != h && f.vals[ins.op_a].def_bb != body {
+                base_v = ins.op_a
+                idx_addr_v = ins.res
+                continue
+            }
+            if ik == .Load && elem_v < 0 && idx_addr_v >= 0 && ins.op_a == idx_addr_v &&
+                ssa.inst_imm(ins) == 0 && ins.ty == ht.TY_I64 {
+                elem_v = ins.res
+                continue
+            }
+            if ik == .Binary && !saw_add && ins.aux == hb.BINOP_ADD && ins.res == acc_next_v && elem_v >= 0 &&
+                ((ins.op_a == acc_v && ins.op_b == elem_v) || (ins.op_a == elem_v && ins.op_b == acc_v)) {
+                saw_add = true
+                continue
+            }
+            ok_sum = false; break
+        }
+        if !ok_sum || !saw_add || base_v < 0 { return empty_plan() }
+        mut p := empty_plan()
+        p.kind = VEC_I64_SUM
+        p.body = body
+        p.idx_v = idx_v
+        p.lim_v = lim_v
+        p.idx_ty = idx_ty
+        p.acc_v = acc_v
+        p.sum_base_v = base_v
+        p.checked_sum = checked_sum
+        return p
+    }
+
+    // -----------------------------------------------------------------
+    // Shapes 2 & 3: Contiguous f32/f64 elementwise OR AoS strided (2/4-field struct)
+    // -----------------------------------------------------------------
+    if h_blk.params_len != 1 { return empty_plan() }
+    mut elem_ty := -1
+    for bi in 0..b_blk.inst_len {
+        ins := &f.insts[f.block_insts[b_blk.inst_start + bi]]
+        if ins.kind == .Store {
+            if ins.ty == ht.TY_F32 || ins.ty == ht.TY_F64 {
+                elem_ty = ins.ty
+                break
+            }
+            return empty_plan()
+        }
+    }
+    if elem_ty < 0 { return empty_plan() }
+    is_f64 := elem_ty == ht.TY_F64
+    elem_sz: i64 = if is_f64 { 8 } else { 4 }
+
+    mut first_stride: i64 = -1
+    for bi in 0..b_blk.inst_len {
+        ins := &f.insts[f.block_insts[b_blk.inst_start + bi]]
+        if ins.kind == .IndexAddr {
+            first_stride = ssa.inst_imm(ins)
+            break
+        }
+    }
+    if first_stride < 0 { return empty_plan() }
+
+    if first_stride == elem_sz {
+        mut bases: []i32 = []
+        mut base_written: []bool = []
+        mut scalars: []i32 = []
+        mut addr_vals: []i32 = []
+        mut addr_base: []i32 = []
+        mut vec_vals: []i32 = []
+        mut raw_kind: []i32 = []
+        mut raw_base: []i32 = []
+        mut raw_a: []i32 = []
+        mut raw_b: []i32 = []
+        mut raw_res: []i32 = []
+        mut store_count := 0
+
+        for bi in 0..b_blk.inst_len {
+            iid := f.block_insts[b_blk.inst_start + bi]
+            ins := &f.insts[iid]
+            ik := ins.kind
+            if ik == .Nop || iid == step_di || ik == .ConstInt { continue }
+            if ik == .OverflowCheck && ins.aux == hb.BINOP_ADD && ins.op_a == idx_v && ins.op_b == one_v { continue }
+            if ik == .IndexAddr {
+                if ins.op_b != idx_v || ssa.inst_imm(ins) != elem_sz { return empty_plan() }
+                bv := ins.op_a
+                if bv < 0 || f.vals[bv].def_bb == h || f.vals[bv].def_bb == body { return empty_plan() }
+                bidx := find_or_add_i32(&mut bases, bv, 6)
+                if bidx < 0 { return empty_plan() }
+                while base_written.len < bases.len { base_written.push(false) }
+                addr_vals.push(ins.res)
+                addr_base.push(bidx)
+                continue
+            }
+            if ik == .Load {
+                if ins.ty != elem_ty || ssa.inst_imm(ins) != 0 || ins.res < 0 { return empty_plan() }
+                mut bidx := -1
+                for ai in 0..addr_vals.len {
+                    if addr_vals[ai] == ins.op_a { bidx = addr_base[ai]; break }
+                }
+                if bidx < 0 { return empty_plan() }
+                raw_kind.push(1); raw_base.push(bidx); raw_a.push(-1); raw_b.push(-1); raw_res.push(ins.res)
+                vec_vals.push(ins.res)
+                continue
+            }
+            if ik == .Store {
+                if ins.ty != elem_ty || ssa.inst_imm(ins) != 0 { return empty_plan() }
+                mut bidx := -1
+                for ai in 0..addr_vals.len {
+                    if addr_vals[ai] == ins.op_a { bidx = addr_base[ai]; break }
+                }
+                if bidx < 0 { return empty_plan() }
+                mut v_ok := false
+                for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_b { v_ok = true; break } }
+                if !v_ok { return empty_plan() }
+                base_written[bidx] = true
+                store_count += 1
+                raw_kind.push(2); raw_base.push(bidx); raw_a.push(ins.op_b); raw_b.push(-1); raw_res.push(-1)
+                continue
+            }
+            if ik == .Binary && ins.ty == elem_ty && ins.res >= 0 &&
+                (ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_SUB || ins.aux == hb.BINOP_MUL || ins.aux == hb.BINOP_DIV) {
+                op_k := if ins.aux == hb.BINOP_ADD { 3 }
+                    else if ins.aux == hb.BINOP_SUB { 4 }
+                    else if ins.aux == hb.BINOP_MUL { 5 }
+                    else { 7 }
+                mut a_in_vec := false
+                for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_a { a_in_vec = true; break } }
+                if !a_in_vec {
+                    if ins.op_a < 0 || f.vals[ins.op_a].ty != elem_ty ||
+                        f.vals[ins.op_a].def_bb == h || f.vals[ins.op_a].def_bb == body { return empty_plan() }
+                    if find_or_add_i32(&mut scalars, ins.op_a, 4) < 0 { return empty_plan() }
+                }
+                mut b_in_vec := false
+                for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_b { b_in_vec = true; break } }
+                if !b_in_vec {
+                    if ins.op_b < 0 || f.vals[ins.op_b].ty != elem_ty ||
+                        f.vals[ins.op_b].def_bb == h || f.vals[ins.op_b].def_bb == body { return empty_plan() }
+                    if find_or_add_i32(&mut scalars, ins.op_b, 4) < 0 { return empty_plan() }
+                }
+                if !a_in_vec && !b_in_vec { return empty_plan() }
+                raw_kind.push(op_k); raw_base.push(-1); raw_a.push(ins.op_a); raw_b.push(ins.op_b); raw_res.push(ins.res)
+                vec_vals.push(ins.res)
+                continue
+            }
+            if ik == .Unary && ins.aux == hb.UNOP_NEG && ins.ty == elem_ty && ins.res >= 0 {
+                mut a_in_vec := false
+                for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_a { a_in_vec = true; break } }
+                if !a_in_vec { return empty_plan() }
+                raw_kind.push(6); raw_base.push(-1); raw_a.push(ins.op_a); raw_b.push(-1); raw_res.push(ins.res)
+                vec_vals.push(ins.res)
+                continue
+            }
+            return empty_plan()
+        }
+        if store_count == 0 || bases.len == 0 || raw_kind.len == 0 { return empty_plan() }
+        mut p := empty_plan()
+        p.kind = VEC_FP_ELEMWISE
+        p.body = body
+        p.idx_v = idx_v
+        p.lim_v = lim_v
+        p.idx_ty = idx_ty
+        p.is_f64 = is_f64
+        p.bases = move bases
+        p.base_written = move base_written
+        p.scalars = move scalars
+        p.raw_kind = move raw_kind
+        p.raw_base = move raw_base
+        p.raw_a = move raw_a
+        p.raw_b = move raw_b
+        p.raw_res = move raw_res
+        return p
+    }
+
+    // Shape 3: Contiguous AoS strided 2-field or 4-field f32/f64 struct loop
+    if first_stride != elem_sz * 2 && first_stride != elem_sz * 4 { return empty_plan() }
+    n_fields := i32(first_stride / elem_sz)
+    mut aos_base_v := -1
+    mut scalars: []i32 = []
+    mut addr_vals: []i32 = []
+    mut addr_off: []i64 = []
+    mut vec_vals: []i32 = []
+    mut raw_kind: []i32 = []
+    mut raw_base: []i32 = []
+    mut raw_a: []i32 = []
+    mut raw_b: []i32 = []
+    mut raw_res: []i32 = []
+    mut store_count := 0
+
+    for bi in 0..b_blk.inst_len {
+        iid := f.block_insts[b_blk.inst_start + bi]
+        ins := &f.insts[iid]
+        ik := ins.kind
+        if ik == .Nop || iid == step_di || ik == .ConstInt { continue }
+        if ik == .OverflowCheck && ins.aux == hb.BINOP_ADD && ins.op_a == idx_v && ins.op_b == one_v { continue }
+        if ik == .IndexAddr {
+            if ins.op_b != idx_v || ssa.inst_imm(ins) != first_stride { return empty_plan() }
+            bv := ins.op_a
+            if bv < 0 || f.vals[bv].def_bb == h || f.vals[bv].def_bb == body { return empty_plan() }
+            if aos_base_v < 0 { aos_base_v = bv } else if aos_base_v != bv { return empty_plan() }
+            addr_vals.push(ins.res)
+            addr_off.push(0)
+            continue
+        }
+        if ik == .FieldAddr {
+            mut base_off: i64 = -1
+            for ai in 0..addr_vals.len {
+                if addr_vals[ai] == ins.op_a { base_off = addr_off[ai]; break }
+            }
+            if base_off < 0 { return empty_plan() }
+            off := base_off + ssa.inst_imm(ins)
+            if off < 0 || off >= first_stride || off % elem_sz != 0 { return empty_plan() }
+            addr_vals.push(ins.res)
+            addr_off.push(off)
+            continue
+        }
+        if ik == .Load {
+            if ins.ty != elem_ty || ins.res < 0 { return empty_plan() }
+            mut base_off: i64 = -1
+            for ai in 0..addr_vals.len {
+                if addr_vals[ai] == ins.op_a { base_off = addr_off[ai]; break }
+            }
+            if base_off < 0 { return empty_plan() }
+            off := base_off + ssa.inst_imm(ins)
+            if off < 0 || off >= first_stride || off % elem_sz != 0 { return empty_plan() }
+            f_idx := i32(off / elem_sz)
+            raw_kind.push(1); raw_base.push(f_idx); raw_a.push(-1); raw_b.push(-1); raw_res.push(ins.res)
+            vec_vals.push(ins.res)
+            continue
+        }
+        if ik == .Store {
+            if ins.ty != elem_ty { return empty_plan() }
+            mut base_off: i64 = -1
+            for ai in 0..addr_vals.len {
+                if addr_vals[ai] == ins.op_a { base_off = addr_off[ai]; break }
+            }
+            if base_off < 0 { return empty_plan() }
+            off := base_off + ssa.inst_imm(ins)
+            if off < 0 || off >= first_stride || off % elem_sz != 0 { return empty_plan() }
+            mut v_ok := false
+            for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_b { v_ok = true; break } }
+            if !v_ok { return empty_plan() }
+            f_idx := i32(off / elem_sz)
+            store_count += 1
+            raw_kind.push(2); raw_base.push(f_idx); raw_a.push(ins.op_b); raw_b.push(-1); raw_res.push(-1)
+            continue
+        }
+        if ik == .Binary && ins.ty == elem_ty && ins.res >= 0 &&
+            (ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_SUB || ins.aux == hb.BINOP_MUL || ins.aux == hb.BINOP_DIV) {
+            op_k := if ins.aux == hb.BINOP_ADD { 3 }
+                else if ins.aux == hb.BINOP_SUB { 4 }
+                else if ins.aux == hb.BINOP_MUL { 5 }
+                else { 7 }
+            mut a_in_vec := false
+            for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_a { a_in_vec = true; break } }
+            if !a_in_vec {
+                if ins.op_a < 0 || f.vals[ins.op_a].ty != elem_ty ||
+                    f.vals[ins.op_a].def_bb == h || f.vals[ins.op_a].def_bb == body { return empty_plan() }
+                if find_or_add_i32(&mut scalars, ins.op_a, 4) < 0 { return empty_plan() }
+            }
+            mut b_in_vec := false
+            for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_b { b_in_vec = true; break } }
+            if !b_in_vec {
+                if ins.op_b < 0 || f.vals[ins.op_b].ty != elem_ty ||
+                    f.vals[ins.op_b].def_bb == h || f.vals[ins.op_b].def_bb == body { return empty_plan() }
+                if find_or_add_i32(&mut scalars, ins.op_b, 4) < 0 { return empty_plan() }
+            }
+            if !a_in_vec && !b_in_vec { return empty_plan() }
+            raw_kind.push(op_k); raw_base.push(-1); raw_a.push(ins.op_a); raw_b.push(ins.op_b); raw_res.push(ins.res)
+            vec_vals.push(ins.res)
+            continue
+        }
+        if ik == .Unary && ins.aux == hb.UNOP_NEG && ins.ty == elem_ty && ins.res >= 0 {
+            mut a_in_vec := false
+            for vi in 0..vec_vals.len { if vec_vals[vi] == ins.op_a { a_in_vec = true; break } }
+            if !a_in_vec { return empty_plan() }
+            raw_kind.push(6); raw_base.push(-1); raw_a.push(ins.op_a); raw_b.push(-1); raw_res.push(ins.res)
+            vec_vals.push(ins.res)
+            continue
+        }
+        return empty_plan()
+    }
+    if store_count == 0 || aos_base_v < 0 || raw_kind.len == 0 { return empty_plan() }
+
+    mut p := empty_plan()
+    p.kind = VEC_FP_AOS_STRIDED
+    p.body = body
+    p.idx_v = idx_v
+    p.lim_v = lim_v
+    p.idx_ty = idx_ty
+    p.is_f64 = is_f64
+    p.n_fields = n_fields
+    p.bases = [aos_base_v]
+    p.base_written = [true]
+    p.scalars = move scalars
+    p.raw_kind = move raw_kind
+    p.raw_base = move raw_base
+    p.raw_a = move raw_a
+    p.raw_b = move raw_b
+    p.raw_res = move raw_res
+    p
+}

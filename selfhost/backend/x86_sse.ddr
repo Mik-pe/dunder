@@ -1,0 +1,864 @@
+// x86-64 Baseline SSE2 Loop Auto-Vectorizer (`selfhost/backend/x86_sse.ddr`).
+//
+// Targets 100% baseline SSE2 (runs on every x86-64 CPU, zero AVX/FMA required).
+// All memory accesses use unaligned `movdqu`/`movups`/`movupd` (zero penalty on modern x86-64
+// and safe with 8-byte-aligned Dunder heap array payloads).
+//
+// Supported canonical counted loops (`for i in 0..N`):
+//   1. SSE_I64_SUM: Contiguous `i64` sum reduction (8 x i64/iter via `movdqu` + `paddq`;
+//      checked mode adds exact biased-unsigned `u = v + 2^51` range guard covering
+//      [-2^51, 2^51 - 1] with chunk-end `(or_chk >> 52) == 0` check and exact chunk-start
+//      scalar fallback for out-of-range values or overflow traps).
+//   2. SSE_FP_ELEMWISE: Contiguous `f32`/`f64` elementwise loops (`+`, `-`, `*`, `/`, unary `-`,
+//      up to 6 base buffers and 4 broadcast scalars, 2x-unrolled = 8 f32 or 4 f64 per iter,
+//      runtime non-overlap alias check, exact scalar tail loop).
+//   3. SSE_FP_AOS_STRIDED: Contiguous AoS 2-field or 4-field `f32`/`f64` struct loops:
+//      - Fast 2x-unrolled pair-parallel path for symmetric 4-field `f32` AoS structs
+//        (4 structs = 64B/iter using `movhlps`/`movlhps` + `movlps`/`movhps`, only 1 shuffle/pt).
+//      - General SSE2 deinterleave/reinterleave paths for arbitrary 2-field and 4-field `f32`/`f64`.
+
+import ..ssa.ssa_ir as ssa
+import x86_enc as x64
+import loop_vec as lv
+
+pub const SSE_NONE: i32           = lv.VEC_NONE
+pub const SSE_I64_SUM: i32        = lv.VEC_I64_SUM
+pub const SSE_FP_ELEMWISE: i32    = lv.VEC_FP_ELEMWISE
+pub const SSE_FP_AOS_STRIDED: i32 = lv.VEC_FP_AOS_STRIDED
+
+pub const AOS_MODE_GENERAL: i32   = 0
+pub const AOS_MODE_PAIR_F32: i32  = 1
+
+// Fixed working GP registers (all saved/restored by caller wrapper around the vector loop).
+// Never overlap RSP(4), RBP(5), SCRATCH_A(R10=10), SCRATCH_B(R11=11).
+pub const W0: i32 = x64.RAX
+pub const W1: i32 = x64.RCX
+pub const W2: i32 = x64.RDX
+pub const W3: i32 = x64.RSI
+pub const W4: i32 = x64.RDI
+pub const W5: i32 = x64.R8
+pub const W6: i32 = x64.R9
+pub const W7: i32 = x64.RBX
+
+const SCRATCH_A: i32 = x64.R10
+const SCRATCH_B: i32 = x64.R11
+
+pub fn gp_work_reg(i: i32) -> i32 {
+    if i == 0 { return W0 }
+    if i == 1 { return W1 }
+    if i == 2 { return W2 }
+    if i == 3 { return W3 }
+    if i == 4 { return W4 }
+    if i == 5 { return W5 }
+    if i == 6 { return W6 }
+    W7
+}
+
+pub struct SseLoopPlan {
+    kind: i32,
+    body: i32,
+    idx_v: i32,
+    lim_v: i32,
+    idx_ty: i32,
+    // Shape 1 (i64 sum)
+    acc_v: i32,
+    sum_base_v: i32,
+    checked_sum: bool,
+    // Shapes 2 & 3 (f32/f64 elementwise & AoS strided)
+    is_f64: bool,
+    n_fields: i32,
+    aos_mode: i32,
+    pair_lo_written: bool,
+    pair_hi_written: bool,
+    has_neg: bool,
+    has_div: bool,
+    min_elems: i64,
+    bases: []i32,
+    base_written: []bool,
+    scalars: []i32,
+    vops: []lv.VecOp,
+}
+
+fn empty_plan() -> SseLoopPlan {
+    SseLoopPlan {
+        kind: SSE_NONE,
+        body: -1,
+        idx_v: -1,
+        lim_v: -1,
+        idx_ty: -1,
+        acc_v: -1,
+        sum_base_v: -1,
+        checked_sum: false,
+        is_f64: false,
+        n_fields: 0,
+        aos_mode: AOS_MODE_GENERAL,
+        pair_lo_written: false,
+        pair_hi_written: false,
+        has_neg: false,
+        has_div: false,
+        min_elems: 0,
+        bases: [],
+        base_written: [],
+        scalars: [],
+        vops: [],
+    }
+}
+
+fn find_scalar_idx(scalars: &[]i32, v: i32) -> i32 {
+    for si in 0..scalars.len {
+        if scalars[si] == v { return si }
+    }
+    -1
+}
+
+// Detect symmetric 4-field f32 AoS loops where lanes {0,2} and {1,3} execute identical
+// independent chains (e.g. `p.x += p.dx * dt; p.y += p.dy * dt`).
+// Returns (matched, pair_lo_written, pair_hi_written, vops_for_single_pair_chain).
+fn detect_f32_4field_pair_ops(lp: &lv.LoopVecPlan) -> (bool, bool, bool, []lv.VecOp) {
+    if lp.n_fields != 4 || lp.is_f64 { return (false, false, false, []) }
+    n_ops := lp.raw_kind.len
+    mut val_ids: []i32 = []
+    mut val_lane: []i32 = []
+    mut val_pos: []i32 = []
+
+    mut e_kind: []i32 = []
+    mut e_pf: []i32 = []
+    mut e_a: []i32 = []
+    mut e_b: []i32 = []
+    mut e_res: []i32 = []
+
+    mut o_kind: []i32 = []
+    mut o_pf: []i32 = []
+    mut o_a: []i32 = []
+    mut o_b: []i32 = []
+
+    mut lo_wr := false
+    mut hi_wr := false
+
+    for oi in 0..n_ops {
+        rk := lp.raw_kind[oi]
+        rb := lp.raw_base[oi]
+        ra := lp.raw_a[oi]
+        rbb := lp.raw_b[oi]
+        rr := lp.raw_res[oi]
+
+        mut lane := -1
+        mut pf := -1
+        mut a_pos := -999
+        mut b_pos := -999
+
+        if rk == 1 {
+            lane = rb % 2
+            pf = rb / 2
+            a_pos = -1
+            b_pos = -1
+        } else if rk == 2 {
+            lane = rb % 2
+            pf = rb / 2
+            mut a_lane := -1
+            for ui in 0..val_ids.len {
+                if val_ids[ui] == ra { a_lane = val_lane[ui]; a_pos = val_pos[ui]; break }
+            }
+            if a_lane != lane { return (false, false, false, []) }
+            b_pos = -1
+            if pf == 0 { lo_wr = true } else { hi_wr = true }
+        } else {
+            // Binary or Unary Neg
+            mut a_lane := -1
+            if ra >= 0 {
+                for ui in 0..val_ids.len {
+                    if val_ids[ui] == ra { a_lane = val_lane[ui]; a_pos = val_pos[ui]; break }
+                }
+                if a_lane < 0 {
+                    si := find_scalar_idx(&lp.scalars, ra)
+                    if si < 0 { return (false, false, false, []) }
+                    a_pos = -(si + 2)
+                }
+            } else {
+                a_pos = -1
+            }
+            mut b_lane := -1
+            if rbb >= 0 {
+                for ui in 0..val_ids.len {
+                    if val_ids[ui] == rbb { b_lane = val_lane[ui]; b_pos = val_pos[ui]; break }
+                }
+                if b_lane < 0 {
+                    si := find_scalar_idx(&lp.scalars, rbb)
+                    if si < 0 { return (false, false, false, []) }
+                    b_pos = -(si + 2)
+                }
+            } else {
+                b_pos = -1
+            }
+            if a_lane >= 0 && b_lane >= 0 {
+                if a_lane != b_lane { return (false, false, false, []) }
+                lane = a_lane
+            } else if a_lane >= 0 {
+                lane = a_lane
+            } else if b_lane >= 0 {
+                lane = b_lane
+            } else {
+                return (false, false, false, [])
+            }
+        }
+
+        if lane == 0 {
+            cidx := e_kind.len
+            e_kind.push(rk); e_pf.push(pf); e_a.push(a_pos); e_b.push(b_pos)
+            e_res.push(if rr >= 0 { cidx } else { -1 })
+            if rr >= 0 { val_ids.push(rr); val_lane.push(0); val_pos.push(cidx) }
+        } else {
+            cidx := o_kind.len
+            o_kind.push(rk); o_pf.push(pf); o_a.push(a_pos); o_b.push(b_pos)
+            if rr >= 0 { val_ids.push(rr); val_lane.push(1); val_pos.push(cidx) }
+        }
+    }
+
+    if e_kind.len == 0 || e_kind.len != o_kind.len { return (false, false, false, []) }
+    for k in 0..e_kind.len {
+        if e_kind[k] != o_kind[k] || e_pf[k] != o_pf[k] || e_a[k] != o_a[k] || e_b[k] != o_b[k] {
+            return (false, false, false, [])
+        }
+    }
+
+    // Remap synthetic chain operands to non-overlapping IDs (chain ops: 0..K-1; scalars: K..K+S-1)
+    k_len := e_kind.len
+    mut syn_scalars: []i32 = []
+    for si in 0..lp.scalars.len { syn_scalars.push(k_len + si) }
+    mut syn_a: []i32 = []
+    mut syn_b: []i32 = []
+    for k in 0..k_len {
+        if e_a[k] <= -2 { syn_a.push(k_len + (-e_a[k] - 2)) } else { syn_a.push(e_a[k]) }
+        if e_b[k] <= -2 { syn_b.push(k_len + (-e_b[k] - 2)) } else { syn_b.push(e_b[k]) }
+    }
+    // Half 0 uses XMM0=P_lo, XMM1=P_hi, XMM2..XMM4=temps (3 temps); Half 1 uses +5 (XMM5..XMM9)!
+    (ok, vops) := lv.alloc_vec_ops(&e_kind, &e_pf, &syn_a, &syn_b, &e_res, &syn_scalars, 0, 2, 3, true, 2)
+    if !ok { return (false, false, false, []) }
+    (true, lo_wr, hi_wr, move vops)
+}
+
+pub fn analyze_loop(f: &ssa.SsaFunc, h: i32, pred_cnt: &[]i32) -> SseLoopPlan {
+    lp := lv.analyze_loop(&f, h, &pred_cnt)
+    if lp.kind == lv.VEC_NONE { return empty_plan() }
+
+    if lp.kind == lv.VEC_I64_SUM {
+        mut p := empty_plan()
+        p.kind = SSE_I64_SUM
+        p.body = lp.body
+        p.idx_v = lp.idx_v
+        p.lim_v = lp.lim_v
+        p.idx_ty = lp.idx_ty
+        p.acc_v = lp.acc_v
+        p.sum_base_v = lp.sum_base_v
+        p.checked_sum = lp.checked_sum
+        p.min_elems = 8
+        return p
+    }
+
+    mut has_neg := false
+    mut has_div := false
+    for oi in 0..lp.raw_kind.len {
+        if lp.raw_kind[oi] == 6 { has_neg = true }
+        if lp.raw_kind[oi] == 7 { has_div = true }
+    }
+
+    if lp.kind == lv.VEC_FP_ELEMWISE {
+        // Half 0: XMM0..XMM4 (5 regs); Half 1: XMM5..XMM9 (5 regs); XMM10=tmp; XMM11=sign; XMM12..15=scalars
+        (ok_alloc, vops) := lv.alloc_vec_ops(&lp.raw_kind, &lp.raw_base, &lp.raw_a, &lp.raw_b, &lp.raw_res, &lp.scalars, 0, 0, 5, false, 0)
+        if !ok_alloc { return empty_plan() }
+        mut p := empty_plan()
+        p.kind = SSE_FP_ELEMWISE
+        p.body = lp.body
+        p.idx_v = lp.idx_v
+        p.lim_v = lp.lim_v
+        p.idx_ty = lp.idx_ty
+        p.is_f64 = lp.is_f64
+        p.has_neg = has_neg
+        p.has_div = has_div
+        p.min_elems = if lp.is_f64 { 4 } else { 8 }
+        p.bases = move lp.bases
+        p.base_written = move lp.base_written
+        p.scalars = move lp.scalars
+        p.vops = move vops
+        return p
+    }
+
+    // Shape 3: AoS strided 2-field or 4-field f32/f64
+    nf := lp.n_fields
+    (pair_ok, lo_wr, hi_wr, pair_vops) := detect_f32_4field_pair_ops(&lp)
+    if pair_ok {
+        mut p := empty_plan()
+        p.kind = SSE_FP_AOS_STRIDED
+        p.body = lp.body
+        p.idx_v = lp.idx_v
+        p.lim_v = lp.lim_v
+        p.idx_ty = lp.idx_ty
+        p.is_f64 = false
+        p.n_fields = 4
+        p.aos_mode = AOS_MODE_PAIR_F32
+        p.pair_lo_written = lo_wr
+        p.pair_hi_written = hi_wr
+        p.has_neg = has_neg
+        p.has_div = has_div
+        p.min_elems = 4 // 4 points = 64B/iter
+        p.bases = move lp.bases
+        p.base_written = move lp.base_written
+        p.scalars = move lp.scalars
+        p.vops = move pair_vops
+        return p
+    }
+
+    // General AoS path: fields in XMM0..nf-1, temps in XMM(nf)..XMM9, XMM10=tmp, XMM11=sign, XMM12..15=scalars
+    (ok_gen, gen_vops) := lv.alloc_vec_ops(&lp.raw_kind, &lp.raw_base, &lp.raw_a, &lp.raw_b, &lp.raw_res, &lp.scalars, 0, nf, 10 - nf, true, nf)
+    if !ok_gen { return empty_plan() }
+    mut p := empty_plan()
+    p.kind = SSE_FP_AOS_STRIDED
+    p.body = lp.body
+    p.idx_v = lp.idx_v
+    p.lim_v = lp.lim_v
+    p.idx_ty = lp.idx_ty
+    p.is_f64 = lp.is_f64
+    p.n_fields = nf
+    p.aos_mode = AOS_MODE_GENERAL
+    p.has_neg = has_neg
+    p.min_elems = if lp.is_f64 { 2 } else { 4 }
+    p.bases = move lp.bases
+    p.base_written = move lp.base_written
+    p.scalars = move lp.scalars
+    p.vops = move gen_vops
+    p
+}
+
+// --- Shared 2-address SSE2 ALU Helpers ---
+
+fn emit_load_sign_mask(b: &mut x64.X86Buf, is_f64: bool, dst_xmm: i32) {
+    if is_f64 {
+        x64.mov_imm(&mut b, true, SCRATCH_A, i64(1).shl(63))
+        x64.mov_gp_to_xmm(&mut b, true, dst_xmm, SCRATCH_A)
+        x64.punpcklqdq_rr(&mut b, dst_xmm, dst_xmm)
+    } else {
+        x64.mov_imm(&mut b, false, SCRATCH_A, i64(1).shl(31))
+        x64.mov_gp_to_xmm(&mut b, false, dst_xmm, SCRATCH_A)
+        x64.pshufd_rri(&mut b, dst_xmm, dst_xmm, 0)
+    }
+}
+
+fn emit_sse_binop(b: &mut x64.X86Buf, is_f64: bool, op_kind: i32, dst: i32, a: i32, br: i32, tmp: i32) {
+    opc := if op_kind == 3 { 0x58 }      // addps / addpd
+        else if op_kind == 4 { 0x5c }    // subps / subpd
+        else if op_kind == 5 { 0x59 }    // mulps / mulpd
+        else { 0x5e }                    // divps / divpd
+    is_comm := op_kind == 3 || op_kind == 5
+    if dst == a {
+        x64.sse_packed_rr(&mut b, is_f64, opc, dst, br)
+    } else if is_comm && dst == br {
+        x64.sse_packed_rr(&mut b, is_f64, opc, dst, a)
+    } else if dst == br {
+        // Non-commutative with dst == b: save b into tmp first!
+        x64.movaps_rr(&mut b, tmp, br)
+        x64.movaps_rr(&mut b, dst, a)
+        x64.sse_packed_rr(&mut b, is_f64, opc, dst, tmp)
+    } else {
+        x64.movaps_rr(&mut b, dst, a)
+        x64.sse_packed_rr(&mut b, is_f64, opc, dst, br)
+    }
+}
+
+fn emit_sse_neg(b: &mut x64.X86Buf, is_f64: bool, dst: i32, a: i32, sign_xmm: i32) {
+    if dst != a { x64.movaps_rr(&mut b, dst, a) }
+    if is_f64 { x64.xorpd_rr(&mut b, dst, sign_xmm) }
+    else { x64.xorps_rr(&mut b, dst, sign_xmm) }
+}
+
+// =========================================================================
+// Shape 1: Contiguous `i64` Sum Reduction (8 x i64/iter, SSE2 `paddq`)
+// =========================================================================
+// Entry: W0=idx, W1=rem (lim - idx >= 8), W2=base, W3=acc.
+// Exit:  W0=new_idx, W3=new_acc. Clobbers W0..W6, SCRATCH_A/B, XMM0..XMM10.
+pub fn emit_i64_sum_body(b: &mut x64.X86Buf, checked_sum: bool) {
+    lbl_chunk := x64.label(&mut b)
+    lbl_inner := x64.label(&mut b)
+    lbl_done := x64.label(&mut b)
+
+    if checked_sum {
+        // XMM6 = [2^19, 2^19, 2^19, 2^19] 32-bit bias for high-dword range guard:
+        // signed i64 v in [-2^51, 2^51 - 1]  <=>  hi32(v) in [-2^19, 2^19 - 1]
+        //                                    <=>  ((hi32(v) + 2^19) & 0xFFF00000) == 0!
+        x64.mov_imm(&mut b, false, SCRATCH_A, i64(1).shl(19))
+        x64.mov_gp_to_xmm(&mut b, false, x64.XMM6, SCRATCH_A)
+        x64.pshufd_rri(&mut b, x64.XMM6, x64.XMM6, 0)
+    }
+
+    x64.mark(&mut b, lbl_chunk)
+    x64.cmp_ri(&mut b, true, W1, 8)
+    _ := x64.jcc_lbl(&mut b, x64.CC_L, lbl_done)
+
+    if checked_sum {
+        // Require -2^62 <= acc < 2^62 (sign bit of (acc ^ (acc << 1)) == 0)
+        x64.mov_rr(&mut b, true, SCRATCH_A, W3)
+        x64.shl_imm(&mut b, true, SCRATCH_A, 1)
+        x64.xor_rr(&mut b, true, SCRATCH_A, W3)
+        x64.test_rr(&mut b, true, SCRATCH_A, SCRATCH_A)
+        _ := x64.jcc_lbl(&mut b, x64.CC_S, lbl_done)
+    }
+
+    // W4 = chunk_n = min(rem & ~7, 1024)
+    x64.mov_rr(&mut b, true, W4, W1)
+    x64.and_ri(&mut b, true, W4, -8)
+    x64.mov_imm(&mut b, true, SCRATCH_A, 1024)
+    x64.cmp_rr(&mut b, true, W4, SCRATCH_A)
+    x64.cmovcc(&mut b, true, x64.CC_A, W4, SCRATCH_A)
+
+    // W5 = base + idx * 8, W6 = chunk_n
+    x64.lea_sib(&mut b, W5, W2, W0, 8, 0)
+    x64.mov_rr(&mut b, true, W6, W4)
+
+    // Zero 4 vector accumulators XMM0..XMM3 (and 2 OR-check accumulators XMM4..XMM5)
+    x64.sse_packed_rr(&mut b, true, 0xef, x64.XMM0, x64.XMM0)
+    x64.sse_packed_rr(&mut b, true, 0xef, x64.XMM1, x64.XMM1)
+    x64.sse_packed_rr(&mut b, true, 0xef, x64.XMM2, x64.XMM2)
+    x64.sse_packed_rr(&mut b, true, 0xef, x64.XMM3, x64.XMM3)
+    if checked_sum {
+        x64.sse_packed_rr(&mut b, true, 0xef, x64.XMM4, x64.XMM4)
+        x64.sse_packed_rr(&mut b, true, 0xef, x64.XMM5, x64.XMM5)
+    }
+
+    // 16 x i64/iter fast inner loop when W6 >= 16, plus 8 x i64/iter tail
+    lbl_inner16 := x64.label(&mut b)
+    lbl_tail8 := x64.label(&mut b)
+    lbl_after_inner := x64.label(&mut b)
+    x64.cmp_ri(&mut b, true, W6, 16)
+    _ := x64.jcc_lbl(&mut b, x64.CC_L, lbl_tail8)
+
+    x64.align_nop(&mut b, 16)
+    x64.mark(&mut b, lbl_inner16)
+    // First 8 i64s ([W5 + 0..48])
+    x64.movdqu_load(&mut b, x64.XMM7, W5, 0)
+    x64.movdqu_load(&mut b, x64.XMM8, W5, 16)
+    x64.movdqu_load(&mut b, x64.XMM9, W5, 32)
+    x64.movdqu_load(&mut b, x64.XMM10, W5, 48)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM0, x64.XMM7)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM1, x64.XMM8)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM2, x64.XMM9)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM3, x64.XMM10)
+    if checked_sum {
+        // Pack 4 high dwords per shufps (p5), bias + 2^19 (paddd), OR into XMM4/XMM5
+        x64.shufps_rri(&mut b, false, x64.XMM7, x64.XMM8, 0xdd)
+        x64.shufps_rri(&mut b, false, x64.XMM9, x64.XMM10, 0xdd)
+        x64.sse_packed_rr(&mut b, true, 0xfe, x64.XMM7, x64.XMM6)
+        x64.sse_packed_rr(&mut b, true, 0xfe, x64.XMM9, x64.XMM6)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM4, x64.XMM7)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM5, x64.XMM9)
+    }
+    // Second 8 i64s ([W5 + 64..112])
+    x64.movdqu_load(&mut b, x64.XMM7, W5, 64)
+    x64.movdqu_load(&mut b, x64.XMM8, W5, 80)
+    x64.movdqu_load(&mut b, x64.XMM9, W5, 96)
+    x64.movdqu_load(&mut b, x64.XMM10, W5, 112)
+    x64.add_ri(&mut b, true, W5, 128)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM0, x64.XMM7)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM1, x64.XMM8)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM2, x64.XMM9)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM3, x64.XMM10)
+    if checked_sum {
+        x64.shufps_rri(&mut b, false, x64.XMM7, x64.XMM8, 0xdd)
+        x64.shufps_rri(&mut b, false, x64.XMM9, x64.XMM10, 0xdd)
+        x64.sse_packed_rr(&mut b, true, 0xfe, x64.XMM7, x64.XMM6)
+        x64.sse_packed_rr(&mut b, true, 0xfe, x64.XMM9, x64.XMM6)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM4, x64.XMM7)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM5, x64.XMM9)
+    }
+    x64.sub_ri(&mut b, true, W6, 16)
+    x64.cmp_ri(&mut b, true, W6, 16)
+    _ := x64.jcc_lbl(&mut b, x64.CC_GE, lbl_inner16)
+
+    x64.mark(&mut b, lbl_tail8)
+    x64.test_rr(&mut b, true, W6, W6)
+    _ := x64.jcc_lbl(&mut b, x64.CC_E, lbl_after_inner)
+    x64.mark(&mut b, lbl_inner)
+    x64.movdqu_load(&mut b, x64.XMM7, W5, 0)
+    x64.movdqu_load(&mut b, x64.XMM8, W5, 16)
+    x64.movdqu_load(&mut b, x64.XMM9, W5, 32)
+    x64.movdqu_load(&mut b, x64.XMM10, W5, 48)
+    x64.add_ri(&mut b, true, W5, 64)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM0, x64.XMM7)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM1, x64.XMM8)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM2, x64.XMM9)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM3, x64.XMM10)
+    if checked_sum {
+        x64.shufps_rri(&mut b, false, x64.XMM7, x64.XMM8, 0xdd)
+        x64.shufps_rri(&mut b, false, x64.XMM9, x64.XMM10, 0xdd)
+        x64.sse_packed_rr(&mut b, true, 0xfe, x64.XMM7, x64.XMM6)
+        x64.sse_packed_rr(&mut b, true, 0xfe, x64.XMM9, x64.XMM6)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM4, x64.XMM7)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM5, x64.XMM9)
+    }
+    x64.sub_ri(&mut b, true, W6, 8)
+    _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_inner)
+
+    x64.mark(&mut b, lbl_after_inner)
+    if checked_sum {
+        // Verify bits 20..31 of every biased hi32 dword are 0 (exact [-2^51, 2^51 - 1] check!)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM4, x64.XMM5)
+        x64.pshufd_rri(&mut b, x64.XMM5, x64.XMM4, 0x4E)
+        x64.sse_packed_rr(&mut b, true, 0xeb, x64.XMM4, x64.XMM5)
+        x64.mov_xmm_to_gp(&mut b, true, SCRATCH_A, x64.XMM4)
+        mask_hi12: i64 = i64(-1).shl(52).bit_or(i64(0xfff00000)) // 0xFFF00000FFF00000
+        x64.mov_imm(&mut b, true, SCRATCH_B, mask_hi12)
+        x64.test_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+        _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_done)
+    }
+
+    // Horizontal sum of XMM0..XMM3 -> SCRATCH_A (direct unbiased sum!)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM0, x64.XMM1)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM2, x64.XMM3)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM0, x64.XMM2)
+    x64.pshufd_rri(&mut b, x64.XMM1, x64.XMM0, 0x4E)
+    x64.sse_packed_rr(&mut b, true, 0xd4, x64.XMM0, x64.XMM1)
+    x64.mov_xmm_to_gp(&mut b, true, SCRATCH_A, x64.XMM0)
+    x64.add_rr(&mut b, true, W3, SCRATCH_A)
+    x64.add_rr(&mut b, true, W0, W4)
+    x64.sub_rr(&mut b, true, W1, W4)
+    _ := x64.jmp_lbl(&mut b, lbl_chunk)
+
+    x64.mark(&mut b, lbl_done)
+}
+
+// =========================================================================
+// Shape 2: Contiguous `f32`/`f64` Elementwise Loop (2x unrolled, SSE2)
+// =========================================================================
+// Entry: W7=idx, W6=rem (>= unroll_elems), W0..W(n-1)=unoffset base ptrs,
+//        XMM12..XMM(12+s-1)=broadcast scalars.
+// Exit:  W7=new_idx (or unchanged if alias overlap -> jumps to lbl_abort).
+pub fn emit_fp_elemwise_body(b: &mut x64.X86Buf, plan: &SseLoopPlan, lbl_abort: i32) {
+    is_f64 := plan.is_f64
+    elem_scale := if is_f64 { 8 } else { 4 }
+    elem_sh := if is_f64 { 3 } else { 2 }
+    unroll_sh := if is_f64 { 2 } else { 3 } // 4 f64 or 8 f32 per iter
+
+    // Offset every base ptr by idx * elem_sz
+    for bi in 0..plan.bases.len {
+        bp := gp_work_reg(bi)
+        x64.lea_sib(&mut b, bp, bp, W7, elem_scale, 0)
+    }
+
+    // Runtime pairwise non-overlap check covering all remaining elements (rem << elem_sh)
+    x64.mov_rr(&mut b, true, SCRATCH_A, W6)
+    x64.shl_imm(&mut b, true, SCRATCH_A, elem_sh)
+    for wi in 0..plan.bases.len {
+        if !plan.base_written[wi] { continue }
+        rw := gp_work_reg(wi)
+        for pi in 0..plan.bases.len {
+            if pi == wi { continue }
+            if plan.base_written[pi] && pi < wi { continue }
+            rp := gp_work_reg(pi)
+            lbl_ok := x64.label(&mut b)
+            x64.lea_sib(&mut b, SCRATCH_B, rw, SCRATCH_A, 1, 0)
+            x64.cmp_rr(&mut b, true, SCRATCH_B, rp)
+            _ := x64.jcc_lbl(&mut b, x64.CC_BE, lbl_ok)
+            x64.lea_sib(&mut b, SCRATCH_B, rp, SCRATCH_A, 1, 0)
+            x64.cmp_rr(&mut b, true, SCRATCH_B, rw)
+            _ := x64.jcc_lbl(&mut b, x64.CC_A, lbl_abort)
+            x64.mark(&mut b, lbl_ok)
+        }
+    }
+
+    if plan.has_neg {
+        emit_load_sign_mask(&mut b, is_f64, x64.XMM11)
+    }
+
+    // For f32 without division, peel 2 elements (8B) when base[0] % 16 == 8 (standard 24B Dunder
+    // array header!) so all 16B movups loads/stores are 16B-aligned with zero cache-line splits!
+    if !is_f64 && !plan.has_div {
+        lbl_no_peel := x64.label(&mut b)
+        x64.mov_rr(&mut b, false, SCRATCH_A, W0)
+        x64.and_ri(&mut b, false, SCRATCH_A, 15)
+        x64.cmp_ri(&mut b, false, SCRATCH_A, 8)
+        _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_no_peel)
+        x64.cmp_ri(&mut b, true, W6, 10)
+        _ := x64.jcc_lbl(&mut b, x64.CC_L, lbl_no_peel)
+        for oi in 0..plan.vops.len {
+            op := plan.vops[oi]
+            if op.kind == 1 {
+                // movsd loads 64 bits (2 x f32) and zeros upper 64 bits (zero false dep!)
+                x64.movs_load(&mut b, true, op.dst_vreg, gp_work_reg(op.base_idx), 0)
+            } else if op.kind == 2 {
+                x64.movlps_store(&mut b, gp_work_reg(op.base_idx), 0, op.a_vreg)
+            } else if op.kind == 3 || op.kind == 4 || op.kind == 5 {
+                a0 := if op.a_vreg >= 0 { op.a_vreg } else { 12 + (-op.a_vreg - 1) }
+                b0 := if op.b_vreg >= 0 { op.b_vreg } else { 12 + (-op.b_vreg - 1) }
+                emit_sse_binop(&mut b, false, op.kind, op.dst_vreg, a0, b0, x64.XMM10)
+            } else if op.kind == 6 {
+                emit_sse_neg(&mut b, false, op.dst_vreg, op.a_vreg, x64.XMM11)
+            }
+        }
+        for bi in 0..plan.bases.len {
+            x64.add_ri(&mut b, true, gp_work_reg(bi), 8)
+        }
+        x64.add_ri(&mut b, true, W7, 2)
+        x64.sub_ri(&mut b, true, W6, 2)
+        x64.mark(&mut b, lbl_no_peel)
+    }
+
+    // W6 = iters = rem >> unroll_sh; W7 = idx + (iters << unroll_sh)
+    x64.shr_imm(&mut b, true, W6, unroll_sh)
+    x64.mov_rr(&mut b, true, SCRATCH_A, W6)
+    x64.shl_imm(&mut b, true, SCRATCH_A, unroll_sh)
+    x64.add_rr(&mut b, true, W7, SCRATCH_A)
+
+    lbl_vloop := x64.label(&mut b)
+    x64.align_nop(&mut b, 16)
+    x64.mark(&mut b, lbl_vloop)
+    for oi in 0..plan.vops.len {
+        op := plan.vops[oi]
+        if op.kind == 1 {
+            bp := gp_work_reg(op.base_idx)
+            x64.movups_load(&mut b, is_f64, op.dst_vreg, bp, 0)
+            x64.movups_load(&mut b, is_f64, op.dst_vreg + 5, bp, 16)
+        } else if op.kind == 2 {
+            bp := gp_work_reg(op.base_idx)
+            x64.movups_store(&mut b, is_f64, bp, 0, op.a_vreg)
+            x64.movups_store(&mut b, is_f64, bp, 16, op.a_vreg + 5)
+        } else if op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 7 {
+            a0 := if op.a_vreg >= 0 { op.a_vreg } else { 12 + (-op.a_vreg - 1) }
+            b0 := if op.b_vreg >= 0 { op.b_vreg } else { 12 + (-op.b_vreg - 1) }
+            a1 := if op.a_vreg >= 0 { op.a_vreg + 5 } else { 12 + (-op.a_vreg - 1) }
+            b1 := if op.b_vreg >= 0 { op.b_vreg + 5 } else { 12 + (-op.b_vreg - 1) }
+            emit_sse_binop(&mut b, is_f64, op.kind, op.dst_vreg, a0, b0, x64.XMM10)
+            emit_sse_binop(&mut b, is_f64, op.kind, op.dst_vreg + 5, a1, b1, x64.XMM10)
+        } else if op.kind == 6 {
+            emit_sse_neg(&mut b, is_f64, op.dst_vreg, op.a_vreg, x64.XMM11)
+            emit_sse_neg(&mut b, is_f64, op.dst_vreg + 5, op.a_vreg + 5, x64.XMM11)
+        }
+    }
+    for bi in 0..plan.bases.len {
+        x64.add_ri(&mut b, true, gp_work_reg(bi), 32)
+    }
+    x64.sub_ri(&mut b, true, W6, 1)
+    _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_vloop)
+}
+
+// =========================================================================
+// Shape 3: Contiguous AoS Strided 2-Field & 4-Field `f32`/`f64` (SSE2)
+// =========================================================================
+// Entry: W7=idx, W6=rem (>= plan.min_elems), W0=base_ptr, XMM12..=broadcast scalars.
+// Exit:  W7=new_idx.
+pub fn emit_fp_aos_body(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    is_f64 := plan.is_f64
+    nf := plan.n_fields
+    stride_sh := (if is_f64 { 3 } else { 2 }) + (if nf == 4 { 2 } else { 1 })
+
+    // W0 = base + (idx << stride_sh)
+    x64.mov_rr(&mut b, true, SCRATCH_A, W7)
+    x64.shl_imm(&mut b, true, SCRATCH_A, stride_sh)
+    x64.add_rr(&mut b, true, W0, SCRATCH_A)
+
+    if plan.has_neg {
+        emit_load_sign_mask(&mut b, is_f64, x64.XMM11)
+    }
+
+    // Fast path: 2x-unrolled packed pair-parallel 4-field f32 (4 points = 64B/iter).
+    if plan.aos_mode == AOS_MODE_PAIR_F32 {
+        // W6 = iters = rem >> 2; W7 = idx + (iters << 2)
+        x64.shr_imm(&mut b, true, W6, 2)
+        x64.mov_rr(&mut b, true, SCRATCH_A, W6)
+        x64.shl_imm(&mut b, true, SCRATCH_A, 2)
+        x64.add_rr(&mut b, true, W7, SCRATCH_A)
+
+        lbl_ploop := x64.label(&mut b)
+        x64.align_nop(&mut b, 16)
+        x64.mark(&mut b, lbl_ploop)
+
+        // Load 4 points (64B) and pack into Half 0 (XMM0=P_lo, XMM1=P_hi) & Half 1 (XMM5=P_lo, XMM6=P_hi)
+        x64.movups_load(&mut b, false, x64.XMM0, W0, 0)
+        x64.movups_load(&mut b, false, x64.XMM1, W0, 16)
+        x64.movups_load(&mut b, false, x64.XMM5, W0, 32)
+        x64.movups_load(&mut b, false, x64.XMM6, W0, 48)
+        x64.movaps_rr(&mut b, x64.XMM10, x64.XMM1)
+        x64.movhlps_rr(&mut b, x64.XMM1, x64.XMM0)
+        x64.movlhps_rr(&mut b, x64.XMM0, x64.XMM10)
+        x64.movaps_rr(&mut b, x64.XMM10, x64.XMM6)
+        x64.movhlps_rr(&mut b, x64.XMM6, x64.XMM5)
+        x64.movlhps_rr(&mut b, x64.XMM5, x64.XMM10)
+
+        for oi in 0..plan.vops.len {
+            op := plan.vops[oi]
+            if op.kind == 1 {
+                if op.dst_vreg != op.base_idx {
+                    x64.movaps_rr(&mut b, op.dst_vreg, op.base_idx)
+                    x64.movaps_rr(&mut b, op.dst_vreg + 5, op.base_idx + 5)
+                }
+            } else if op.kind == 2 {
+                a0 := if op.a_vreg >= 0 { op.a_vreg } else { 12 + (-op.a_vreg - 1) }
+                a1 := if op.a_vreg >= 0 { op.a_vreg + 5 } else { 12 + (-op.a_vreg - 1) }
+                if a0 != op.dst_vreg { x64.movaps_rr(&mut b, op.dst_vreg, a0) }
+                if a1 != op.dst_vreg + 5 { x64.movaps_rr(&mut b, op.dst_vreg + 5, a1) }
+            } else if op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 7 {
+                a0 := if op.a_vreg >= 0 { op.a_vreg } else { 12 + (-op.a_vreg - 1) }
+                b0 := if op.b_vreg >= 0 { op.b_vreg } else { 12 + (-op.b_vreg - 1) }
+                a1 := if op.a_vreg >= 0 { op.a_vreg + 5 } else { 12 + (-op.a_vreg - 1) }
+                b1 := if op.b_vreg >= 0 { op.b_vreg + 5 } else { 12 + (-op.b_vreg - 1) }
+                emit_sse_binop(&mut b, false, op.kind, op.dst_vreg, a0, b0, x64.XMM10)
+                emit_sse_binop(&mut b, false, op.kind, op.dst_vreg + 5, a1, b1, x64.XMM10)
+            } else if op.kind == 6 {
+                emit_sse_neg(&mut b, false, op.dst_vreg, op.a_vreg, x64.XMM11)
+                emit_sse_neg(&mut b, false, op.dst_vreg + 5, op.a_vreg + 5, x64.XMM11)
+            }
+        }
+
+        if plan.pair_lo_written {
+            x64.movlps_store(&mut b, W0, 0, x64.XMM0)
+            x64.movhps_store(&mut b, W0, 16, x64.XMM0)
+            x64.movlps_store(&mut b, W0, 32, x64.XMM5)
+            x64.movhps_store(&mut b, W0, 48, x64.XMM5)
+        }
+        if plan.pair_hi_written {
+            x64.movlps_store(&mut b, W0, 8, x64.XMM1)
+            x64.movhps_store(&mut b, W0, 24, x64.XMM1)
+            x64.movlps_store(&mut b, W0, 40, x64.XMM6)
+            x64.movhps_store(&mut b, W0, 56, x64.XMM6)
+        }
+        x64.add_ri(&mut b, true, W0, 64)
+        x64.sub_ri(&mut b, true, W6, 1)
+        _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_ploop)
+        return
+    }
+
+    // General AoS path: 2 f64 or 4 f32 structs per iter
+    lanes_sh := if is_f64 { 1 } else { 2 }
+    step_bytes: i64 = i64(16 * nf)
+    x64.shr_imm(&mut b, true, W6, lanes_sh)
+    x64.mov_rr(&mut b, true, SCRATCH_A, W6)
+    x64.shl_imm(&mut b, true, SCRATCH_A, lanes_sh)
+    x64.add_rr(&mut b, true, W7, SCRATCH_A)
+
+    lbl_gloop := x64.label(&mut b)
+    x64.align_nop(&mut b, 16)
+    x64.mark(&mut b, lbl_gloop)
+
+    // Deinterleave AoS into field regs XMM0..XMM(nf-1)
+    if nf == 4 && !is_f64 {
+        x64.movups_load(&mut b, false, x64.XMM0, W0, 0)
+        x64.movups_load(&mut b, false, x64.XMM1, W0, 16)
+        x64.movups_load(&mut b, false, x64.XMM2, W0, 32)
+        x64.movups_load(&mut b, false, x64.XMM3, W0, 48)
+        x64.movaps_rr(&mut b, x64.XMM4, x64.XMM0)
+        x64.unpcklps_rr(&mut b, false, x64.XMM4, x64.XMM1) // [a0,a1,b0,b1]
+        x64.movaps_rr(&mut b, x64.XMM5, x64.XMM2)
+        x64.unpcklps_rr(&mut b, false, x64.XMM5, x64.XMM3) // [a2,a3,b2,b3]
+        x64.movaps_rr(&mut b, x64.XMM6, x64.XMM0)
+        x64.unpckhps_rr(&mut b, false, x64.XMM6, x64.XMM1) // [c0,c1,d0,d1]
+        x64.movaps_rr(&mut b, x64.XMM7, x64.XMM2)
+        x64.unpckhps_rr(&mut b, false, x64.XMM7, x64.XMM3) // [c2,c3,d2,d3]
+        x64.movaps_rr(&mut b, x64.XMM0, x64.XMM4)
+        x64.movlhps_rr(&mut b, x64.XMM0, x64.XMM5)         // f0 = [a0,a1,a2,a3]
+        x64.movaps_rr(&mut b, x64.XMM1, x64.XMM5)
+        x64.movhlps_rr(&mut b, x64.XMM1, x64.XMM4)         // f1 = [b0,b1,b2,b3]
+        x64.movaps_rr(&mut b, x64.XMM2, x64.XMM6)
+        x64.movlhps_rr(&mut b, x64.XMM2, x64.XMM7)         // f2 = [c0,c1,c2,c3]
+        x64.movaps_rr(&mut b, x64.XMM3, x64.XMM7)
+        x64.movhlps_rr(&mut b, x64.XMM3, x64.XMM6)         // f3 = [d0,d1,d2,d3]
+    } else if nf == 4 && is_f64 {
+        x64.movups_load(&mut b, true, x64.XMM4, W0, 0)     // [a0,b0]
+        x64.movups_load(&mut b, true, x64.XMM5, W0, 16)    // [c0,d0]
+        x64.movups_load(&mut b, true, x64.XMM6, W0, 32)    // [a1,b1]
+        x64.movups_load(&mut b, true, x64.XMM7, W0, 48)    // [c1,d1]
+        x64.movaps_rr(&mut b, x64.XMM0, x64.XMM4)
+        x64.unpcklps_rr(&mut b, true, x64.XMM0, x64.XMM6)  // [a0,a1]
+        x64.movaps_rr(&mut b, x64.XMM1, x64.XMM4)
+        x64.unpckhps_rr(&mut b, true, x64.XMM1, x64.XMM6)  // [b0,b1]
+        x64.movaps_rr(&mut b, x64.XMM2, x64.XMM5)
+        x64.unpcklps_rr(&mut b, true, x64.XMM2, x64.XMM7)  // [c0,c1]
+        x64.movaps_rr(&mut b, x64.XMM3, x64.XMM5)
+        x64.unpckhps_rr(&mut b, true, x64.XMM3, x64.XMM7)  // [d0,d1]
+    } else if nf == 2 && !is_f64 {
+        x64.movups_load(&mut b, false, x64.XMM4, W0, 0)    // [a0,b0,a1,b1]
+        x64.movups_load(&mut b, false, x64.XMM5, W0, 16)   // [a2,b2,a3,b3]
+        x64.movaps_rr(&mut b, x64.XMM0, x64.XMM4)
+        x64.shufps_rri(&mut b, false, x64.XMM0, x64.XMM5, 0x88) // [a0,a1,a2,a3]
+        x64.movaps_rr(&mut b, x64.XMM1, x64.XMM4)
+        x64.shufps_rri(&mut b, false, x64.XMM1, x64.XMM5, 0xDD) // [b0,b1,b2,b3]
+    } else {
+        // nf == 2 && is_f64
+        x64.movups_load(&mut b, true, x64.XMM4, W0, 0)     // [a0,b0]
+        x64.movups_load(&mut b, true, x64.XMM5, W0, 16)    // [a1,b1]
+        x64.movaps_rr(&mut b, x64.XMM0, x64.XMM4)
+        x64.unpcklps_rr(&mut b, true, x64.XMM0, x64.XMM5)  // [a0,a1]
+        x64.movaps_rr(&mut b, x64.XMM1, x64.XMM4)
+        x64.unpckhps_rr(&mut b, true, x64.XMM1, x64.XMM5)  // [b0,b1]
+    }
+
+    // Execute vector ops on fields XMM0..nf-1 and temps XMM(nf)..XMM9
+    for oi in 0..plan.vops.len {
+        op := plan.vops[oi]
+        if op.kind == 1 {
+            if op.dst_vreg != op.base_idx {
+                x64.movaps_rr(&mut b, op.dst_vreg, op.base_idx)
+            }
+        } else if op.kind == 2 {
+            a0 := if op.a_vreg >= 0 { op.a_vreg } else { 12 + (-op.a_vreg - 1) }
+            if a0 != op.dst_vreg { x64.movaps_rr(&mut b, op.dst_vreg, a0) }
+        } else if op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 7 {
+            a0 := if op.a_vreg >= 0 { op.a_vreg } else { 12 + (-op.a_vreg - 1) }
+            b0 := if op.b_vreg >= 0 { op.b_vreg } else { 12 + (-op.b_vreg - 1) }
+            emit_sse_binop(&mut b, is_f64, op.kind, op.dst_vreg, a0, b0, x64.XMM10)
+        } else if op.kind == 6 {
+            emit_sse_neg(&mut b, is_f64, op.dst_vreg, op.a_vreg, x64.XMM11)
+        }
+    }
+
+    // Reinterleave and store back
+    if nf == 4 && !is_f64 {
+        x64.movaps_rr(&mut b, x64.XMM4, x64.XMM0)
+        x64.unpcklps_rr(&mut b, false, x64.XMM4, x64.XMM1)
+        x64.movaps_rr(&mut b, x64.XMM5, x64.XMM2)
+        x64.unpcklps_rr(&mut b, false, x64.XMM5, x64.XMM3)
+        x64.movaps_rr(&mut b, x64.XMM6, x64.XMM0)
+        x64.unpckhps_rr(&mut b, false, x64.XMM6, x64.XMM1)
+        x64.movaps_rr(&mut b, x64.XMM7, x64.XMM2)
+        x64.unpckhps_rr(&mut b, false, x64.XMM7, x64.XMM3)
+        x64.movaps_rr(&mut b, x64.XMM0, x64.XMM4)
+        x64.movlhps_rr(&mut b, x64.XMM0, x64.XMM5)
+        x64.movaps_rr(&mut b, x64.XMM1, x64.XMM5)
+        x64.movhlps_rr(&mut b, x64.XMM1, x64.XMM4)
+        x64.movaps_rr(&mut b, x64.XMM2, x64.XMM6)
+        x64.movlhps_rr(&mut b, x64.XMM2, x64.XMM7)
+        x64.movaps_rr(&mut b, x64.XMM3, x64.XMM7)
+        x64.movhlps_rr(&mut b, x64.XMM3, x64.XMM6)
+        x64.movups_store(&mut b, false, W0, 0, x64.XMM0)
+        x64.movups_store(&mut b, false, W0, 16, x64.XMM1)
+        x64.movups_store(&mut b, false, W0, 32, x64.XMM2)
+        x64.movups_store(&mut b, false, W0, 48, x64.XMM3)
+    } else if nf == 4 && is_f64 {
+        x64.movaps_rr(&mut b, x64.XMM4, x64.XMM0)
+        x64.unpcklps_rr(&mut b, true, x64.XMM4, x64.XMM1)
+        x64.movups_store(&mut b, true, W0, 0, x64.XMM4)
+        x64.movaps_rr(&mut b, x64.XMM5, x64.XMM2)
+        x64.unpcklps_rr(&mut b, true, x64.XMM5, x64.XMM3)
+        x64.movups_store(&mut b, true, W0, 16, x64.XMM5)
+        x64.movaps_rr(&mut b, x64.XMM6, x64.XMM0)
+        x64.unpckhps_rr(&mut b, true, x64.XMM6, x64.XMM1)
+        x64.movups_store(&mut b, true, W0, 32, x64.XMM6)
+        x64.movaps_rr(&mut b, x64.XMM7, x64.XMM2)
+        x64.unpckhps_rr(&mut b, true, x64.XMM7, x64.XMM3)
+        x64.movups_store(&mut b, true, W0, 48, x64.XMM7)
+    } else if nf == 2 && !is_f64 {
+        x64.movaps_rr(&mut b, x64.XMM4, x64.XMM0)
+        x64.unpcklps_rr(&mut b, false, x64.XMM4, x64.XMM1)
+        x64.movups_store(&mut b, false, W0, 0, x64.XMM4)
+        x64.movaps_rr(&mut b, x64.XMM5, x64.XMM0)
+        x64.unpckhps_rr(&mut b, false, x64.XMM5, x64.XMM1)
+        x64.movups_store(&mut b, false, W0, 16, x64.XMM5)
+    } else {
+        x64.movaps_rr(&mut b, x64.XMM4, x64.XMM0)
+        x64.unpcklps_rr(&mut b, true, x64.XMM4, x64.XMM1)
+        x64.movups_store(&mut b, true, W0, 0, x64.XMM4)
+        x64.movaps_rr(&mut b, x64.XMM5, x64.XMM0)
+        x64.unpckhps_rr(&mut b, true, x64.XMM5, x64.XMM1)
+        x64.movups_store(&mut b, true, W0, 16, x64.XMM5)
+    }
+
+    x64.add_ri(&mut b, true, W0, step_bytes)
+    x64.sub_ri(&mut b, true, W6, 1)
+    _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_gloop)
+}

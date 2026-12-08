@@ -27,6 +27,7 @@ import imports as native_imports
 import elf
 import pe
 import regalloc as ra
+import x86_sse
 
 // =========================================================================
 // Constants & Value Representations
@@ -104,6 +105,9 @@ pub struct RegAllocResult {
     val_const_int: []i64,
     val_remat_int: []i64,
     val_single_use: []bool,
+    live_starts: []i32,
+    live_ends: []i32,
+    inst_use_pt: []i32,
 }
 
 // =========================================================================
@@ -443,7 +447,12 @@ fn alloc_regs_for_func_with_scratch(types: &ht.SealedTypeTable, f: &ssa.SsaFunc,
             for pi in 0..blk.inst_len {
                 iid := f.block_insts[blk.inst_start + pi]
                 ins := &f.insts[iid]
-                if ins.ty >= 0 && ins.ty < types.entries.len && ssa.is_float_ty(&types, ins.ty) {
+                if ins.ty >= 0 && ins.ty < types.entries.len &&
+                    (ssa.is_float_ty(&types, ins.ty) || (is_win64 && types.entries[ins.ty].size >= 16)) {
+                    uses_fp = true
+                    break
+                }
+                if is_win64 && (ins.kind == .MemCopy || ins.kind == .MemZero) && ssa.inst_imm(ins) >= 16 {
                     uses_fp = true
                     break
                 }
@@ -457,12 +466,26 @@ fn alloc_regs_for_func_with_scratch(types: &ht.SealedTypeTable, f: &ssa.SsaFunc,
                 ob := call_outgoing_stack_bytes(&types, &f, &tm, is_win64)
                 if ob > max_out { max_out = ob }
             }
+            if tm.kind == .IntrinsicCall && tm.callee == hb.INTRINSIC_ARR_SWAP {
+                uses_fp = true
+            }
             if tm.kind == .RegionEnter { has_regions = true }
         }
     }
     if !uses_fp {
         for v in 0..n_vals {
-            if ssa.is_float_ty(&types, f.vals[v].ty) { uses_fp = true; break }
+            vty := f.vals[v].ty
+            if ssa.is_float_ty(&types, vty) || (is_win64 && vty >= 0 && vty < types.entries.len && types.entries[vty].size >= 16) {
+                uses_fp = true; break
+            }
+        }
+    }
+    if is_win64 && !uses_fp {
+        for s in 0..f.slots.len {
+            sty := f.slots[s].ty
+            if sty >= 0 && sty < types.entries.len && types.entries[sty].size >= 16 {
+                uses_fp = true; break
+            }
         }
     }
 
@@ -626,7 +649,91 @@ fn alloc_regs_for_func_with_scratch(types: &ht.SealedTypeTable, f: &ssa.SsaFunc,
         val_const_int: move ra_out.val_const_int,
         val_remat_int: move ra_out.val_remat_int,
         val_single_use: move ra_out.val_single_use,
+        live_starts: move ra_out.live_starts,
+        live_ends: move ra_out.live_ends,
+        inst_use_pt: move ra_out.inst_use_pt,
     }
+}
+
+fn reg_live_across(ra: &RegAllocResult, iid: i32, phys_reg: i32) -> bool {
+    if iid < 0 || iid >= ra.inst_use_pt.len { return true }
+    pt := ra.inst_use_pt[iid]
+    if pt < 0 { return true }
+    for v in 0..ra.locs.len {
+        loc := &ra.locs[v]
+        if (loc.kind == LOC_GP_REG && loc.reg == phys_reg) ||
+           (loc.kind == LOC_PAIR_REG && (loc.reg == phys_reg || loc.reg2 == phys_reg)) {
+            if ra.live_starts[v] >= 0 && ra.live_starts[v] <= pt && ra.live_ends[v] > pt {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_const_str_val_x86(f: &ssa.SsaFunc, val: i32) -> bool {
+    if val < 0 || val >= f.vals.len { return false }
+    di := f.vals[val].def_inst
+    di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstStr
+}
+
+fn load_idx64_into(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, ra: &RegAllocResult, val: i32, dst: i32) {
+    ity := f.vals[val].ty
+    if ra.locs[val].kind == LOC_GP_REG && !is_wide_int(&types, ity) {
+        r := ra.locs[val].reg
+        if is_signed_int_ty(&types, ity) { x64.movsxd_rr(&mut b, dst, r) }
+        else { x64.mov_rr(&mut b, false, dst, r) }
+        return
+    }
+    _ := load_gp_val_into(&mut b, &ra, val, dst)
+    if !is_wide_int(&types, ity) {
+        if is_signed_int_ty(&types, ity) { x64.movsxd_rr(&mut b, dst, dst) }
+        else { x64.mov_rr(&mut b, false, dst, dst) }
+    }
+}
+
+fn edge_copies_are_noop_x86(f: &ssa.SsaFunc, ra: &RegAllocResult, target_bb: i32, arg_start: i32, arg_len: i32) -> bool {
+    if arg_len <= 0 { return true }
+    p_start := f.blocks[target_bb].params_start
+    for i in 0..arg_len {
+        src_v := f.val_args[arg_start + i]
+        dst_v := f.block_params[p_start + i]
+        sl := ra.locs[src_v]
+        dl := ra.locs[dst_v]
+        if dl.kind == LOC_NONE { continue }
+        if dl.kind == LOC_GP_REG || dl.kind == LOC_FP_REG {
+            if sl.kind != dl.kind || sl.reg != dl.reg { return false }
+        } else if dl.kind == LOC_GP_SPILL || dl.kind == LOC_FP_SPILL {
+            if sl.kind != dl.kind || sl.rbp_off != dl.rbp_off { return false }
+        } else if dl.kind == LOC_PAIR_REG {
+            if sl.kind != LOC_PAIR_REG || sl.reg != dl.reg || sl.reg2 != dl.reg2 { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn resolve_nocopy_target_x86(f: &ssa.SsaFunc, ra: &RegAllocResult, bb_in: i32) -> i32 {
+    mut cur := bb_in
+    for _ in 0..2 {
+        if cur <= 0 || cur >= f.blocks.len { break }
+        if f.blocks[cur].params_len != 0 { break }
+        tid := f.blocks[cur].term_id
+        if tid < 0 || f.terms[tid].kind != .Goto { break }
+        t := f.terms[tid].target_a
+        if t < 0 || t >= f.blocks.len || t == cur { break }
+        mut empty := true
+        is0 := f.blocks[cur].inst_start
+        in0 := f.blocks[cur].inst_len
+        for idx in 0..in0 {
+            if f.insts[f.block_insts[is0 + idx]].kind != .Nop { empty = false; break }
+        }
+        if !empty { break }
+        if !edge_copies_are_noop_x86(&f, &ra, t, f.terms[tid].arg_start, f.terms[tid].arg_len) { break }
+        cur = t
+    }
+    cur
 }
 
 pub fn alloc_regs_for_func(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, target: obj.TargetKind) -> RegAllocResult {
@@ -728,6 +835,11 @@ fn emit_parallel_moves(b: &mut x64.X86Buf, moves_in: &[]ScalarMove, is_fp: bool)
 fn emit_inline_copy_regs(b: &mut x64.X86Buf, dst_base: i32, dst_disp: i32,
     src_base: i32, src_disp: i32, size: i32, tmp_reg: i32) {
     mut off := 0
+    while off + 16 <= size {
+        x64.movdqu_load(&mut b, FP_SCRATCH_A, src_base, src_disp + off)
+        x64.movdqu_store(&mut b, dst_base, dst_disp + off, FP_SCRATCH_A)
+        off += 16
+    }
     while off + 8 <= size {
         x64.mov_load(&mut b, tmp_reg, src_base, src_disp + off, 8, false)
         x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 8)
@@ -761,23 +873,32 @@ fn emit_raw_word_store(b: &mut x64.X86Buf, disp: i32, value: i32, size: i32, scr
 
 fn emit_inline_zero_reg(b: &mut x64.X86Buf, dst_base: i32, dst_disp: i32, size: i32, tmp_reg: i32) {
     if size <= 0 { return }
-    x64.mov_imm(&mut b, true, tmp_reg, 0)
     mut off := 0
-    while off + 8 <= size {
-        x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 8)
-        off += 8
+    if size >= 16 {
+        x64.xorps_rr(&mut b, FP_SCRATCH_A, FP_SCRATCH_A)
+        while off + 16 <= size {
+            x64.movdqu_store(&mut b, dst_base, dst_disp + off, FP_SCRATCH_A)
+            off += 16
+        }
     }
-    while off + 4 <= size {
-        x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 4)
-        off += 4
-    }
-    while off + 2 <= size {
-        x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 2)
-        off += 2
-    }
-    while off < size {
-        x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 1)
-        off += 1
+    if off < size {
+        x64.mov_imm(&mut b, true, tmp_reg, 0)
+        while off + 8 <= size {
+            x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 8)
+            off += 8
+        }
+        while off + 4 <= size {
+            x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 4)
+            off += 4
+        }
+        while off + 2 <= size {
+            x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 2)
+            off += 2
+        }
+        while off < size {
+            x64.mov_store(&mut b, dst_base, dst_disp + off, tmp_reg, 1)
+            off += 1
+        }
     }
 }
 
@@ -847,7 +968,7 @@ fn try_alu_imm(ra: &RegAllocResult, val: i32, wide: bool) -> (bool, i64) {
     if val < 0 || val >= ra.val_is_const_int.len || !ra.val_is_const_int[val] {
         return (false, 0)
     }
-    v := ra.val_const_int[val]
+    v := ra.val_remat_int[val]
     if v >= -2147483648 && v <= 2147483647 { return (true, v) }
     if !wide && v > 2147483647 && v <= 4294967295 { return (true, v - 4294967296) }
     (false, 0)
@@ -957,7 +1078,11 @@ fn load_pair_hi_into(b: &mut x64.X86Buf, ra: &RegAllocResult, val: i32, target: 
 
 fn canonicalize_subword(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ty: i32, reg: i32) {
     if ty < 0 || ty >= types.entries.len { return }
-    k := types.entries[ty].kind
+    mut k := types.entries[ty].kind
+    if k == .Enum {
+        rep := ht.repr_ty(&types, ty)
+        if rep >= 0 && rep < types.entries.len { k = types.entries[rep].kind }
+    }
     if k == .I8 { x64.movsx_r8(&mut b, true, reg, reg) }
     else if k == .U8 || k == .Bool { x64.movzx_r8(&mut b, reg, reg) }
     else if k == .I16 { x64.movsx_r16(&mut b, true, reg, reg) }
@@ -1643,13 +1768,15 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     c_len := gp_arg_reg(ctx.is_win64, 2)
     x64.mov_rr(&mut cb, true, x64.RAX, c_dst)
     c_fwd := x64.label(&mut cb)
+    c_v64loop := x64.label(&mut cb)
     c_vloop := x64.label(&mut cb)
     c_qloop := x64.label(&mut cb)
     c_bloop := x64.label(&mut cb)
     c_rev := x64.label(&mut cb)
     c_done := x64.label(&mut cb)
     x64.cmp_rr(&mut cb, true, c_dst, c_src)
-    _ := x64.jcc_lbl(&mut cb, x64.CC_BE, c_fwd)
+    _ := x64.jcc_lbl(&mut cb, x64.CC_E, c_done)
+    _ := x64.jcc_lbl(&mut cb, x64.CC_B, c_fwd)
     x64.mov_rr(&mut cb, true, SCRATCH_A, c_src)
     x64.add_rr(&mut cb, true, SCRATCH_A, c_len)
     x64.cmp_rr(&mut cb, true, c_dst, SCRATCH_A)
@@ -1663,17 +1790,30 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     x64.mov_load_sib(&mut cb, SCRATCH_B, c_src, SCRATCH_A, 1, 0, 1, false)
     x64.mov_store_sib(&mut cb, c_dst, SCRATCH_A, 1, 0, SCRATCH_B, 1)
     _ := x64.jmp_lbl(&mut cb, c_rev)
-    // Forward 16-byte SSE2 loop while idx + 16 <= len (XMM0 is caller-saved on both SysV & Win64)
+    // Forward 64-byte unrolled SSE2 loop (XMM0..XMM3 caller-saved on both SysV & Win64)
     x64.mark(&mut cb, c_fwd)
     x64.mov_imm(&mut cb, true, SCRATCH_A, 0)
+    x64.mark(&mut cb, c_v64loop)
+    x64.lea_disp(&mut cb, SCRATCH_B, SCRATCH_A, 64)
+    x64.cmp_rr(&mut cb, true, SCRATCH_B, c_len)
+    _ := x64.jcc_lbl(&mut cb, x64.CC_G, c_vloop)
+    x64.movdqu_load_sib(&mut cb, x64.XMM0, c_src, SCRATCH_A, 1, 0)
+    x64.movdqu_load_sib(&mut cb, x64.XMM1, c_src, SCRATCH_A, 1, 16)
+    x64.movdqu_load_sib(&mut cb, x64.XMM2, c_src, SCRATCH_A, 1, 32)
+    x64.movdqu_load_sib(&mut cb, x64.XMM3, c_src, SCRATCH_A, 1, 48)
+    x64.movdqu_store_sib(&mut cb, c_dst, SCRATCH_A, 1, 0, x64.XMM0)
+    x64.movdqu_store_sib(&mut cb, c_dst, SCRATCH_A, 1, 16, x64.XMM1)
+    x64.movdqu_store_sib(&mut cb, c_dst, SCRATCH_A, 1, 32, x64.XMM2)
+    x64.movdqu_store_sib(&mut cb, c_dst, SCRATCH_A, 1, 48, x64.XMM3)
+    x64.add_ri(&mut cb, true, SCRATCH_A, 64)
+    _ := x64.jmp_lbl(&mut cb, c_v64loop)
+    // Forward 16-byte SSE2 loop while idx + 16 <= len
     x64.mark(&mut cb, c_vloop)
     x64.lea_disp(&mut cb, SCRATCH_B, SCRATCH_A, 16)
     x64.cmp_rr(&mut cb, true, SCRATCH_B, c_len)
     _ := x64.jcc_lbl(&mut cb, x64.CC_G, c_qloop)
-    x64.lea_sib(&mut cb, SCRATCH_B, c_src, SCRATCH_A, 1, 0)
-    x64.movdqu_load(&mut cb, x64.XMM0, SCRATCH_B, 0)
-    x64.lea_sib(&mut cb, SCRATCH_B, c_dst, SCRATCH_A, 1, 0)
-    x64.movdqu_store(&mut cb, SCRATCH_B, 0, x64.XMM0)
+    x64.movdqu_load_sib(&mut cb, x64.XMM0, c_src, SCRATCH_A, 1, 0)
+    x64.movdqu_store_sib(&mut cb, c_dst, SCRATCH_A, 1, 0, x64.XMM0)
     x64.add_ri(&mut cb, true, SCRATCH_A, 16)
     _ := x64.jmp_lbl(&mut cb, c_vloop)
     // Forward 8-byte loop while idx + 8 <= len
@@ -1704,16 +1844,26 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     x64.mov_imm(&mut zb, true, SCRATCH_A, 0)
     x64.mov_imm(&mut zb, true, x64.RAX, 0)
     x64.xorps_rr(&mut zb, x64.XMM0, x64.XMM0)
+    z_v64loop := x64.label(&mut zb)
     z_vloop := x64.label(&mut zb)
     z_qloop := x64.label(&mut zb)
     z_bloop := x64.label(&mut zb)
     z_done := x64.label(&mut zb)
+    x64.mark(&mut zb, z_v64loop)
+    x64.lea_disp(&mut zb, SCRATCH_B, SCRATCH_A, 64)
+    x64.cmp_rr(&mut zb, true, SCRATCH_B, z_len)
+    _ := x64.jcc_lbl(&mut zb, x64.CC_G, z_vloop)
+    x64.movdqu_store_sib(&mut zb, z_dst, SCRATCH_A, 1, 0, x64.XMM0)
+    x64.movdqu_store_sib(&mut zb, z_dst, SCRATCH_A, 1, 16, x64.XMM0)
+    x64.movdqu_store_sib(&mut zb, z_dst, SCRATCH_A, 1, 32, x64.XMM0)
+    x64.movdqu_store_sib(&mut zb, z_dst, SCRATCH_A, 1, 48, x64.XMM0)
+    x64.add_ri(&mut zb, true, SCRATCH_A, 64)
+    _ := x64.jmp_lbl(&mut zb, z_v64loop)
     x64.mark(&mut zb, z_vloop)
     x64.lea_disp(&mut zb, SCRATCH_B, SCRATCH_A, 16)
     x64.cmp_rr(&mut zb, true, SCRATCH_B, z_len)
     _ := x64.jcc_lbl(&mut zb, x64.CC_G, z_qloop)
-    x64.lea_sib(&mut zb, SCRATCH_B, z_dst, SCRATCH_A, 1, 0)
-    x64.movdqu_store(&mut zb, SCRATCH_B, 0, x64.XMM0)
+    x64.movdqu_store_sib(&mut zb, z_dst, SCRATCH_A, 1, 0, x64.XMM0)
     x64.add_ri(&mut zb, true, SCRATCH_A, 16)
     _ := x64.jmp_lbl(&mut zb, z_vloop)
     x64.mark(&mut zb, z_qloop)
@@ -1738,12 +1888,28 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     e_a := gp_arg_reg(ctx.is_win64, 0)
     e_b := gp_arg_reg(ctx.is_win64, 1)
     e_len := gp_arg_reg(ctx.is_win64, 2)
-    x64.mov_imm(&mut eb, true, SCRATCH_A, 0)
+    e_vloop := x64.label(&mut eb)
     e_qloop := x64.label(&mut eb)
     e_loop := x64.label(&mut eb)
     e_neq := x64.label(&mut eb)
     e_eq := x64.label(&mut eb)
-    // 8-byte word loop first
+    x64.cmp_rr(&mut eb, true, e_a, e_b)
+    _ := x64.jcc_lbl(&mut eb, x64.CC_E, e_eq)
+    x64.mov_imm(&mut eb, true, SCRATCH_A, 0)
+    // 16-byte SSE2 loop first
+    x64.mark(&mut eb, e_vloop)
+    x64.lea_disp(&mut eb, SCRATCH_B, SCRATCH_A, 16)
+    x64.cmp_rr(&mut eb, true, SCRATCH_B, e_len)
+    _ := x64.jcc_lbl(&mut eb, x64.CC_G, e_qloop)
+    x64.movdqu_load_sib(&mut eb, x64.XMM0, e_a, SCRATCH_A, 1, 0)
+    x64.movdqu_load_sib(&mut eb, x64.XMM1, e_b, SCRATCH_A, 1, 0)
+    x64.sse_packed_rr(&mut eb, true, 0x74, x64.XMM0, x64.XMM1) // pcmpeqb
+    x64.pmovmskb(&mut eb, SCRATCH_B, x64.XMM0)
+    x64.cmp_ri(&mut eb, false, SCRATCH_B, 65535)
+    _ := x64.jcc_lbl(&mut eb, x64.CC_NE, e_neq)
+    x64.add_ri(&mut eb, true, SCRATCH_A, 16)
+    _ := x64.jmp_lbl(&mut eb, e_vloop)
+    // 8-byte word loop
     x64.mark(&mut eb, e_qloop)
     x64.lea_disp(&mut eb, SCRATCH_B, SCRATCH_A, 8)
     x64.cmp_rr(&mut eb, true, SCRATCH_B, e_len)
@@ -2854,31 +3020,52 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
 
     // 28. __dunder_str_cmp(a_str, b_str) -> i64 (<0, 0, >0)
     mut scm := x64.new()
-    x64.mov_load(&mut scm, a2, a0, -8, 8, false) // la
-    x64.mov_load(&mut scm, a3, a1, -8, 8, false) // lb
-    x64.mov_rr(&mut scm, true, SCRATCH_A, a2)    // min_len
-    x64.cmp_rr(&mut scm, true, a2, a3)
+    scm_zero := x64.label(&mut scm)
     scm_min := x64.label(&mut scm)
-    _ := x64.jcc_lbl(&mut scm, x64.CC_LE, scm_min)
-    x64.mov_rr(&mut scm, true, SCRATCH_A, a3)
-    x64.mark(&mut scm, scm_min)
-    x64.mov_imm(&mut scm, true, SCRATCH_B, 0)    // i = 0
+    scm_qlp := x64.label(&mut scm)
     scm_lp := x64.label(&mut scm)
     scm_len := x64.label(&mut scm)
     scm_diff := x64.label(&mut scm)
+    x64.cmp_rr(&mut scm, true, a0, a1)
+    _ := x64.jcc_lbl(&mut scm, x64.CC_E, scm_zero)
+    x64.mov_load(&mut scm, a2, a0, -8, 8, false) // la
+    x64.mov_load(&mut scm, a3, a1, -8, 8, false) // lb
+    x64.mov_rr(&mut scm, true, SCRATCH_A, a2)    // rem = min_len
+    x64.cmp_rr(&mut scm, true, a2, a3)
+    _ := x64.jcc_lbl(&mut scm, x64.CC_LE, scm_min)
+    x64.mov_rr(&mut scm, true, SCRATCH_A, a3)
+    x64.mark(&mut scm, scm_min)
+    // 8-byte word loop while rem >= 8
+    x64.mark(&mut scm, scm_qlp)
+    x64.cmp_ri(&mut scm, true, SCRATCH_A, 8)
+    _ := x64.jcc_lbl(&mut scm, x64.CC_L, scm_lp)
+    x64.mov_load(&mut scm, x64.RAX, a0, 0, 8, false)
+    x64.mov_load(&mut scm, SCRATCH_B, a1, 0, 8, false)
+    x64.cmp_rr(&mut scm, true, x64.RAX, SCRATCH_B)
+    _ := x64.jcc_lbl(&mut scm, x64.CC_NE, scm_lp)
+    x64.add_ri(&mut scm, true, a0, 8)
+    x64.add_ri(&mut scm, true, a1, 8)
+    x64.sub_ri(&mut scm, true, SCRATCH_A, 8)
+    _ := x64.jmp_lbl(&mut scm, scm_qlp)
+    // 1-byte tail / first-diff loop
     x64.mark(&mut scm, scm_lp)
-    x64.cmp_rr(&mut scm, true, SCRATCH_B, SCRATCH_A)
-    _ := x64.jcc_lbl(&mut scm, x64.CC_GE, scm_len)
-    x64.mov_load_sib(&mut scm, x64.RAX, a0, SCRATCH_B, 1, 0, 1, false)
-    x64.mov_load_sib(&mut scm, x64.R8, a1, SCRATCH_B, 1, 0, 1, false)
-    x64.sub_rr(&mut scm, true, x64.RAX, x64.R8)
+    x64.test_rr(&mut scm, true, SCRATCH_A, SCRATCH_A)
+    _ := x64.jcc_lbl(&mut scm, x64.CC_LE, scm_len)
+    x64.mov_load(&mut scm, x64.RAX, a0, 0, 1, false)
+    x64.mov_load(&mut scm, SCRATCH_B, a1, 0, 1, false)
+    x64.sub_rr(&mut scm, true, x64.RAX, SCRATCH_B)
     _ := x64.jcc_lbl(&mut scm, x64.CC_NE, scm_diff)
-    x64.add_ri(&mut scm, true, SCRATCH_B, 1)
+    x64.add_ri(&mut scm, true, a0, 1)
+    x64.add_ri(&mut scm, true, a1, 1)
+    x64.sub_ri(&mut scm, true, SCRATCH_A, 1)
     _ := x64.jmp_lbl(&mut scm, scm_lp)
     x64.mark(&mut scm, scm_len)
     x64.mov_rr(&mut scm, true, x64.RAX, a2)
     x64.sub_rr(&mut scm, true, x64.RAX, a3)
     x64.mark(&mut scm, scm_diff)
+    x64.ret(&mut scm)
+    x64.mark(&mut scm, scm_zero)
+    x64.xor_rr(&mut scm, false, x64.RAX, x64.RAX)
     x64.ret(&mut scm)
     _ := commit_code_block(&mut ctx, ctx.rt_syms[RT_STR_CMP], &mut scm, &empty_r, &empty_i, 16)
 
@@ -3721,8 +3908,68 @@ fn emit_call_receive_result(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, f: &
 // Instruction Lowering (All 30 SsaInstKind Variants)
 // =========================================================================
 
+fn mersenne_shift_x86(d: i64) -> i32 {
+    if d < 3 { return -1 }
+    if d == 9223372036854775807 { return 63 }
+    div_magic.pow2_shift(d + 1)
+}
+
+fn emit_const_rem_sub_x86(b: &mut x64.X86Buf, d: i64) {
+    // Expects dividend in SCRATCH_A, quotient in RDX; leaves remainder in SCRATCH_A (clobbers RDX, SCRATCH_B, RAX if needed).
+    ms := mersenne_shift_x86(d)
+    if ms >= 2 && ms <= 31 {
+        x64.mov_rr(&mut b, true, SCRATCH_B, x64.RDX)
+        x64.shl_imm(&mut b, true, SCRATCH_B, ms)
+        x64.sub_rr(&mut b, true, SCRATCH_B, x64.RDX)
+        x64.sub_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+        return
+    }
+    ps := if d > 2 { div_magic.pow2_shift(d - 1) } else { -1 }
+    if ps >= 2 && ps <= 31 {
+        x64.mov_rr(&mut b, true, SCRATCH_B, x64.RDX)
+        x64.shl_imm(&mut b, true, SCRATCH_B, ps)
+        x64.add_rr(&mut b, true, SCRATCH_B, x64.RDX)
+        x64.sub_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+        return
+    }
+    if d >= -2147483648 && d <= 2147483647 {
+        x64.imul_rri(&mut b, true, x64.RDX, x64.RDX, d)
+    } else {
+        x64.mov_imm(&mut b, true, x64.RAX, d)
+        x64.imul_rr(&mut b, true, x64.RDX, x64.RAX)
+    }
+    x64.sub_rr(&mut b, true, SCRATCH_A, x64.RDX)
+}
+
+struct ColdMersenneModX86 {
+    slow_lbl: i32,
+    done_lbl: i32,
+    d: i64,
+    magic: i64,
+    shift: i32,
+    save_rax: bool,
+    save_rdx: bool,
+}
+
+struct ColdBitmaskStubX86 {
+    lbl: i32,
+    u_reg: i32,
+    need_zext32: bool,
+    mask: i64,
+    hit_bb: i32,
+    hit_as: i32,
+    hit_al: i32,
+    def_lbl: i32,
+}
+
+struct ColdJumpTableX86 {
+    tbl_lbl: i32,
+    entries: []i32,
+}
+
 fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAllocResult,
-    ctx: &IselSharedCtx, relocs: &mut []PendingReloc, ins: &ssa.SsaInst, lhs_ty: i32) {
+    ctx: &IselSharedCtx, relocs: &mut []PendingReloc, cold_mersenne: &mut []ColdMersenneModX86,
+    iid: i32, ins: &ssa.SsaInst, lhs_ty: i32) {
     wide := is_wide_int(&types, lhs_ty)
     signed := is_signed_int_ty(&types, lhs_ty)
     op := ins.aux
@@ -3732,7 +3979,9 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
        op == hb.BINOP_LE || op == hb.BINOP_GT || op == hb.BINOP_GE {
         lr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
         (has_imm, imm_v) := try_alu_imm(&ra, ins.op_b, wide)
-        if has_imm && types.entries[lhs_ty].size >= 4 {
+        if has_imm && imm_v == 0 && (op == hb.BINOP_EQ || op == hb.BINOP_NE) {
+            x64.test_rr(&mut b, wide, lr, lr)
+        } else if has_imm {
             x64.cmp_ri(&mut b, wide, lr, imm_v)
         } else {
             rr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
@@ -3752,7 +4001,7 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
         return
     }
 
-    // Division / Modulo: fast constant pow2 / Granlund-Montgomery magic mul; general fallback uses RAX/RDX idiv/div!
+    // Division / Modulo: fast constant pow2 / Mersenne / Granlund-Montgomery magic mul; general fallback uses RAX/RDX idiv/div!
     if op == hb.BINOP_DIV || op == hb.BINOP_MOD {
         sz_d := types.entries[lhs_ty].size
         is_mod := op == hb.BINOP_MOD
@@ -3800,9 +4049,44 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
                 }
                 if d != 0 && d != (-9223372036854775807 - 1) && (d >= 3 || d <= -3) && div_magic.pow2_shift(-d) < 0 {
                     mg := div_magic.compute_magic_s64(d)
+                    save_rax := reg_live_across(&ra, iid, x64.RAX)
+                    save_rdx := reg_live_across(&ra, iid, x64.RDX)
+                    // Exact 4-cycle Mersenne folding for signed i64 `x % (2^k - 1)` (k in 15..31):
+                    // For 0 <= x < d * 2^k, hi = u64(x) >> k < d, so s = (x & d) + hi <= 2*d - 1.
+                    // Single conditional subtract `cmovae(s, s - d)` computes exact x % d in 4 cycles
+                    // with zero imul and zero RAX/RDX clobber; out-of-range x jumps to cold magic stub!
+                    mk := if is_mod && sz_d == 8 { mersenne_shift_x86(d) } else { -1 }
+                    if mk >= 15 && mk <= 31 {
+                        _ := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
+                        slow_lbl := x64.label(&mut b)
+                        done_lbl := x64.label(&mut b)
+                        x64.mov_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+                        x64.shr_imm(&mut b, true, SCRATCH_B, mk)
+                        x64.cmp_ri(&mut b, true, SCRATCH_B, d)
+                        _ := x64.jcc_lbl(&mut b, x64.CC_AE, slow_lbl)
+                        // s = (x & d) + (x >> mk), guaranteed 0 <= s <= 2*d - 1
+                        x64.and_ri(&mut b, true, SCRATCH_A, d)
+                        x64.add_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+                        // Single conditional subtract: if s >= d, s -= d
+                        x64.mov_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+                        x64.sub_ri(&mut b, true, SCRATCH_B, d)
+                        x64.cmovcc(&mut b, true, x64.CC_AE, SCRATCH_A, SCRATCH_B)
+                        x64.mark(&mut b, done_lbl)
+                        store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
+                        cold_mersenne.push(ColdMersenneModX86 {
+                            slow_lbl: slow_lbl,
+                            done_lbl: done_lbl,
+                            d: d,
+                            magic: mg.magic,
+                            shift: mg.shift,
+                            save_rax: save_rax,
+                            save_rdx: save_rdx,
+                        })
+                        return
+                    }
                     s_off := ra.scratch_save_off
-                    x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8)
-                    x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8)
+                    if save_rax { x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8) }
+                    if save_rdx { x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8) }
                     _ := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
                     if sz_d == 4 { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
                     x64.mov_rr(&mut b, true, x64.RAX, SCRATCH_A)
@@ -3818,18 +4102,12 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
                     x64.shr_imm(&mut b, true, SCRATCH_B, 63)
                     x64.add_rr(&mut b, true, x64.RDX, SCRATCH_B)
                     if is_mod {
-                        if d >= -2147483648 && d <= 2147483647 {
-                            x64.imul_rri(&mut b, true, x64.RDX, x64.RDX, d)
-                        } else {
-                            x64.mov_imm(&mut b, true, x64.RAX, d)
-                            x64.imul_rr(&mut b, true, x64.RDX, x64.RAX)
-                        }
-                        x64.sub_rr(&mut b, true, SCRATCH_A, x64.RDX)
+                        emit_const_rem_sub_x86(&mut b, d)
                     } else {
                         x64.mov_rr(&mut b, true, SCRATCH_A, x64.RDX)
                     }
-                    x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false)
-                    x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false)
+                    if save_rax { x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false) }
+                    if save_rdx { x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false) }
                     store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
                     return
                 }
@@ -3864,9 +4142,11 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
                 }
                 if d_u >= u64(3) && d_u < u64(9223372036854775808) {
                     mg := div_magic.compute_magic_u64(d_u)
+                    save_rax := reg_live_across(&ra, iid, x64.RAX)
+                    save_rdx := reg_live_across(&ra, iid, x64.RDX)
                     s_off := ra.scratch_save_off
-                    x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8)
-                    x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8)
+                    if save_rax { x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8) }
+                    if save_rdx { x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8) }
                     _ := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
                     if sz_d == 4 { x64.mov_rr(&mut b, false, SCRATCH_A, SCRATCH_A) }
                     x64.mov_rr(&mut b, true, x64.RAX, SCRATCH_A)
@@ -3882,26 +4162,22 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
                         if mg.shift > 0 { x64.shr_imm(&mut b, true, x64.RDX, mg.shift) }
                     }
                     if is_mod {
-                        if d_i64 >= 0 && d_i64 <= 2147483647 {
-                            x64.imul_rri(&mut b, true, x64.RDX, x64.RDX, d_i64)
-                        } else {
-                            x64.mov_imm(&mut b, true, x64.RAX, d_i64)
-                            x64.imul_rr(&mut b, true, x64.RDX, x64.RAX)
-                        }
-                        x64.sub_rr(&mut b, true, SCRATCH_A, x64.RDX)
+                        emit_const_rem_sub_x86(&mut b, d_i64)
                     } else {
                         x64.mov_rr(&mut b, true, SCRATCH_A, x64.RDX)
                     }
-                    x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false)
-                    x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false)
+                    if save_rax { x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false) }
+                    if save_rdx { x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false) }
                     store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
                     return
                 }
             }
         }
+        save_rax := reg_live_across(&ra, iid, x64.RAX)
+        save_rdx := reg_live_across(&ra, iid, x64.RDX)
         s_off := ra.scratch_save_off
-        x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8)
-        x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8)
+        if save_rax { x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8) }
+        if save_rdx { x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8) }
         // Load rhs into SCRATCH_B, lhs into SCRATCH_A first (handles lhs/rhs in RAX or RDX!)
         _ := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
         _ := load_gp_val_into(&mut b, &ra, ins.op_b, SCRATCH_B)
@@ -3924,27 +4200,50 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
         x64.mov_rr(&mut b, true, SCRATCH_A, res_src)
         canonicalize_subword(&mut b, &types, ins.ty, SCRATCH_A)
         // Restore RAX/RDX before storing into destination
-        x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false)
-        x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false)
+        if save_rax { x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false) }
+        if save_rdx { x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false) }
         store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
         return
     }
 
-    // Standard two-operand GP ALU (ADD, SUB, MUL, AND, OR) with direct dst & imm32 folding
+    // Standard two-operand GP ALU (ADD, SUB, MUL, AND, OR) with direct dst, 3-addr LEA, commutative swap & imm32 folding
     (has_imm, imm_v) := try_alu_imm(&ra, ins.op_b, wide)
     res_in_reg := ins.res >= 0 && ra.locs[ins.res].kind == LOC_GP_REG
     if has_imm && types.entries[ins.ty].size >= 4 {
         dst_r := if res_in_reg { ra.locs[ins.res].reg } else { SCRATCH_A }
-        if op == hb.BINOP_ADD && wide {
+        if op == hb.BINOP_ADD {
             lr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
             if dst_r == lr {
-                x64.add_ri(&mut b, true, dst_r, imm_v)
-            } else {
+                x64.add_ri(&mut b, wide, dst_r, imm_v)
+            } else if wide {
                 x64.lea_disp(&mut b, dst_r, lr, i32(imm_v))
+            } else {
+                x64.lea_disp32(&mut b, dst_r, lr, i32(imm_v))
+            }
+        } else if op == hb.BINOP_SUB && imm_v >= -2147483647 && imm_v <= 2147483647 {
+            lr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
+            if dst_r == lr {
+                x64.sub_ri(&mut b, wide, dst_r, imm_v)
+            } else if wide {
+                x64.lea_disp(&mut b, dst_r, lr, i32(-imm_v))
+            } else {
+                x64.lea_disp32(&mut b, dst_r, lr, i32(-imm_v))
             }
         } else if op == hb.BINOP_MUL {
             lr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
-            x64.imul_rri(&mut b, wide, dst_r, lr, imm_v)
+            p2 := div_magic.pow2_shift(imm_v)
+            if imm_v == 0 {
+                x64.xor_rr(&mut b, false, dst_r, dst_r)
+            } else if imm_v == 1 {
+                if dst_r != lr { x64.mov_rr(&mut b, wide, dst_r, lr) }
+            } else if wide && (imm_v == 3 || imm_v == 5 || imm_v == 9) {
+                x64.lea_sib(&mut b, dst_r, lr, lr, i32(imm_v - 1), 0)
+            } else if p2 >= 1 && p2 <= (if wide { 62 } else { 30 }) {
+                if dst_r != lr { x64.mov_rr(&mut b, wide, dst_r, lr) }
+                x64.shl_imm(&mut b, wide, dst_r, p2)
+            } else {
+                x64.imul_rri(&mut b, wide, dst_r, lr, imm_v)
+            }
         } else {
             _ := load_gp_val_into(&mut b, &ra, ins.op_a, dst_r)
             if op == hb.BINOP_ADD { x64.add_ri(&mut b, wide, dst_r, imm_v) }
@@ -3952,19 +4251,46 @@ fn emit_int_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAlloc
             else if op == hb.BINOP_AND { x64.and_ri(&mut b, wide, dst_r, imm_v) }
             else if op == hb.BINOP_OR { x64.or_ri(&mut b, wide, dst_r, imm_v) }
         }
-        canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+        if !(ins.ty == ht.TY_BOOL && (op == hb.BINOP_AND || op == hb.BINOP_OR)) {
+            canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+        }
         if !res_in_reg { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
         return
     }
     rr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
+    is_comm := op == hb.BINOP_ADD || op == hb.BINOP_MUL || op == hb.BINOP_AND || op == hb.BINOP_OR
+    if res_in_reg && ra.locs[ins.res].reg == rr && is_comm {
+        // Commutative swap: dst already holds rhs, operate in-place with lhs!
+        dst_r := ra.locs[ins.res].reg
+        lr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
+        if op == hb.BINOP_ADD { x64.add_rr(&mut b, wide, dst_r, lr) }
+        else if op == hb.BINOP_MUL { x64.imul_rr(&mut b, wide, dst_r, lr) }
+        else if op == hb.BINOP_AND { x64.and_rr(&mut b, wide, dst_r, lr) }
+        else { x64.or_rr(&mut b, wide, dst_r, lr) }
+        if !(ins.ty == ht.TY_BOOL && (op == hb.BINOP_AND || op == hb.BINOP_OR)) {
+            canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+        }
+        return
+    }
     dst_r := if res_in_reg && ra.locs[ins.res].reg != rr { ra.locs[ins.res].reg } else { SCRATCH_A }
-    _ := load_gp_val_into(&mut b, &ra, ins.op_a, dst_r)
-    if op == hb.BINOP_ADD { x64.add_rr(&mut b, wide, dst_r, rr) }
-    else if op == hb.BINOP_SUB { x64.sub_rr(&mut b, wide, dst_r, rr) }
-    else if op == hb.BINOP_MUL { x64.imul_rr(&mut b, wide, dst_r, rr) }
-    else if op == hb.BINOP_AND { x64.and_rr(&mut b, wide, dst_r, rr) }
-    else if op == hb.BINOP_OR { x64.or_rr(&mut b, wide, dst_r, rr) }
-    canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+    if op == hb.BINOP_ADD && wide {
+        lr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
+        if dst_r == lr {
+            x64.add_rr(&mut b, true, dst_r, rr)
+        } else {
+            x64.lea_sib(&mut b, dst_r, lr, rr, 1, 0)
+        }
+    } else {
+        _ := load_gp_val_into(&mut b, &ra, ins.op_a, dst_r)
+        if op == hb.BINOP_ADD { x64.add_rr(&mut b, wide, dst_r, rr) }
+        else if op == hb.BINOP_SUB { x64.sub_rr(&mut b, wide, dst_r, rr) }
+        else if op == hb.BINOP_MUL { x64.imul_rr(&mut b, wide, dst_r, rr) }
+        else if op == hb.BINOP_AND { x64.and_rr(&mut b, wide, dst_r, rr) }
+        else if op == hb.BINOP_OR { x64.or_rr(&mut b, wide, dst_r, rr) }
+    }
+    if !(ins.ty == ht.TY_BOOL && (op == hb.BINOP_AND || op == hb.BINOP_OR)) {
+        canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+    }
     if !res_in_reg || dst_r != ra.locs[ins.res].reg { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
 }
 
@@ -4010,9 +4336,7 @@ fn emit_fp_binary(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, ra: &RegAllocR
     // SSE updates the left operand. Loading it must preserve a distinct right
     // operand, even for addition and multiplication where NaN bits can differ.
     right_alias := result.reg == xr && ins.op_a != ins.op_b
-    // Keep Win64 nonvolatile destinations on the existing scalar store path.
-    volatile_dst := !ra.is_win64 || result.reg < x64.XMM6
-    dst := if result.kind == LOC_FP_REG && !right_alias && volatile_dst { result.reg } else { FP_SCRATCH_A }
+    dst := if result.kind == LOC_FP_REG && !right_alias { result.reg } else { FP_SCRATCH_A }
     _ := load_fp_val_into(&mut b, &ra, ins.op_a, is_f64, dst)
     if op == hb.BINOP_ADD { x64.adds_rr(&mut b, is_f64, dst, xr) }
     else if op == hb.BINOP_SUB { x64.subs_rr(&mut b, is_f64, dst, xr) }
@@ -4177,40 +4501,75 @@ fn emit_fused_checked_arith_x86(b: &mut x64.X86Buf, types: &ht.SealedTypeTable, 
     ovf_lbl := "integer overflow (" + op_s + ")"
     trap_lbl := x64.label(&mut b)
 
-    _ := load_gp_val_into(&mut b, &ra, chk.op_a, SCRATCH_A)
+    res_in_reg := bin.res >= 0 && ra.locs[bin.res].kind == LOC_GP_REG
     (has_imm, imm_v) := try_alu_imm(&ra, chk.op_b, wide)
+    mut dst_r := if res_in_reg { ra.locs[bin.res].reg } else { SCRATCH_A }
+
     if op == hb.BINOP_ADD {
-        if has_imm { x64.add_ri(&mut b, wide, SCRATCH_A, imm_v) }
-        else { rr := load_gp_val_any(&mut b, &ra, chk.op_b, SCRATCH_B); x64.add_rr(&mut b, wide, SCRATCH_A, rr) }
+        if has_imm {
+            _ := load_gp_val_into(&mut b, &ra, chk.op_a, dst_r)
+            x64.add_ri(&mut b, wide, dst_r, imm_v)
+        } else {
+            rr := load_gp_val_any(&mut b, &ra, chk.op_b, SCRATCH_B)
+            if res_in_reg && dst_r == rr {
+                lr := load_gp_val_any(&mut b, &ra, chk.op_a, SCRATCH_A)
+                x64.add_rr(&mut b, wide, dst_r, lr)
+            } else {
+                _ := load_gp_val_into(&mut b, &ra, chk.op_a, dst_r)
+                x64.add_rr(&mut b, wide, dst_r, rr)
+            }
+        }
         _ := x64.jcc_lbl(&mut b, if signed { x64.CC_O } else { x64.CC_B }, trap_lbl)
     } else if op == hb.BINOP_SUB {
-        if has_imm { x64.sub_ri(&mut b, wide, SCRATCH_A, imm_v) }
-        else { rr := load_gp_val_any(&mut b, &ra, chk.op_b, SCRATCH_B); x64.sub_rr(&mut b, wide, SCRATCH_A, rr) }
+        if has_imm {
+            _ := load_gp_val_into(&mut b, &ra, chk.op_a, dst_r)
+            x64.sub_ri(&mut b, wide, dst_r, imm_v)
+        } else {
+            rr := load_gp_val_any(&mut b, &ra, chk.op_b, SCRATCH_B)
+            if res_in_reg && dst_r == rr { dst_r = SCRATCH_A }
+            _ := load_gp_val_into(&mut b, &ra, chk.op_a, dst_r)
+            x64.sub_rr(&mut b, wide, dst_r, rr)
+        }
         _ := x64.jcc_lbl(&mut b, if signed { x64.CC_O } else { x64.CC_B }, trap_lbl)
     } else if signed {
-        if has_imm { x64.imul_rri(&mut b, wide, SCRATCH_A, SCRATCH_A, imm_v) }
-        else { rr := load_gp_val_any(&mut b, &ra, chk.op_b, SCRATCH_B); x64.imul_rr(&mut b, wide, SCRATCH_A, rr) }
+        if has_imm {
+            lr := load_gp_val_any(&mut b, &ra, chk.op_a, SCRATCH_A)
+            x64.imul_rri(&mut b, wide, dst_r, lr, imm_v)
+        } else {
+            rr := load_gp_val_any(&mut b, &ra, chk.op_b, SCRATCH_B)
+            if res_in_reg && dst_r == rr {
+                lr := load_gp_val_any(&mut b, &ra, chk.op_a, SCRATCH_A)
+                x64.imul_rr(&mut b, wide, dst_r, lr)
+            } else {
+                _ := load_gp_val_into(&mut b, &ra, chk.op_a, dst_r)
+                x64.imul_rr(&mut b, wide, dst_r, rr)
+            }
+        }
         _ := x64.jcc_lbl(&mut b, x64.CC_O, trap_lbl)
     } else {
+        dst_r = SCRATCH_A
+        _ := load_gp_val_into(&mut b, &ra, chk.op_a, SCRATCH_A)
         _ := load_gp_val_into(&mut b, &ra, chk.op_b, SCRATCH_B)
+        save_rax := reg_live_across(&ra, bin_iid, x64.RAX)
+        save_rdx := reg_live_across(&ra, bin_iid, x64.RDX)
         s_off := ra.scratch_save_off
-        x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8)
-        x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8)
+        if save_rax { x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8) }
+        if save_rdx { x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8) }
         x64.mov_rr(&mut b, true, x64.RAX, SCRATCH_A)
         x64.mul1_r(&mut b, wide, SCRATCH_B)
         x64.mov_rr(&mut b, true, SCRATCH_A, x64.RAX)
-        x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false)
-        x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false)
+        if save_rax { x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false) }
+        if save_rdx { x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false) }
         _ := x64.jcc_lbl(&mut b, x64.CC_O, trap_lbl)
     }
     ool_traps.push(OolTrapX86 { lbl: trap_lbl, span_start: sp_s, span_end: sp_e, op_b: op_b, code: hb.TRAP_OVERFLOW, msg: ovf_lbl })
-    if bin.res >= 0 && ra.locs[bin.res].kind != LOC_NONE {
-        store_gp_val_from(&mut b, &ra, bin.res, SCRATCH_A)
+    if bin.res >= 0 && ra.locs[bin.res].kind != LOC_NONE && (!res_in_reg || dst_r != ra.locs[bin.res].reg) {
+        store_gp_val_from(&mut b, &ra, bin.res, dst_r)
     }
 }
 
 fn emit_cast(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx, relocs: &mut []PendingReloc, globals: &mut []PendingGlobal,
-    types: &ht.SealedTypeTable, f: &ssa.SsaFunc, ra: &RegAllocResult, iid: i32, src_ty: i32, dst_ty: i32) {
+    ool_traps: &mut []OolTrapX86, types: &ht.SealedTypeTable, f: &ssa.SsaFunc, ra: &RegAllocResult, iid: i32, src_ty: i32, dst_ty: i32) {
     ins := &f.insts[iid]
     src_repr := classify_repr(&types, src_ty, ra.is_win64)
     dst_repr := classify_repr(&types, dst_ty, ra.is_win64)
@@ -4353,52 +4712,59 @@ fn emit_cast(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx, relocs
     }
 
     // GP -> GP cast (width / sign / bool / rune / closed enum / checked narrowing)
-    r := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
-    if r != SCRATCH_A { x64.mov_rr(&mut b, true, SCRATCH_A, r) }
+    res_in_reg := ins.res >= 0 && ra.locs[ins.res].kind == LOC_GP_REG
+    dst_r := if res_in_reg { ra.locs[ins.res].reg } else { SCRATCH_A }
+    src_r := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
     if dk == .Bool {
-        x64.test_rr(&mut b, is_wide_int(&types, src_ty), SCRATCH_A, SCRATCH_A)
-        x64.setcc_bool(&mut b, x64.CC_NE, SCRATCH_A)
+        x64.test_rr(&mut b, is_wide_int(&types, src_ty), src_r, src_r)
+        x64.setcc_bool(&mut b, x64.CC_NE, dst_r)
     } else if dk == .Rune {
         // Validate Unicode scalar: 0 <= cp <= 0x10FFFF and not in 0xD800..0xDFFF -> trap 106
-        if ins.aux != 1 {
+        if ins.aux != 1 && sk != .U8 && sk != .Bool && sk != .Rune {
             rn_bad := x64.label(&mut b)
-            rn_ok := x64.label(&mut b)
             if is_signed_int_ty(&types, src_ty) {
-                if !is_wide_int(&types, src_ty) { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
-                x64.cmp_ri(&mut b, true, SCRATCH_A, 0)
-                _ := x64.jcc_lbl(&mut b, x64.CC_L, rn_bad)
+                if !is_wide_int(&types, src_ty) { x64.movsxd_rr(&mut b, dst_r, src_r) }
+                else if dst_r != src_r { x64.mov_rr(&mut b, true, dst_r, src_r) }
             } else if !is_wide_int(&types, src_ty) {
-                x64.mov_rr(&mut b, false, SCRATCH_A, SCRATCH_A)
+                x64.mov_rr(&mut b, false, dst_r, src_r)
+            } else if dst_r != src_r {
+                x64.mov_rr(&mut b, true, dst_r, src_r)
             }
-            x64.cmp_ri(&mut b, true, SCRATCH_A, 0x10ffff)
+            // Unsigned compare against 0x10FFFF catches both negative (< 0) and > 0x10FFFF in one branch!
+            x64.cmp_ri(&mut b, true, dst_r, 0x10ffff)
             _ := x64.jcc_lbl(&mut b, x64.CC_A, rn_bad)
-            x64.mov_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
-            x64.sub_ri(&mut b, true, SCRATCH_B, 0xd800)
+            x64.lea_disp(&mut b, SCRATCH_B, dst_r, -0xd800)
             x64.cmp_ri(&mut b, true, SCRATCH_B, 0x7ff)
             _ := x64.jcc_lbl(&mut b, x64.CC_BE, rn_bad)
-            _ := x64.jmp_lbl(&mut b, rn_ok)
-            x64.mark(&mut b, rn_bad)
-            emit_trap_call(&mut b, &ctx, &mut relocs, 106)
-            x64.mark(&mut b, rn_ok)
+            ool_traps.push(OolTrapX86 { lbl: rn_bad, span_start: ssa.inst_span_start(&f, iid), span_end: ssa.inst_span_end(&f, iid), op_b: 0, code: 106, msg: "invalid Unicode scalar" })
+        } else {
+            if sk == .U8 || sk == .U16 || sk == .U32 || sk == .Bool || sk == .Rune {
+                if dst_r != src_r { x64.mov_rr(&mut b, false, dst_r, src_r) }
+            } else if !is_wide_int(&types, src_ty) {
+                x64.mov_rr(&mut b, false, dst_r, src_r)
+            } else if dst_r != src_r {
+                x64.mov_rr(&mut b, true, dst_r, src_r)
+            }
         }
-        canonicalize_subword(&mut b, &types, dst_ty, SCRATCH_A)
+        canonicalize_subword(&mut b, &types, dst_ty, dst_r)
     } else if dk == .Enum {
+        if dst_r != src_r { x64.mov_rr(&mut b, true, dst_r, src_r) }
         te_to := &types.entries[dst_ty]
         if te_to.flags.bit_and(ht.TF_OPEN_ENUM) == 0 && te_to.count > 0 {
             if !is_wide_int(&types, src_ty) {
-                if is_signed_int_ty(&types, src_ty) { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
-                else { x64.mov_rr(&mut b, false, SCRATCH_A, SCRATCH_A) }
+                if is_signed_int_ty(&types, src_ty) { x64.movsxd_rr(&mut b, dst_r, dst_r) }
+                else { x64.mov_rr(&mut b, false, dst_r, dst_r) }
             }
             lbl_eok := x64.label(&mut b)
             for vi in 0..te_to.count {
                 tv := types.variants[te_to.inner_a + vi].tag_value
-                x64.cmp_ri(&mut b, true, SCRATCH_A, tv)
+                x64.cmp_ri(&mut b, true, dst_r, tv)
                 _ := x64.jcc_lbl(&mut b, x64.CC_E, lbl_eok)
             }
             emit_trap_call(&mut b, &ctx, &mut relocs, 108)
             x64.mark(&mut b, lbl_eok)
         }
-        canonicalize_subword(&mut b, &types, dst_ty, SCRATCH_A)
+        canonicalize_subword(&mut b, &types, dst_ty, dst_r)
     } else {
         // Preserve full 64-bit untyped ConstInt literals that were given TY_I32 before widening to i64/u64
         mut is_wide_lit := false
@@ -4408,8 +4774,10 @@ fn emit_cast(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx, relocs
                 is_wide_lit = true
             }
         }
-        // Widen source to 64-bit in SCRATCH_A first
-        if !is_wide_lit {
+        // Widen source directly into dst_r
+        if is_wide_lit {
+            if dst_r != src_r { x64.mov_rr(&mut b, true, dst_r, src_r) }
+        } else {
             mut eff_sk := sk
             if sk == .Enum {
                 rep := ht.repr_ty(&types, src_ty)
@@ -4419,14 +4787,15 @@ fn emit_cast(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx, relocs
                     eff_sk = .I32
                 }
             }
-            if eff_sk == .I8 { x64.movsx_r8(&mut b, true, SCRATCH_A, SCRATCH_A) }
-            else if eff_sk == .I16 { x64.movsx_r16(&mut b, true, SCRATCH_A, SCRATCH_A) }
-            else if eff_sk == .I32 { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
-            else if eff_sk == .U8 || eff_sk == .Bool { x64.movzx_r8(&mut b, SCRATCH_A, SCRATCH_A) }
-            else if eff_sk == .U16 { x64.movzx_r16(&mut b, SCRATCH_A, SCRATCH_A) }
-            else if eff_sk == .U32 || eff_sk == .Rune { x64.mov_rr(&mut b, false, SCRATCH_A, SCRATCH_A) }
+            if eff_sk == .I8 { x64.movsx_r8(&mut b, true, dst_r, src_r) }
+            else if eff_sk == .I16 { x64.movsx_r16(&mut b, true, dst_r, src_r) }
+            else if eff_sk == .I32 { x64.movsxd_rr(&mut b, dst_r, src_r) }
+            else if eff_sk == .U8 || eff_sk == .Bool { x64.movzx_r8(&mut b, dst_r, src_r) }
+            else if eff_sk == .U16 { x64.movzx_r16(&mut b, dst_r, src_r) }
+            else if eff_sk == .U32 || eff_sk == .Rune { x64.mov_rr(&mut b, false, dst_r, src_r) }
+            else if dst_r != src_r { x64.mov_rr(&mut b, true, dst_r, src_r) }
         }
-        // Checked narrowing / sign-change cast -> trap 101
+        // Checked narrowing / sign-change cast -> out-of-line trap 101
         src_is_int := ssa.is_int_ty(&types, src_ty) && sk != .Rune
         dst_is_int := ssa.is_int_ty(&types, dst_ty) && dk != .Rune
         if ins.aux != 1 && !is_wide_lit && src_is_int && dst_is_int && src_ty != dst_ty {
@@ -4435,56 +4804,59 @@ fn emit_cast(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx, relocs
             ssz := types.entries[src_ty].size
             dsz := types.entries[dst_ty].size
             c_bad := x64.label(&mut b)
-            c_ok := x64.label(&mut b)
             mut emitted_chk := false
             if du {
                 if !su {
-                    x64.cmp_ri(&mut b, true, SCRATCH_A, 0)
+                    x64.test_rr(&mut b, true, dst_r, dst_r)
                     _ := x64.jcc_lbl(&mut b, x64.CC_L, c_bad)
                     emitted_chk = true
                 }
                 if dsz < 8 && ssz > dsz {
-                    umax: i64 = if dsz == 1 { 255 } else if dsz == 2 { 65535 } else { 4294967295 }
-                    x64.mov_imm(&mut b, true, SCRATCH_B, umax)
-                    x64.cmp_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+                    if dsz <= 2 {
+                        umax: i64 = if dsz == 1 { 255 } else { 65535 }
+                        x64.cmp_ri(&mut b, true, dst_r, umax)
+                    } else {
+                        x64.mov_imm(&mut b, true, SCRATCH_B, 4294967295)
+                        x64.cmp_rr(&mut b, true, dst_r, SCRATCH_B)
+                    }
                     _ := x64.jcc_lbl(&mut b, x64.CC_A, c_bad)
                     emitted_chk = true
                 }
             } else {
                 if su && ssz >= dsz {
-                    smax: i64 = if dsz == 1 { 127 } else if dsz == 2 { 32767 } else if dsz == 4 { 2147483647 } else { 0x7fffffffffffffff }
-                    x64.mov_imm(&mut b, true, SCRATCH_B, smax)
-                    x64.cmp_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
-                    _ := x64.jcc_lbl(&mut b, x64.CC_A, c_bad)
+                    if dsz < 8 {
+                        smax: i64 = if dsz == 1 { 127 } else if dsz == 2 { 32767 } else { 2147483647 }
+                        x64.cmp_ri(&mut b, true, dst_r, smax)
+                        _ := x64.jcc_lbl(&mut b, x64.CC_A, c_bad)
+                    } else {
+                        // u64 -> i64: valid iff sign bit == 0
+                        x64.test_rr(&mut b, true, dst_r, dst_r)
+                        _ := x64.jcc_lbl(&mut b, x64.CC_L, c_bad)
+                    }
                     emitted_chk = true
                 } else if !su && dsz < ssz {
-                    smin: i64 = if dsz == 1 { -128 } else if dsz == 2 { -32768 } else { -2147483648 }
-                    smax: i64 = if dsz == 1 { 127 } else if dsz == 2 { 32767 } else { 2147483647 }
-                    x64.mov_imm(&mut b, true, SCRATCH_B, smin)
-                    x64.cmp_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
-                    _ := x64.jcc_lbl(&mut b, x64.CC_L, c_bad)
-                    x64.mov_imm(&mut b, true, SCRATCH_B, smax)
-                    x64.cmp_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
-                    _ := x64.jcc_lbl(&mut b, x64.CC_G, c_bad)
+                    // Single-branch signed narrowing check: sign-extend low bits and verify unchanged!
+                    if dsz == 1 { x64.movsx_r8(&mut b, true, SCRATCH_B, dst_r) }
+                    else if dsz == 2 { x64.movsx_r16(&mut b, true, SCRATCH_B, dst_r) }
+                    else { x64.movsxd_rr(&mut b, SCRATCH_B, dst_r) }
+                    x64.cmp_rr(&mut b, true, dst_r, SCRATCH_B)
+                    _ := x64.jcc_lbl(&mut b, x64.CC_NE, c_bad)
                     emitted_chk = true
                 }
             }
             if emitted_chk {
-                _ := x64.jmp_lbl(&mut b, c_ok)
-                x64.mark(&mut b, c_bad)
-                emit_debug_trap_x86(&mut b, &ctx, &mut fc, &f, &mut relocs, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), 0, hb.TRAP_OVERFLOW,
-                    "integer overflow (" + ht.type_name(&types, dst_ty) + ")")
-                x64.mark(&mut b, c_ok)
+                ool_traps.push(OolTrapX86 { lbl: c_bad, span_start: ssa.inst_span_start(&f, iid), span_end: ssa.inst_span_end(&f, iid), op_b: 0, code: hb.TRAP_OVERFLOW,
+                    msg: "integer overflow (" + ht.type_name(&types, dst_ty) + ")" })
             }
         }
-        canonicalize_subword(&mut b, &types, dst_ty, SCRATCH_A)
+        canonicalize_subword(&mut b, &types, dst_ty, dst_r)
     }
-    store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
+    if !res_in_reg { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
 }
 
 fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
     f: &ssa.SsaFunc, ra: &RegAllocResult, relocs: &mut []PendingReloc, imps: &mut []PendingImport, globals: &mut []PendingGlobal,
-    ool_traps: &mut []OolTrapX86, iid: i32) {
+    ool_traps: &mut []OolTrapX86, cold_mersenne: &mut []ColdMersenneModX86, iid: i32) {
     ins := &f.insts[iid]
     types := &ctx.types
     k := ins.kind
@@ -4505,18 +4877,25 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
     if k == .ConstFloat {
         if ins.res < 0 || ra.locs[ins.res].kind == LOC_NONE { return }
         is64 := is_f64_ty(&types, ins.ty)
-        x64.mov_imm(&mut b, is64, SCRATCH_A, ssa.inst_imm(&ins))
-        x64.mov_gp_to_xmm(&mut b, is64, FP_SCRATCH_A, SCRATCH_A)
-        store_fp_val_from(&mut b, &ra, ins.res, is64, FP_SCRATCH_A)
+        bits := ssa.inst_imm(&ins)
+        dst_x := if ra.locs[ins.res].kind == LOC_FP_REG { ra.locs[ins.res].reg } else { FP_SCRATCH_A }
+        if bits == 0 {
+            if is64 { x64.xorpd_rr(&mut b, dst_x, dst_x) } else { x64.xorps_rr(&mut b, dst_x, dst_x) }
+        } else {
+            x64.mov_imm(&mut b, is64, SCRATCH_A, bits)
+            x64.mov_gp_to_xmm(&mut b, is64, dst_x, SCRATCH_A)
+        }
+        if ra.locs[ins.res].kind != LOC_FP_REG { store_fp_val_from(&mut b, &ra, ins.res, is64, dst_x) }
         return
     }
 
     if k == .ConstStr {
         if ins.res < 0 || ra.locs[ins.res].kind == LOC_NONE { return }
         sym := chunk_rodata_str(&mut fc, f.const_strs[ssa.inst_str_idx(&ins)].clone())
-        ro := x64.lea_rip(&mut b, SCRATCH_A, -1)
+        dst_r := if ra.locs[ins.res].kind == LOC_GP_REG { ra.locs[ins.res].reg } else { SCRATCH_A }
+        ro := x64.lea_rip(&mut b, dst_r, -1)
         relocs.push(PendingReloc { local_off: ro, kind: .X86RipDisp32, target: sym, addend: 0 })
-        store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
+        if ra.locs[ins.res].kind != LOC_GP_REG { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
         return
     }
 
@@ -4732,7 +5111,7 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
             x64.setcc_bool(&mut b, cc, SCRATCH_A)
             store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
         } else {
-            emit_int_binary(&mut b, &types, &ra, &ctx, &mut relocs, &ins, lhs_ty)
+            emit_int_binary(&mut b, &types, &ra, &ctx, &mut relocs, &mut cold_mersenne, iid, &ins, lhs_ty)
         }
         return
     }
@@ -4741,27 +5120,31 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
         if ins.res < 0 || ra.locs[ins.res].kind == LOC_NONE { return }
         if ssa.is_float_ty(&types, ins.ty) {
             is64 := is_f64_ty(&types, ins.ty)
-            _ := load_fp_val_into(&mut b, &ra, ins.op_a, is64, FP_SCRATCH_A)
+            dst_x := if ra.locs[ins.res].kind == LOC_FP_REG { ra.locs[ins.res].reg } else { FP_SCRATCH_A }
+            _ := load_fp_val_into(&mut b, &ra, ins.op_a, is64, dst_x)
             sign_bit: i64 = if is64 { i64(1).shl(63) } else { i64(1).shl(31) }
             x64.mov_imm(&mut b, is64, SCRATCH_A, sign_bit)
             x64.mov_gp_to_xmm(&mut b, is64, FP_SCRATCH_B, SCRATCH_A)
-            if is64 { x64.xorpd_rr(&mut b, FP_SCRATCH_A, FP_SCRATCH_B) }
-            else { x64.xorps_rr(&mut b, FP_SCRATCH_A, FP_SCRATCH_B) }
-            store_fp_val_from(&mut b, &ra, ins.res, is64, FP_SCRATCH_A)
+            if is64 { x64.xorpd_rr(&mut b, dst_x, FP_SCRATCH_B) }
+            else { x64.xorps_rr(&mut b, dst_x, FP_SCRATCH_B) }
+            if ra.locs[ins.res].kind != LOC_FP_REG { store_fp_val_from(&mut b, &ra, ins.res, is64, dst_x) }
         } else {
-            _ := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
+            dst_r := if ra.locs[ins.res].kind == LOC_GP_REG { ra.locs[ins.res].reg } else { SCRATCH_A }
+            _ := load_gp_val_into(&mut b, &ra, ins.op_a, dst_r)
             wide := is_wide_int(&types, ins.ty)
-            if ins.aux == hb.UNOP_NEG { x64.neg_r(&mut b, wide, SCRATCH_A) }
-            else if ins.aux == hb.UNOP_NOT { x64.xor_ri(&mut b, false, SCRATCH_A, 1) }
-            else if ins.aux == hb.UNOP_BIT_NOT { x64.not_r(&mut b, wide, SCRATCH_A) }
-            canonicalize_subword(&mut b, &types, ins.ty, SCRATCH_A)
-            store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
+            if ins.aux == hb.UNOP_NEG { x64.neg_r(&mut b, wide, dst_r) }
+            else if ins.aux == hb.UNOP_NOT { x64.xor_ri(&mut b, false, dst_r, 1) }
+            else if ins.aux == hb.UNOP_BIT_NOT { x64.not_r(&mut b, wide, dst_r) }
+            if !(ins.ty == ht.TY_BOOL && ins.aux == hb.UNOP_NOT) {
+                canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+            }
+            if ra.locs[ins.res].kind != LOC_GP_REG { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
         }
         return
     }
 
     if k == .Cast {
-        emit_cast(&mut b, &ctx, &mut fc, &mut relocs, &mut globals, &types, &f, &ra, iid, f.vals[ins.op_a].ty, ins.ty)
+        emit_cast(&mut b, &ctx, &mut fc, &mut relocs, &mut globals, &mut ool_traps, &types, &f, &ra, iid, f.vals[ins.op_a].ty, ins.ty)
         return
     }
 
@@ -4808,10 +5191,18 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
         }
         stride := ssa.inst_imm(&ins)
         dst_r := if ra.locs[ins.res].kind == LOC_GP_REG { ra.locs[ins.res].reg } else { SCRATCH_A }
-        if stride == 1 || stride == 2 || stride == 4 || stride == 8 {
+        if stride == 0 {
+            if dst_r != br { x64.mov_rr(&mut b, true, dst_r, br) }
+        } else if stride == 1 || stride == 2 || stride == 4 || stride == 8 {
             x64.lea_sib(&mut b, dst_r, br, idx64, i32(stride), 0)
         } else {
-            x64.imul_rri(&mut b, true, SCRATCH_B, idx64, stride)
+            p2 := div_magic.pow2_shift(stride)
+            if p2 >= 4 && p2 <= 62 {
+                if idx64 != SCRATCH_B { x64.mov_rr(&mut b, true, SCRATCH_B, idx64) }
+                x64.shl_imm(&mut b, true, SCRATCH_B, p2)
+            } else {
+                x64.imul_rri(&mut b, true, SCRATCH_B, idx64, stride)
+            }
             x64.lea_sib(&mut b, dst_r, br, SCRATCH_B, 1, 0)
         }
         if ra.locs[ins.res].kind != LOC_GP_REG { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
@@ -4951,10 +5342,11 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
     if k == .Len {
         if ins.res < 0 || ra.locs[ins.res].kind == LOC_NONE { return }
         // Dunder String / Array header: [ptr - 8] = len (i64)
-        r := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
-        x64.mov_load(&mut b, SCRATCH_A, r, -8, 8, false)
-        canonicalize_subword(&mut b, &types, ins.ty, SCRATCH_A)
-        store_gp_val_from(&mut b, &ra, ins.res, SCRATCH_A)
+        r := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
+        dst_r := if ra.locs[ins.res].kind == LOC_GP_REG { ra.locs[ins.res].reg } else { SCRATCH_A }
+        x64.mov_load(&mut b, dst_r, r, -8, 8, false)
+        canonicalize_subword(&mut b, &types, ins.ty, dst_r)
+        if ra.locs[ins.res].kind != LOC_GP_REG { store_gp_val_from(&mut b, &ra, ins.res, dst_r) }
         return
     }
 
@@ -5006,19 +5398,20 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
         imm := ssa.inst_imm(&ins)
         sz := i32(imm)
         if sz <= 0 { return }
-        if sz <= 64 {
-            // Inline unrolled copy via SCRATCH_A / SCRATCH_B? Save dst in scratch_save_off
-            _ := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
-            x64.mov_store(&mut b, x64.RBP, ra.scratch_save_off, SCRATCH_A, 8)
-            sr := load_gp_val_into(&mut b, &ra, ins.op_b, SCRATCH_A)
-            if sr != SCRATCH_A { x64.mov_rr(&mut b, true, SCRATCH_A, sr) }
-            // Load dst into RAX temporarily? Save RAX if needed — simpler: call __dunder_mem_copy if > 0 or use loop!
-            // Wait: we can copy using scratch_save_off + 8 for RAX, or just call __dunder_mem_copy!
-            // Actually for <= 64 bytes, saving RAX in scratch_save_off+8 takes 2 instructions and gives 3 regs!
-            x64.mov_store(&mut b, x64.RBP, ra.scratch_save_off + 8, x64.RAX, 8)
-            x64.mov_load(&mut b, x64.RAX, x64.RBP, ra.scratch_save_off, 8, false)
-            emit_inline_copy_regs(&mut b, x64.RAX, 0, SCRATCH_A, 0, sz, SCRATCH_B)
-            x64.mov_load(&mut b, x64.RAX, x64.RBP, ra.scratch_save_off + 8, 8, false)
+        if sz <= 128 {
+            dr := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
+            if dr != SCRATCH_A {
+                sr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_A)
+                emit_inline_copy_regs(&mut b, dr, 0, sr, 0, sz, SCRATCH_B)
+            } else {
+                x64.mov_store(&mut b, x64.RBP, ra.scratch_save_off, SCRATCH_A, 8)
+                sr := load_gp_val_into(&mut b, &ra, ins.op_b, SCRATCH_A)
+                if sr != SCRATCH_A { x64.mov_rr(&mut b, true, SCRATCH_A, sr) }
+                x64.mov_store(&mut b, x64.RBP, ra.scratch_save_off + 8, x64.RAX, 8)
+                x64.mov_load(&mut b, x64.RAX, x64.RBP, ra.scratch_save_off, 8, false)
+                emit_inline_copy_regs(&mut b, x64.RAX, 0, SCRATCH_A, 0, sz, SCRATCH_B)
+                x64.mov_load(&mut b, x64.RAX, x64.RBP, ra.scratch_save_off + 8, 8, false)
+            }
         } else {
             a0 := gp_arg_reg(ctx.is_win64, 0)
             a1 := gp_arg_reg(ctx.is_win64, 1)
@@ -5038,7 +5431,7 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
         imm := ssa.inst_imm(&ins)
         sz := i32(imm)
         if sz <= 0 { return }
-        if sz <= 64 {
+        if sz <= 256 {
             dr := load_gp_val_into(&mut b, &ra, ins.op_a, SCRATCH_A)
             emit_inline_zero_reg(&mut b, dr, 0, sz, SCRATCH_B)
         } else {
@@ -5193,19 +5586,28 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
         oc := ssa.inst_op_c(&f, &ins)
         if repr == REPR_GP {
             if cr != SCRATCH_A {
-                // Branchless cmovne when cond is in a non-scratch GP reg
-                tr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
+                // Branchless cmov when cond is in a non-scratch GP reg
                 res_in_reg := ra.locs[ins.res].kind == LOC_GP_REG
-                dst_r := if res_in_reg && ra.locs[ins.res].reg != tr && ra.locs[ins.res].reg != cr {
-                    ra.locs[ins.res].reg
+                tr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
+                if res_in_reg && ra.locs[ins.res].reg == tr && tr != cr {
+                    // Result already holds true value: single `test; cmove dst, false_val`!
+                    fr := load_gp_val_any(&mut b, &ra, oc, SCRATCH_A)
+                    if fr != tr {
+                        x64.test_rr(&mut b, false, cr, cr)
+                        x64.cmovcc(&mut b, true, x64.CC_E, tr, fr)
+                    }
                 } else {
-                    SCRATCH_A
-                }
-                _ := load_gp_val_into(&mut b, &ra, oc, dst_r)
-                x64.test_rr(&mut b, false, cr, cr)
-                x64.cmovcc(&mut b, true, x64.CC_NE, dst_r, tr)
-                if !res_in_reg || dst_r != ra.locs[ins.res].reg {
-                    store_gp_val_from(&mut b, &ra, ins.res, dst_r)
+                    dst_r := if res_in_reg && ra.locs[ins.res].reg != tr && ra.locs[ins.res].reg != cr {
+                        ra.locs[ins.res].reg
+                    } else {
+                        SCRATCH_A
+                    }
+                    _ := load_gp_val_into(&mut b, &ra, oc, dst_r)
+                    x64.test_rr(&mut b, false, cr, cr)
+                    x64.cmovcc(&mut b, true, x64.CC_NE, dst_r, tr)
+                    if !res_in_reg || dst_r != ra.locs[ins.res].reg {
+                        store_gp_val_from(&mut b, &ra, ins.res, dst_r)
+                    }
                 }
             } else {
                 tr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
@@ -5264,7 +5666,6 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
     if k == .BoundsCheck {
         // Widen both idx and len to 64-bit signed (or unsigned) and check bounds -> out-of-line trap 103
         ir := load_gp_val_any(&mut b, &ra, ins.op_a, SCRATCH_A)
-        lr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
         ity := f.vals[ins.op_a].ty
         lty := f.vals[ins.op_b].ty
         mut idx64 := ir
@@ -5273,26 +5674,50 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
             else { x64.mov_rr(&mut b, false, SCRATCH_A, ir) }
             idx64 = SCRATCH_A
         }
-        mut len64 := lr
-        if !is_wide_int(&types, lty) {
-            if is_signed_int_ty(&types, lty) { x64.movsxd_rr(&mut b, SCRATCH_B, lr) }
-            else { x64.mov_rr(&mut b, false, SCRATCH_B, lr) }
-            len64 = SCRATCH_B
-        }
         trap_lbl := x64.label(&mut b)
+        len_is_const := ins.op_b >= 0 && ins.op_b < ra.val_is_const_int.len && ra.val_is_const_int[ins.op_b]
+        len_const_v := if len_is_const { ra.val_remat_int[ins.op_b] } else { -1 }
+        len_known_nonneg := (len_is_const && len_const_v >= 0) ||
+            (ins.op_b >= 0 && ins.op_b < f.vals.len && f.vals[ins.op_b].def_inst >= 0 &&
+             f.insts[f.vals[ins.op_b].def_inst].kind == .Len)
         if ins.aux == ssa.BOUNDS_LT {
             // Single unsigned compare catches idx < 0 (huge unsigned) AND idx >= len!
-            // Also guard len < 0 defensively
-            x64.test_rr(&mut b, true, len64, len64)
-            _ := x64.jcc_lbl(&mut b, x64.CC_L, trap_lbl)
-            x64.cmp_rr(&mut b, true, idx64, len64)
-            _ := x64.jcc_lbl(&mut b, x64.CC_AE, trap_lbl)
+            if len_is_const && len_const_v >= 0 && len_const_v <= 2147483647 {
+                x64.cmp_ri(&mut b, true, idx64, len_const_v)
+                _ := x64.jcc_lbl(&mut b, x64.CC_AE, trap_lbl)
+            } else {
+                lr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
+                mut len64 := lr
+                if !is_wide_int(&types, lty) {
+                    if is_signed_int_ty(&types, lty) { x64.movsxd_rr(&mut b, SCRATCH_B, lr) }
+                    else { x64.mov_rr(&mut b, false, SCRATCH_B, lr) }
+                    len64 = SCRATCH_B
+                }
+                if !len_known_nonneg {
+                    x64.test_rr(&mut b, true, len64, len64)
+                    _ := x64.jcc_lbl(&mut b, x64.CC_L, trap_lbl)
+                }
+                x64.cmp_rr(&mut b, true, idx64, len64)
+                _ := x64.jcc_lbl(&mut b, x64.CC_AE, trap_lbl)
+            }
         } else {
             // BOUNDS_LE: 0 <= idx <= len
-            x64.test_rr(&mut b, true, idx64, idx64)
-            _ := x64.jcc_lbl(&mut b, x64.CC_L, trap_lbl)
-            x64.cmp_rr(&mut b, true, idx64, len64)
-            _ := x64.jcc_lbl(&mut b, x64.CC_A, trap_lbl)
+            if len_is_const && len_const_v >= 0 && len_const_v <= 2147483647 {
+                x64.cmp_ri(&mut b, true, idx64, len_const_v)
+                _ := x64.jcc_lbl(&mut b, x64.CC_A, trap_lbl)
+            } else {
+                lr := load_gp_val_any(&mut b, &ra, ins.op_b, SCRATCH_B)
+                mut len64 := lr
+                if !is_wide_int(&types, lty) {
+                    if is_signed_int_ty(&types, lty) { x64.movsxd_rr(&mut b, SCRATCH_B, lr) }
+                    else { x64.mov_rr(&mut b, false, SCRATCH_B, lr) }
+                    len64 = SCRATCH_B
+                }
+                x64.test_rr(&mut b, true, idx64, idx64)
+                _ := x64.jcc_lbl(&mut b, x64.CC_L, trap_lbl)
+                x64.cmp_rr(&mut b, true, idx64, len64)
+                _ := x64.jcc_lbl(&mut b, x64.CC_A, trap_lbl)
+            }
         }
         ool_traps.push(OolTrapX86 { lbl: trap_lbl, span_start: ssa.inst_span_start(&f, iid), span_end: ssa.inst_span_end(&f, iid), op_b: 91, code: hb.TRAP_BOUNDS, msg: "out of bounds (index)" })
         return
@@ -5912,7 +6337,7 @@ fn emit_simd_x86(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx, f:
 
 fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
     f: &ssa.SsaFunc, ra: &RegAllocResult, relocs: &mut []PendingReloc, imps: &mut []PendingImport,
-    globals: &mut []PendingGlobal, tm: &ssa.SsaTerm) {
+    globals: &mut []PendingGlobal, ool_traps: &mut []OolTrapX86, tm: &ssa.SsaTerm) {
     types := &ctx.types
     id := tm.callee
 
@@ -5922,6 +6347,9 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             ty := f.vals[av].ty
             is_ref := types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef
             inner := if is_ref { types.entries[ty].inner_a } else { ty }
+            if !is_ref && inner == ht.TY_STRING && is_const_str_val_x86(&f, av) {
+                return
+            }
             if inner >= 0 && inner < types.entries.len && type_has_dispose_rec_x86(&types, inner, 0) {
                 a0 := gp_arg_reg(ctx.is_win64, 0)
                 if is_ref {
@@ -6292,9 +6720,29 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
         if has_imm && types.entries[dty].size >= 4 &&
            id != hb.INTRINSIC_INT_MIN && id != hb.INTRINSIC_INT_MAX {
             dst_r := if res_in_reg { ra.locs[tm.dest_val].reg } else { SCRATCH_A }
-            if id == hb.INTRINSIC_INT_WRAPPING_MUL {
+            if id == hb.INTRINSIC_INT_WRAPPING_ADD && wide {
                 lr := load_gp_val_any(&mut b, &ra, av, SCRATCH_A)
-                x64.imul_rri(&mut b, wide, dst_r, lr, imm_v)
+                if dst_r == lr { x64.add_ri(&mut b, true, dst_r, imm_v) }
+                else { x64.lea_disp(&mut b, dst_r, lr, i32(imm_v)) }
+            } else if id == hb.INTRINSIC_INT_WRAPPING_SUB && wide && imm_v >= -2147483647 && imm_v <= 2147483647 {
+                lr := load_gp_val_any(&mut b, &ra, av, SCRATCH_A)
+                if dst_r == lr { x64.sub_ri(&mut b, true, dst_r, imm_v) }
+                else { x64.lea_disp(&mut b, dst_r, lr, i32(-imm_v)) }
+            } else if id == hb.INTRINSIC_INT_WRAPPING_MUL {
+                lr := load_gp_val_any(&mut b, &ra, av, SCRATCH_A)
+                p2 := div_magic.pow2_shift(imm_v)
+                if imm_v == 0 {
+                    x64.xor_rr(&mut b, false, dst_r, dst_r)
+                } else if imm_v == 1 {
+                    if dst_r != lr { x64.mov_rr(&mut b, wide, dst_r, lr) }
+                } else if wide && (imm_v == 3 || imm_v == 5 || imm_v == 9) {
+                    x64.lea_sib(&mut b, dst_r, lr, lr, i32(imm_v - 1), 0)
+                } else if p2 >= 1 && p2 <= (if wide { 62 } else { 30 }) {
+                    if dst_r != lr { x64.mov_rr(&mut b, wide, dst_r, lr) }
+                    x64.shl_imm(&mut b, wide, dst_r, p2)
+                } else {
+                    x64.imul_rri(&mut b, wide, dst_r, lr, imm_v)
+                }
             } else {
                 _ := load_gp_val_into(&mut b, &ra, av, dst_r)
                 if id == hb.INTRINSIC_INT_BIT_OR { x64.or_ri(&mut b, wide, dst_r, imm_v) }
@@ -6308,20 +6756,45 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             return
         }
         rr := load_gp_val_any(&mut b, &ra, bv, SCRATCH_B)
+        is_comm := id != hb.INTRINSIC_INT_WRAPPING_SUB
+        if res_in_reg && ra.locs[tm.dest_val].reg == rr && is_comm {
+            dst_r := ra.locs[tm.dest_val].reg
+            lr := load_gp_val_any(&mut b, &ra, av, SCRATCH_A)
+            if id == hb.INTRINSIC_INT_BIT_OR { x64.or_rr(&mut b, wide, dst_r, lr) }
+            else if id == hb.INTRINSIC_INT_BIT_AND { x64.and_rr(&mut b, wide, dst_r, lr) }
+            else if id == hb.INTRINSIC_INT_BIT_XOR { x64.xor_rr(&mut b, wide, dst_r, lr) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_ADD { x64.add_rr(&mut b, wide, dst_r, lr) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_MUL { x64.imul_rr(&mut b, wide, dst_r, lr) }
+            else if id == hb.INTRINSIC_INT_MIN {
+                x64.cmp_rr(&mut b, wide, dst_r, lr)
+                x64.cmovcc(&mut b, wide, if signed { x64.CC_G } else { x64.CC_A }, dst_r, lr)
+            } else {
+                x64.cmp_rr(&mut b, wide, dst_r, lr)
+                x64.cmovcc(&mut b, wide, if signed { x64.CC_L } else { x64.CC_B }, dst_r, lr)
+            }
+            canonicalize_subword(&mut b, &types, dty, dst_r)
+            return
+        }
         dst_r := if res_in_reg && ra.locs[tm.dest_val].reg != rr { ra.locs[tm.dest_val].reg } else { SCRATCH_A }
-        _ := load_gp_val_into(&mut b, &ra, av, dst_r)
-        if id == hb.INTRINSIC_INT_BIT_OR { x64.or_rr(&mut b, wide, dst_r, rr) }
-        else if id == hb.INTRINSIC_INT_BIT_AND { x64.and_rr(&mut b, wide, dst_r, rr) }
-        else if id == hb.INTRINSIC_INT_BIT_XOR { x64.xor_rr(&mut b, wide, dst_r, rr) }
-        else if id == hb.INTRINSIC_INT_WRAPPING_ADD { x64.add_rr(&mut b, wide, dst_r, rr) }
-        else if id == hb.INTRINSIC_INT_WRAPPING_SUB { x64.sub_rr(&mut b, wide, dst_r, rr) }
-        else if id == hb.INTRINSIC_INT_WRAPPING_MUL { x64.imul_rr(&mut b, wide, dst_r, rr) }
-        else if id == hb.INTRINSIC_INT_MIN {
-            x64.cmp_rr(&mut b, wide, dst_r, rr)
-            x64.cmovcc(&mut b, wide, if signed { x64.CC_G } else { x64.CC_A }, dst_r, rr)
+        if id == hb.INTRINSIC_INT_WRAPPING_ADD && wide {
+            lr := load_gp_val_any(&mut b, &ra, av, SCRATCH_A)
+            if dst_r == lr { x64.add_rr(&mut b, true, dst_r, rr) }
+            else { x64.lea_sib(&mut b, dst_r, lr, rr, 1, 0) }
         } else {
-            x64.cmp_rr(&mut b, wide, dst_r, rr)
-            x64.cmovcc(&mut b, wide, if signed { x64.CC_L } else { x64.CC_B }, dst_r, rr)
+            _ := load_gp_val_into(&mut b, &ra, av, dst_r)
+            if id == hb.INTRINSIC_INT_BIT_OR { x64.or_rr(&mut b, wide, dst_r, rr) }
+            else if id == hb.INTRINSIC_INT_BIT_AND { x64.and_rr(&mut b, wide, dst_r, rr) }
+            else if id == hb.INTRINSIC_INT_BIT_XOR { x64.xor_rr(&mut b, wide, dst_r, rr) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_ADD { x64.add_rr(&mut b, wide, dst_r, rr) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_SUB { x64.sub_rr(&mut b, wide, dst_r, rr) }
+            else if id == hb.INTRINSIC_INT_WRAPPING_MUL { x64.imul_rr(&mut b, wide, dst_r, rr) }
+            else if id == hb.INTRINSIC_INT_MIN {
+                x64.cmp_rr(&mut b, wide, dst_r, rr)
+                x64.cmovcc(&mut b, wide, if signed { x64.CC_G } else { x64.CC_A }, dst_r, rr)
+            } else {
+                x64.cmp_rr(&mut b, wide, dst_r, rr)
+                x64.cmovcc(&mut b, wide, if signed { x64.CC_L } else { x64.CC_B }, dst_r, rr)
+            }
         }
         canonicalize_subword(&mut b, &types, dty, dst_r)
         if !res_in_reg || dst_r != ra.locs[tm.dest_val].reg { store_gp_val_from(&mut b, &ra, tm.dest_val, dst_r) }
@@ -7016,6 +7489,10 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
                 x64.mov_load(&mut b, SCRATCH_A, SCRATCH_A, 0, scalar_width(&types, dty), is_signed_int_ty(&types, dty))
             }
             if dk == .String && src_k == .String {
+                if !is_ref && is_const_str_val_x86(&f, av) {
+                    store_gp_val_from(&mut b, &ra, tm.dest_val, SCRATCH_A)
+                    return
+                }
                 x64.mov_rr(&mut b, true, a0, SCRATCH_A)
                 csr := x64.call_lbl(&mut b, -1)
                 relocs.push(PendingReloc { local_off: csr, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_STR_RETAIN]), addend: 0 })
@@ -7404,16 +7881,80 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
 
     if id == hb.INTRINSIC_ARR_SWAP && tm.arg_len >= 3 {
         av := f.val_args[tm.arg_start]
+        iv := f.val_args[tm.arg_start + 1]
+        jv := f.val_args[tm.arg_start + 2]
         mut aty := f.vals[av].ty
         is_ref := types.entries[aty].kind == .Ref || types.entries[aty].kind == .MutRef
         if is_ref { aty = types.entries[aty].inner_a }
         ety := types.entries[aty].inner_a
         esz := align_up_i32(if types.entries[ety].size > 0 { types.entries[ety].size } else { 1 }, types.entries[ety].align)
+        is_fixed := types.entries[aty].kind == .FixedArr
+        if (is_fixed || types.entries[aty].kind == .Array) && (esz == 4 || esz == 8 || esz == 16) {
+            // Pure-inline non-clobbering fast path (uses ONLY SCRATCH_A/B & FP_SCRATCH_A/B + OOL trap!)
+            if is_fixed {
+                _ := load_gp_val_into(&mut b, &ra, av, SCRATCH_A)
+            } else if is_ref && ra.locs[av].kind == LOC_SLOT_ADDR {
+                x64.mov_load(&mut b, SCRATCH_A, x64.RBP, ra.locs[av].rbp_off, 8, false)
+            } else if is_ref {
+                ar := load_gp_val_any(&mut b, &ra, av, SCRATCH_A)
+                x64.mov_load(&mut b, SCRATCH_A, ar, 0, 8, false)
+            } else {
+                _ := load_gp_val_into(&mut b, &ra, av, SCRATCH_A)
+            }
+            trap_lbl := x64.label(&mut b)
+            // Load i, bounds check, load arr[i] into FP_SCRATCH_A
+            load_idx64_into(&mut b, &types, &f, &ra, iv, SCRATCH_B)
+            if is_fixed {
+                x64.cmp_ri(&mut b, true, SCRATCH_B, i64(types.entries[aty].count))
+            } else {
+                x64.cmp_rm(&mut b, true, SCRATCH_B, SCRATCH_A, -8)
+            }
+            _ := x64.jcc_lbl(&mut b, x64.CC_AE, trap_lbl)
+            if esz == 8 {
+                x64.movs_load_sib(&mut b, true, FP_SCRATCH_A, SCRATCH_A, SCRATCH_B, 8, 0)
+            } else if esz == 4 {
+                x64.movs_load_sib(&mut b, false, FP_SCRATCH_A, SCRATCH_A, SCRATCH_B, 4, 0)
+            } else {
+                x64.shl_imm(&mut b, true, SCRATCH_B, 4)
+                x64.movdqu_load_sib(&mut b, FP_SCRATCH_A, SCRATCH_A, SCRATCH_B, 1, 0)
+            }
+            // Load j, bounds check, load arr[j] into FP_SCRATCH_B, store arr[j] = arr[i]
+            load_idx64_into(&mut b, &types, &f, &ra, jv, SCRATCH_B)
+            if is_fixed {
+                x64.cmp_ri(&mut b, true, SCRATCH_B, i64(types.entries[aty].count))
+            } else {
+                x64.cmp_rm(&mut b, true, SCRATCH_B, SCRATCH_A, -8)
+            }
+            _ := x64.jcc_lbl(&mut b, x64.CC_AE, trap_lbl)
+            if esz == 8 {
+                x64.movs_load_sib(&mut b, true, FP_SCRATCH_B, SCRATCH_A, SCRATCH_B, 8, 0)
+                x64.movs_store_sib(&mut b, true, SCRATCH_A, SCRATCH_B, 8, 0, FP_SCRATCH_A)
+            } else if esz == 4 {
+                x64.movs_load_sib(&mut b, false, FP_SCRATCH_B, SCRATCH_A, SCRATCH_B, 4, 0)
+                x64.movs_store_sib(&mut b, false, SCRATCH_A, SCRATCH_B, 4, 0, FP_SCRATCH_A)
+            } else {
+                x64.shl_imm(&mut b, true, SCRATCH_B, 4)
+                x64.movdqu_load_sib(&mut b, FP_SCRATCH_B, SCRATCH_A, SCRATCH_B, 1, 0)
+                x64.movdqu_store_sib(&mut b, SCRATCH_A, SCRATCH_B, 1, 0, FP_SCRATCH_A)
+            }
+            // Reload i and store arr[i] = arr[j]
+            load_idx64_into(&mut b, &types, &f, &ra, iv, SCRATCH_B)
+            if esz == 8 {
+                x64.movs_store_sib(&mut b, true, SCRATCH_A, SCRATCH_B, 8, 0, FP_SCRATCH_B)
+            } else if esz == 4 {
+                x64.movs_store_sib(&mut b, false, SCRATCH_A, SCRATCH_B, 4, 0, FP_SCRATCH_B)
+            } else {
+                x64.shl_imm(&mut b, true, SCRATCH_B, 4)
+                x64.movdqu_store_sib(&mut b, SCRATCH_A, SCRATCH_B, 1, 0, FP_SCRATCH_B)
+            }
+            ool_traps.push(OolTrapX86 { lbl: trap_lbl, span_start: tm.span_start, span_end: tm.span_end, op_b: 91, code: hb.TRAP_BOUNDS, msg: "out of bounds (swap)" })
+            return
+        }
         sw_done := x64.label(&mut b)
-        _ := load_gp_val_into(&mut b, &ra, f.val_args[tm.arg_start + 1], a1) // i
-        _ := load_gp_val_into(&mut b, &ra, f.val_args[tm.arg_start + 2], a2) // j
+        load_idx64_into(&mut b, &types, &f, &ra, iv, a1) // i
+        load_idx64_into(&mut b, &types, &f, &ra, jv, a2) // j
         _ := load_gp_val_into(&mut b, &ra, av, SCRATCH_A)
-        if types.entries[aty].kind == .FixedArr {
+        if is_fixed {
             x64.mov_imm(&mut b, true, SCRATCH_B, i64(types.entries[aty].count))
         } else {
             if is_ref { x64.mov_load(&mut b, SCRATCH_A, SCRATCH_A, 0, 8, false) }
@@ -7435,8 +7976,23 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
         x64.imul_rri(&mut b, true, a2, a2, i64(esz))
         x64.add_rr(&mut b, true, a1, SCRATCH_A) // p1
         x64.add_rr(&mut b, true, a2, SCRATCH_A) // p2
-        // Byte-wise/qword-wise swap loop using SCRATCH_A, SCRATCH_B, x64.RAX
+        // 8-byte then 1-byte swap loop using SCRATCH_A, SCRATCH_B
         x64.mov_imm(&mut b, true, a3, 0)
+        if esz >= 8 {
+            sw_qlp := x64.label(&mut b)
+            sw_qdn := x64.label(&mut b)
+            x64.mark(&mut b, sw_qlp)
+            x64.lea_disp(&mut b, SCRATCH_A, a3, 8)
+            x64.cmp_ri(&mut b, true, SCRATCH_A, i64(esz))
+            _ := x64.jcc_lbl(&mut b, x64.CC_G, sw_qdn)
+            x64.mov_load_sib(&mut b, SCRATCH_A, a1, a3, 1, 0, 8, false)
+            x64.mov_load_sib(&mut b, SCRATCH_B, a2, a3, 1, 0, 8, false)
+            x64.mov_store_sib(&mut b, a1, a3, 1, 0, SCRATCH_B, 8)
+            x64.mov_store_sib(&mut b, a2, a3, 1, 0, SCRATCH_A, 8)
+            x64.add_ri(&mut b, true, a3, 8)
+            _ := x64.jmp_lbl(&mut b, sw_qlp)
+            x64.mark(&mut b, sw_qdn)
+        }
         sw_lp := x64.label(&mut b)
         x64.mark(&mut b, sw_lp)
         x64.cmp_ri(&mut b, true, a3, i64(esz))
@@ -8496,15 +9052,47 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
     if (id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_OFFSET || id == hb.INTRINSIC_PTR_SUB) && tm.arg_len >= 2 && tm.dest_val >= 0 {
         pv := f.val_args[tm.arg_start]
         ov := f.val_args[tm.arg_start + 1]
-        _ := load_gp_val_into(&mut b, &ra, pv, SCRATCH_A)
-        _ := load_gp_val_into(&mut b, &ra, ov, SCRATCH_B)
         pty := f.vals[pv].ty
         elem_ty := types.entries[pty].inner_a
         st := if elem_ty >= 0 && elem_ty < types.entries.len && types.entries[elem_ty].size > 0 { types.entries[elem_ty].size } else { 1 }
-        if st != 1 { x64.imul_rri(&mut b, true, SCRATCH_B, SCRATCH_B, i64(st)) }
-        if id == hb.INTRINSIC_PTR_SUB { x64.sub_rr(&mut b, true, SCRATCH_A, SCRATCH_B) }
-        else { x64.add_rr(&mut b, true, SCRATCH_A, SCRATCH_B) }
-        store_gp_val_from(&mut b, &ra, tm.dest_val, SCRATCH_A)
+        res_in_reg := ra.locs[tm.dest_val].kind == LOC_GP_REG
+        dst_r := if res_in_reg { ra.locs[tm.dest_val].reg } else { SCRATCH_A }
+        if ov >= 0 && ov < ra.val_is_const_int.len && ra.val_is_const_int[ov] {
+            cv := ra.val_remat_int[ov]
+            boff := if id == hb.INTRINSIC_PTR_SUB { -cv * i64(st) } else { cv * i64(st) }
+            if boff >= -2147483648 && boff <= 2147483647 {
+                pr := load_gp_val_any(&mut b, &ra, pv, SCRATCH_A)
+                if boff == 0 {
+                    if dst_r != pr { x64.mov_rr(&mut b, true, dst_r, pr) }
+                } else {
+                    x64.lea_disp(&mut b, dst_r, pr, i32(boff))
+                }
+                if !res_in_reg { store_gp_val_from(&mut b, &ra, tm.dest_val, dst_r) }
+                return
+            }
+        }
+        pr := load_gp_val_any(&mut b, &ra, pv, SCRATCH_A)
+        or_reg := load_gp_val_any(&mut b, &ra, ov, SCRATCH_B)
+        if id != hb.INTRINSIC_PTR_SUB && (st == 1 || st == 2 || st == 4 || st == 8) {
+            x64.lea_sib(&mut b, dst_r, pr, or_reg, st, 0)
+        } else {
+            p2 := div_magic.pow2_shift(i64(st))
+            if st == 1 {
+                if or_reg != SCRATCH_B { x64.mov_rr(&mut b, true, SCRATCH_B, or_reg) }
+            } else if p2 >= 1 && p2 <= 62 {
+                if or_reg != SCRATCH_B { x64.mov_rr(&mut b, true, SCRATCH_B, or_reg) }
+                x64.shl_imm(&mut b, true, SCRATCH_B, p2)
+            } else {
+                x64.imul_rri(&mut b, true, SCRATCH_B, or_reg, i64(st))
+            }
+            if id == hb.INTRINSIC_PTR_SUB {
+                if dst_r != pr { x64.mov_rr(&mut b, true, dst_r, pr) }
+                x64.sub_rr(&mut b, true, dst_r, SCRATCH_B)
+            } else {
+                x64.lea_sib(&mut b, dst_r, pr, SCRATCH_B, 1, 0)
+            }
+        }
+        if !res_in_reg { store_gp_val_from(&mut b, &ra, tm.dest_val, dst_r) }
         return
     }
     if (id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED) && tm.arg_len >= 1 && tm.dest_val >= 0 {
@@ -9049,7 +9637,14 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
         tm.arg_len >= 1 && tm.dest_val >= 0 {
         av := f.val_args[tm.arg_start]
         is64 := is_f64_ty(&types, f.vals[av].ty)
-        xr := load_fp_val_into(&mut b, &ra, av, is64, FP_SCRATCH_A)
+        xr := load_fp_val_any(&mut b, &ra, av, is64, FP_SCRATCH_A)
+        dst_r := if ra.locs[tm.dest_val].kind == LOC_GP_REG { ra.locs[tm.dest_val].reg } else { SCRATCH_A }
+        if id == hb.INTRINSIC_FLOAT_IS_NAN {
+            x64.ucomis_rr(&mut b, is64, xr, xr)
+            x64.setcc_bool(&mut b, x64.CC_P, dst_r)
+            if ra.locs[tm.dest_val].kind != LOC_GP_REG { store_gp_val_from(&mut b, &ra, tm.dest_val, dst_r) }
+            return
+        }
         x64.mov_xmm_to_gp(&mut b, is64, SCRATCH_A, xr)
         if id == hb.INTRINSIC_FLOAT_IS_SIGN_NEG {
             x64.shr_imm(&mut b, is64, SCRATCH_A, if is64 { 63 } else { 31 })
@@ -9061,9 +9656,7 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             x64.and_rr(&mut b, is64, SCRATCH_A, SCRATCH_B)
             x64.mov_imm(&mut b, is64, SCRATCH_B, inf_bits)
             x64.cmp_rr(&mut b, is64, SCRATCH_A, SCRATCH_B)
-            cc := if id == hb.INTRINSIC_FLOAT_IS_NAN { x64.CC_A }
-                else if id == hb.INTRINSIC_FLOAT_IS_INFINITE { x64.CC_E }
-                else { x64.CC_B }
+            cc := if id == hb.INTRINSIC_FLOAT_IS_INFINITE { x64.CC_E } else { x64.CC_B }
             x64.setcc_bool(&mut b, cc, SCRATCH_A)
         }
         store_gp_val_from(&mut b, &ra, tm.dest_val, SCRATCH_A)
@@ -10442,6 +11035,160 @@ fn emit_x86_switch_bsearch(b: &mut x64.X86Buf, wide: bool, cr: i32, vals: &[]i64
     emit_x86_switch_bsearch(&mut b, wide, cr, &vals, &lbls, lo, mid, default_lbl, is_u)
 }
 
+// =========================================================================
+// x86-64 SSE2 Loop Auto-Vectorizer Bridge (delegates to `x86_sse.ddr`)
+// =========================================================================
+
+fn try_emit_x86_sse_loop(
+    b: &mut x64.X86Buf,
+    f: &ssa.SsaFunc,
+    ra: &RegAllocResult,
+    h: i32,
+    pred_cnt: &[]i32,
+) -> (i32, i32) {
+    plan := x86_sse.analyze_loop(&f, h, &pred_cnt)
+    if plan.kind == x86_sse.SSE_NONE { return (-1, -1) }
+
+    lbl_scalar := x64.label(&mut b)
+    // Fast length guard BEFORE touching RSP or saving any GP/XMM registers!
+    _ := load_gp_val_into(&mut b, &ra, plan.idx_v, SCRATCH_A)
+    if plan.idx_ty == ht.TY_I32 { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
+    _ := load_gp_val_into(&mut b, &ra, plan.lim_v, SCRATCH_B)
+    if plan.idx_ty == ht.TY_I32 { x64.movsxd_rr(&mut b, SCRATCH_B, SCRATCH_B) }
+    x64.sub_rr(&mut b, true, SCRATCH_B, SCRATCH_A) // SCRATCH_B = rem = lim - idx
+    _ := x64.jcc_lbl(&mut b, x64.CC_O, lbl_scalar)
+    x64.cmp_ri(&mut b, true, SCRATCH_B, plan.min_elems)
+    _ := x64.jcc_lbl(&mut b, x64.CC_L, lbl_scalar)
+
+    // Choose exact GP and live-only XMM working register sets to save/restore once outside the loop.
+    // On SysV all XMMs are caller-saved, so only XMM regs allocated in this function need saving;
+    // on Win64 XMM6..XMM15 are callee-saved so any clobbered reg >= 6 is also preserved.
+    mut save_gps: []i32 = []
+    mut max_xmm := 0
+    if plan.kind == x86_sse.SSE_I64_SUM {
+        for gi in 0..7 { save_gps.push(x86_sse.gp_work_reg(gi)) }
+        max_xmm = 11 // XMM0..XMM10
+    } else if plan.kind == x86_sse.SSE_FP_ELEMWISE {
+        for bi in 0..plan.bases.len { save_gps.push(x86_sse.gp_work_reg(bi)) }
+        save_gps.push(x86_sse.W6)
+        save_gps.push(x86_sse.W7)
+        max_xmm = if plan.scalars.len > 0 {
+            if 12 + plan.scalars.len > 15 { 16 } else { 15 }
+        } else {
+            12
+        }
+    } else {
+        // Shape 3: AoS strided (uses W0, W6, W7)
+        save_gps.push(x86_sse.W0)
+        save_gps.push(x86_sse.W6)
+        save_gps.push(x86_sse.W7)
+        max_xmm = if plan.scalars.len > 0 {
+            if 12 + plan.scalars.len > 15 { 16 } else { 15 }
+        } else {
+            12
+        }
+    }
+    mut save_xmms: []i32 = []
+    for xi in 0..max_xmm {
+        mut need_x := ra.is_win64 && xi >= 6
+        if !need_x {
+            for v in 0..ra.locs.len {
+                if ra.locs[v].kind == LOC_FP_REG && ra.locs[v].reg == xi {
+                    need_x = true
+                    break
+                }
+            }
+        }
+        if need_x { save_xmms.push(xi) }
+    }
+
+    gp_off := save_xmms.len * 16
+    in_off := gp_off + save_gps.len * 8
+    total_sub := align_up_i32(in_off + 96, 16)
+
+    // 1. Allocate stack save area (16-byte aligned) and save live working XMM + GP regs
+    x64.sub_ri(&mut b, true, x64.RSP, i64(total_sub))
+    for si in 0..save_xmms.len {
+        x64.movdqu_store(&mut b, x64.RSP, si * 16, save_xmms[si])
+    }
+    // Stage idx (SCRATCH_A) and rem (SCRATCH_B) immediately
+    x64.mov_store(&mut b, x64.RSP, in_off + 0, SCRATCH_A, 8)
+    x64.mov_store(&mut b, x64.RSP, in_off + 8, SCRATCH_B, 8)
+    for gi in 0..save_gps.len {
+        x64.mov_store(&mut b, x64.RSP, gp_off + gi * 8, save_gps[gi], 8)
+    }
+
+    // 2. Stage remaining SSA inputs while all original GP/XMM registers are still untouched!
+    if plan.kind == x86_sse.SSE_I64_SUM {
+        _ := load_gp_val_into(&mut b, &ra, plan.sum_base_v, SCRATCH_A)
+        x64.mov_store(&mut b, x64.RSP, in_off + 16, SCRATCH_A, 8)
+        _ := load_gp_val_into(&mut b, &ra, plan.acc_v, SCRATCH_A)
+        x64.mov_store(&mut b, x64.RSP, in_off + 24, SCRATCH_A, 8)
+
+        // Load fixed working regs and run SSE2 i64 sum kernel
+        x64.mov_load(&mut b, x86_sse.W0, x64.RSP, in_off + 0, 8, false)
+        x64.mov_load(&mut b, x86_sse.W1, x64.RSP, in_off + 8, 8, false)
+        x64.mov_load(&mut b, x86_sse.W2, x64.RSP, in_off + 16, 8, false)
+        x64.mov_load(&mut b, x86_sse.W3, x64.RSP, in_off + 24, 8, false)
+        x86_sse.emit_i64_sum_body(&mut b, plan.checked_sum)
+        // Store updated idx & acc
+        x64.mov_store(&mut b, x64.RSP, in_off + 0, x86_sse.W0, 8)
+        x64.mov_store(&mut b, x64.RSP, in_off + 24, x86_sse.W3, 8)
+    } else {
+        for bi in 0..plan.bases.len {
+            _ := load_gp_val_into(&mut b, &ra, plan.bases[bi], SCRATCH_A)
+            x64.mov_store(&mut b, x64.RSP, in_off + 16 + bi * 8, SCRATCH_A, 8)
+        }
+        for si in 0..plan.scalars.len {
+            _ := load_fp_val_into(&mut b, &ra, plan.scalars[si], plan.is_f64, FP_SCRATCH_A)
+            x64.movs_store(&mut b, plan.is_f64, x64.RSP, in_off + 64 + si * 8, FP_SCRATCH_A)
+        }
+
+        // Load fixed working regs + broadcast scalars into XMM12..XMM15
+        x64.mov_load(&mut b, x86_sse.W7, x64.RSP, in_off + 0, 8, false)
+        x64.mov_load(&mut b, x86_sse.W6, x64.RSP, in_off + 8, 8, false)
+        for bi in 0..plan.bases.len {
+            x64.mov_load(&mut b, x86_sse.gp_work_reg(bi), x64.RSP, in_off + 16 + bi * 8, 8, false)
+        }
+        for si in 0..plan.scalars.len {
+            sx := 12 + si
+            x64.movs_load(&mut b, plan.is_f64, sx, x64.RSP, in_off + 64 + si * 8)
+            if plan.is_f64 { x64.unpcklps_rr(&mut b, true, sx, sx) }
+            else { x64.shufps_rri(&mut b, false, sx, sx, 0) }
+        }
+        if plan.kind == x86_sse.SSE_FP_ELEMWISE {
+            lbl_abort := x64.label(&mut b)
+            x86_sse.emit_fp_elemwise_body(&mut b, &plan, lbl_abort)
+            x64.mark(&mut b, lbl_abort)
+        } else {
+            x86_sse.emit_fp_aos_body(&mut b, &plan)
+        }
+        x64.mov_store(&mut b, x64.RSP, in_off + 0, x86_sse.W7, 8)
+    }
+
+    // 3. Restore all saved XMM & GP regs, fetch outputs into SCRATCH_A/B, release stack save area
+    for si in 0..save_xmms.len {
+        x64.movdqu_load(&mut b, save_xmms[si], x64.RSP, si * 16)
+    }
+    for gi in 0..save_gps.len {
+        x64.mov_load(&mut b, save_gps[gi], x64.RSP, gp_off + gi * 8, 8, false)
+    }
+    x64.mov_load(&mut b, SCRATCH_A, x64.RSP, in_off + 0, 8, false)
+    if plan.kind == x86_sse.SSE_I64_SUM {
+        x64.mov_load(&mut b, SCRATCH_B, x64.RSP, in_off + 24, 8, false)
+    }
+    x64.add_ri(&mut b, true, x64.RSP, i64(total_sub))
+
+    // 4. Commit updated idx (and acc for Shape 1) into SSA locations, then fall into scalar tail!
+    if plan.idx_ty == ht.TY_I32 { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
+    store_gp_val_from(&mut b, &ra, plan.idx_v, SCRATCH_A)
+    if plan.kind == x86_sse.SSE_I64_SUM {
+        store_gp_val_from(&mut b, &ra, plan.acc_v, SCRATCH_B)
+    }
+    x64.mark(&mut b, lbl_scalar)
+    (lbl_scalar, plan.body)
+}
+
 pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_debug: bool,
     sc: &mut ra.RegAllocScratch) -> obj.ChunkOutput {
     mut fc := FnEmitCtx {
@@ -10459,6 +11206,9 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     mut imps: []PendingImport = []
     mut globals: []PendingGlobal = []
     mut ool_traps: []OolTrapX86 = []
+    mut cold_mersenne: []ColdMersenneModX86 = []
+    mut cold_bm_stubs: []ColdBitmaskStubX86 = []
+    mut cold_jtables: []ColdJumpTableX86 = []
 
     // 1. Native Prologue (16-byte aligned RSP!)
     x64.push_r(&mut b, x64.RBP)
@@ -10516,31 +11266,150 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     for _ in 0..f.blocks.len { bb_lbls.push(x64.label(&mut b)) }
     epilogue_lbl := x64.label(&mut b)
 
+    // Precompute incoming edge counts & scalar loop backedge labels only when a vector loop candidate exists.
+    mut has_vec_cand := false
+    if !emit_debug && f.blocks.len >= 3 {
+        for bbi in 1..f.blocks.len {
+            bl := f.blocks[bbi]
+            if bl.params_len >= 1 && bl.params_len <= 2 && bl.term_id >= 0 &&
+                f.terms[bl.term_id].kind == .Branch && f.terms[bl.term_id].arg_len == 0 {
+                has_vec_cand = true
+                break
+            }
+        }
+    }
+    mut pred_cnt: []i32 = []
+    mut scalar_back_lbl: []i32 = []
+    if has_vec_cand {
+        pred_cnt.reserve(f.blocks.len)
+        scalar_back_lbl.reserve(f.blocks.len)
+        for _ in 0..f.blocks.len { pred_cnt.push(0); scalar_back_lbl.push(-1) }
+        for bbi in 0..f.blocks.len {
+            tid_p := f.blocks[bbi].term_id
+            if tid_p < 0 { continue }
+            tmp := &f.terms[tid_p]
+            if tmp.kind == .Goto || tmp.kind == .Call || tmp.kind == .IndirectCall ||
+                tmp.kind == .ExternCall || tmp.kind == .IntrinsicCall ||
+                tmp.kind == .TaskScopeEnter || tmp.kind == .TaskScopeJoin ||
+                tmp.kind == .RegionEnter || tmp.kind == .RegionExit {
+                if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
+            } else if tmp.kind == .Branch {
+                if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
+                if tmp.target_b >= 0 && tmp.target_b < pred_cnt.len { pred_cnt[tmp.target_b] += 1 }
+            } else if tmp.kind == .Switch {
+                if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
+                for ci in 0..tmp.case_len {
+                    cb := f.switch_bbs[tmp.case_start + ci]
+                    if cb >= 0 && cb < pred_cnt.len { pred_cnt[cb] += 1 }
+                }
+            }
+        }
+    }
+
+    // Identify loop headers (targets of backedges in RPO) for 16-byte alignment (DSB / uop-cache friendly).
+    mut is_loop_hdr: []bool = []
+    if !emit_debug && ra.rpo_order.len >= 2 {
+        mut rpo_pos: []i32 = []
+        rpo_pos.reserve(f.blocks.len)
+        is_loop_hdr.reserve(f.blocks.len)
+        for _ in 0..f.blocks.len { rpo_pos.push(-1); is_loop_hdr.push(false) }
+        for ri in 0..ra.rpo_order.len { rpo_pos[ra.rpo_order[ri]] = ri }
+        for ri in 0..ra.rpo_order.len {
+            b0 := ra.rpo_order[ri]
+            t0 := f.blocks[b0].term_id
+            if t0 < 0 { continue }
+            tm0 := &f.terms[t0]
+            if tm0.kind == .Goto || tm0.kind == .Call || tm0.kind == .IndirectCall ||
+                tm0.kind == .ExternCall || tm0.kind == .IntrinsicCall ||
+                tm0.kind == .TaskScopeEnter || tm0.kind == .TaskScopeJoin ||
+                tm0.kind == .RegionEnter || tm0.kind == .RegionExit {
+                ta := tm0.target_a
+                if ta >= 0 && ta < rpo_pos.len && rpo_pos[ta] >= 0 && rpo_pos[ta] <= ri { is_loop_hdr[ta] = true }
+            } else if tm0.kind == .Branch {
+                ta := tm0.target_a
+                tb := tm0.target_b
+                if ta >= 0 && ta < rpo_pos.len && rpo_pos[ta] >= 0 && rpo_pos[ta] <= ri { is_loop_hdr[ta] = true }
+                if tb >= 0 && tb < rpo_pos.len && rpo_pos[tb] >= 0 && rpo_pos[tb] <= ri { is_loop_hdr[tb] = true }
+            } else if tm0.kind == .Switch {
+                ta := tm0.target_a
+                if ta >= 0 && ta < rpo_pos.len && rpo_pos[ta] >= 0 && rpo_pos[ta] <= ri { is_loop_hdr[ta] = true }
+                for ci in 0..tm0.case_len {
+                    cb := f.switch_bbs[tm0.case_start + ci]
+                    if cb >= 0 && cb < rpo_pos.len && rpo_pos[cb] >= 0 && rpo_pos[cb] <= ri { is_loop_hdr[cb] = true }
+                }
+            }
+        }
+    }
+
     // 3. Emit reachable blocks in RPO order
     for ri in 0..ra.rpo_order.len {
         bb := ra.rpo_order[ri]
         next_bb := if ri + 1 < ra.rpo_order.len { ra.rpo_order[ri + 1] } else { -1 }
+        if !emit_debug && is_loop_hdr.len > 0 && is_loop_hdr[bb] {
+            x64.align_nop(&mut b, 16)
+        }
         x64.mark(&mut b, bb_lbls[bb])
 
         blk := f.blocks[bb]
-        tid := blk.term_id
-        // Fuse single-use integer comparison directly into trailing Branch (`cmp + jcc` macro-fusion!)
-        mut fused_cmp_iid := -1
-        if blk.inst_len > 0 && tid >= 0 && tid < f.terms.len && f.terms[tid].kind == .Branch {
-            last_iid := f.block_insts[blk.inst_start + blk.inst_len - 1]
-            li := &f.insts[last_iid]
-            if li.kind == .Binary && li.res >= 0 && li.res == f.terms[tid].cond_val &&
-                ra.val_single_use[li.res] &&
-                (li.aux == hb.BINOP_EQ || li.aux == hb.BINOP_NE || li.aux == hb.BINOP_LT ||
-                 li.aux == hb.BINOP_LE || li.aux == hb.BINOP_GT || li.aux == hb.BINOP_GE) &&
-                li.op_a >= 0 && ssa.is_int_ty(&types, f.vals[li.op_a].ty) {
-                fused_cmp_iid = last_iid
+        // Auto-vectorize canonical counted loops (i64 sum, f32/f64 elementwise, AoS strided) with SSE2!
+        if has_vec_cand && blk.params_len >= 1 && blk.params_len <= 2 && pred_cnt[bb] >= 2 {
+            (sc_lbl, vec_body) := try_emit_x86_sse_loop(&mut b, &f, &ra, bb, &pred_cnt)
+            if sc_lbl >= 0 && vec_body >= 0 && vec_body < scalar_back_lbl.len {
+                scalar_back_lbl[vec_body] = sc_lbl
             }
         }
-        emit_len := if fused_cmp_iid >= 0 { blk.inst_len - 1 } else { blk.inst_len }
+        tid := blk.term_id
+        // Fuse single-use comparison directly into trailing Branch (`cmp/ucomis + jcc` macro-fusion!)
+        mut fused_cmp_ii := -1
+        mut fused_cmp_iid := -1
+        if blk.inst_len > 0 && tid >= 0 && tid < f.terms.len && f.terms[tid].kind == .Branch {
+            btm := &f.terms[tid]
+            if btm.cond_val >= 0 && btm.cond_val < ra.val_single_use.len && ra.val_single_use[btm.cond_val] {
+                mut scan := blk.inst_len - 1
+                while scan >= 0 {
+                    siid := f.block_insts[blk.inst_start + scan]
+                    li := &f.insts[siid]
+                    if li.kind == .Nop {
+                        scan -= 1
+                        continue
+                    }
+                    if li.kind == .Binary && li.res == btm.cond_val &&
+                        li.op_a >= 0 && li.op_b >= 0 &&
+                        (li.aux == hb.BINOP_EQ || li.aux == hb.BINOP_NE || li.aux == hb.BINOP_LT ||
+                         li.aux == hb.BINOP_LE || li.aux == hb.BINOP_GT || li.aux == hb.BINOP_GE) {
+                        lhs_ty := f.vals[li.op_a].ty
+                        if lhs_ty >= 0 && lhs_ty < types.entries.len {
+                            cak := types.entries[lhs_ty].kind
+                            if cak == .F32 || cak == .F64 {
+                                // Only fuse ordered float comparisons (EQ/NE need NaN parity check)
+                                if li.aux == hb.BINOP_LT || li.aux == hb.BINOP_LE ||
+                                    li.aux == hb.BINOP_GT || li.aux == hb.BINOP_GE {
+                                    fused_cmp_ii = scan
+                                    fused_cmp_iid = siid
+                                }
+                            } else if cak != .String && cak != .FatStr &&
+                                !(cak == .Struct && ht.find_map_inst(&types, lhs_ty) >= 0) &&
+                                classify_repr(&types, lhs_ty, ctx.is_win64) == REPR_GP {
+                                fused_cmp_ii = scan
+                                fused_cmp_iid = siid
+                            }
+                        }
+                        break
+                    }
+                    if (li.kind == .ConstInt || li.kind == .SlotAddr) &&
+                        (li.res < 0 || ra.locs[li.res].kind == LOC_CONST_INT ||
+                         ra.locs[li.res].kind == LOC_SLOT_ADDR || ra.locs[li.res].kind == LOC_NONE) {
+                        scan -= 1
+                        continue
+                    }
+                    break
+                }
+            }
+        }
         mut skip_next := false
-        for pos in 0..emit_len {
+        for pos in 0..blk.inst_len {
             if skip_next { skip_next = false; continue }
+            if pos == fused_cmp_ii { continue }
             iid := f.block_insts[blk.inst_start + pos]
             ins_p := &f.insts[iid]
             if bb == 0 && cap_cnt > 0 && ins_p.kind == .Store && ins_p.aux >= 0 {
@@ -10550,8 +11419,100 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                     continue
                 }
             }
+            // Fuse single-use IndexAddr(stride in {1,2,4,8}) + Load/Store into a single SIB memory op!
+            if ins_p.kind == .IndexAddr && pos + 1 < blk.inst_len && pos + 1 != fused_cmp_ii &&
+                ins_p.res >= 0 && ins_p.res < ra.val_single_use.len && ra.val_single_use[ins_p.res] {
+                stride := ssa.inst_imm(&ins_p)
+                if stride == 1 || stride == 2 || stride == 4 || stride == 8 {
+                    niid := f.block_insts[blk.inst_start + pos + 1]
+                    nxt := &f.insts[niid]
+                    if (nxt.kind == .Load || nxt.kind == .Store) && nxt.op_a == ins_p.res {
+                        disp64 := ssa.inst_imm(&nxt)
+                        if disp64 >= -2147483648 && disp64 <= 2147483647 {
+                            repr_n := classify_repr(&types, nxt.ty, ctx.is_win64)
+                            if nxt.kind == .Load && nxt.res >= 0 && ra.locs[nxt.res].kind != LOC_NONE {
+                                sz_n := types.entries[nxt.ty].size
+                                if repr_n == REPR_GP && (sz_n == 1 || sz_n == 2 || sz_n == 4 || sz_n == 8) {
+                                    br := load_gp_val_any(&mut b, &ra, ins_p.op_a, SCRATCH_A)
+                                    mut idx64 := SCRATCH_B
+                                    if ra.locs[ins_p.op_b].kind == LOC_GP_REG && is_wide_int(&types, f.vals[ins_p.op_b].ty) {
+                                        idx64 = ra.locs[ins_p.op_b].reg
+                                    } else {
+                                        load_idx64_into(&mut b, &types, &f, &ra, ins_p.op_b, SCRATCH_B)
+                                    }
+                                    dst_r := if ra.locs[nxt.res].kind == LOC_GP_REG { ra.locs[nxt.res].reg } else { SCRATCH_A }
+                                    sext := is_signed_int_ty(&types, nxt.ty)
+                                    x64.mov_load_sib(&mut b, dst_r, br, idx64, i32(stride), i32(disp64), sz_n, sext)
+                                    if ra.locs[nxt.res].kind != LOC_GP_REG { store_gp_val_from(&mut b, &ra, nxt.res, dst_r) }
+                                    skip_next = true
+                                    continue
+                                } else if repr_n == REPR_FP {
+                                    is64 := is_f64_ty(&types, nxt.ty)
+                                    br := load_gp_val_any(&mut b, &ra, ins_p.op_a, SCRATCH_A)
+                                    mut idx64 := SCRATCH_B
+                                    if ra.locs[ins_p.op_b].kind == LOC_GP_REG && is_wide_int(&types, f.vals[ins_p.op_b].ty) {
+                                        idx64 = ra.locs[ins_p.op_b].reg
+                                    } else {
+                                        load_idx64_into(&mut b, &types, &f, &ra, ins_p.op_b, SCRATCH_B)
+                                    }
+                                    dst_x := if ra.locs[nxt.res].kind == LOC_FP_REG { ra.locs[nxt.res].reg } else { FP_SCRATCH_A }
+                                    x64.movs_load_sib(&mut b, is64, dst_x, br, idx64, i32(stride), i32(disp64))
+                                    if ra.locs[nxt.res].kind != LOC_FP_REG { store_fp_val_from(&mut b, &ra, nxt.res, is64, dst_x) }
+                                    skip_next = true
+                                    continue
+                                }
+                            } else if nxt.kind == .Store {
+                                sz_n := types.entries[nxt.ty].size
+                                if repr_n == REPR_FP {
+                                    is64 := is_f64_ty(&types, nxt.ty)
+                                    br := load_gp_val_any(&mut b, &ra, ins_p.op_a, SCRATCH_A)
+                                    mut idx64 := SCRATCH_B
+                                    if ra.locs[ins_p.op_b].kind == LOC_GP_REG && is_wide_int(&types, f.vals[ins_p.op_b].ty) {
+                                        idx64 = ra.locs[ins_p.op_b].reg
+                                    } else {
+                                        load_idx64_into(&mut b, &types, &f, &ra, ins_p.op_b, SCRATCH_B)
+                                    }
+                                    xr := load_fp_val_any(&mut b, &ra, nxt.op_b, is64, FP_SCRATCH_A)
+                                    x64.movs_store_sib(&mut b, is64, br, idx64, i32(stride), i32(disp64), xr)
+                                    skip_next = true
+                                    continue
+                                } else if repr_n == REPR_GP && (sz_n == 1 || sz_n == 2 || sz_n == 4 || sz_n == 8) {
+                                    base_in_reg := ra.locs[ins_p.op_a].kind == LOC_GP_REG
+                                    idx_in_reg := ra.locs[ins_p.op_b].kind == LOC_GP_REG && is_wide_int(&types, f.vals[ins_p.op_b].ty)
+                                    val_in_reg := ra.locs[nxt.op_b].kind == LOC_GP_REG
+                                    need_scr := (if !base_in_reg { 1 } else { 0 }) +
+                                        (if !idx_in_reg { 1 } else { 0 }) +
+                                        (if !val_in_reg { 1 } else { 0 })
+                                    if need_scr <= 2 {
+                                        mut next_scr := SCRATCH_A
+                                        mut br := SCRATCH_A
+                                        if base_in_reg {
+                                            br = ra.locs[ins_p.op_a].reg
+                                        } else {
+                                            br = load_gp_val_any(&mut b, &ra, ins_p.op_a, next_scr)
+                                            next_scr = SCRATCH_B
+                                        }
+                                        mut idx64 := SCRATCH_B
+                                        if idx_in_reg {
+                                            idx64 = ra.locs[ins_p.op_b].reg
+                                        } else {
+                                            load_idx64_into(&mut b, &types, &f, &ra, ins_p.op_b, next_scr)
+                                            idx64 = next_scr
+                                            next_scr = SCRATCH_B
+                                        }
+                                        vr := if val_in_reg { ra.locs[nxt.op_b].reg } else { load_gp_val_any(&mut b, &ra, nxt.op_b, next_scr) }
+                                        x64.mov_store_sib(&mut b, br, idx64, i32(stride), i32(disp64), vr, sz_n)
+                                        skip_next = true
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // Fuse adjacent OverflowCheck(ADD/SUB/MUL) + Binary(ADD/SUB/MUL) into a single checked op!
-            if ins_p.kind == .OverflowCheck && pos + 1 < emit_len &&
+            if ins_p.kind == .OverflowCheck && pos + 1 < blk.inst_len && pos + 1 != fused_cmp_ii &&
                 (ins_p.aux == hb.BINOP_ADD || ins_p.aux == hb.BINOP_SUB || ins_p.aux == hb.BINOP_MUL) {
                 niid := f.block_insts[blk.inst_start + pos + 1]
                 nxt := &f.insts[niid]
@@ -10566,7 +11527,7 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                     }
                 }
             }
-            emit_ssa_inst(&mut b, &ctx, &mut fc, &f, &ra, &mut relocs, &mut imps, &mut globals, &mut ool_traps, iid)
+            emit_ssa_inst(&mut b, &ctx, &mut fc, &f, &ra, &mut relocs, &mut imps, &mut globals, &mut ool_traps, &mut cold_mersenne, iid)
         }
 
         // Emit terminator
@@ -10578,47 +11539,99 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
         tk := tm.kind
 
         if tk == .Goto {
-            emit_edge_copies(&mut b, &types, &f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
-            if tm.target_a != next_bb {
-                _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
+            if bb < scalar_back_lbl.len && scalar_back_lbl[bb] >= 0 {
+                emit_edge_copies(&mut b, &types, &f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
+                _ := x64.jmp_lbl(&mut b, scalar_back_lbl[bb])
+            } else if edge_copies_are_noop_x86(&f, &ra, tm.target_a, tm.arg_start, tm.arg_len) {
+                tgt_bb := resolve_nocopy_target_x86(&f, &ra, tm.target_a)
+                if tgt_bb != next_bb {
+                    _ := x64.jmp_lbl(&mut b, bb_lbls[tgt_bb])
+                }
+            } else {
+                emit_edge_copies(&mut b, &types, &f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
+                if tm.target_a != next_bb {
+                    _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
+                }
             }
         } else if tk == .Branch {
             mut true_cc := x64.CC_NE
             if fused_cmp_iid >= 0 {
                 ci := &f.insts[fused_cmp_iid]
                 lhs_ty := f.vals[ci.op_a].ty
-                wide := is_wide_int(&types, lhs_ty)
-                signed := is_signed_int_ty(&types, lhs_ty)
-                lr := load_gp_val_any(&mut b, &ra, ci.op_a, SCRATCH_A)
-                (has_imm, imm_v) := try_alu_imm(&ra, ci.op_b, wide)
-                if has_imm && imm_v == 0 && types.entries[lhs_ty].size >= 4 &&
-                    (ci.aux == hb.BINOP_EQ || ci.aux == hb.BINOP_NE) {
-                    x64.test_rr(&mut b, wide, lr, lr)
-                } else if has_imm && types.entries[lhs_ty].size >= 4 {
-                    x64.cmp_ri(&mut b, wide, lr, imm_v)
+                if ssa.is_float_ty(&types, lhs_ty) {
+                    is64 := is_f64_ty(&types, lhs_ty)
+                    lx := load_fp_val_any(&mut b, &ra, ci.op_a, is64, FP_SCRATCH_A)
+                    rx := load_fp_val_any(&mut b, &ra, ci.op_b, is64, FP_SCRATCH_B)
+                    if ci.aux == hb.BINOP_LT {
+                        x64.ucomis_rr(&mut b, is64, rx, lx)
+                        true_cc = x64.CC_A
+                    } else if ci.aux == hb.BINOP_LE {
+                        x64.ucomis_rr(&mut b, is64, rx, lx)
+                        true_cc = x64.CC_AE
+                    } else if ci.aux == hb.BINOP_GT {
+                        x64.ucomis_rr(&mut b, is64, lx, rx)
+                        true_cc = x64.CC_A
+                    } else {
+                        x64.ucomis_rr(&mut b, is64, lx, rx)
+                        true_cc = x64.CC_AE
+                    }
                 } else {
-                    rr := load_gp_val_any(&mut b, &ra, ci.op_b, SCRATCH_B)
-                    x64.cmp_rr(&mut b, wide, lr, rr)
+                    wide := is_wide_int(&types, lhs_ty)
+                    signed := is_signed_int_ty(&types, lhs_ty)
+                    (has_imm_r, imm_r) := try_alu_imm(&ra, ci.op_b, wide)
+                    (has_imm_l, imm_l) := try_alu_imm(&ra, ci.op_a, wide)
+                    if has_imm_r && imm_r == 0 && (ci.aux == hb.BINOP_EQ || ci.aux == hb.BINOP_NE) {
+                        lr := load_gp_val_any(&mut b, &ra, ci.op_a, SCRATCH_A)
+                        x64.test_rr(&mut b, wide, lr, lr)
+                    } else if has_imm_l && imm_l == 0 && (ci.aux == hb.BINOP_EQ || ci.aux == hb.BINOP_NE) {
+                        rr := load_gp_val_any(&mut b, &ra, ci.op_b, SCRATCH_A)
+                        x64.test_rr(&mut b, wide, rr, rr)
+                    } else if has_imm_r {
+                        lr := load_gp_val_any(&mut b, &ra, ci.op_a, SCRATCH_A)
+                        x64.cmp_ri(&mut b, wide, lr, imm_r)
+                    } else {
+                        lr := load_gp_val_any(&mut b, &ra, ci.op_a, SCRATCH_A)
+                        rr := load_gp_val_any(&mut b, &ra, ci.op_b, SCRATCH_B)
+                        x64.cmp_rr(&mut b, wide, lr, rr)
+                    }
+                    true_cc = if ci.aux == hb.BINOP_EQ { x64.CC_E }
+                        else if ci.aux == hb.BINOP_NE { x64.CC_NE }
+                        else if ci.aux == hb.BINOP_LT { if signed { x64.CC_L } else { x64.CC_B } }
+                        else if ci.aux == hb.BINOP_LE { if signed { x64.CC_LE } else { x64.CC_BE } }
+                        else if ci.aux == hb.BINOP_GT { if signed { x64.CC_G } else { x64.CC_A } }
+                        else { if signed { x64.CC_GE } else { x64.CC_AE } }
                 }
-                true_cc = if ci.aux == hb.BINOP_EQ { x64.CC_E }
-                    else if ci.aux == hb.BINOP_NE { x64.CC_NE }
-                    else if ci.aux == hb.BINOP_LT { if signed { x64.CC_L } else { x64.CC_B } }
-                    else if ci.aux == hb.BINOP_LE { if signed { x64.CC_LE } else { x64.CC_BE } }
-                    else if ci.aux == hb.BINOP_GT { if signed { x64.CC_G } else { x64.CC_A } }
-                    else { if signed { x64.CC_GE } else { x64.CC_AE } }
             } else {
                 cr := load_gp_val_any(&mut b, &ra, tm.cond_val, SCRATCH_A)
                 x64.test_rr(&mut b, false, cr, cr)
             }
             false_cc := x64.invert_cc(true_cc)
-            if tm.arg_len == 0 && tm.arg2_len == 0 {
-                if tm.target_a == next_bb {
-                    _ := x64.jcc_lbl(&mut b, false_cc, bb_lbls[tm.target_b])
-                } else if tm.target_b == next_bb {
-                    _ := x64.jcc_lbl(&mut b, true_cc, bb_lbls[tm.target_a])
+            a_noop := edge_copies_are_noop_x86(&f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
+            b_noop := edge_copies_are_noop_x86(&f, &ra, tm.target_b, tm.arg2_start, tm.arg2_len)
+            if a_noop && b_noop {
+                ta := resolve_nocopy_target_x86(&f, &ra, tm.target_a)
+                tb := resolve_nocopy_target_x86(&f, &ra, tm.target_b)
+                if ta == next_bb {
+                    _ := x64.jcc_lbl(&mut b, false_cc, bb_lbls[tb])
+                } else if tb == next_bb {
+                    _ := x64.jcc_lbl(&mut b, true_cc, bb_lbls[ta])
                 } else {
-                    _ := x64.jcc_lbl(&mut b, false_cc, bb_lbls[tm.target_b])
+                    _ := x64.jcc_lbl(&mut b, false_cc, bb_lbls[tb])
+                    _ := x64.jmp_lbl(&mut b, bb_lbls[ta])
+                }
+            } else if b_noop {
+                tb := resolve_nocopy_target_x86(&f, &ra, tm.target_b)
+                _ := x64.jcc_lbl(&mut b, false_cc, bb_lbls[tb])
+                emit_edge_copies(&mut b, &types, &f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
+                if tm.target_a != next_bb {
                     _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
+                }
+            } else if a_noop {
+                ta := resolve_nocopy_target_x86(&f, &ra, tm.target_a)
+                _ := x64.jcc_lbl(&mut b, true_cc, bb_lbls[ta])
+                emit_edge_copies(&mut b, &types, &f, &ra, tm.target_b, tm.arg2_start, tm.arg2_len)
+                if tm.target_b != next_bb {
+                    _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_b])
                 }
             } else {
                 else_edge := x64.label(&mut b)
@@ -10645,7 +11658,7 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                 c_al := f.switch_arg_lens[tm.case_start + ci]
                 if c_al == 0 {
                     case_edge_lbls.push(-1)
-                    target_lbls.push(bb_lbls[c_bb])
+                    target_lbls.push(bb_lbls[resolve_nocopy_target_x86(&f, &ra, c_bb)])
                 } else {
                     tl := x64.label(&mut b)
                     case_edge_lbls.push(tl)
@@ -10696,33 +11709,145 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                 }
             }
 
+            // Check if dense RIP-relative 32-bit jump table applies (n_cases >= 6, span < 512, density >= 50% or <= 16 entries)
+            mut use_jtable := false
+            mut jt_min: i64 = 0
+            mut jt_span: i64 = 0
+            if !use_bitmask && n_cases >= 6 {
+                is_u_jt := ssa.is_unsigned_int_ty(&types, cty)
+                mut min_v := f.switch_vals[tm.case_start]
+                mut max_v := min_v
+                for ci in 1..n_cases {
+                    v := f.switch_vals[tm.case_start + ci]
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                if !(is_u_jt && min_v < 0) && min_v >= -4611686018427387904 && max_v <= 4611686018427387903 {
+                    sp := max_v - min_v
+                    if sp >= 0 && sp < 512 {
+                        tbl_len := i32(sp) + 1
+                        if tbl_len <= n_cases * 2 || tbl_len <= 16 {
+                            use_jtable = true
+                            jt_min = min_v
+                            jt_span = sp
+                        }
+                    }
+                }
+            }
+
             if use_bitmask {
-                def_lbl := if tm.arg_len > 0 { x64.label(&mut b) } else { bb_lbls[tm.target_a] }
+                if tm.arg_len == 0 && tm.target_a == next_bb {
+                    cold_bm_lbl := x64.label(&mut b)
+                    def_tgt := resolve_nocopy_target_x86(&f, &ra, tm.target_a)
+                    if !wide && !is_signed_int_ty(&types, cty) && bm_base == 0 {
+                        x64.cmp_ri(&mut b, false, cr, bm_span)
+                        _ := x64.jcc_lbl(&mut b, x64.CC_BE, cold_bm_lbl)
+                        cold_bm_stubs.push(ColdBitmaskStubX86 {
+                            lbl: cold_bm_lbl,
+                            u_reg: cr,
+                            need_zext32: true,
+                            mask: bm_mask,
+                            hit_bb: f.switch_bbs[tm.case_start],
+                            hit_as: f.switch_arg_starts[tm.case_start],
+                            hit_al: f.switch_arg_lens[tm.case_start],
+                            def_lbl: bb_lbls[def_tgt],
+                        })
+                    } else {
+                        if !wide {
+                            if is_signed_int_ty(&types, cty) { x64.movsxd_rr(&mut b, SCRATCH_A, cr) }
+                            else { x64.mov_rr(&mut b, false, SCRATCH_A, cr) }
+                        } else if cr != SCRATCH_A {
+                            x64.mov_rr(&mut b, true, SCRATCH_A, cr)
+                        }
+                        if bm_base != 0 {
+                            if bm_base >= -2147483648 && bm_base <= 2147483647 {
+                                x64.sub_ri(&mut b, true, SCRATCH_A, bm_base)
+                            } else {
+                                x64.mov_imm(&mut b, true, SCRATCH_B, bm_base)
+                                x64.sub_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+                            }
+                        }
+                        x64.cmp_ri(&mut b, true, SCRATCH_A, bm_span)
+                        _ := x64.jcc_lbl(&mut b, x64.CC_BE, cold_bm_lbl)
+                        cold_bm_stubs.push(ColdBitmaskStubX86 {
+                            lbl: cold_bm_lbl,
+                            u_reg: SCRATCH_A,
+                            need_zext32: false,
+                            mask: bm_mask,
+                            hit_bb: f.switch_bbs[tm.case_start],
+                            hit_as: f.switch_arg_starts[tm.case_start],
+                            hit_al: f.switch_arg_lens[tm.case_start],
+                            def_lbl: bb_lbls[def_tgt],
+                        })
+                    }
+                    case_edge_lbls[0] = -1
+                } else {
+                    def_lbl := if tm.arg_len > 0 { x64.label(&mut b) } else { bb_lbls[tm.target_a] }
+                    if !wide {
+                        if is_signed_int_ty(&types, cty) { x64.movsxd_rr(&mut b, SCRATCH_A, cr) }
+                        else { x64.mov_rr(&mut b, false, SCRATCH_A, cr) }
+                    } else if cr != SCRATCH_A {
+                        x64.mov_rr(&mut b, true, SCRATCH_A, cr)
+                    }
+                    if bm_base != 0 {
+                        if bm_base >= -2147483648 && bm_base <= 2147483647 {
+                            x64.sub_ri(&mut b, true, SCRATCH_A, bm_base)
+                        } else {
+                            x64.mov_imm(&mut b, true, SCRATCH_B, bm_base)
+                            x64.sub_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+                        }
+                    }
+                    x64.cmp_ri(&mut b, true, SCRATCH_A, bm_span)
+                    _ := x64.jcc_lbl(&mut b, x64.CC_A, def_lbl)
+                    x64.mov_imm(&mut b, true, SCRATCH_B, bm_mask)
+                    x64.bt_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+                    _ := x64.jcc_lbl(&mut b, x64.CC_B, target_lbls[0])
+                    if tm.arg_len > 0 {
+                        x64.mark(&mut b, def_lbl)
+                        emit_edge_copies(&mut b, &types, &f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
+                        _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
+                    } else if tm.target_a != next_bb || case_edge_lbls[0] >= 0 {
+                        _ := x64.jmp_lbl(&mut b, def_lbl)
+                    }
+                }
+            } else if use_jtable {
+                def_lbl := if tm.arg_len > 0 { x64.label(&mut b) } else { bb_lbls[resolve_nocopy_target_x86(&f, &ra, tm.target_a)] }
                 if !wide {
                     if is_signed_int_ty(&types, cty) { x64.movsxd_rr(&mut b, SCRATCH_A, cr) }
                     else { x64.mov_rr(&mut b, false, SCRATCH_A, cr) }
                 } else if cr != SCRATCH_A {
                     x64.mov_rr(&mut b, true, SCRATCH_A, cr)
                 }
-                if bm_base != 0 {
-                    if bm_base >= -2147483648 && bm_base <= 2147483647 {
-                        x64.sub_ri(&mut b, true, SCRATCH_A, bm_base)
+                if jt_min != 0 {
+                    if jt_min >= -2147483648 && jt_min <= 2147483647 {
+                        x64.sub_ri(&mut b, true, SCRATCH_A, jt_min)
                     } else {
-                        x64.mov_imm(&mut b, true, SCRATCH_B, bm_base)
+                        x64.mov_imm(&mut b, true, SCRATCH_B, jt_min)
                         x64.sub_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
                     }
                 }
-                x64.cmp_ri(&mut b, true, SCRATCH_A, bm_span)
+                x64.cmp_ri(&mut b, true, SCRATCH_A, jt_span)
                 _ := x64.jcc_lbl(&mut b, x64.CC_A, def_lbl)
-                x64.mov_imm(&mut b, true, SCRATCH_B, bm_mask)
-                x64.bt_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
-                _ := x64.jcc_lbl(&mut b, x64.CC_B, target_lbls[0])
+                tbl_lbl := x64.label(&mut b)
+                _ := x64.lea_rip(&mut b, SCRATCH_B, tbl_lbl)
+                x64.mov_load_sib(&mut b, SCRATCH_A, SCRATCH_B, SCRATCH_A, 4, 0, 4, true)
+                x64.add_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+                x64.jmp_reg(&mut b, SCRATCH_B)
+                tbl_len := i32(jt_span) + 1
+                mut entries: []i32 = []
+                entries.reserve(tbl_len)
+                for _ in 0..tbl_len { entries.push(def_lbl) }
+                mut ci := n_cases - 1
+                while ci >= 0 {
+                    idx := i32(f.switch_vals[tm.case_start + ci] - jt_min)
+                    entries[idx] = target_lbls[ci]
+                    ci -= 1
+                }
+                cold_jtables.push(ColdJumpTableX86 { tbl_lbl: tbl_lbl, entries: move entries })
                 if tm.arg_len > 0 {
                     x64.mark(&mut b, def_lbl)
                     emit_edge_copies(&mut b, &types, &f, &ra, tm.target_a, tm.arg_start, tm.arg_len)
                     _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
-                } else if tm.target_a != next_bb || case_edge_lbls[0] >= 0 {
-                    _ := x64.jmp_lbl(&mut b, def_lbl)
                 }
             } else if n_cases >= 8 {
                 def_lbl := if tm.arg_len > 0 { x64.label(&mut b) } else { bb_lbls[tm.target_a] }
@@ -10903,7 +12028,7 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                 _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
             }
         } else if tk == .IntrinsicCall {
-            emit_intrinsic_call(&mut b, &ctx, &mut fc, &f, &ra, &mut relocs, &mut imps, &mut globals, &tm)
+            emit_intrinsic_call(&mut b, &ctx, &mut fc, &f, &ra, &mut relocs, &mut imps, &mut globals, &mut ool_traps, &tm)
             if tm.target_a >= 0 && tm.target_a != next_bb {
                 _ := x64.jmp_lbl(&mut b, bb_lbls[tm.target_a])
             }
@@ -11318,12 +12443,80 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     x64.pop_r(&mut b, x64.RBP)
     x64.ret(&mut b)
 
-    // 5. Out-of-line cold trap stubs (keeps hot loops compact and branch-fallthrough)
-    for ti in 0..ool_traps.len {
-        x64.mark(&mut b, ool_traps[ti].lbl)
-        emit_debug_trap_x86(&mut b, &ctx, &mut fc, &f, &mut relocs,
-            ool_traps[ti].span_start, ool_traps[ti].span_end,
-            ool_traps[ti].op_b, ool_traps[ti].code, ool_traps[ti].msg.clone())
+    // 5. Out-of-line cold stubs (traps, Mersenne mod slow-paths, deferred bitmask switches, jump tables)
+    can_share_traps := ctx.is_win64 || ctx.sources.files.len == 0 || f.owner_mod < 0 ||
+        f.owner_mod >= ctx.sources.files.len || ctx.sources.files[f.owner_mod].text.len == 0
+    if can_share_traps {
+        mut emitted_trap: []bool = []
+        for _ in 0..ool_traps.len { emitted_trap.push(false) }
+        for ti in 0..ool_traps.len {
+            if emitted_trap[ti] { continue }
+            code_t := ool_traps[ti].code
+            for tj in ti..ool_traps.len {
+                if !emitted_trap[tj] && ool_traps[tj].code == code_t {
+                    x64.mark(&mut b, ool_traps[tj].lbl)
+                    emitted_trap[tj] = true
+                }
+            }
+            emit_trap_call(&mut b, &ctx, &mut relocs, code_t)
+        }
+    } else {
+        for ti in 0..ool_traps.len {
+            x64.mark(&mut b, ool_traps[ti].lbl)
+            emit_debug_trap_x86(&mut b, &ctx, &mut fc, &f, &mut relocs,
+                ool_traps[ti].span_start, ool_traps[ti].span_end,
+                ool_traps[ti].op_b, ool_traps[ti].code, ool_traps[ti].msg.clone())
+        }
+    }
+    for mi in 0..cold_mersenne.len {
+        cm := cold_mersenne[mi]
+        x64.mark(&mut b, cm.slow_lbl)
+        s_off := ra.scratch_save_off
+        if cm.save_rax { x64.mov_store(&mut b, x64.RBP, s_off, x64.RAX, 8) }
+        if cm.save_rdx { x64.mov_store(&mut b, x64.RBP, s_off + 8, x64.RDX, 8) }
+        x64.mov_rr(&mut b, true, x64.RAX, SCRATCH_A)
+        x64.mov_imm(&mut b, true, SCRATCH_B, cm.magic)
+        x64.imul1_r(&mut b, true, SCRATCH_B)
+        if cm.d > 0 && cm.magic < 0 {
+            x64.add_rr(&mut b, true, x64.RDX, SCRATCH_A)
+        }
+        x64.mov_rr(&mut b, true, SCRATCH_B, x64.RDX)
+        if cm.shift > 0 { x64.sar_imm(&mut b, true, x64.RDX, cm.shift) }
+        x64.shr_imm(&mut b, true, SCRATCH_B, 63)
+        x64.add_rr(&mut b, true, x64.RDX, SCRATCH_B)
+        emit_const_rem_sub_x86(&mut b, cm.d)
+        if cm.save_rax { x64.mov_load(&mut b, x64.RAX, x64.RBP, s_off, 8, false) }
+        if cm.save_rdx { x64.mov_load(&mut b, x64.RDX, x64.RBP, s_off + 8, 8, false) }
+        _ := x64.jmp_lbl(&mut b, cm.done_lbl)
+    }
+    for bi in 0..cold_bm_stubs.len {
+        bm := cold_bm_stubs[bi]
+        x64.mark(&mut b, bm.lbl)
+        mut idx_r := bm.u_reg
+        if bm.need_zext32 {
+            x64.mov_rr(&mut b, false, SCRATCH_A, bm.u_reg)
+            idx_r = SCRATCH_A
+        }
+        x64.mov_imm(&mut b, true, SCRATCH_B, bm.mask)
+        x64.bt_rr(&mut b, true, SCRATCH_B, idx_r)
+        if bm.hit_al == 0 {
+            hit_tgt := resolve_nocopy_target_x86(&f, &ra, bm.hit_bb)
+            _ := x64.jcc_lbl(&mut b, x64.CC_B, bb_lbls[hit_tgt])
+            _ := x64.jmp_lbl(&mut b, bm.def_lbl)
+        } else {
+            _ := x64.jcc_lbl(&mut b, x64.CC_AE, bm.def_lbl)
+            emit_edge_copies(&mut b, &types, &f, &ra, bm.hit_bb, bm.hit_as, bm.hit_al)
+            _ := x64.jmp_lbl(&mut b, bb_lbls[bm.hit_bb])
+        }
+    }
+
+    for ji in 0..cold_jtables.len {
+        jt := &cold_jtables[ji]
+        x64.align_nop(&mut b, 4)
+        x64.mark(&mut b, jt.tbl_lbl)
+        for ei in 0..jt.entries.len {
+            x64.table_delta32(&mut b, jt.entries[ei], jt.tbl_lbl)
+        }
     }
 
     code := x64.finish(move b)
