@@ -9702,6 +9702,14 @@ fn try_emit_arm64_neon_loop(
             // Require -2^62 <= acc < 2^62 (bits 63 and 62 equal => bit 63 of (acc ^ (acc << 1)) == 0).
             a64.eor_reg_lsl(&mut fc.buf, true, a64.X16, a64.X3, a64.X3, 1)
             a64.tbnz(&mut fc.buf, a64.X16, 63, lbl_done)
+            // Clear FPSR.QC (bit 27) only when already set, avoiding an unnecessary MSR on the fast path.
+            lbl_qc_ok := a64.label(&mut fc.buf)
+            a64.mrs_fpsr(&mut fc.buf, a64.X16)
+            a64.tbz(&mut fc.buf, a64.X16, 27, lbl_qc_ok)
+            a64.imm(&mut fc.buf, a64.X17, i64(1).shl(27))
+            a64.bic_reg(&mut fc.buf, true, a64.X16, a64.X16, a64.X17)
+            a64.msr_fpsr(&mut fc.buf, a64.X16)
+            a64.mark(&mut fc.buf, lbl_qc_ok)
         }
         // X5 = min(rem & ~7, 1024)
         a64.lsr_imm(&mut fc.buf, true, a64.X5, a64.X4, 3)
@@ -9716,10 +9724,6 @@ fn try_emit_arm64_neon_loop(
         a64.movi_2d_zero(&mut fc.buf, 17)
         a64.movi_2d_zero(&mut fc.buf, 18)
         a64.movi_2d_zero(&mut fc.buf, 19)
-        if checked_sum {
-            a64.movi_2d_zero(&mut fc.buf, 20)
-            a64.movi_2d_zero(&mut fc.buf, 21)
-        }
 
         a64.mark(&mut fc.buf, lbl_inner)
         a64.ldp_q_off(&mut fc.buf, 22, 23, a64.X6, 0)
@@ -9730,22 +9734,20 @@ fn try_emit_arm64_neon_loop(
         a64.neon_3same(&mut fc.buf, 0x4ee08400, 18, 18, 24) // add.2d v18, v18, v24
         a64.neon_3same(&mut fc.buf, 0x4ee08400, 19, 19, 25) // add.2d v19, v19, v25
         if checked_sum {
-            a64.neon_3same(&mut fc.buf, 0x4ea01c00, 22, 22, 23) // orr.16b v22, v22, v23
-            a64.neon_3same(&mut fc.buf, 0x4ea01c00, 24, 24, 25) // orr.16b v24, v24, v25
-            a64.neon_3same(&mut fc.buf, 0x4ea01c00, 20, 20, 22) // orr.16b v20, v20, v22
-            a64.neon_3same(&mut fc.buf, 0x4ea01c00, 21, 21, 24) // orr.16b v21, v21, v24
+            // sqshl.2d #12 sets FPSR.QC iff any lane lies outside [-2^51, 2^51 - 1] (signed +/- exact!).
+            a64.sqshl_2d_imm(&mut fc.buf, 22, 22, 12)
+            a64.sqshl_2d_imm(&mut fc.buf, 23, 23, 12)
+            a64.sqshl_2d_imm(&mut fc.buf, 24, 24, 12)
+            a64.sqshl_2d_imm(&mut fc.buf, 25, 25, 12)
         }
         a64.sub_imm(&mut fc.buf, true, true, a64.X7, a64.X7, 8)
         a64.b_cond(&mut fc.buf, a64.CC_NE, lbl_inner)
 
         if checked_sum {
-            // Verify all <= 1024 elements were in [0, 2^52) => chunk sum < 2^62 => zero prefix overflow!
-            a64.neon_3same(&mut fc.buf, 0x4ea01c00, 20, 20, 21)
-            a64.fmov_from_fp(&mut fc.buf, true, a64.X16, 20)
-            a64.umov_d1(&mut fc.buf, a64.X17, 20)
-            a64.orr_reg(&mut fc.buf, true, a64.X16, a64.X16, a64.X17)
-            a64.lsr_imm(&mut fc.buf, true, a64.X16, a64.X16, 52)
-            a64.cbnz(&mut fc.buf, true, a64.X16, lbl_done)
+            // If FPSR.QC remained 0, all <= 1024 elements satisfied -2^51 <= x < 2^51 =>
+            // |acc_start| <= 2^62 and every prefix sum stays strictly within (-2^63, 2^63 - 1)!
+            a64.mrs_fpsr(&mut fc.buf, a64.X16)
+            a64.tbnz(&mut fc.buf, a64.X16, 27, lbl_done)
         }
         a64.neon_3same(&mut fc.buf, 0x4ee08400, 16, 16, 17)
         a64.neon_3same(&mut fc.buf, 0x4ee08400, 18, 18, 19)
@@ -10426,28 +10428,41 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
     skip_inst.reserve(f.insts.len)
     for _ in 0..f.insts.len { skip_inst.push(false) }
 
-    // Precompute incoming edge counts & scalar loop backedge labels for NEON loop vectorization.
+    // Precompute incoming edge counts & scalar loop backedge labels only when a NEON loop candidate exists.
+    mut has_vec_cand := false
+    if !emit_debug && f.blocks.len >= 3 {
+        for bbi in 1..f.blocks.len {
+            bl := f.blocks[bbi]
+            if bl.params_len >= 1 && bl.params_len <= 2 && bl.term_id >= 0 &&
+                f.terms[bl.term_id].kind == .Branch && f.terms[bl.term_id].arg_len == 0 {
+                has_vec_cand = true
+                break
+            }
+        }
+    }
     mut pred_cnt: []i32 = []
     mut scalar_back_lbl: []i32 = []
-    pred_cnt.reserve(f.blocks.len)
-    scalar_back_lbl.reserve(f.blocks.len)
-    for _ in 0..f.blocks.len { pred_cnt.push(0); scalar_back_lbl.push(-1) }
-    for bbi in 0..f.blocks.len {
-        tid_p := f.blocks[bbi].term_id
-        if tid_p < 0 { continue }
-        tmp := &f.terms[tid_p]
-        if tmp.kind == .Goto || tmp.kind == .Call || tmp.kind == .IndirectCall ||
-            tmp.kind == .ExternCall || tmp.kind == .IntrinsicCall ||
-            tmp.kind == .TaskScopeEnter || tmp.kind == .TaskScopeJoin {
-            if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
-        } else if tmp.kind == .Branch {
-            if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
-            if tmp.target_b >= 0 && tmp.target_b < pred_cnt.len { pred_cnt[tmp.target_b] += 1 }
-        } else if tmp.kind == .Switch {
-            if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
-            for ci in 0..tmp.case_len {
-                cb := f.switch_bbs[tmp.case_start + ci]
-                if cb >= 0 && cb < pred_cnt.len { pred_cnt[cb] += 1 }
+    if has_vec_cand {
+        pred_cnt.reserve(f.blocks.len)
+        scalar_back_lbl.reserve(f.blocks.len)
+        for _ in 0..f.blocks.len { pred_cnt.push(0); scalar_back_lbl.push(-1) }
+        for bbi in 0..f.blocks.len {
+            tid_p := f.blocks[bbi].term_id
+            if tid_p < 0 { continue }
+            tmp := &f.terms[tid_p]
+            if tmp.kind == .Goto || tmp.kind == .Call || tmp.kind == .IndirectCall ||
+                tmp.kind == .ExternCall || tmp.kind == .IntrinsicCall ||
+                tmp.kind == .TaskScopeEnter || tmp.kind == .TaskScopeJoin {
+                if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
+            } else if tmp.kind == .Branch {
+                if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
+                if tmp.target_b >= 0 && tmp.target_b < pred_cnt.len { pred_cnt[tmp.target_b] += 1 }
+            } else if tmp.kind == .Switch {
+                if tmp.target_a >= 0 && tmp.target_a < pred_cnt.len { pred_cnt[tmp.target_a] += 1 }
+                for ci in 0..tmp.case_len {
+                    cb := f.switch_bbs[tmp.case_start + ci]
+                    if cb >= 0 && cb < pred_cnt.len { pred_cnt[cb] += 1 }
+                }
             }
         }
     }
@@ -10461,7 +10476,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
         blk := f.blocks[bb]
 
         // Auto-vectorize canonical counted loops (f32/f64 elementwise & i64 sum reduction) with ARM64 NEON.
-        if !emit_debug && blk.params_len >= 1 && blk.params_len <= 2 && pred_cnt[bb] >= 2 {
+        if has_vec_cand && blk.params_len >= 1 && blk.params_len <= 2 && pred_cnt[bb] >= 2 {
             (sc_lbl, vec_body) := try_emit_arm64_neon_loop(&mut fc, &types, &f, bb, &pred_cnt)
             if sc_lbl >= 0 && vec_body >= 0 && vec_body < scalar_back_lbl.len {
                 scalar_back_lbl[vec_body] = sc_lbl
@@ -10748,7 +10763,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
 
         if tm.kind == .Goto {
             emit_edge_copies(&mut fc, &types, &f, &rt_syms, tm.target_a, tm.arg_start, tm.arg_len)
-            if scalar_back_lbl[bb] >= 0 {
+            if bb < scalar_back_lbl.len && scalar_back_lbl[bb] >= 0 {
                 a64.b(&mut fc.buf, scalar_back_lbl[bb])
             } else if tm.target_a != next_rpo_bb {
                 a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
