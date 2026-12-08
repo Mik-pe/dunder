@@ -12,10 +12,11 @@ The compiler links native executables and signs macOS binaries. On macOS and Lin
 builds can embed DWARF debug information with `-g`. The toolchain also includes
 a formatter (`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **2.1.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
-as a preview for x86-64/Windows. `2.1.0` builds on the 2.0 DOD architecture with
-major runtime, codegen, and compile-time optimizations plus new developer and
-stdlib additions: built-in `dunder --skill` agent documentation, signed
+Dunder **2.1.1** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+as a preview for x86-64/Windows. `2.1` builds on the 2.0 DOD architecture with
+major runtime, codegen, WebAssembly, and compile-time improvements plus new
+developer and stdlib additions: built-in `dunder --skill` agent documentation,
+WebAssembly reachability DCE / `@export` / pointer borrow codegen fixes, signed
 arithmetic right shift (`.ashr`), zero-copy borrowed-key `Map`/`Set` lookups
 (`contains_ref`/`get_mut_ref`/`remove_ref`), `std.bytes` bulk allocations and
 `StringBuilder`, allocation-free streaming `for r in s.runes()`, ARM64 NEON

@@ -2,6 +2,35 @@
 
 ## Dunder 2.1
 
+### 2.1.1
+
+`2.1.1` fixes WebAssembly (`wasm32`) code generation, dead-code elimination,
+`@export` handling, and cross-target standard library linkage:
+
+- **WebAssembly code generation (`wasm_isel.ddr`)**:
+  - Fixed `*const T::as_ref` and `*mut T::as_mut` (`INTRINSIC_PTR_AS_REF`) to
+    materialize a proper `Option<&T>` / `Option<&mut T>` enum (`{ tag, payload }`)
+    on `wasm32` instead of copying the raw pointer into the enum tag slot.
+  - Added frame-aware dynamic shadow-stack scaling (1 MiB baseline up to 8 MiB
+    when functions allocate large aggregate stack frames), preserving compact
+    memory footprints for small modules while preventing stack overflows in
+    deep aggregate call trees.
+  - Prioritized explicit `@export("...")` symbol names in the WebAssembly
+    export section so exported entry points cannot be shadowed by internal names.
+- **WebAssembly reachability pruning & library `@export` (`ssa_driver.ddr`, `hir_resolve.ddr`, `driver.ddr`)**:
+  - Enabled MIR/SSA reachability pruning on `wasm32` rooted at `main`,
+    `@export` functions, and top-level root-module functions, eliminating
+    unreachable native code and dead platform imports from `.wasm` outputs.
+  - Allowed `@export("...")` on concrete `extern "C"` functions in library
+    modules as well as root modules, and recognized `@export` entry points when
+    building `wasm32` modules without `main`.
+- **Cross-target standard library linkage (`stdlib/fs.ddr`, `stdlib/process.ddr`, `stdlib/terminal.ddr`)**:
+  - Scoped POSIX C variadic/extern blocks to `@link(darwin = "c", linux = "c", android = "c")`
+    and Win32 blocks to `@link(windows = "kernel32")` so importing `std.fs`,
+    `std.process`, or `std.terminal` type-checks cleanly on `--target wasm32`.
+
+### 2.1.0
+
 `2.1.0` adds major code-generation, SSA optimizer, and compile-time
 improvements across ARM64 and x86-64, along with new standard library and CLI
 features while remaining source-compatible with `2.0.0`:

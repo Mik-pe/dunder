@@ -30,7 +30,8 @@ const GL_HP: i32 = 1 // Linear-memory upward-growing bump heap pointer (mut i32)
 const WASI_SCRATCH: i32 = 64  // 64..223: iovecs (16B), nwritten (4B), digit/str/map scratch
 const FREE_LIST_HEAD: i32 = 248 // 4B head pointer of bump/pool free list (< DATA_BASE=256)
 const DATA_BASE: i32    = 256 // Start of static read-only data segment
-const STACK_BYTES: i32  = 1048576 // 1 MiB shadow stack for StackSlots & aggregate temps
+const STACK_BYTES: i32  = 1048576 // 1 MiB minimum shadow stack (scales up to 8 MiB for large frames)
+const MAX_STACK_BYTES: i32 = 8388608 // 8 MiB shadow stack ceiling (matches macOS native stack)
 
 // WASM value type encodings
 const VT_I32: i32 = 127 // 0x7f
@@ -380,6 +381,7 @@ struct WasmCtx {
     fnptr_thunk_slots: []i32,
     fnptr_thunk_nparams: []i32,
     start_wasm_fn: i32,
+    max_frame_size: i32,
 }
 
 fn new_ctx(is_wasi: bool) -> WasmCtx {
@@ -431,6 +433,7 @@ fn new_ctx(is_wasi: bool) -> WasmCtx {
         fnptr_thunk_slots: [],
         fnptr_thunk_nparams: [],
         start_wasm_fn: -1,
+        max_frame_size: 0,
     }
 }
 
@@ -4792,8 +4795,36 @@ fn emit_intrinsic_call(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc,
     }
 
     if id == hb.INTRINSIC_PTR_AS_REF && tm.arg_len >= 1 && tm.dest_val >= 0 {
-        emit_local_get(&mut out, fc.val_loc_a[f.val_args[tm.arg_start]])
-        emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        pv := f.val_args[tm.arg_start]
+        dty := f.vals[tm.dest_val].ty
+        if types.entries[dty].kind == .Enum && val_rep(&types, dty) == .RepAgg {
+            // Option<&T> / Option<&mut T>: Some(ptr) = { tag=0, ptr }, None = { tag=1, 0 }
+            buf_off := fc.term_agg_off[tid]
+            sz := type_size(&types, dty)
+            pay_off := enum_payload_offset(&types, dty, 0, 0)
+            emit_local_get(&mut out, fc.fp_local)
+            if buf_off != 0 { b.i32_const(&mut out, buf_off); b.op(&mut out, OP_I32_ADD) }
+            emit_local_tee(&mut out, fc.val_loc_a[tm.dest_val])
+            emit_local_set(&mut out, fc.tmp_i32_0)
+            if sz > 0 {
+                emit_local_get(&mut out, fc.tmp_i32_0)
+                b.i32_const(&mut out, 0)
+                b.i32_const(&mut out, sz)
+                emit_mem_fill(&mut out)
+            }
+            // tag = (ptr == 0) ? 1 (None) : 0 (Some)
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+            b.op(&mut out, OP_I32_EQZ)
+            emit_mem_op(&mut out, OP_I32_STORE, 2, 0)
+            // payload = ptr
+            emit_local_get(&mut out, fc.tmp_i32_0)
+            emit_push_val_as_i32(&mut out, &types, &f, &fc, pv)
+            emit_mem_op(&mut out, OP_I32_STORE, 2, pay_off)
+        } else {
+            emit_local_get(&mut out, fc.val_loc_a[pv])
+            emit_local_set(&mut out, fc.val_loc_a[tm.dest_val])
+        }
         return
     }
 
@@ -5204,6 +5235,9 @@ fn emit_function_body(ctx: &mut WasmCtx, hir: &hb.HirProgram, f: &ssa.SsaFunc) -
     needs_dispatch := !linear && !simple_while && !simple_if
 
     mut fc := build_fn_ctx(&types, &f, needs_dispatch)
+    if fc.frame_size > ctx.max_frame_size {
+        ctx.max_frame_size = fc.frame_size
+    }
     mut out: []u8 = []
     emit_local_decls(&mut out, fc.n_decl_i32, fc.n_decl_i64, fc.n_decl_f32, fc.n_decl_f64)
     emit_fn_prologue(&types, &f, &fc, &mut out)
@@ -5868,9 +5902,16 @@ fn emit_wasm_expanded(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool)
         b.blob(&mut code_sec, &st_body)
     }
 
-    // 6. Compute final linear-memory layout
+    // 6. Compute final linear-memory layout (scale shadow stack cleanly for large aggregate frames)
     stack_bottom := align_up_i32(DATA_BASE + ctx.rodata.len, 16)
-    stack_top := stack_bottom + STACK_BYTES
+    mut stack_bytes := STACK_BYTES
+    if ctx.max_frame_size > 65536 {
+        dyn_stack := align_up_i32(ctx.max_frame_size * 12, 65536)
+        if dyn_stack > stack_bytes {
+            stack_bytes = if dyn_stack > MAX_STACK_BYTES { MAX_STACK_BYTES } else { dyn_stack }
+        }
+    }
+    stack_top := stack_bottom + stack_bytes
     heap_start := stack_top
     init_pages := (heap_start + 65536 + 65535) / 65536
 
@@ -5944,6 +5985,21 @@ fn emit_wasm_expanded(prog: &ssa.SsaProgram, hir: &hb.HirProgram, is_wasi: bool)
     exports.push(ExportEntry { name: "__indirect_function_table", kind: 1, idx: 0 })
     if has_wasi_start {
         exports.push(ExportEntry { name: "_start", kind: 0, idx: ctx.start_wasm_fn })
+    }
+    // Export explicit `@export("...")` symbols first so they cannot be shadowed by internal names
+    for i in 0..prog.funcs.len {
+        sf := &prog.funcs[i]
+        if sf.is_extern || sf.is_closure_body { continue }
+        if sf.fn_id < 0 || sf.fn_id >= ctx.fn_id_to_wasm.len || ctx.fn_id_to_wasm[sf.fn_id] < 0 { continue }
+        if sf.fn_id >= hir.fns.len || hir.fns[sf.fn_id].export_name == "" { continue }
+        ename := &hir.fns[sf.fn_id].export_name
+        mut dup := false
+        for k in 0..exports.len {
+            if exports[k].name == ename { dup = true; break }
+        }
+        if !dup {
+            exports.push(ExportEntry { name: ename.clone(), kind: 0, idx: ctx.fn_id_to_wasm[sf.fn_id] })
+        }
     }
     for i in 0..prog.funcs.len {
         sf := &prog.funcs[i]
