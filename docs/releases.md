@@ -2,6 +2,64 @@
 
 ## Dunder 2.1
 
+### 2.1.4
+
+`2.1.4` is a compiler soundness, cross-backend parity, and hardening release
+resolving differential codegen, optimizer, HIR/MIR, monomorphization, and
+frontend issues while preserving full compile speed (~365k LOC/s self-host
+builds on ARM64/macOS) and adding `default_example` support to `dunder.toml`:
+
+- **Backend codegen & cross-target parity (`arm64_isel.ddr`, `x86_isel.ddr`, `wasm_isel.ddr`, `div_magic.ddr`)**:
+  - Fixed ARM64 indirect `extern "C"` HFA `sret`-store fusion for `>16B` HFA
+    returns (`4 x f64`) by sharing `is_extern_abi_call` across ABI emission and
+    store fusion.
+  - Fixed signed negative-divisor magic division (`compute_magic_s64`
+    `anc = tm1 - (t % ad)` per Hacker's Delight Fig. 10-1), resolving off-by-one
+    quotients/remainders on `i64::MIN / -3, -9, -11, -19, -27` across ARM64 and
+    x86-64.
+  - Fixed `saturating_add`/`saturating_sub`/`saturating_mul` across all 8/16/32/64-bit
+    signed and unsigned widths on ARM64, fixed unsigned `u32::saturating_mul`
+    overflow clamping on x86-64 (`CC_A`), and implemented full WASM32 integer
+    intrinsic parity (`swap_bytes`, `reverse_bits`, `count_zeros`, `min`, `max`,
+    `clamp`, `saturating_*`, narrow `rotate_left`/`rotate_right`, and logical
+    `.shr()` on signed widths).
+  - Fixed `@repr(i8/u8/i16/u16/u32/i64/u64)` enum signedness and scalar/array
+    loads on ARM64 and WASM32 (while preserving 4-byte discriminants for payload
+    `@repr` enums) and unified `<=32`-bit `.shl`/`.shr`/`.ashr` shift-count
+    masking (`mod 32`) on ARM64 with x86-64 and WASM32.
+  - Added WASM32 `&str.clone()` and `&[]T.clone()` (with deep element cloning),
+    exact IEEE-754 ties-away-from-zero `f32`/`f64` `.round()`, checked integer
+    narrowing/sign-change traps (`101`), `rune` scalar validation (`106`),
+    closed-enum tag checks (`108`), and guarded float-to-int traps (`107`).
+- **SSA optimizer & incremental cache soundness (`ssa_opt.ddr`, `ssa_fragments.ddr`)**:
+  - Excluded allocating, non-commutative `string + string` from SSA GVN so
+    repeated concatenations cannot be deduplicated across a drop or commuted.
+  - Hardened SSA constant folding against compile-time overflow traps on
+    guarded `-i64::MIN` and narrow `MIN / -1`, preserved `i64` receiver width
+    on `UNOP_NEG`, normalized `UNOP_BIT_NOT`, and respected 32-bit `isize`/`usize`
+    cast bounds on WebAssembly.
+  - Hashed 64-bit `HirPat.int_val` in `ssa_fragments.ddr` so incremental cache
+    fingerprints invalidate cleanly when `match` integer patterns change.
+- **Frontend, HIR, MIR, monomorphization & tooling (`hir_*.ddr`, `mir_*.ddr`, `derive.ddr`, `modules.ddr`, `lsp.ddr`, `manifest.ddr`, `driver.ddr`)**:
+  - Fixed parallel `dunder check --jobs N` stdlib generic template lowering,
+    two-phase `MethodCall` function reference collection, and `Fn`/`FnMut`/`FnOnce`
+    type remapping in `resolve_delta_ty`.
+  - Eliminated compiler crashes, hangs, and `E9001` ICEs on adversarial inputs:
+    fixed 6 parser/HIR/MIR crash paths (malformed expressions, enum/closure
+    patterns, and error recovery), replaced `O(2^n)` `.TupleLit` double-visits
+    in `derive.ddr`, `modules.ddr`, and `lsp.ddr` with linear traversal,
+    iteratively flattened deep `else if` / binary / `.field` chains with a
+    bounded expression depth guard (`E3099`), capped recursive generic
+    specialization and generic `dispose` instantiation (`E3099`), rejected
+    unsupported `@derive(Default)` / `@derive(Encode)` field types and
+    shadowed method type parameters with structured diagnostics, and added
+    strict `E3001` checks across assignments, loops, ranges, struct/enum
+    literals, closure signatures, and `[val; N]` coercions.
+  - Added full 64-bit `match` integer literal patterns, exact `size_of`/`align_of`/`offset_of`
+    `<T>` diagnostics, consistent 64-bit integer literal widening and negative-cast
+    lowering across `--mir=on`/`--mir=off`, and `default_example` support in
+    `dunder.toml` for `dunder run`.
+
 ### 2.1.3
 
 `2.1.3` accelerates compiler throughput across both desktop and low-power ARM64
