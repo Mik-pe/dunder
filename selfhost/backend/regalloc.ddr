@@ -114,6 +114,8 @@ pub struct RegAllocScratch {
     preds: []i32,
     work_q: []i32,
     bb_live_tag: []i32,
+    bb_p_in_tag: []i32,
+    bb_v_tag: []i32,
     live_tag: i32,
     val_weight: []i64,
     val_uses: []i32,
@@ -131,6 +133,7 @@ pub struct RegAllocScratch {
     active_fp_end: []i32,
     gp_is_callee: []bool,
     gp_is_free: []bool,
+    gp_shared_end: []i32,
     fp_is_callee: []bool,
     fp_is_free: []bool,
     callee_gp_seen: []bool,
@@ -140,12 +143,14 @@ pub struct RegAllocScratch {
 pub fn new_scratch() -> RegAllocScratch {
     mut gp_callee: []bool = []
     mut gp_free: []bool = []
+    mut gp_shared: []i32 = []
     mut fp_callee: []bool = []
     mut fp_free: []bool = []
     mut seen_gp: []bool = []
     mut seen_fp: []bool = []
     gp_callee.reserve(MAX_REGS)
     gp_free.reserve(MAX_REGS)
+    gp_shared.reserve(MAX_REGS)
     fp_callee.reserve(MAX_REGS)
     fp_free.reserve(MAX_REGS)
     seen_gp.reserve(MAX_REGS)
@@ -153,6 +158,7 @@ pub fn new_scratch() -> RegAllocScratch {
     for _ in 0..MAX_REGS {
         gp_callee.push(false)
         gp_free.push(false)
+        gp_shared.push(-1)
         fp_callee.push(false)
         fp_free.push(false)
         seen_gp.push(false)
@@ -184,6 +190,8 @@ pub fn new_scratch() -> RegAllocScratch {
         preds: [],
         work_q: [],
         bb_live_tag: [],
+        bb_p_in_tag: [],
+        bb_v_tag: [],
         live_tag: 0,
         val_weight: [],
         val_uses: [],
@@ -201,6 +209,7 @@ pub fn new_scratch() -> RegAllocScratch {
         active_fp_end: [],
         gp_is_callee: move gp_callee,
         gp_is_free: move gp_free,
+        gp_shared_end: move gp_shared,
         fp_is_callee: move fp_callee,
         fp_is_free: move fp_free,
         callee_gp_seen: move seen_gp,
@@ -676,21 +685,175 @@ fn record_used_callee_fp(r: i32, sc: &mut RegAllocScratch, out: &mut RegAllocOut
     }
 }
 
-fn record_hint_edge(src_v: i32, dst_v: i32, is_back: bool, sc: &mut RegAllocScratch) {
+fn record_hint_edge(src_v: i32, dst_v: i32, is_back: bool, src_insts: i32, sc: &mut RegAllocScratch) {
     if src_v < 0 || dst_v < 0 || src_v == dst_v || src_v >= sc.val_hint_peer.len || dst_v >= sc.val_hint_peer.len { return }
     if is_back {
         // Backedge: dst_v (loop header param) is allocated BEFORE src_v; hint src_v -> dst_v with highest priority!
-        if sc.val_hint_prio[src_v] < 2 {
+        if sc.val_hint_prio[src_v] < 1000000 {
             sc.val_hint_peer[src_v] = dst_v
-            sc.val_hint_prio[src_v] = 2
+            sc.val_hint_prio[src_v] = 1000000
         }
     } else {
-        // Forward edge: src_v is allocated BEFORE dst_v; hint dst_v -> src_v if no stronger hint exists.
-        if sc.val_hint_prio[dst_v] < 1 {
+        // Forward edge: prefer shorter hot predecessor blocks (e.g. ASCII fast arm) over heavy cold arms.
+        clamped := if src_insts < 0 { 0 } else if src_insts > 999 { 999 } else { src_insts }
+        prio := 1000 - clamped
+        if sc.val_hint_prio[dst_v] < prio {
             sc.val_hint_peer[dst_v] = src_v
-            sc.val_hint_prio[dst_v] = 1
+            sc.val_hint_prio[dst_v] = prio
         }
     }
+}
+
+fn inst_uses_val(f: &ssa.SsaFunc, ins: &ssa.SsaInst, target: i32) -> bool {
+    if ins.op_a == target || ins.op_b == target { return true }
+    if ssa.inst_op_c(&f, &ins) == target { return true }
+    ast := ssa.inst_arg_start(&ins)
+    aln := ssa.inst_arg_len(&ins)
+    for ai in 0..aln {
+        if f.val_args[ast + ai] == target { return true }
+    }
+    false
+}
+
+fn term_uses_val(f: &ssa.SsaFunc, tm: &ssa.SsaTerm, target: i32) -> bool {
+    if tm.cond_val == target || tm.env_val == target { return true }
+    for ai in 0..tm.arg_len {
+        if f.val_args[tm.arg_start + ai] == target { return true }
+    }
+    for ai in 0..tm.arg2_len {
+        if f.val_args[tm.arg2_start + ai] == target { return true }
+    }
+    if tm.kind == .Switch {
+        for ci in 0..tm.case_len {
+            cas := f.switch_arg_starts[tm.case_start + ci]
+            cal := f.switch_arg_lens[tm.case_start + ci]
+            for ai in 0..cal {
+                if f.val_args[cas + ai] == target { return true }
+            }
+        }
+    }
+    false
+}
+
+// Prove exact block/point non-interference between a backedge value `v` and its loop-header
+// param `p` when `p`'s linear interval was stretched past the loop (e.g. by a loop-exit use).
+fn can_coalesce_with_active_loop_param(
+    v: i32,
+    p: i32,
+    f: &ssa.SsaFunc,
+    sc: &mut RegAllocScratch,
+) -> bool {
+    h := sc.param_bb[p]
+    bv := sc.kill_bb[v]
+    if h < 0 || bv < 0 || bv == h { return false }
+    di := f.vals[v].def_inst
+    if di < 0 || di >= f.insts.len { return false }
+    if f.insts[di].kind == .ClosureMake && inst_uses_val(&f, &f.insts[di], p) { return false }
+
+    // 1. In `bv`, `p` must NOT be used by any instruction strictly after `di`, nor in `bv`'s terminator.
+    blk := &f.blocks[bv]
+    mut seen_def := false
+    for ii in 0..blk.inst_len {
+        iid := f.block_insts[blk.inst_start + ii]
+        if iid == di {
+            seen_def = true
+            continue
+        }
+        if seen_def {
+            ins := &f.insts[iid]
+            if ins.kind != .Nop && inst_uses_val(&f, &ins, p) { return false }
+        }
+    }
+    if !seen_def { return false }
+    if blk.term_id >= 0 && blk.term_id < f.terms.len {
+        if term_uses_val(&f, &f.terms[blk.term_id], p) { return false }
+    }
+
+    // Lazily size scratch tag arrays (never cleared: `sc.live_tag` grows monotonically).
+    n_bbs := f.blocks.len
+    while sc.bb_p_in_tag.len < n_bbs { sc.bb_p_in_tag.push(0) }
+    while sc.bb_v_tag.len < n_bbs { sc.bb_v_tag.push(0) }
+
+    // 2. Exact backward BFS for `p`: mark live-out (`bb_live_tag == tag_lo`) & live-in (`bb_p_in_tag == tag_li`).
+    sc.live_tag += 1
+    tag_lo := sc.live_tag
+    sc.live_tag += 1
+    tag_li := sc.live_tag
+    sc.work_q.clear()
+    pcnt := sc.val_gen_cnt[p]
+    pgs := sc.val_gen_start[p]
+    for k in 0..pcnt {
+        bb := sc.val_gen_bbs[pgs + k]
+        if bb != h { sc.bb_p_in_tag[bb] = tag_li }
+        p_start := sc.pred_start[bb]
+        p_cnt := sc.preds_cnt[bb]
+        for pi in 0..p_cnt {
+            pr := sc.preds[p_start + pi]
+            if pr >= 0 && sc.rpo_pos[pr] >= 0 && sc.bb_live_tag[pr] != tag_lo {
+                sc.bb_live_tag[pr] = tag_lo
+                sc.work_q.push(pr)
+            }
+        }
+    }
+    mut qhead := 0
+    while qhead < sc.work_q.len {
+        q := sc.work_q[qhead]
+        qhead += 1
+        if q == h { continue }
+        sc.bb_p_in_tag[q] = tag_li
+        p_start := sc.pred_start[q]
+        p_cnt := sc.preds_cnt[q]
+        for pi in 0..p_cnt {
+            pr := sc.preds[p_start + pi]
+            if pr >= 0 && sc.rpo_pos[pr] >= 0 && sc.bb_live_tag[pr] != tag_lo {
+                sc.bb_live_tag[pr] = tag_lo
+                sc.work_q.push(pr)
+            }
+        }
+    }
+    // `p` MUST NOT be live-out of `bv`!
+    if sc.bb_live_tag[bv] == tag_lo { return false }
+
+    // 3. If `v` is live outside `bv`, verify none of `v`'s live-in/live-out blocks overlap `p`.
+    vcnt := sc.val_gen_cnt[v]
+    if vcnt > 0 {
+        sc.live_tag += 1
+        tag_v := sc.live_tag
+        sc.work_q.clear()
+        vgs := sc.val_gen_start[v]
+        for k in 0..vcnt {
+            bb := sc.val_gen_bbs[vgs + k]
+            if bb == bv || bb == h { return false }
+            if sc.bb_p_in_tag[bb] == tag_li || sc.bb_live_tag[bb] == tag_lo { return false }
+            p_start := sc.pred_start[bb]
+            p_cnt := sc.preds_cnt[bb]
+            for pi in 0..p_cnt {
+                pr := sc.preds[p_start + pi]
+                if pr >= 0 && sc.rpo_pos[pr] >= 0 && sc.bb_v_tag[pr] != tag_v {
+                    sc.bb_v_tag[pr] = tag_v
+                    sc.work_q.push(pr)
+                }
+            }
+        }
+        mut vh := 0
+        while vh < sc.work_q.len {
+            q := sc.work_q[vh]
+            vh += 1
+            if q == bv { continue }
+            if q == h { return false }
+            if sc.bb_p_in_tag[q] == tag_li || sc.bb_live_tag[q] == tag_lo { return false }
+            p_start := sc.pred_start[q]
+            p_cnt := sc.preds_cnt[q]
+            for pi in 0..p_cnt {
+                pr := sc.preds[p_start + pi]
+                if pr >= 0 && sc.rpo_pos[pr] >= 0 && sc.bb_v_tag[pr] != tag_v {
+                    sc.bb_v_tag[pr] = tag_v
+                    sc.work_q.push(pr)
+                }
+            }
+        }
+    }
+    true
 }
 
 fn try_hint_gp(v: i32, xc: bool, f: &ssa.SsaFunc, sc: &RegAllocScratch, out: &RegAllocOut) -> i32 {
@@ -1291,11 +1454,12 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
         }
     }
 
-    // Collect phi/edge register coalescing hints (backedges prioritized over forward edges).
+    // Collect phi/edge register coalescing hints (backedges > small forward blocks > large forward blocks).
     for ri in 0..out.rpo.len {
         bb := out.rpo[ri]
         tid := f.blocks[bb].term_id
         if tid < 0 || tid >= f.terms.len { continue }
+        src_insts := f.blocks[bb].inst_len
         tm := &f.terms[tid]
         tk := tm.kind
         if tk == .Goto {
@@ -1304,7 +1468,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                 is_back := sc.rpo_pos[ta] >= 0 && sc.rpo_pos[ta] <= ri
                 ps := f.blocks[ta].params_start
                 for pi in 0..tm.arg_len {
-                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, src_insts, &mut sc)
                 }
             }
         } else if tk == .Branch {
@@ -1313,7 +1477,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                 is_back := sc.rpo_pos[ta] >= 0 && sc.rpo_pos[ta] <= ri
                 ps := f.blocks[ta].params_start
                 for pi in 0..tm.arg_len {
-                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, src_insts, &mut sc)
                 }
             }
             tb := tm.target_b
@@ -1321,7 +1485,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                 is_back := sc.rpo_pos[tb] >= 0 && sc.rpo_pos[tb] <= ri
                 ps := f.blocks[tb].params_start
                 for pi in 0..tm.arg2_len {
-                    record_hint_edge(f.val_args[tm.arg2_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                    record_hint_edge(f.val_args[tm.arg2_start + pi], f.block_params[ps + pi], is_back, src_insts, &mut sc)
                 }
             }
         } else if tk == .Switch {
@@ -1330,7 +1494,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                 is_back := sc.rpo_pos[ta] >= 0 && sc.rpo_pos[ta] <= ri
                 ps := f.blocks[ta].params_start
                 for pi in 0..tm.arg_len {
-                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, &mut sc)
+                    record_hint_edge(f.val_args[tm.arg_start + pi], f.block_params[ps + pi], is_back, src_insts, &mut sc)
                 }
             }
             for ci in 0..tm.case_len {
@@ -1341,7 +1505,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                     ps := f.blocks[tb].params_start
                     cas := f.switch_arg_starts[tm.case_start + ci]
                     for pi in 0..al {
-                        record_hint_edge(f.val_args[cas + pi], f.block_params[ps + pi], is_back, &mut sc)
+                        record_hint_edge(f.val_args[cas + pi], f.block_params[ps + pi], is_back, src_insts, &mut sc)
                     }
                 }
             }
@@ -1352,6 +1516,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
     for r in 0..MAX_REGS {
         sc.gp_is_callee[r] = false
         sc.gp_is_free[r] = false
+        sc.gp_shared_end[r] = -1
         sc.fp_is_callee[r] = false
         sc.fp_is_free[r] = false
         sc.callee_gp_seen[r] = false
@@ -1502,6 +1667,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                 mut best_end := en
                 for ai in 0..sc.active_gp_v.len {
                     ar0 := sc.active_gp_r0[ai]
+                    if ar0 >= 0 && ar0 < MAX_REGS && sc.gp_shared_end[ar0] >= st { continue }
                     if xc && (ar0 < 0 || ar0 >= MAX_REGS || !sc.gp_is_callee[ar0]) { continue }
                     av := sc.active_gp_v[ai]
                     aw := sc.val_weight[av]
@@ -1542,6 +1708,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                     ar0 := sc.active_gp_r0[ai]
                     ar1 := sc.active_gp_r1[ai]
                     if ar1 < 0 { continue }
+                    if sc.gp_shared_end[ar0] >= st || sc.gp_shared_end[ar1] >= st { continue }
                     if xc && (!sc.gp_is_callee[ar0] || !sc.gp_is_callee[ar1]) { continue }
                     av := sc.active_gp_v[ai]
                     aw := sc.val_weight[av]
@@ -1578,7 +1745,44 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
             }
         } else {
             // REPR_GP
-            mut gr := try_hint_gp(v, xc, &f, &sc, &out)
+            // Prioritize backedge loop-header coalescing (including across loop-exit lifetime holes)
+            // BEFORE weaker instruction-operand hints so loop accumulators update in-place with zero copies!
+            mut gr := -1
+            mut coalesced_active := false
+            if sc.val_hint_prio[v] >= 1000000 {
+                peer := sc.val_hint_peer[v]
+                if peer >= 0 && peer < out.locs.len && out.locs[peer].kind == LOC_GP_REG {
+                    pr := out.locs[peer].reg
+                    if pr >= 0 && pr < MAX_REGS && (!xc || sc.gp_is_callee[pr]) {
+                        if sc.gp_is_free[pr] {
+                            gr = pr
+                        } else if sc.gp_shared_end[pr] < st {
+                            mut owner_ai := -1
+                            mut sole := true
+                            for ai in 0..sc.active_gp_v.len {
+                                if sc.active_gp_r0[ai] == pr || sc.active_gp_r1[ai] == pr {
+                                    if sc.active_gp_v[ai] == peer && sc.active_gp_r1[ai] == -1 && owner_ai < 0 {
+                                        owner_ai = ai
+                                    } else {
+                                        sole = false
+                                        break
+                                    }
+                                }
+                            }
+                            if sole && owner_ai >= 0 && can_coalesce_with_active_loop_param(v, peer, &f, &mut sc) {
+                                out.locs[v].kind = LOC_GP_REG
+                                out.locs[v].reg = pr
+                                out.gp_regs_assigned += 1
+                                sc.gp_shared_end[pr] = en
+                                if en > sc.active_gp_end[owner_ai] { sc.active_gp_end[owner_ai] = en }
+                                coalesced_active = true
+                            }
+                        }
+                    }
+                }
+            }
+            if coalesced_active { continue }
+            if gr < 0 { gr = try_hint_gp(v, xc, &f, &sc, &out) }
             if gr < 0 { gr = find_free_gp(cfg, xc, -1, &sc) }
             if gr >= 0 {
                 sc.gp_is_free[gr] = false
@@ -1596,6 +1800,7 @@ pub fn allocate_registers_into(cfg: &RegAllocTargetConfig, types: &ht.SealedType
                 mut best_end := en
                 for ai in 0..sc.active_gp_v.len {
                     ar0 := sc.active_gp_r0[ai]
+                    if ar0 >= 0 && ar0 < MAX_REGS && sc.gp_shared_end[ar0] >= st { continue }
                     if xc && (ar0 < 0 || ar0 >= MAX_REGS || !sc.gp_is_callee[ar0]) { continue }
                     av := sc.active_gp_v[ai]
                     aw := sc.val_weight[av]
