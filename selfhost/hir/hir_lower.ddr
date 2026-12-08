@@ -1,7 +1,11 @@
-// Phase-split HIR lowering orchestration (Pass 1-3 ResolvedWorld -> Pass 4 parallel/serial lowering).
-// Zero capability requirements (no filesystem, no unsafe), zero base_ctx clones, deterministic merge.
+capability unsafe
 
+// Phase-split HIR lowering orchestration (Pass 1-3 ResolvedWorld -> Pass 4 parallel/serial lowering).
+// Zero base_ctx clones, guided work-stealing, deterministic merge.
+
+import sys
 import ..frontend.diagnostics as diag
+import ..frontend.sources as sources
 import ..driver.modules as modules
 import hir_types as ht
 import hir_body as hb
@@ -22,8 +26,18 @@ struct LowerShared {
     n_fns_init: i32,
 }
 
-struct LowerChunkIn {
-    fdis: []i32,
+struct LowerStealIn {
+    counter_addr: i64,
+    first_batch: i32,
+    sorted_fdis: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
+}
+
+@thread_safe
+fn lower_next_batch_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
 }
 
 struct LowerItemOut {
@@ -219,56 +233,64 @@ fn fn_buf_needs_remap(hf: &hb.HirFn, buf: &hb.FnArenaBuf, n_tys_init: i32, n_fns
     false
 }
 
-fn lower_chunk_worker(move cin: LowerChunkIn, sh: &LowerShared) -> LowerChunkOut {
+fn lower_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerChunkOut {
     mut wctx := bu.new_worker_ctx(sh.base_ts.clone(), sh.n_fns_init, 0)
     empty_prefix: []i32 = []
     mut items: []LowerItemOut = []
-    items.reserve(cin.fdis.len)
-    for k in 0..cin.fdis.len {
-        fdi := cin.fdis[k]
-        dt0 := wctx.ts.tb.entries.len - sh.n_tys_init
-        p0 := wctx.pending.len
-        ts0 := wctx.task_spawn_checks.len
-        ss0 := wctx.safe_send_sync_checks.len
-        ts_ss0 := wctx.ts.safe_send_sync_checks.len
-        dg0 := wctx.diags.len
-        ref0 := wctx.fn_refs.len
-        prev_hsb := wctx.has_static_bytes
-        wctx.has_static_bytes = false
+    n_batches := win.batch_starts.len
+    mut next_pinned := win.first_batch
+    while true {
+        mut b := next_pinned
+        if b >= 0 { next_pinned = -1 } else { b = lower_next_batch_idx(win.counter_addr) }
+        if b >= n_batches { break }
+        bs := win.batch_starts[b]
+        be := win.batch_ends[b]
+        for k in bs..be {
+            fdi := win.sorted_fdis[k]
+            dt0 := wctx.ts.tb.entries.len - sh.n_tys_init
+            p0 := wctx.pending.len
+            ts0 := wctx.task_spawn_checks.len
+            ss0 := wctx.safe_send_sync_checks.len
+            ts_ss0 := wctx.ts.safe_send_sync_checks.len
+            dg0 := wctx.diags.len
+            ref0 := wctx.fn_refs.len
+            prev_hsb := wctx.has_static_bytes
+            wctx.has_static_bytes = false
 
-        pair := he.lower_single_fn_body(&sh.ws, &sh.world, &mut wctx, fdi, true, &empty_prefix)
-        for ssi in ts_ss0..wctx.ts.safe_send_sync_checks.len {
-            wctx.safe_send_sync_checks.push(wctx.ts.safe_send_sync_checks[ssi])
+            pair := he.lower_single_fn_body(&sh.ws, &sh.world, &mut wctx, fdi, true, &empty_prefix)
+            for ssi in ts_ss0..wctx.ts.safe_send_sync_checks.len {
+                wctx.safe_send_sync_checks.push(wctx.ts.safe_send_sync_checks[ssi])
+            }
+            mut hf := pair.0
+            mut buf := pair.1
+            hsb := wctx.has_static_bytes
+            if prev_hsb { wctx.has_static_bytes = true }
+            dt1 := wctx.ts.tb.entries.len - sh.n_tys_init
+
+            nr := dt1 > dt0 || wctx.pending.len > p0 ||
+                fn_buf_needs_remap(&hf, &buf, sh.n_tys_init, sh.n_fns_init)
+
+            items.push(LowerItemOut {
+                fdi: fdi,
+                fid: sh.world.fn_defs[fdi].hir_fn_id,
+                hf: move hf,
+                buf: move buf,
+                dt_start: dt0,
+                dt_end: dt1,
+                pend_start: p0,
+                pend_end: wctx.pending.len,
+                ts_start: ts0,
+                ts_end: wctx.task_spawn_checks.len,
+                ss_start: ss0,
+                ss_end: wctx.safe_send_sync_checks.len,
+                diag_start: dg0,
+                diag_end: wctx.diags.len,
+                ref_start: ref0,
+                ref_end: wctx.fn_refs.len,
+                needs_remap: nr,
+                has_static_bytes: hsb,
+            })
         }
-        mut hf := pair.0
-        mut buf := pair.1
-        hsb := wctx.has_static_bytes
-        if prev_hsb { wctx.has_static_bytes = true }
-        dt1 := wctx.ts.tb.entries.len - sh.n_tys_init
-
-        nr := wctx.ts.tb.entries.len > sh.n_tys_init || wctx.pending.len > p0 ||
-            fn_buf_needs_remap(&hf, &buf, sh.n_tys_init, sh.n_fns_init)
-
-        items.push(LowerItemOut {
-            fdi: fdi,
-            fid: sh.world.fn_defs[fdi].hir_fn_id,
-            hf: move hf,
-            buf: move buf,
-            dt_start: dt0,
-            dt_end: dt1,
-            pend_start: p0,
-            pend_end: wctx.pending.len,
-            ts_start: ts0,
-            ts_end: wctx.task_spawn_checks.len,
-            ss_start: ss0,
-            ss_end: wctx.safe_send_sync_checks.len,
-            diag_start: dg0,
-            diag_end: wctx.diags.len,
-            ref_start: ref0,
-            ref_end: wctx.fn_refs.len,
-            needs_remap: nr,
-            has_static_bytes: hsb,
-        })
     }
     mut dtys: []bu.DeltaType = []
     mut dargs: []i32 = []
@@ -1903,22 +1925,18 @@ fn lower_bodies_parallel(
             }
             if n_workers > nc { n_workers = nc }
 
-            mut chunks: []LowerChunkIn = []
-            mut loads: []i64 = []
-            chunks.reserve(n_workers)
-            loads.reserve(n_workers)
-            for _ in 0..n_workers {
-                chunks.push(LowerChunkIn { fdis: [] })
-                loads.push(0)
+            mut batch_starts: []i32 = []
+            mut batch_ends: []i32 = []
+            mut bp := 0
+            while bp < nc {
+                bsz := if bp < 16 { 1 } else if bp < 48 { 2 } else if bp < 144 { 4 } else { 16 }
+                mut bend := bp + bsz
+                if bend > nc { bend = nc }
+                batch_starts.push(bp)
+                batch_ends.push(bend)
+                bp = bend
             }
-            for oi in 0..nc {
-                mut best := 0
-                for wi_c in 1..n_workers {
-                    if loads[wi_c] < loads[best] { best = wi_c }
-                }
-                loads[best] += i64(wts[oi])
-                chunks[best].fdis.push(cand[oi])
-            }
+            if n_workers > batch_starts.len { n_workers = batch_starts.len }
 
             moved_ws := replace(&mut ws_mut, modules.empty_workspace())
             snap_ts := main_wctx.ts.clone()
@@ -1929,20 +1947,35 @@ fn lower_bodies_parallel(
                 n_tys_init: n_tys_init,
                 n_fns_init: n_fns_init,
             }
+            mut counter_slot: i64 = 1
+            counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
             pre_outs.reserve(n_workers)
-            mut ch0 := replace(&mut chunks[0], LowerChunkIn { fdis: [] })
             task scope lower_workers(n_workers - 1, shared sh) {
                 mut tasks: []Task<LowerChunkOut> = []
                 tasks.reserve(n_workers - 1)
-                for wi_s in 1..n_workers {
-                    ch := replace(&mut chunks[wi_s], LowerChunkIn { fdis: [] })
-                    tasks.push(lower_workers.spawn(lower_chunk_worker, move ch))
+                for _ in 1..n_workers {
+                    win := LowerStealIn {
+                        counter_addr: counter_addr,
+                        first_batch: -1,
+                        sorted_fdis: cand.clone(),
+                        batch_starts: batch_starts.clone(),
+                        batch_ends: batch_ends.clone(),
+                    }
+                    tasks.push(lower_workers.spawn(lower_steal_worker, move win))
                 }
-                pre_outs.push(lower_chunk_worker(move ch0, &sh))
+                main_in := LowerStealIn {
+                    counter_addr: counter_addr,
+                    first_batch: 0,
+                    sorted_fdis: move cand,
+                    batch_starts: move batch_starts,
+                    batch_ends: move batch_ends,
+                }
+                pre_outs.push(lower_steal_worker(move main_in, &sh))
                 for _ in 1..n_workers {
                     pre_outs.push(tasks.remove(0).join())
                 }
             }
+            _ := counter_slot
             ws_mut = move sh.ws
             world = move sh.world
 
@@ -2172,6 +2205,7 @@ pub fn lower_workspace_check(ws: &modules.ParsedWorkspace, platform: i32, _jobs:
 }
 
 pub fn lower_workspace_parallel(ws: &mut modules.ParsedWorkspace, platform: i32, jobs: i32) -> hb.HirProgram {
+    sources.ensure_all_line_starts(&mut ws.sources)
     mut rctx := hr.build_resolved_world(&ws, platform)
     init := init_program_from_world(&ws, &mut rctx)
     res := lower_bodies_parallel(&mut ws, move rctx.world, move rctx.ts, move init.0, move init.1, jobs, false)
@@ -2179,6 +2213,7 @@ pub fn lower_workspace_parallel(ws: &mut modules.ParsedWorkspace, platform: i32,
 }
 
 pub fn lower_workspace_check_parallel(ws: &mut modules.ParsedWorkspace, platform: i32, jobs: i32) -> hb.HirProgram {
+    sources.ensure_all_line_starts(&mut ws.sources)
     mut rctx := hr.build_resolved_world(&ws, platform)
     init := init_program_from_world(&ws, &mut rctx)
     res := lower_bodies_parallel(&mut ws, move rctx.world, move rctx.ts, move init.0, move init.1, jobs, true)

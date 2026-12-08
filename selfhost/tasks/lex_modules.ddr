@@ -1,3 +1,6 @@
+capability unsafe
+
+import sys
 import ..driver.modules
 import ..frontend.ast as ast
 import ..frontend.sources as sources
@@ -7,10 +10,67 @@ struct SharedFiles {
     files: []sources.SourceFile,
 }
 
-fn parse_from_shared(mod_id: i32, move path: string, sh: &SharedFiles) -> parser.ParsedUnit {
-    mut interner := sources.new_interner()
-    m := parser.parse_source_with(mod_id, path, sh.files[mod_id].text.as_str(), &mut interner)
-    parser.ParsedUnit { module: move m, interner: move interner }
+struct ParseStealIn {
+    counter_addr: i64,
+    first_idx: i32,
+    sorted_mod_ids: []i32,
+}
+
+struct ParseStealOut {
+    mod_ids: []i32,
+    units: []parser.ParsedUnit,
+    line_starts: [][]i32,
+}
+
+@thread_safe
+fn lex_next_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
+}
+
+fn parse_steal_worker(move win: ParseStealIn, sh: &SharedFiles) -> ParseStealOut {
+    mut mod_ids: []i32 = []
+    mut units: []parser.ParsedUnit = []
+    mut line_starts: [][]i32 = []
+    n := win.sorted_mod_ids.len
+    mut next_pinned := win.first_idx
+    while true {
+        mut pos := next_pinned
+        if pos >= 0 { next_pinned = -1 } else { pos = lex_next_idx(win.counter_addr) }
+        if pos >= n { break }
+        mod_id := win.sorted_mod_ids[pos]
+        src := sh.files[mod_id].text.as_str()
+        path := sh.files[mod_id].path.clone()
+        mut interner := sources.new_interner()
+        m := parser.parse_source_with(mod_id, path, src, &mut interner)
+        ls := sources.compute_line_starts(src)
+        mod_ids.push(mod_id)
+        units.push(parser.ParsedUnit { module: move m, interner: move interner })
+        line_starts.push(move ls)
+    }
+    ParseStealOut {
+        mod_ids: move mod_ids,
+        units: move units,
+        line_starts: move line_starts,
+    }
+}
+
+fn sort_mods_desc_by_size(ids: &mut []i32, sizes: &[]i32) {
+    n := ids.len
+    mut gap := n / 2
+    while gap > 0 {
+        for i in gap..n {
+            tmp := ids[i]
+            ts := sizes[tmp]
+            mut j := i
+            while j >= gap && sizes[ids[j - gap]] < ts {
+                ids[j] = ids[j - gap]
+                j -= gap
+            }
+            ids[j] = tmp
+        }
+        gap = gap / 2
+    }
 }
 
 pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: i32) {
@@ -18,6 +78,7 @@ pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: 
         modules.parse_wave_serial(&mut disc, first, last, 1)
         return
     }
+    count := last - first
     mut total: i64 = 0
     for mod_id in first..last {
         size := modules.wave_file_bytes(&disc, mod_id)
@@ -27,31 +88,74 @@ pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: 
         }
         total += i64(size)
     }
-    if total < 32768 || (last - first) < 2 {
+    if total < 32768 || count < 2 {
         modules.parse_wave_serial(&mut disc, first, last, 1)
         return
     }
     mut sh := SharedFiles { files: modules.take_source_files(&mut disc) }
-    mut units: []parser.ParsedUnit = []
-    task scope jobs(workers, shared sh) {
-        mut pending: []Task<parser.ParsedUnit> = []
-        pending.reserve(workers)
-        mut spawned := first
-        mut read := first
-        while read < last {
-            while spawned < last && pending.len < workers {
-                path := sh.files[spawned].path.clone()
-                pending.push(jobs.spawn(parse_from_shared, spawned, move path))
-                spawned += 1
+
+    mut sizes: []i32 = []
+    mut rel_order: []i32 = []
+    sizes.reserve(count)
+    rel_order.reserve(count)
+    for k in 0..count {
+        sizes.push(sh.files[first + k].text.len)
+        rel_order.push(k)
+    }
+    sort_mods_desc_by_size(&mut rel_order, &sizes)
+    mut sorted_mod_ids: []i32 = []
+    sorted_mod_ids.reserve(count)
+    for k in 0..count { sorted_mod_ids.push(first + rel_order[k]) }
+
+    mut n_workers := workers
+    if n_workers > count { n_workers = count }
+
+    mut counter_slot: i64 = 1
+    counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
+    mut outs: []ParseStealOut = []
+    outs.reserve(n_workers)
+    task scope jobs(n_workers - 1, shared sh) {
+        mut tasks: []Task<ParseStealOut> = []
+        tasks.reserve(n_workers - 1)
+        for _ in 1..n_workers {
+            win := ParseStealIn {
+                counter_addr: counter_addr,
+                first_idx: -1,
+                sorted_mod_ids: sorted_mod_ids.clone(),
             }
-            units.push(pending.remove(0).join())
-            read += 1
+            tasks.push(jobs.spawn(parse_steal_worker, move win))
         }
-        while pending.len > 0 { _ := pending.remove(0).join() }
+        main_in := ParseStealIn {
+            counter_addr: counter_addr,
+            first_idx: 0,
+            sorted_mod_ids: move sorted_mod_ids,
+        }
+        outs.push(parse_steal_worker(move main_in, &sh))
+        for _ in 1..n_workers {
+            outs.push(tasks.remove(0).join())
+        }
+    }
+    _ := counter_slot
+
+    mut owner_w: []i32 = []
+    mut owner_p: []i32 = []
+    owner_w.reserve(count)
+    owner_p.reserve(count)
+    for _ in 0..count { owner_w.push(-1); owner_p.push(-1) }
+    for wi in 0..outs.len {
+        for p in 0..outs[wi].mod_ids.len {
+            mid := outs[wi].mod_ids[p]
+            owner_w[mid - first] = wi
+            owner_p[mid - first] = p
+            sh.files[mid].line_starts = replace(&mut outs[wi].line_starts[p], [])
+        }
     }
     modules.restore_source_files(&mut disc, move sh.files)
-    for i in 0..units.len {
-        mut unit := replace(&mut units[i], parser.ParsedUnit {
+    for i in 0..count {
+        wi := owner_w[i]
+        p := owner_p[i]
+        if wi < 0 { continue }
+        mut unit := replace(&mut outs[wi].units[p], parser.ParsedUnit {
             module: ast.new_module(-1, ""),
             interner: sources.new_interner(),
         })

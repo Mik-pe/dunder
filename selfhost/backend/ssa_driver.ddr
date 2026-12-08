@@ -18,8 +18,9 @@
 // ZERO imports of legacy `compile.ddr`, `mir_emit*.ddr`, `mir_lift.ddr`, `arm64.ddr`,
 // `x86.ddr`, `x86_mir.ddr`, `wasm_mir.ddr`, or `wasm_native.ddr`.
 
-capability filesystem
+capability filesystem, unsafe
 
+import sys
 import ..frontend.diagnostics as diag
 import ..frontend.sources as sources
 import ..target as targets
@@ -788,12 +789,17 @@ struct FusedLowerShared {
     inline_hint: []i32,
 }
 
-struct FusedLowerChunkIn {
-    live_indices: []i32,
-    body_indices: []i32,
+struct FusedLowerStealIn {
+    counter_addr: i64,
+    first_batch: i32,
+    sorted_live_idx: []i32,
+    sorted_body_idx: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
     platform: i32,
     run_mem2reg: bool,
     verify: bool,
+    track_spans: bool,
 }
 
 struct FusedLowerChunkOut {
@@ -802,6 +808,12 @@ struct FusedLowerChunkOut {
     maybe_struct: []bool,
     edges: PruneEdgeTable,
     diags: []diag.Diagnostic,
+}
+
+@thread_safe
+fn fused_next_batch_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
 }
 
 fn fused_sort_desc_by_weight(order: &mut []i32, weights: &[]i32) {
@@ -822,51 +834,55 @@ fn fused_sort_desc_by_weight(order: &mut []i32, weights: &[]i32) {
     }
 }
 
-fn fused_lower_chunk_worker(move chunk: FusedLowerChunkIn, shared_ctx: &FusedLowerShared) -> FusedLowerChunkOut {
+fn fused_lower_steal_worker(move win: FusedLowerStealIn, shared_ctx: &FusedLowerShared) -> FusedLowerChunkOut {
+    mut live_indices: []i32 = []
     mut funcs: []ssa.SsaFunc = []
     mut maybe_struct: []bool = []
     mut edges := empty_prune_edge_table()
     mut diags: []diag.Diagnostic = []
-    nb := chunk.body_indices.len
-    funcs.reserve(nb)
-    maybe_struct.reserve(nb)
-    edges.fid_starts.reserve(nb)
-    edges.fid_lens.reserve(nb)
-    edges.drop_starts.reserve(nb)
-    edges.drop_lens.reserve(nb)
-    edges.flags.reserve(nb)
     mut bvis_stamp: []i32 = []
     mut bq: []i32 = []
     mut cur_stamp := 0
-    for i in 0..nb {
-        li := chunk.live_indices[i]
-        bi := chunk.body_indices[i]
-        mut sf := ssa_lower.lower_body_core(&shared_ctx.types, shared_ctx.is_extern[li],
-            shared_ctx.is_closure[li], shared_ctx.inline_hint[li], &shared_ctx.bodies[bi], chunk.verify, &mut diags)
-        fold_target_is_func(&mut sf, chunk.platform)
-        maybe := ssa_lower.func_needs_struct_pass_exact(&shared_ctx.types, &sf, &shared_ctx.masks)
-        if chunk.run_mem2reg && !maybe {
-            _ := ssa_opt.pass_mem2reg(&shared_ctx.types, &mut sf)
+    mut msc := ssa_opt.new_mem2reg_scratch()
+    n_batches := win.batch_starts.len
+    mut next_pinned := win.first_batch
+    while true {
+        mut b := next_pinned
+        if b >= 0 { next_pinned = -1 } else { b = fused_next_batch_idx(win.counter_addr) }
+        if b >= n_batches { break }
+        bs := win.batch_starts[b]
+        be := win.batch_ends[b]
+        for p in bs..be {
+            li := win.sorted_live_idx[p]
+            bi := win.sorted_body_idx[p]
+            mut sf := ssa_lower.lower_body_core_spans(&shared_ctx.types, shared_ctx.is_extern[li],
+                shared_ctx.is_closure[li], shared_ctx.inline_hint[li], &shared_ctx.bodies[bi], win.verify, win.track_spans, &mut diags)
+            fold_target_is_func(&mut sf, win.platform)
+            maybe := ssa_lower.func_needs_struct_pass_exact(&shared_ctx.types, &sf, &shared_ctx.masks)
+            if win.run_mem2reg && !maybe {
+                _ := ssa_opt.pass_mem2reg_with_scratch(&shared_ctx.types, &mut sf, &mut msc)
+            }
+            if !maybe {
+                fs0 := edges.fids.len
+                ds0 := edges.drop_tys.len
+                fl := collect_fn_prune_edges_bfs(&shared_ctx.types, &sf, &mut bvis_stamp, &mut bq, &mut cur_stamp, &mut edges.fids, &mut edges.drop_tys)
+                edges.fid_starts.push(fs0)
+                edges.fid_lens.push(edges.fids.len - fs0)
+                edges.drop_starts.push(ds0)
+                edges.drop_lens.push(edges.drop_tys.len - ds0)
+                edges.flags.push(fl)
+            } else {
+                edges.fid_starts.push(0); edges.fid_lens.push(0)
+                edges.drop_starts.push(0); edges.drop_lens.push(0)
+                edges.flags.push(0)
+            }
+            live_indices.push(li)
+            maybe_struct.push(maybe)
+            funcs.push(move sf)
         }
-        if !maybe {
-            fs0 := edges.fids.len
-            ds0 := edges.drop_tys.len
-            fl := collect_fn_prune_edges_bfs(&shared_ctx.types, &sf, &mut bvis_stamp, &mut bq, &mut cur_stamp, &mut edges.fids, &mut edges.drop_tys)
-            edges.fid_starts.push(fs0)
-            edges.fid_lens.push(edges.fids.len - fs0)
-            edges.drop_starts.push(ds0)
-            edges.drop_lens.push(edges.drop_tys.len - ds0)
-            edges.flags.push(fl)
-        } else {
-            edges.fid_starts.push(0); edges.fid_lens.push(0)
-            edges.drop_starts.push(0); edges.drop_lens.push(0)
-            edges.flags.push(0)
-        }
-        maybe_struct.push(maybe)
-        funcs.push(move sf)
     }
     FusedLowerChunkOut {
-        live_indices: move chunk.live_indices,
+        live_indices: move live_indices,
         funcs: move funcs,
         maybe_struct: move maybe_struct,
         edges: move edges,
@@ -879,10 +895,11 @@ fn finish_fused_structural(hir: &hb.HirProgram, sp: &mut ssa.SsaProgram, maybe_m
     bvis_stamp: &mut []i32, bq: &mut []i32, cur_stamp: &mut i32) {
     orig_len := sp.funcs.len
     ssa_lower.lower_structural_eq_and_ord_masked(&hir, &mut sp, &maybe_mask)
+    mut msc := ssa_opt.new_mem2reg_scratch()
     for fi in 0..sp.funcs.len {
         if fi >= orig_len || (fi < maybe_mask.len && maybe_mask[fi]) {
             if run_mem2reg {
-                _ := ssa_opt.pass_mem2reg(&hir.types, &mut sp.funcs[fi])
+                _ := ssa_opt.pass_mem2reg_with_scratch(&hir.types, &mut sp.funcs[fi], &mut msc)
             }
             fs0 := edges_out.fids.len
             ds0 := edges_out.drop_tys.len
@@ -905,7 +922,7 @@ fn finish_fused_structural(hir: &hb.HirProgram, sp: &mut ssa.SsaProgram, maybe_m
 }
 
 fn lower_fold_mem2reg_jobs_mut(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBody, target: obj.TargetKind,
-    run_mem2reg: bool, verify: bool, jobs: i32, edges_out: &mut PruneEdgeTable,
+    run_mem2reg: bool, verify: bool, track_spans: bool, jobs: i32, edges_out: &mut PruneEdgeTable,
     diags: &mut []diag.Diagnostic) -> ssa.SsaProgram {
     live_bis := collect_reachable_mir_bodies(&hir, &bodies, target)
     n := live_bis.len
@@ -926,12 +943,13 @@ fn lower_fold_mem2reg_jobs_mut(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBod
     mut cur_stamp := 0
 
     if jobs <= 1 || verify || n < 64 {
+        mut msc := ssa_opt.new_mem2reg_scratch()
         for li in 0..n {
-            mut sf := ssa_lower.lower_body_opts(&hir, &bodies[live_bis[li]], verify, &mut diags)
+            mut sf := ssa_lower.lower_body_opts_spans(&hir, &bodies[live_bis[li]], verify, track_spans, &mut diags)
             fold_target_is_func(&mut sf, platform)
             maybe := ssa_lower.func_needs_struct_pass_exact(&hir.types, &sf, &masks)
             if run_mem2reg && !maybe {
-                _ := ssa_opt.pass_mem2reg(&hir.types, &mut sf)
+                _ := ssa_opt.pass_mem2reg_with_scratch(&hir.types, &mut sf, &mut msc)
             }
             if !maybe {
                 fs0 := edges_out.fids.len
@@ -972,37 +990,29 @@ fn lower_fold_mem2reg_jobs_mut(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBod
         }
         fused_sort_desc_by_weight(&mut order, &weights)
 
-        mut n_chunks := jobs * 2
-        if n_chunks > n { n_chunks = n }
-        mut chunks: []FusedLowerChunkIn = []
-        mut loads: []i64 = []
-        mut li_chunk: []i32 = []
-        mut li_pos: []i32 = []
-        li_chunk.reserve(n)
-        li_pos.reserve(n)
-        for _ in 0..n { li_chunk.push(0); li_pos.push(0) }
-        for _ in 0..n_chunks {
-            chunks.push(FusedLowerChunkIn {
-                live_indices: [],
-                body_indices: [],
-                platform: platform,
-                run_mem2reg: run_mem2reg,
-                verify: false,
-            })
-            loads.push(0)
+        mut sorted_live_idx: []i32 = []
+        mut sorted_body_idx: []i32 = []
+        sorted_live_idx.reserve(n)
+        sorted_body_idx.reserve(n)
+        for p in 0..n {
+            li := order[p]
+            sorted_live_idx.push(li)
+            sorted_body_idx.push(live_bis[li])
         }
-        for oi in 0..n {
-            li := order[oi]
-            mut best := 0
-            for ci in 1..n_chunks {
-                if loads[ci] < loads[best] { best = ci }
-            }
-            loads[best] += i64(weights[li])
-            li_chunk[li] = best
-            li_pos[li] = chunks[best].body_indices.len
-            chunks[best].live_indices.push(li)
-            chunks[best].body_indices.push(live_bis[li])
+
+        mut batch_starts: []i32 = []
+        mut batch_ends: []i32 = []
+        mut bp := 0
+        while bp < n {
+            bsz := if bp < 16 { 1 } else if bp < 48 { 2 } else if bp < 144 { 4 } else { 16 }
+            mut bend := bp + bsz
+            if bend > n { bend = n }
+            batch_starts.push(bp)
+            batch_ends.push(bend)
+            bp = bend
         }
+        mut n_workers := jobs
+        if n_workers > batch_starts.len { n_workers = batch_starts.len }
 
         mut shared_ctx := FusedLowerShared {
             types: replace(&mut hir.types, ht.empty_sealed(platform)),
@@ -1012,30 +1022,62 @@ fn lower_fold_mem2reg_jobs_mut(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBod
             is_closure: move is_cl,
             inline_hint: move inl_h,
         }
+        mut counter_slot: i64 = 1
+        counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
         mut outs: []FusedLowerChunkOut = []
-        outs.reserve(n_chunks)
-        mut ch0 := replace(&mut chunks[0], FusedLowerChunkIn {
-            live_indices: [], body_indices: [], platform: 0, run_mem2reg: false, verify: false,
-        })
-        task scope fused_lower_workers(jobs - 1, shared shared_ctx) {
+        outs.reserve(n_workers)
+        task scope fused_lower_workers(n_workers - 1, shared shared_ctx) {
             mut tasks: []Task<FusedLowerChunkOut> = []
-            for ci in 1..n_chunks {
-                ch := replace(&mut chunks[ci], FusedLowerChunkIn {
-                    live_indices: [], body_indices: [], platform: 0, run_mem2reg: false, verify: false,
-                })
-                tasks.push(fused_lower_workers.spawn(fused_lower_chunk_worker, move ch))
+            tasks.reserve(n_workers - 1)
+            for _ in 1..n_workers {
+                win := FusedLowerStealIn {
+                    counter_addr: counter_addr,
+                    first_batch: -1,
+                    sorted_live_idx: sorted_live_idx.clone(),
+                    sorted_body_idx: sorted_body_idx.clone(),
+                    batch_starts: batch_starts.clone(),
+                    batch_ends: batch_ends.clone(),
+                    platform: platform,
+                    run_mem2reg: run_mem2reg,
+                    verify: false,
+                    track_spans: track_spans,
+                }
+                tasks.push(fused_lower_workers.spawn(fused_lower_steal_worker, move win))
             }
-            outs.push(fused_lower_chunk_worker(move ch0, &shared_ctx))
-            for _ in 1..n_chunks {
+            main_in := FusedLowerStealIn {
+                counter_addr: counter_addr,
+                first_batch: 0,
+                sorted_live_idx: move sorted_live_idx,
+                sorted_body_idx: move sorted_body_idx,
+                batch_starts: move batch_starts,
+                batch_ends: move batch_ends,
+                platform: platform,
+                run_mem2reg: run_mem2reg,
+                verify: false,
+                track_spans: track_spans,
+            }
+            outs.push(fused_lower_steal_worker(move main_in, &shared_ctx))
+            for _ in 1..n_workers {
                 outs.push(tasks.remove(0).join())
             }
         }
+        _ := counter_slot
         hir.types = replace(&mut shared_ctx.types, ht.empty_sealed(platform))
         bodies = replace(&mut shared_ctx.bodies, [])
 
+        mut li_chunk: []i32 = []
+        mut li_pos: []i32 = []
+        li_chunk.reserve(n)
+        li_pos.reserve(n)
+        for _ in 0..n { li_chunk.push(0); li_pos.push(0) }
         mut chunk_fid_base: []i32 = []
         mut chunk_drop_base: []i32 = []
         for ci in 0..outs.len {
+            for p in 0..outs[ci].live_indices.len {
+                li := outs[ci].live_indices[p]
+                li_chunk[li] = ci
+                li_pos[li] = p
+            }
             for di in 0..outs[ci].diags.len {
                 diags.push(copy_diag_item(&outs[ci].diags[di]))
             }
@@ -1962,16 +2004,27 @@ fn compile_hir_bodies_detailed_with_signer_mut(hir: &mut hb.HirProgram, bodies: 
 
     do_opt := opts.run_opt && !opts.debug_info
     can_fuse := do_opt && !opts.verify_ssa
+    track_spans := opts.debug_info || opts.verify_ssa
     mut lower_edges := empty_prune_edge_table()
     mut sp := if can_fuse {
-        lower_fold_mem2reg_jobs_mut(&mut hir, &mut bodies, opts.target, true, false, opts.jobs, &mut lower_edges, &mut diags)
+        lower_fold_mem2reg_jobs_mut(&mut hir, &mut bodies, opts.target, true, false, track_spans, opts.jobs, &mut lower_edges, &mut diags)
     } else {
-        mut s0 := ssa_lower.lower_program_opts_jobs_mut(&mut hir, &mut bodies, opts.verify_ssa, opts.jobs, &mut diags)
+        mut s0 := ssa_lower.lower_program_opts_jobs_mut_spans(&mut hir, &mut bodies, opts.verify_ssa, track_spans, opts.jobs, &mut diags)
         if diags.len == 0 {
             fold_target_is_program(&mut s0, obj.target_to_platform(opts.target))
         }
         move s0
     }
+    // Release consumed HIR body trees (9 flat arrays, <3ms) before SSA opt & codegen to reduce peak RSS.
+    hir.locals = []
+    hir.stmts = []
+    hir.exprs = []
+    hir.pats = []
+    hir.expr_list = []
+    hir.stmt_list = []
+    hir.pat_list = []
+    hir.consts = []
+    hir.gen_tps = []
     compile_hir_bodies_detailed_finish_mut(&mut hir, move sp, can_fuse, do_opt, &lower_edges, move diags, &opts, &mut sstore, &signer)
 }
 
