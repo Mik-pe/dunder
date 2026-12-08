@@ -2,6 +2,47 @@
 
 ## Dunder 2.1
 
+### 2.1.2
+
+`2.1.2` delivers a major x86-64 code-generation, auto-vectorization, and
+register-allocation upgrade while preserving full bounds/overflow/UTF-8 safety
+checks, baseline SSE2 portability, and ~345k LOC/s self-host compile speed on
+ARM64/macOS:
+
+- **x86-64 SSE2 + runtime CPUID-dispatched AVX2 auto-vectorization (`x86_sse.ddr`, `x86_enc.ddr`, `x86_isel.ddr`)**:
+  - Added a one-time `_start` CPUID + `OSXSAVE` + `XGETBV` capability probe on
+    both Linux ELF64 and Windows PE32+ (with zero-overhead fallback to baseline
+    SSE2 on older CPUs and `vzeroupper` before exiting every 256-bit block).
+  - Vectorized contiguous `i64` sum reductions (AVX2 32× `i64`/iter via `vpaddq`
+    + SSE2 16×/iter via `paddq`) with an exact `[-2^51, 2^51 - 1]` high-dword
+    range guard (`(v)shufps 0xDD` + bias `+2^19` + OR check) and chunk-start
+    scalar fallback on overflow.
+  - Vectorized contiguous `f32`/`f64` elementwise loops (`+`, `-`, `*`, `/`,
+    unary `-`, runtime non-overlap alias check; AVX2 2× unrolled 64 B/iter,
+    SSE2 32 B/iter + 2-`f32` alignment peel, bit-exact with scalar).
+  - Vectorized contiguous 2- and 4-field `f32`/`f64` AoS struct loops, including
+    2× unrolled pair-parallel AVX2 paths (`vshufpd` + `vblendps` for single-half
+    updates, in-lane `vunpcklpd`/`vunpckhpd` + 32 B `vmovups` for full updates)
+    and SSE2 pair/4×4-transpose paths.
+  - Tightened vector wrapper register saving to live-only GP/XMM registers plus
+    platform ABI callee-saved registers (`RBX`, and `RSI`/`RDI`/`XMM6..15` on Win64).
+- **x86-64 scalar codegen, hot/cold layout, and runtime primitives (`x86_isel.ddr`)**:
+  - Added Mersenne prime (`2^k - 1`) branchless modulo reduction, dense
+    RIP-relative `Switch` jump tables, deferred cold bitmask `Switch` stubs,
+    16-byte loop header alignment, and hot/cold loop-internal block placement
+    that moves cold multi-block arms (such as multibyte UTF-8 decoding) out of
+    line so hot loops fall straight through.
+  - Added inline `arr.swap` fast paths (4 B, 8 B, 16 B SSE2, 24 B), 64 B/16 B
+    SSE2 `memcpy`/`memzero`, 16 B SSE2 `mem_equal`, 8-byte word `str_cmp`, and
+    Win64 callee-saved `XMM14`/`XMM15` preservation when inline SSE2 copies are used.
+- **Shared register allocation & SSA optimizations (`regalloc.ddr`, `ssa_opt.ddr`)**:
+  - Added backedge and short-block forward coalescing hints plus exact
+    block-/point-level non-interference coalescing (`can_coalesce_with_active_loop_param`)
+    for loop accumulators whose linear live intervals extend to loop-exit blocks.
+  - Added loop-header fallthrough RPO ordering, `Select` triangle if-conversion,
+    non-negative `i32` bounds/cast elision, and `ensure_preds` maintenance after
+    loop BCE versioning.
+
 ### 2.1.1
 
 `2.1.1` fixes WebAssembly (`wasm32`) code generation, dead-code elimination,
