@@ -1,5 +1,59 @@
 # Distributing Dunder
 
+## Dunder 2.1
+
+`2.1.0` adds major code-generation, SSA optimizer, and compile-time
+improvements across ARM64 and x86-64, along with new standard library and CLI
+features while remaining source-compatible with `2.0.0`:
+
+- **Language, standard library, and CLI**:
+  - Built-in agent documentation CLI (`dunder --skill [topic | --list | --all | --write [dir]]`)
+    bundling the Dunder 2.x skill and reference guides directly in the compiler.
+  - Signed arithmetic right shift (`.ashr(n)`) across HIR, SSA, and all four
+    backends (ARM64, x86-64, WebAssembly, Xtensa).
+  - Zero-copy borrowed-key `Map`/`Set` operations (`contains_ref`, `get_mut_ref`,
+    `remove_ref`) with mutable borrow tracking and unrolled 16-byte SwissTable
+    control fills.
+  - `std.bytes` bulk allocations (`zeroed`, `uninit`) and `StringBuilder` with
+    capacity retention across `.clear()`.
+  - Allocation-free streaming UTF-8 decoding for `for r in s.runes()` with
+    ASCII fallthrough.
+  - Fixed generic enum constructor `FnRef` monomorphization in HIR lowering.
+- **SSA optimizer**:
+  - Natural-loop LICM, multi-array counted-loop BCE versioning, and affine
+    add/mul BCE bounds.
+  - Alias-safe scalar `Load` GVN, store-to-load forwarding with monotonic
+    memory-epoch invalidation, chained `FieldAddr` offset folding, provably
+    safe integer `Cast` overflow-check elision, and `ConstStr` drop elision.
+  - Short-circuit boolean jump-threading, parameterized forwarding trampolines,
+    small-set equality-chain folding to `Switch`, and pure GP-scalar diamond
+    `Select` if-conversion.
+- **ARM64 and x86-64 code generation**:
+  - ARM64 NEON auto-vectorization (`arm64_neon.ddr`): `f32`/`f64` elementwise
+    loops (including `fdiv`), contiguous 2-/4-field `f32`/`f64` AoS loops via
+    `ld2`/`st2` and `ld4`/`st4`, and checked signed `i64` sum reductions via
+    `sqshl` + `FPSR.QC`.
+  - Shared Granlund–Montgomery constant division (`div_magic.ddr`) for signed
+    and unsigned 32-/64-bit `div`/`mod`, constant power-of-2 `div`/`mod`,
+    constant-divisor overflow-check elision, and fused
+    `OverflowCheck(ADD/SUB/MUL)` + `Binary` on both ARM64 and x86-64.
+  - Small-set bitmask `Switch` lowering on ARM64 (with deferred cold stubs for
+    branch-free fallthrough) and x86-64 (`bt`), dense PC-relative jump tables
+    on ARM64, and `O(log N)` binary search dispatch for sparse `Switch` on both
+    targets.
+  - ARM64 frame, copy, and peephole improvements: frameless leaf functions,
+    SP-relative large-frame spills, NEON 64B/16B `memcpy`/`memzero`, direct
+    `Load->Store`/`Load->Return`/`Call(sret)->Store` copy elision, `ubfx`,
+    `tbz`/`tbnz`, `madd`/`msub`, `cbz`/`cbnz`, `XZR` `Select`, no-copy branch
+    forwarding, and an inline `arr.push` fast path.
+- **Compiler performance**:
+  - ~11% faster parallel self-host builds (`selfhost/main.ddr`) via `O(1)`
+    per-symbol AST validation lookup tables, `O(1)` `sem_tag`/`kind`
+    fast-reject in `find_map_inst`/`find_gen_inst`, HIR arena pre-reservation,
+    parallel `ssa_expand`, deterministic two-phase parallel inlining (byte-for-byte
+    identical to `--jobs 1`), lazy GVN allocations, and zero-oversubscription
+    worker pools.
+
 ## Dunder 2.0
 
 `2.0.0` completes a full Data-Oriented Design (DOD) and ownership-driven

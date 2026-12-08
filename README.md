@@ -12,18 +12,18 @@ The compiler links native executables and signs macOS binaries. On macOS and Lin
 builds can embed DWARF debug information with `-g`. The toolchain also includes
 a formatter (`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **2.0.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
-as a preview for x86-64/Windows. `2.0.0` completes a full data-oriented and
-ownership-driven redesign across the compiler, standard library, and packages:
-single-owner `SourceStore` and span-based lexing, phase-split HIR (`ResolvedWorld`,
-stack-owned `FnLowerCtx`, `SealedTypeTable`), compact POD MIR2/SSA IR with
-zero-clone passes and shared `regalloc`, unified SSA expansion and `ChunkOutput`
-per-function caching, slab- and futex-backed `std.sync` with typed
-`Mutex<T>`/`MutexGuard<T>` and 0-FD channels, opaque `PollSet` and `unsafe fn`
-raw-FD boundaries, RAII `@resource(dispose)` on `Child`/`ChildSet`/`BufWriter`,
-and zero-copy DOD layouts across `std.json`, `std.net`, `std.process`, `http`,
-`sqlite`, `http_client`, and `cli`.
-[Installation, compatibility, and 2.0 migration notes](docs/releases.md)
+Dunder **2.1.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+as a preview for x86-64/Windows. `2.1.0` builds on the 2.0 DOD architecture with
+major runtime, codegen, and compile-time optimizations plus new developer and
+stdlib additions: built-in `dunder --skill` agent documentation, signed
+arithmetic right shift (`.ashr`), zero-copy borrowed-key `Map`/`Set` lookups
+(`contains_ref`/`get_mut_ref`/`remove_ref`), `std.bytes` bulk allocations and
+`StringBuilder`, allocation-free streaming `for r in s.runes()`, ARM64 NEON
+auto-vectorization (SoA `f32`/`f64`, AoS `ld2`/`st2` & `ld4`/`st4`, checked
+signed `i64` sum), Granlund–Montgomery constant division and bitmask `Switch`
+lowering on both ARM64 and x86-64, SSA LICM/loop BCE versioning/load-store GVN,
+and ~11% faster parallel self-host builds.
+[Installation, compatibility, and release notes](docs/releases.md)
 
 ```dunder
 @test {
