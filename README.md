@@ -12,7 +12,7 @@ The compiler links native executables and signs macOS binaries. On macOS and Lin
 builds can embed DWARF debug information with `-g`. The toolchain also includes
 a formatter (`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **2.1.2** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+Dunder **2.1.3** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
 as a preview for x86-64/Windows. `2.1` builds on the 2.0 DOD architecture with
 major runtime, codegen, WebAssembly, and compile-time improvements plus new
 developer and stdlib additions: built-in `dunder --skill` agent documentation,
@@ -24,8 +24,9 @@ and x86-64 SSE2 + runtime CPUID-dispatched AVX2 auto-vectorization (SoA
 `f32`/`f64`, AoS `f32`/`f64`, and checked signed `i64` sum), hot/cold loop
 layout, loop-exit-aware register coalescing, Granlund–Montgomery / Mersenne
 constant division and bitmask `Switch` lowering on both ARM64 and x86-64, SSA
-LICM/loop BCE versioning/load-store GVN, and ~345k LOC/s parallel self-host
-builds on ARM64/macOS.
+LICM/loop BCE versioning/load-store GVN, Linux ELF `NT_GNU_BUILD_ID` fast
+incremental cache identity, 14–25% lower peak compiler memory, and ~360k LOC/s
+parallel self-host builds on ARM64/macOS.
 [Installation, compatibility, and release notes](docs/releases.md)
 
 ```dunder

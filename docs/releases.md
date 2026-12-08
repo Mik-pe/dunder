@@ -2,6 +2,51 @@
 
 ## Dunder 2.1
 
+### 2.1.3
+
+`2.1.3` accelerates compiler throughput across both desktop and low-power ARM64
+hosts (~361k LOC/s self-host builds and ~552k LOC/s 50k-LOC builds on
+ARM64/macOS), cuts peak compiler memory by 14–25%, and eliminates whole-binary
+re-hashing on Linux incremental receipt-cache hits via standard ELF
+`NT_GNU_BUILD_ID` notes:
+
+- **Parallel scheduling & worker efficiency (`lex_modules.ddr`, `hir_lower.ddr`, `ssa_driver.ddr`, `ssa_opt.ddr`, `arm64_isel.ddr`, `sources.ddr`, `hir_builtins.ddr`)**:
+  - Replaced per-file thread spawning in `lex_modules` and static LPT chunking
+    in `hir_lower`, `ssa_driver`, `ssa_opt` Stage C, and `arm64_isel` with
+    guided atomic work-stealing (pinning batch 0 to the main thread).
+  - Removed 2× worker oversubscription across `ssa_lower`, `ssa_opt`, and
+    `arm64_isel` so `-j N` honors exact worker limits.
+  - Precomputed `line_starts` in parallel during parsing and replaced linear
+    `assert_location_prefix` scans with `O(log L)` binary search.
+- **SSA IR, optimizer & register allocation (`ssa_ir.ddr`, `ssa_opt.ddr`, `ssa_lower.ddr`, `regalloc.ddr`, `arm64_isel.ddr`, `driver.ddr`)**:
+  - Replaced multi-branch `SsaInstKind` classifiers (`inst_uses_packed_aux_ty`,
+    `inst_produces_val`, `inst_is_pure`, `inst_may_clobber`) with O(1) bitmask
+    lookups; pre-reserved inline `compute_preds`/`compute_doms`/`compute_dom_frontiers`;
+    introduced reusable `Mem2RegScratch` with monotonic timestamps and a
+    single-block acyclic fast path; added tag-reusing `compact_func_ex` with
+    sparse-only Stage C compaction; and gated per-instruction `inst_spans`
+    tracking behind `track_spans` (debug/verify builds only).
+  - Fused `RegAllocScratch` per-block and per-value metadata into AoS arrays
+    (`RaBbMeta`/`RaValMeta`), added pre-interned `TY_*` fast paths, `O(B)`
+    loop-depth difference arrays, active-interval min-end skipping, single-block
+    and no-gen fast paths, and per-worker `RegAllocTargetConfig`/`Out`/`Plan`
+    buffer reuse in `arm64_isel`.
+  - Vectorized `__dunder_rt_alloc` freelist zeroing on ARM64 with 64-byte NEON
+    `stp` stores and exact `req_bytes` rounding.
+- **Lower peak compiler memory (`hir_lower.ddr`, `hir_body.ddr`, `ssa_driver.ddr`)**:
+  - Freed parsed AST modules immediately after HIR lowering and flat HIR body
+    arrays immediately after SSA lowering, and moved local/expr arenas in
+    `commit_fn_arena` without dummy struct construction (-14% parallel and
+    -25.6% single-threaded peak RSS on self-host builds; -13% to -22% peak RSS
+    on constrained ARM64/Linux systems).
+- **Linux ELF `NT_GNU_BUILD_ID` receipt-cache identity (`elf.ddr`, `cache_io.ddr`)**:
+  - Emitted a standard 48-byte `PT_NOTE` `NT_GNU_BUILD_ID` (256-bit content
+    digest) in dynamic ELF images (`arm64-linux`, `x86_64-linux`) and read the
+    compiler's own build-id directly from memory via
+    `getauxval(AT_PHDR/AT_PHENT/AT_PHNUM)` in `cache_io.compiler` (falling back
+    to `/proc/self/exe` SHA-256 hashing when absent), speeding up unchanged
+    incremental project builds by 4–6× on low-power ARM64/Linux SBCs.
+
 ### 2.1.2
 
 `2.1.2` delivers a major x86-64 code-generation, auto-vectorization, and
