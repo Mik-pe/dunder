@@ -1,9 +1,13 @@
-# sys on macOS, Linux, and Windows
+# sys across native targets
 
-`import sys` loads Dunder's bundled system library. The implementation supports
-ARM64/macOS, ARM64/Linux, x86-64/Linux, and x86-64/Windows with Dunder's own
-native backend. Source files have the `.ddr` extension; imports are written
-without a suffix.
+`import sys` loads Dunder's bundled system library. The full OS implementation
+supports ARM64/macOS, ARM64/iOS, ARM64/iOS Simulator (Darwin runtime),
+ARM64/Linux, x86-64/Linux, ARM64/Android (Linux direct-syscall runtime), and
+x86-64/Windows (Win32 runtime) with Dunder's own native backends. On bare-metal
+`xtensa-esp32`, the low-level memory, pool, and 32-bit atomic primitives
+(`memory_copy`, `memory_equal`, `memory_zero`, `pool_alloc_try`, `pool_free`,
+`atomic_*_u32`, `atomic_fence`) are available without host OS syscalls. Source
+files have the `.ddr` extension; imports are written without a suffix.
 
 ```dunder
 capability filesystem
@@ -67,7 +71,11 @@ implemented in the
 | `unsafe sys.memory_copy(destination, source, count)` | `()` | Copies `count: usize` bytes between valid memory regions; overlap is allowed. |
 | `unsafe sys.memory_equal(lhs, rhs, count)` | `bool` | Compares `count: usize` bytes in valid memory regions. |
 | `unsafe sys.memory_zero(dst, count)` | `()` | Zeroes `count: usize` bytes securely with a compiler barrier. |
-| `unsafe sys.atomic_*_i64` | `i64` / `()` | Hardware atomics `atomic_load_i64`, `atomic_cas_i64`, and `atomic_fetch_add_i64` (return `i64`), plus `atomic_store_i64` (returns `()`). |
+| `unsafe sys.atomic_*_i64` | `i64` / `()` | Hardware 64-bit atomics: `atomic_load_i64`, `atomic_cas_i64`, and `atomic_fetch_add_i64` (return `i64`), plus `atomic_store_i64` (returns `()`). |
+| `unsafe sys.atomic_*_u32` | `u32` / `()` | Hardware 32-bit atomics: `atomic_load_u32`, `atomic_cas_u32`, and `atomic_fetch_add_u32` (return `u32`), plus `atomic_store_u32` (returns `()`). |
+| `unsafe sys.atomic_fence()` | `()` | Full hardware memory barrier. |
+| `unsafe sys.icache_invalidate(p, count)` | `()` | Invalidates instruction cache for `[p, p + count)` (required for JIT code on ARM64; no-op on x86-64). |
+| `unsafe sys.fp_get_*`, `fp_set_*` | `u64` / `bool` / `FpRounding` / `()` | Hardware floating-point control (ARM64 FPCR / x86-64 MXCSR): `fp_get_control`, `fp_set_control`, `fp_get_flush_to_zero`, `fp_set_flush_to_zero`, `fp_get_rounding`, and `fp_set_rounding` (`FpRounding`: `NearestEven`, `TowardPosInf`, `TowardNegInf`, `TowardZero`). |
 
 All paths and text arguments have type `string`:
 
@@ -192,8 +200,8 @@ validates path components.
 Directories, devices, and FIFOs are not used as text streams. Opening is
 non-blocking, the file type is checked, and the file handle is closed on both
 success and error. Raw file descriptors are supported at a low level through the
-`unsafe` functions `fd_read`, `fd_write`, `fd_close`, `fd_poll`, and
-`fd_set_nonblocking`, which underlie owned stream handles such as
+`unsafe` functions `fd_read`, `fd_write`, `fd_close`, `fd_poll`, `fd_poll_ptr`,
+and `fd_set_nonblocking`, which underlie owned stream handles such as
 `Stdin`/`Stdout`/`Stderr` in `std.io`, `FileReader`/`FileWriter`/`File` in
 `std.fs`, and `ChildStdin`/`ChildStdout`/`ChildStderr` in `std.process`; see
 [Streams and standard input](standard.md#streams-and-standard-input). Text
@@ -336,9 +344,10 @@ the source file, and public functions can additionally be marked
 functions are annotated accordingly. Thus the file, text, and clock functions in
 `sys` require capabilities: file I/O requires `filesystem`, stderr requires
 `stdio`, whereas clock, arguments, and process ID require no capability. Raw
-file descriptors (`sys.fd_*` and `io.fd_*_chunk`) and raw socket calls taking
-file descriptors (`sys.net_read`, `sys.net_write`, `sys.net_poll`,
-`sys.net_close`) require `capability unsafe`, while the network calls
+file descriptors (`sys.fd_*` and `io.fd_*_chunk`) and `unsafe` socket calls
+taking raw file descriptors (`sys.net_read`, `sys.net_write`, `sys.net_poll`,
+`sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_shutdown_write`,
+`sys.net_close`) require `capability unsafe`, while all network calls
 (`sys.net_*`) require `capability network`. Higher-level standard modules guard
 broader OS operations with explicit capabilities (`@requires(...)`) so
 dependency libraries cannot silently acquire privileges.
@@ -347,8 +356,8 @@ dependency libraries cannot silently acquire privileges.
 | --- | --- | --- |
 | `sys` (file I/O) | `capability filesystem` | `sys.read`, `sys.read_text`, `sys.write_text`, `sys.append_text`, `sys.metadata`, `sys.mkdir`, `sys.rename`, `sys.remove_file`, `sys.remove_dir`, `sys.same_file`, `sys.read_u8`, `sys.write_u8`, `sys.make_executable` |
 | `sys` (stderr, clock, arguments) | `capability stdio` for `write_stderr`/`eprint`; none for clock/arguments | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count` |
-| `sys` & `std.io` (raw FDs, raw memory & syscalls) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free` |
-| `sys` (low-level sockets) | `capability network` (plus `capability unsafe` for `net_read`/`net_write`/`net_poll`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
+| `sys` & `std.io` (raw FDs, raw memory, atomics, FP control & syscalls) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_poll_ptr`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free`, `sys.atomic_*_i64`, `sys.atomic_*_u32`, `sys.atomic_fence`, `sys.icache_invalidate`, `sys.fp_get_*`/`fp_set_*` |
+| `sys` (low-level sockets) | `capability network` (plus `capability unsafe` for `net_read`/`net_write`/`net_poll`/`net_set_nonblocking`/`net_set_nodelay`/`net_shutdown_write`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
 | `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, and creating handles `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create`, and `File::open` |
 | `std.io` (standard streams) | `capability stdio` | `io.stdin()`, `io.stdout()`, `io.stderr()`, `io.read_stdin`, `io.read_stdin_bytes`, `io.read_stdin_limit` |
 | `std.net` | `capability network` | `TcpListener::listen`/`listen_addr`, `TcpStream::connect*`, `UdpSocket::bind`, `net.resolve` |

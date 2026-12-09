@@ -3,8 +3,9 @@
 Dunder frees strings, array buffers, and composite values at runtime.
 The compiler inserts cleanup at assignment, block exit, return, `break`,
 and `continue`. The generated code and memory pool are bundled with every
-program on ARM64/macOS, ARM64/Linux, x86-64/Linux, x86-64/Windows, and
-Wasm32 (`wasm32` and `wasm32-wasi`).
+program on ARM64/macOS, ARM64/iOS (device and simulator), ARM64/Linux,
+ARM64/Android, x86-64/Linux, x86-64/Windows, ESP32, and Wasm32 (`wasm32` and
+`wasm32-wasi`).
 
 
 In a program built with `-g`, standard error reports source file, line, column,
@@ -106,7 +107,7 @@ Mutable `dispose(&mut self)` allows resources such as `FileReader`, `Bump`, and
 `Arena` exposes `.release_all()` and `FrozenArena` is cleaned up via
 `dispose(&mut self)`) and leave the value empty without double freeing.
 
-**Destructuring, `dropck`, and panic contract (1.0):**
+**Destructuring, `dropck`, and panic contract:**
 - **Destructuring and partial move:** both partial field move (`r.field`) and
   full struct destructuring (`Res { ... } := move r`) of a `@resource(dispose)` struct
   are **forbidden in safe code everywhere** because `dispose()` would otherwise be skipped.
@@ -233,7 +234,7 @@ locals. A fatal runtime error terminates the process or aborts the Wasm call.
 Borrow checking operates as non-lexical lifetime analysis (**CFG-NLL / Polonius-like** origin propagation over the control-flow graph without token scanning):
 - A borrow ends immediately after its last reachable use in the control-flow graph. Mutually exclusive `if`/`else` branches (for example `if c { v.push(3) } else { print(r) }`) and colliding field or parameter names (`Foo { r: 1 }`) cause no false conflicts.
 - Reads in loops preserve the borrow along back edges, and reads in `defer` keep both owners and borrows alive along **every** exit path (`return`, `?`, `break`, `continue`, and normal block exit).
-- **Invariance behind `&mut`:** origins included in `T` behind `&mut T` or `&mut FnMut` are bidirectionally invariant (`O_a <-> O_b`). This prevents a short-lived local borrow from being written into a longer-lived owner through a mutable reference. In Dunder 1.0, local rebinding (`mut r: &T` and `&mut` rebinding of local records within the same function) is allowed, while overwriting stored borrow fields through a `&mut` function parameter (e.g. `fn set(dst: &mut Holder, val: &i32)`) is rejected.
+- **Invariance behind `&mut`:** origins included in `T` behind `&mut T` or `&mut FnMut` are bidirectionally invariant (`O_a <-> O_b`). This prevents a short-lived local borrow from being written into a longer-lived owner through a mutable reference. Local rebinding (`mut r: &T` and `&mut` rebinding of local records within the same function) is allowed, while overwriting stored borrow fields through a `&mut` function parameter (e.g. `fn set(dst: &mut Holder, val: &i32)`) is rejected.
 - **Two-phase borrows (`TwoPhaseMut`):** used strictly for implicit `&mut self` method receivers (e.g. `v.push(v.len)`). During argument evaluation, shared reads of the receiver are permitted, whereas writes, moves, `&mut`, and a second two-phase borrow (`v.push(v.pop())`) are rejected; at the call point, the borrow is activated to full `Mut` and re-checked against active borrows (so `v.push_ref(&v[0])` is rejected).
 - **Reborrows and evaluation order:** compound expressions — call arguments, binary operators (including `&str ==`/`!=`), slice bounds, struct literals, and `replace` — are evaluated strictly left-to-right with live borrows in temporaries. Reborrows through a `&mut` alias (`&*r`, `&mut *r`, `&r[0]`) are linked to the underlying owner so that conflicting mutations via the alias are caught uniformly.
 
@@ -542,7 +543,7 @@ and the invalid examples under `tests/fixtures/region_errors/`.
 ### Packed byte buffers
 
 `[]u8` uses one byte per element. `std.bytes.append_utf8` and
-`std.bytes.decode` operate on packed buffers. Tabell's CSV fields, SHA-256,
+`std.bytes.decode` operate on packed buffers. CSV parsing, SHA-256,
 and the self-host compiler's code image and signature use the same representation.
 `sys.write_u8` and `sys.decode_u8` take `&[]u8`. `&[]i32` buffers
 are converted between representations with `std.bytes.from_i32` and
@@ -594,7 +595,7 @@ the return value is used even after the closure itself goes out of use.
 A callback that must outlive the call needs to own its captured data, and a
 borrowing closure may not be stored in an owned `Fn` struct field (`E3001`).
 
-The `Iterator` trait is **non-borrowing** in 1.0: an iterator carrying a stored borrow (for example
+The `Iterator` trait is **non-borrowing**: an iterator carrying a stored borrow (for example
 `std.text.Graphemes`) ties the result of `next(&mut self)` to a shared borrow field on the type
 with `from self.text` — independent of the `&mut self` borrow. When the receiver is a local or temporary
 iterator (such as `for g in text.graphemes(s.as_str())`), the borrowed source `s` is kept locked throughout

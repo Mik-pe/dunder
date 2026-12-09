@@ -45,28 +45,29 @@ The following primitive scalar types may cross an FFI boundary and be stored in
 | `i16`, `u16` | 2 bytes | Two's complement and unsigned, respectively |
 | `i32`, `u32` | 4 bytes | Fixed width |
 | `i64`, `u64` | 8 bytes | Fixed width |
-| `isize`, `usize` | Target pointer width | 8 bytes on 64-bit native targets, 4 bytes on `wasm32`/`wasm32-wasi` |
+| `isize`, `usize` | Target pointer width | 8 bytes on 64-bit native targets (`arm64-macos`/`ios`/`linux`/`android`, `x86_64-linux`/`windows`), 4 bytes on 32-bit targets (`wasm32`, `wasm32-wasi`, `xtensa-esp32`) |
 | `f32`, `f64` | 4 and 8 bytes, respectively | IEEE 754 binary32 / binary64 |
 | `bool` | 1 byte | Corresponds to C `_Bool` (`0` = `false`, `1` = `true`); outgoing values are always `0` or `1`, incoming non-zero bytes are interpreted as `true` |
 
 The `std.ffi` module exports platform-adapted C type aliases and opaque `void`
 types that follow the target platform's C ABI:
 
-| Alias in `std.ffi` | `arm64-macos` | `arm64-linux` | `x86_64-linux` | `x86_64-windows` | `wasm32` / `wasi` |
+| Alias in `std.ffi` | `arm64-macos` / `ios` / `ios-simulator` | `arm64-linux` / `arm64-android` | `x86_64-linux` | `x86_64-windows` | `wasm32` / `wasi` / `xtensa-esp32` |
 | --- | --- | --- | --- | --- | --- |
 | `c_char` | `i8` | `u8` | `i8` | `i8` | `i8` |
 | `c_schar` / `c_uchar` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` |
 | `c_short` / `c_ushort` | `i16` / `u16` | `i16` / `u16` | `i16` / `u16` | `i16` / `u16` | `i16` / `u16` |
 | `c_int` / `c_uint` | `i32` / `u32` | `i32` / `u32` | `i32` / `u32` | `i32` / `u32` | `i32` / `u32` |
-| `c_long` / `c_ulong` | `i64` / `u64` | `i64` / `u64` | `i64` / `u64` | `i32` / `u32` | `i64` / `u64` |
+| `c_long` / `c_ulong` | `i64` / `u64` | `i64` / `u64` | `i64` / `u64` | `i32` / `u32` | `i32` / `u32` |
 | `c_longlong` / `c_ulonglong` | `i64` / `u64` | `i64` / `u64` | `i64` / `u64` | `i64` / `u64` | `i64` / `u64` |
 | `c_size_t` / `c_ssize_t` | `usize` / `isize` | `usize` / `isize` | `usize` / `isize` | `usize` / `isize` | `usize` / `isize` |
 | `c_void` | `extern type` | `extern type` | `extern type` | `extern type` | `extern type` |
 
-Note the difference between **LP64** (macOS and Linux, where `c_long` is 64
-bits; `hir_lower.ddr` currently also lowers `c_long`/`c_ulong` to 64 bits on
-`wasm32`/`wasi`) and **LLP64** (Windows, where `c_long` is 32 bits), as well as
-that `char` is unsigned on ARM64/Linux. Always use the `std.ffi` aliases when a
+Note the difference between **LP64** (macOS, iOS, Linux, and Android, where
+`c_long` is 64 bits), **LLP64** (Windows, where `c_long` is 32 bits), and
+**ILP32** (`wasm32`, `wasm32-wasi`, and `xtensa-esp32`, where both pointers and
+`c_long` are 32 bits), as well as that `c_char` is unsigned on ARM64 Linux and
+Android. Always use the `std.ffi` aliases when a
 C signature specifies `long` or `char`, and explicit widths (`u32`, `i64`, etc.)
 when the C API specifies `uint32_t`, `DWORD`, `HRESULT`, etc.
 
@@ -371,9 +372,9 @@ extern "C" {
 
 | Convention | Meaning and target ABI |
 | --- | --- |
-| `"C"` | Target's standard C ABI: AAPCS64 on `arm64-macos`/`arm64-linux` (including Apple-specific stack packing and variadics-on-stack on Darwin), full System V AMD64 classification (`INTEGER`/`SSE`/`MEMORY` for 1–16 bytes and stack copy/`sret` for >16 bytes) on `x86_64-linux`, Win64 on `x86_64-windows`, Wasm import ABI on `wasm32`/`wasm32-wasi`. |
+| `"C"` | Target's standard C ABI: AAPCS64 on `arm64-macos`/`arm64-ios`/`arm64-ios-simulator`/`arm64-linux`/`arm64-android` (including Apple-specific stack packing and variadics-on-stack on Darwin), full System V AMD64 classification (`INTEGER`/`SSE`/`MEMORY` for 1–16 bytes and stack copy/`sret` for >16 bytes) on `x86_64-linux`, Win64 on `x86_64-windows`, Wasm import ABI on `wasm32`/`wasm32-wasi`, and Xtensa Call0 ABI on `xtensa-esp32`. |
 | `"system"` | Operating system API convention: Win64 on `x86_64-windows`, `"C"` on other targets. Recommended for Win32 and cross-platform system calls. |
-| `"win64"`, `"sysv64"`, `"msvc-com"` | Accepted syntactically by the parser, but lowered in Dunder `1.0.0` to the target's standard C ABI (explicit per-call ABI override classification and MSVC C++ COM's hidden `sret` pointer in `RDX` for `<= 8`-byte structs are not yet implemented in `x86_isel.ddr`). |
+| `"win64"`, `"sysv64"`, `"msvc-com"` | Accepted syntactically by the parser, but currently lowered to the target's standard C ABI (explicit per-call ABI override classification and MSVC C++ COM's hidden `sret` pointer in `RDX` for `<= 8`-byte structs are not yet implemented in `x86_isel.ddr`). |
 
 #### The `@link(...)` attribute
 
@@ -595,7 +596,7 @@ example `capability filesystem, unsafe`.
   or pointer arithmetic on `*const T`/`*mut T`, reading `union` fields,
   reading/writing/taking the address of `extern static`, and
   `as_ref`/`as_mut`/`bytes_view` belong to the unsafe language boundary (an
-  `unsafe` context is required in 1.0.0 for `extern` calls, `union` reads,
+  `unsafe` context is currently required for `extern` calls, `union` reads,
   `extern static`, `addr_of`, `bytes_view`, `as_ref`, and `as_mut`; pointer
   arithmetic and `.read`/`.write` should also be kept inside `unsafe`).
 - Capability requirements (`@requires(filesystem | network | process | stdio)`)
@@ -782,59 +783,64 @@ The compiler includes a built-in resolution table for known OS and graphics
 libraries. Source code therefore does not need to hardcode platform-specific
 filenames or `/System/Library/Frameworks/...` paths.
 
-| Logical key | `arm64-macos` | `arm64-linux` / `x86_64-linux` (`glibc`) | `arm64-linux` / `x86_64-linux` (`musl`) | `x86_64-windows` |
-| --- | --- | --- | --- | --- |
-| `c` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `msvcrt.dll` |
-| `dl` | `/usr/lib/libSystem.B.dylib` | `libdl.so.2` | `libc.musl-<arch>.so.1` | `kernel32.dll` |
-| `m` | `/usr/lib/libSystem.B.dylib` | `libm.so.6` | `libc.musl-<arch>.so.1` | `ucrtbase.dll` |
-| `pthread` | `/usr/lib/libSystem.B.dylib` | `libpthread.so.0` | `libc.musl-<arch>.so.1` | `kernel32.dll` |
-| `objc` | `/usr/lib/libobjc.A.dylib` | — | — | — |
-| `metal` | `/System/Library/Frameworks/Metal.framework/Versions/A/Metal` | — | — | — |
-| `appkit` | `/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit` | — | — | — |
-| `cocoa` | `/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa` | — | — | — |
-| `foundation` | `/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation` | — | — | — |
-| `quartzcore` | `/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore` | — | — | — |
-| `coregraphics` | `/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics` | — | — | — |
-| `corevideo` | `/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo` | — | — | — |
-| `vulkan` | `@rpath/libvulkan.1.dylib` | `libvulkan.so.1` | `libvulkan.so.1` | `vulkan-1.dll` |
-| `wayland-client` | — | `libwayland-client.so.0` | `libwayland-client.so.0` | — |
-| `x11` | — | `libX11.so.6` | `libX11.so.6` | — |
-| `xcb` | — | `libxcb.so.1` | `libxcb.so.1` | — |
-| `xkbcommon` | — | `libxkbcommon.so.0` | `libxkbcommon.so.0` | — |
-| `kernel32` | — | — | — | `kernel32.dll` |
-| `user32` | — | — | — | `user32.dll` |
-| `gdi32` | — | — | — | `gdi32.dll` |
-| `ole32` | — | — | — | `ole32.dll` |
-| `ws2_32` | — | — | — | `ws2_32.dll` |
-| `d3d12` | — | — | — | `d3d12.dll` |
-| `dxgi` | — | — | — | `dxgi.dll` |
-| `d3dcompiler` | — | — | — | `d3dcompiler_47.dll` |
-| `advapi32` | — | — | — | `advapi32.dll` |
-| `shell32` | — | — | — | `shell32.dll` |
-| `ucrt` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `ucrtbase.dll` |
+| Logical key | `arm64-macos` / `ios` | `arm64-linux` / `x86_64-linux` (`glibc`) | `arm64-linux` / `x86_64-linux` (`musl`) | `arm64-android` (`bionic`) | `x86_64-windows` |
+| --- | --- | --- | --- | --- | --- |
+| `c` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `libc.so` | `msvcrt.dll` |
+| `dl` | `/usr/lib/libSystem.B.dylib` | `libdl.so.2` | `libc.musl-<arch>.so.1` | `libdl.so` | `kernel32.dll` |
+| `m` | `/usr/lib/libSystem.B.dylib` | `libm.so.6` | `libc.musl-<arch>.so.1` | `libm.so` | `ucrtbase.dll` |
+| `pthread` | `/usr/lib/libSystem.B.dylib` | `libpthread.so.0` | `libc.musl-<arch>.so.1` | `libc.so` | `kernel32.dll` |
+| `objc` | `/usr/lib/libobjc.A.dylib` | — | — | — | — |
+| `metal` | `Metal.framework` | — | — | — | — |
+| `appkit` | `AppKit.framework` | — | — | — | — |
+| `cocoa` | `Cocoa.framework` | — | — | — | — |
+| `uikit` | `UIKit.framework` | — | — | — | — |
+| `foundation` | `Foundation.framework` | — | — | — | — |
+| `quartzcore` | `QuartzCore.framework` | — | — | — | — |
+| `coregraphics` | `CoreGraphics.framework` | — | — | — | — |
+| `corevideo` | `CoreVideo.framework` | — | — | — | — |
+| `vulkan` | `@rpath/libvulkan.1.dylib` | `libvulkan.so.1` | `libvulkan.so.1` | `libvulkan.so` | `vulkan-1.dll` |
+| `wayland-client` | — | `libwayland-client.so.0` | `libwayland-client.so.0` | — | — |
+| `x11` | — | `libX11.so.6` | `libX11.so.6` | — | — |
+| `xcb` | — | `libxcb.so.1` | `libxcb.so.1` | — | — |
+| `xkbcommon` | — | `libxkbcommon.so.0` | `libxkbcommon.so.0` | — | — |
+| `android`, `log`, `EGL`, `GLESv2`, `GLESv3`, `jnigraphics`, `mediandk`, `aaudio` | — | — | — | `lib<key>.so` | — |
+| `kernel32` | — | — | — | — | `kernel32.dll` |
+| `user32` | — | — | — | — | `user32.dll` |
+| `gdi32` | — | — | — | — | `gdi32.dll` |
+| `ole32` | — | — | — | — | `ole32.dll` |
+| `ws2_32` | — | — | — | — | `ws2_32.dll` |
+| `d3d12` | — | — | — | — | `d3d12.dll` |
+| `dxgi` | — | — | — | — | `dxgi.dll` |
+| `d3dcompiler` | — | — | — | — | `d3dcompiler_47.dll` |
+| `advapi32` | — | — | — | — | `advapi32.dll` |
+| `shell32` | — | — | — | — | `shell32.dll` |
+| `ucrt` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `libc.so` | `ucrtbase.dll` |
 
-In addition to the table above, macOS supports the framework form
+In addition to the table above, Darwin targets support the framework form
 `@link(framework = "<Name>")` (internal key `framework:<Name>`), which
 automatically resolves to
-`/System/Library/Frameworks/<Name>.framework/Versions/<ver>/<Name>` (`C` for
-`Foundation`/`AppKit`, `B` for `Message`/`System`, otherwise `A`). On Linux,
-`<arch>` is replaced by `aarch64` and `x86_64`, respectively. On Windows, the key
-`"msvcrt"` is also recognized (as `msvcrt.dll`), and unknown keys without a dot
-are normalized to lowercase with the `.dll` extension. For MoltenVK on macOS,
-the `vulkan` key is overridden as needed via `[target.arm64-macos.native.libs.vulkan]`.
+`/System/Library/Frameworks/<Name>.framework/Versions/<ver>/<Name>` on macOS
+(`C` for `Foundation`/`AppKit`, `B` for `Message`/`System`, otherwise `A`) and
+`/System/Library/Frameworks/<Name>.framework/<Name>` on iOS and iOS Simulator.
+On Linux, `<arch>` is replaced by `aarch64` and `x86_64`, respectively. On
+Windows, the key `"msvcrt"` is also recognized (as `msvcrt.dll`), and unknown
+keys without a dot are normalized to lowercase with the `.dll` extension. For
+MoltenVK on macOS, the `vulkan` key is overridden as needed via
+`[target.arm64-macos.native.libs.vulkan]`.
 
 ### 4.3 Guarantees of the built-in binary emitters
 
-#### Mach-O (`arm64-macos`)
+#### Mach-O (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`)
 
 - **Dyld Shared Cache**: System libraries and frameworks are resolved directly
-  from the macOS dyld shared cache via their canonical install names in
+  from the Darwin dyld shared cache via their canonical install names in
   `LC_LOAD_DYLIB`, without `.tbd` files or an installed Xcode SDK.
 - **Binding and segments**: Imported function and data pointers are bound using
   `LC_DYLD_CHAINED_FIXUPS` in the read-only `__DATA_CONST` segment (compatible
   with modern dyld requirements and `codesign --verify --strict`).
 - **Load commands**: Emits `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB` (with
-  `BIND_SYMBOL_FLAGS_WEAK_IMPORT` for weak symbols), and `LC_RPATH`.
+  `BIND_SYMBOL_FLAGS_WEAK_IMPORT` for weak symbols), `LC_RPATH`, and
+  `LC_BUILD_VERSION`.
 - **Dynamic `text_off`**: The start offset for `__text` is computed dynamically
   and page-aligned to `16,384` bytes regardless of the number of load commands
   (no 16 KiB upper limit); the DWARF base address and `adrp` relocations follow
@@ -842,29 +848,33 @@ the `vulkan` key is overridden as needed via `[target.arm64-macos.native.libs.vu
 - **Signing and `.app` bundles**: The built-in ad hoc signer supports
   entitlements in `CodeDirectory` (`CSSLOT_ENTITLEMENTS`) when
   `[app].entitlements` is specified. The `.app` bundler supports embedded
-  frameworks in `Contents/Frameworks/`, including relative symlinks such as
+  frameworks and staged local dylibs in `Contents/Frameworks/` (macOS) or
+  `Frameworks/` (iOS), including relative symlinks such as
   `Versions/Current -> A` (and rejects dangling or escaping symlinks).
 
-#### ELF64 (`arm64-linux`, `x86_64-linux`)
+#### ELF64 (`arm64-linux`, `x86_64-linux`, `arm64-android`)
 
 - **Static default for pure Dunder**: Programs without reachable `extern`
   symbols are emitted as 100% static, libc-free ELF binaries with direct system
   calls.
-- **Dynamic ELF binaries**: Emits `ET_EXEC` (fixed base address) by default with
-  `PT_GNU_RELRO` and `DT_BIND_NOW` so that the GOT table is made read-only
-  immediately after startup binding (`elf.ddr` also includes an opt-in `pie` mode
-  for `ET_DYN` that is not yet enabled by `driver.ddr`).
-- **Tables and symbols**: Emits `DT_NEEDED` (always versioned SONAMEs, never
-  `-dev` symlinks), `DT_RUNPATH`, `DT_GNU_HASH` and SysV `DT_HASH`, `STT_FUNC`
-  for functions, general `STT_OBJECT` entries for `extern static` data symbols,
-  and `STB_WEAK` for weak symbols.
+- **Dynamic ELF binaries**: Emits `ET_EXEC` (fixed base address) by default on
+  Linux with `PT_GNU_RELRO` and `DT_BIND_NOW` so that the GOT table is made
+  read-only immediately after startup binding (`elf.ddr` also includes an opt-in
+  `pie` mode for `ET_DYN` that is not yet enabled for Linux executables in
+  `driver.ddr`; `arm64-android` executables emit `ET_DYN` PIE with
+  `PT_INTERP = /system/bin/linker64`).
+- **Tables and symbols**: Emits `DT_NEEDED` (always versioned SONAMEs on Linux,
+  never `-dev` symlinks), `DT_RUNPATH`, `DT_GNU_HASH` and SysV `DT_HASH`,
+  `STT_FUNC` for functions, general `STT_OBJECT` entries for `extern static`
+  data symbols, and `STB_WEAK` for weak symbols.
 - **Symbol versioning**: `elf.ddr` supports `DT_VERSYM`, `DT_VERNEED`, and
   `DT_VERNEEDNUM` in its low-level interface (`SymbolSpec.version_name`), though
   it is not yet wired to attributes in `.ddr` source code.
-- **Selectable libc ABI (`glibc` / `musl`)**: Sets the appropriate `PT_INTERP`
-  (`/lib/ld-linux-aarch64.so.1` or `/lib64/ld-linux-x86-64.so.2` for glibc;
-  `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1` for musl) along with
-  the corresponding default SONAMEs.
+- **Selectable libc ABI (`glibc` / `musl` / `bionic`)**: Sets the appropriate
+  `PT_INTERP` (`/lib/ld-linux-aarch64.so.1` or `/lib64/ld-linux-x86-64.so.2` for
+  glibc; `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1` for musl;
+  `/system/bin/linker64` for Android Bionic) along with the corresponding default
+  SONAMEs.
 
 #### PE32+ (`x86_64-windows`)
 
@@ -877,8 +887,8 @@ the `vulkan` key is overridden as needed via `[target.arm64-macos.native.libs.vu
   enabled, a Win32 XML application manifest is embedded (`PerMonitorV2`, `UTF-8`
   activeCodePage, Windows 10/11 `supportedOS` GUID). (`pe.ddr` also supports
   `.pdata`/`.xdata` and `.reloc`/ASLR at the API level, though `driver.ddr` does
-  not enable `aslr` or `unwind` yet; `__chkstk` and `.ico` embedding are not
-  emitted in 1.0.0.)
+  not enable `aslr` or `unwind` for executables yet; `__chkstk` and `.ico`
+  embedding are not yet emitted.)
 - **Import tables**: Writes the IAT directly into read-only `.rdata`, supports
   the Delay-Load Import Directory (DataDir 13) for `delay = true` libraries, and
   uses `ucrtbase.dll` as the default UCRT. (Ordinal import is supported in
@@ -1091,7 +1101,7 @@ extern "system" {
 ```
 
 `delay = true` delays loading of `d3d12.dll`. *(Note: `"msvc-com"` is accepted
-in syntax, but in 1.0.0 it is still lowered as the regular Win64 C ABI — COM
+in syntax, but is currently lowered as the regular Win64 C ABI — COM
 methods returning structs `<= 8` bytes therefore currently need to be called
 with an explicit hidden return pointer in the parameters.)*
 
@@ -1183,23 +1193,10 @@ extern "C" {
 
 ---
 
-## 6. Migration from legacy FFI syntax
+## 6. Low-level raw pointer primitives
 
-The older high-level surface (`@extern`, `@c_layout`, `@c_variadic`,
-`callback(...)`, `cstr`, and `ref_at`) has been completely removed for 1.0.0 and
-replaced by the following constructs (the older low-level primitives `ptr`,
-`addr(&x)`, `load_*`, `store_*`, and `ffi_fn` still remain in the language for
-compatibility in `std.ffi`/`std.dl`, but should be replaced by typed pointers in
-new code):
-
-| Legacy construct | New specification |
-| --- | --- |
-| `@c_layout struct S { ... }` | `@repr(C) struct S { ... }` (plus `packed`, `align(N)`, `union`, and `@repr(<int>) enum`) |
-| `@extern("lib", "sym") unsafe fn f(...)` | `@link("key") extern "C" { [@link_name("sym")] fn f(...) }` |
-| `@c_variadic(N) @extern(...)` | Variadic parameter `...` inside `extern "<abi>" { ... }` |
-| `ptr`, `addr(&x)`, `load_*`, `store_*` *(remaining primitives)* | `*const T`, `*mut T`, `addr_of(&x)`, `.read()`, `.write()`, `.read_unaligned()`, `.write_unaligned()` |
-| `ref_at(p)` (unanchored) | `p.as_ref(&owner)` / `p.as_mut(&mut owner)` or `p.read()` / `p.write(v)` |
-| Manual `dlopen`/`dlsym` handling | Resource-safe `std.dl.Library`, `ProcResolver`, and `ProcChain` |
-| `cstr("...")` | `c"..."` (`&ffi.CStr`) and `w"..."` (`&ffi.WStr`) |
-| `callback(fn_name)` | Top-level `extern "<abi>" fn fn_name(...)` |
-| `zeroed()` with heap allocation | Stack-allocated `ffi.zeroed<T>()` and `S { f: v, ..zeroed() }` |
+The untyped low-level primitives `ptr`, `addr(&x)`, `load_*`, `store_*`, and
+`ffi_fn` remain available for internal compatibility in `std.ffi` and `std.dl`,
+but new FFI code should prefer typed pointers (`*const T`, `*mut T`),
+`addr_of(&x)`, `.read()`/`.write()`/`.read_unaligned()`/`.write_unaligned()`,
+and `extern "<abi>" fn`.

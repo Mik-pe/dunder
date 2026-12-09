@@ -1,24 +1,32 @@
 # Dunder Architecture
 
-Dunder emits ARM64/macOS, ARM64/Linux, x86-64/Linux, `wasm32`, `wasm32-wasi`,
-and `x86_64-windows` (PE32+) with explicit target selection. ELF, Mach-O, PE32+,
-system calls, and code generation are built into the compiler. Dunder 1.0 is
-built on a unidirectional, typed compiler pipeline from a lossless AST through
-HIR, high-level CFG MIR (`selfhost/mir2/`), and target-independent typed SSA
-MIR (`selfhost/ssa/`) to native target-specific instruction selectors
-(`arm64_isel`, `x86_isel`, `wasm_isel`), stateless encoders (`arm64_enc`,
-`x86_enc`, `wasm_bytes`), and a target-independent `ObjectModule` feeding the
-Mach-O, ELF64, PE32+, Wasm, and DWARF emitters. Read [target platforms and
-limitations](targets.md) and [the 1.0 architecture specification](memory-safety-1.0.md).
+Dunder emits ten targets with explicit target selection: seven native targets
+(`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`, `arm64-linux`,
+`arm64-android`, `x86_64-linux`, `x86_64-windows`), two WebAssembly targets
+(`wasm32`, `wasm32-wasi`), and bare-metal `esp32` (Xtensa LX6). Mach-O, ELF64,
+PE32+, BSD/SysV/COFF static archives (`--staticlib`), dynamic libraries
+(`--dylib`), Wasm, ESP32 firmware images, system calls, and code generation are
+all built into the compiler. Dunder uses a unidirectional, typed compiler
+pipeline from a lossless AST through HIR (`selfhost/hir/`), high-level CFG MIR
+(`selfhost/mir2/`), and target-independent typed SSA MIR (`selfhost/ssa/`) to
+native target-specific instruction selectors (`arm64_isel`, `x86_isel`,
+`wasm_isel`, `xtensa_isel`) with shared linear-scan register allocation
+(`regalloc`) and loop auto-vectorization (`loop_vec`, `arm64_neon`, `x86_sse`),
+stateless encoders (`arm64_enc`, `x86_enc`, `wasm_bytes`, `xtensa_enc`), and a
+target-independent `ObjectModule` feeding the Mach-O, ELF64, PE32+, archive,
+Wasm, ESP32, and DWARF emitters. Read [target platforms and
+limitations](targets.md) and [code generation and SSA optimization](optimization.md).
 
 The core requirements are native machine code, a self-contained toolchain,
 memory safety without GC, fast compilation, and self-hosting.
 [Syntax](syntax.md) · [Next steps](next-steps.md)
 Automatic freeing for arrays, strings, and `@resource(dispose)`, flat POD
-values, and verified SSA optimization (Mem2Reg/SROA, unified SSA inlining, GVN,
-bounds-check elimination, and DCE) are included by default.
+values, and verified SSA optimization (Mem2Reg/SROA, unified SSA inlining, GVN
+with store-to-load forwarding, LICM, bounds-check elimination, loop
+auto-vectorization, and DCE) are included by default.
 Builds for macOS and Linux can embed DWARF v4 debug information (`-g`/`--debug`),
-and unchanged project builds reuse verified [build receipts](incremental.md).
+and unchanged project builds reuse verified [build receipts](incremental.md)
+(including O(1) compiler-identity and native-library stamps in `build_receipt.ddr`).
 `dunder lsp` suggests `mut` on assignment to an immutable local variable. When
 an imported module is edited, diagnostics are also updated in open files that
 depend on it. The language server batches edits already waiting on stdin and
@@ -81,9 +89,9 @@ cleans up owned resources in reverse order.
 
 ### Initialization, CFG borrow checking, and drop elaboration (`selfhost/mir2/`)
 
-In the 1.0 pipeline, all ownership, borrow, and cleanup checking happens on a
-typed high-level CFG MIR ([`selfhost/mir2/`](../selfhost/mir2/mir_body.ddr))
-rather than through lexical token scanning during parsing:
+All ownership, borrow, and cleanup checking happens on a typed high-level CFG
+MIR ([`selfhost/mir2/`](../selfhost/mir2/mir_body.ddr)) rather than through
+lexical token scanning during parsing:
 
 - **Unified LIFO control-flow graph ([`mir_build.ddr`](../selfhost/mir2/mir_build.ddr))**:
   each function is lowered from typed HIR into basic blocks with explicit
@@ -118,8 +126,8 @@ rather than through lexical token scanning during parsing:
 
 ### First-class views (`&[]T`, `&str`) and isolated tasks
 
-`&[]T` and `&str` are represented in 1.0 as first-class 2-word `Copy` values
-`(ptr, len)` (16 bytes on 64-bit native targets, 8 bytes on `wasm32`), without
+`&[]T` and `&str` are represented as first-class 2-word `Copy` values
+`(ptr, len)` (16 bytes on 64-bit native targets, 8 bytes on `wasm32`/`esp32`), without
 48-byte stack-frame descriptors and without hidden `sret` copying. Range
 bounds are checked before UTF-8 boundaries (exit status 103 and 106,
 respectively), and because views are ordinary `Copy` values, `Option<&str>`,
@@ -132,35 +140,35 @@ full type and borrow checking across the entire source tree.
 [Phase 0 regressions](../tests/suites/test_phase0_soundness.ddr).
 
 On macOS and Linux, isolated tasks can run across multiple OS threads with
-`Sendable` + `Sync`, per-thread arenas, and OS page-allocated synchronization
-primitives (in `std.sync`, `VirtualAlloc`/`VirtualFree` are also supported on
-Windows, while multithreaded `task scope` code generation for Windows remains to
-be implemented). [Tasks and ownership](tasks.md)
+`Sendable` + `Sync`, per-thread arenas, and lock-free `SyncSlab`-backed
+synchronization primitives (`std.sync` also supports `VirtualAlloc`/`VirtualFree`
+on Windows, while multithreaded `task scope` code generation for Windows remains
+to be implemented). [Tasks and ownership](tasks.md)
 
 ## Unidirectional compiler pipeline (from source to machine code)
 
 ```text
 Source code (.ddr)
-  → Lexer + lossless AST           (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr)
-  → Typed HIR + monomorphization   (selfhost/hir/hir_types.ddr, hir_body.ddr, hir_lower.ddr, hir_mono.ddr)
+  → Lexer + lossless AST           (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr, sources.ddr)
+  → Typed HIR + monomorphization   (selfhost/hir/hir_types, hir_body, hir_resolve, hir_expr, hir_builtins, hir_subst, hir_lower, hir_mono)
   → High-level CFG MIR + borrowck  (selfhost/mir2/mir_body, mir_build, mir_verify, mir_init, mir_borrowck, mir_escape, mir_drop_elab, mir_check)
-  → Target-indep. typed SSA MIR    (selfhost/ssa/ssa_ir.ddr, ssa_lower.ddr, ssa_verify.ddr, ssa_opt.ddr; optional ssa_runtime.ddr)
-  → Native LIR/ISel + regalloc     (selfhost/backend/arm64_isel.ddr, x86_isel.ddr, wasm_isel.ddr)
-  → Stateless encoders             (selfhost/backend/arm64_enc.ddr, x86_enc.ddr, wasm_bytes.ddr)
-  → Driver, cache & ObjectModule   (selfhost/backend/ssa_driver.ddr, ssa_fragments.ddr, object_module.ddr, imports.ddr)
-  → Binary formats & debug info    (selfhost/backend/macho.ddr, elf.ddr, pe.ddr, dwarf.ddr)
+  → Target-indep. typed SSA MIR    (selfhost/ssa/ssa_ir, ssa_lower, ssa_expand, ssa_verify, ssa_opt, ssa_runtime)
+  → Native LIR/ISel + regalloc     (selfhost/backend/regalloc, loop_vec, div_magic, arm64_isel/neon, x86_isel/sse, wasm_isel, xtensa_isel)
+  → Stateless encoders             (selfhost/backend/arm64_enc, x86_enc, wasm_bytes, xtensa_enc)
+  → Driver, inspect & ObjectModule (selfhost/backend/ssa_driver, ssa_fragments, object_module, imports, link_inspect)
+  → Binary formats & debug info    (selfhost/backend/macho, elf, pe, archive, esp_image, dwarf)
 ```
 
-### Active 1.0 module tree in `selfhost/`
+### Active module tree in `selfhost/`
 
 | Directory | Responsibilities and included modules |
 | --- | --- |
-| `selfhost/frontend/` | Lexer, lossless parser, AST, diagnostics, error-code explanations, derives, and type/place helpers (`ast`, `derive`, `diagnostics`, `explain`, `frontend_types`, `iteration`, `lexer`, `parser`, `place_operation`, `region_operation`, `scalar_rules`, `source_diagnostics`, `source_types`, `type_keys`, `type_syntax`, `typed_places`, `unsigned`). [Diagnostics guidelines](diagnostics.md) |
-| `selfhost/hir/` | Unidirectional type checking, trait resolution, monomorphization, and sealed `TypeTable` (`hir_types`, `hir_body`, `hir_lower`, `hir_mono`). |
+| `selfhost/frontend/` | Lexer, lossless parser, AST, unified source store, diagnostics, error-code explanations, derives, and scalar/type syntax helpers (`ast`, `derive`, `diagnostics`, `explain`, `lexer`, `parser`, `scalar_rules`, `source_diagnostics`, `sources`, `type_syntax`). [Diagnostics guidelines](diagnostics.md) |
+| `selfhost/hir/` | Unidirectional type checking, name/trait resolution, expression/builtin lowering, type substitution, monomorphization, and sealed `TypeTable` (`hir_types`, `hir_body`, `hir_resolve`, `hir_expr`, `hir_builtins`, `hir_subst`, `hir_lower`, `hir_mono`). |
 | `selfhost/mir2/` | High-level CFG MIR, verification, definite initialization, Polonius-like CFG borrow checking, raw-pointer escape checking, and drop elaboration (`mir_body`, `mir_build`, `mir_verify`, `mir_init`, `mir_borrowck`, `mir_escape`, `mir_drop_elab`, `mir_check`). |
-| `selfhost/ssa/` | Target-independent typed SSA MIR, lowering from post-drop MIR2, semantic verifier, unified SSA optimizer, and optional SSA-synthesized runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_verify`, `ssa_opt`, `ssa_runtime`; in standard builds, runtime helpers are emitted directly in each ISel backend). |
-| `selfhost/backend/` | Native instruction selectors (`arm64_isel`, `x86_isel`, `wasm_isel`), stateless encoders (`arm64_enc`, `x86_enc`, `wasm_bytes`), SSA driver and SHA-256 fragment cache (`ssa_driver`, `ssa_fragments`), target-independent `object_module`, `imports`, and format emitters (`macho`, `elf`, `pe`, `dwarf`). |
-| `selfhost/driver/` | CLI, build driver, module loader, manifest, Git/package dependencies, receipts, incremental cache I/O, test runner, formatter (`fmt`), language server (`lsp`), app bundling, and self-upgrade (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `fmt`, `git_dependencies`, `json_compat`, `lsp`, `lsp_positions`, `manifest`, `modules`, `paths`, `process`, `project_tools`, `receipts`, `shim`, `stderr`, `test_suite`, `timings`, `upgrade`). |
+| `selfhost/ssa/` | Target-independent typed SSA MIR, lowering from post-drop MIR2, intrinsic expansion, semantic verifier, unified SSA optimizer, and synthesized runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_expand`, `ssa_verify`, `ssa_opt`, `ssa_runtime`). |
+| `selfhost/backend/` | Shared linear-scan register allocator, counted-loop auto-vectorization, and constant-division math (`regalloc`, `loop_vec`, `div_magic`), native instruction selectors (`arm64_isel`, `arm64_neon`, `x86_isel`, `x86_sse`, `wasm_isel`, `xtensa_isel`), stateless encoders (`arm64_enc`, `x86_enc`, `wasm_bytes`, `xtensa_enc`), SSA driver, SHA-256 fragment cache, and O(1) native shared-library inspector (`ssa_driver`, `ssa_fragments`, `object_module`, `imports`, `link_inspect`), and binary/archive/debug emitters (`macho`, `elf`, `pe`, `archive`, `esp_image`, `dwarf`). |
+| `selfhost/driver/` | CLI, build driver, module loader, manifest, Git/package dependencies, local native-library resolution/verification/staging, build receipts, incremental cache I/O, test runner, formatter (`fmt`), language server (`lsp`), app bundling, external subcommand dispatch, bundled agent skill, and self-upgrade (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `extensions`, `fmt`, `git_dependencies`, `json_compat`, `lsp`, `lsp_positions`, `manifest`, `modules`, `native_link`, `paths`, `process`, `project_tools`, `receipts`, `shim`, `skill`, `stderr`, `test_suite`, `timings`, `upgrade`). |
 | `selfhost/tasks/` | Parallel module lexing and parallel Mach-O page hashing/signing (`lex_modules`, `sign_macho`). |
 
 1. **Module loading and AST**: [The module loader](../selfhost/driver/modules.ddr)
@@ -188,25 +196,39 @@ Source code (.ddr)
    when verification is enabled (for example in unit tests), while regular CLI
    builds skip that extra checking pass.
    [Code generation](optimization.md#unified-whole-function-pipeline)
-5. **Native target ISel, `ObjectModule`, and linking**:
+5. **Native target ISel, `ObjectModule`, library inspection, and linking**:
    [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr),
-   [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr), and
-   [`wasm_isel.ddr`](../selfhost/backend/wasm_isel.ddr) lower SSA MIR directly
-   to each target's own ABI and registers/Wasm locals via the stateless encoders
-   [`arm64_enc.ddr`](../selfhost/backend/arm64_enc.ddr),
-   [`x86_enc.ddr`](../selfhost/backend/x86_enc.ddr), and
-   [`wasm_bytes.ddr`](../selfhost/backend/wasm_bytes.ddr) into
-   [`object_module.ddr`](../selfhost/backend/object_module.ddr). The linker
-   places reachable functions, data segments, `.rodata` tables, and imports in
-   deterministic order, and the Mach-O writer ad-hoc signs the final image.
+   [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr),
+   [`wasm_isel.ddr`](../selfhost/backend/wasm_isel.ddr), and
+   [`xtensa_isel.ddr`](../selfhost/backend/xtensa_isel.ddr) lower SSA MIR
+   directly to each target's own ABI and registers/Wasm locals via the stateless
+   encoders [`arm64_enc.ddr`](../selfhost/backend/arm64_enc.ddr),
+   [`x86_enc.ddr`](../selfhost/backend/x86_enc.ddr),
+   [`wasm_bytes.ddr`](../selfhost/backend/wasm_bytes.ddr), and
+   [`xtensa_enc.ddr`](../selfhost/backend/xtensa_enc.ddr) into
+   [`object_module.ddr`](../selfhost/backend/object_module.ddr). When local
+   shared libraries are configured (`-L`, `--link`, `[native].lib_dirs`),
+   [`native_link.ddr`](../selfhost/driver/native_link.ddr) and
+   [`link_inspect.ddr`](../selfhost/backend/link_inspect.ddr) verify target
+   architecture and exported symbols in-process, inject RPATH, and stage them
+   beside the output (or into `Frameworks/` for `--app`). The linker places
+   reachable functions, data segments, `.rodata` tables, and imports in
+   deterministic order, emitting executables, static archives (`--staticlib` via
+   [`archive.ddr`](../selfhost/backend/archive.ddr)), or dynamic libraries
+   (`--dylib`), and the Mach-O writer ad-hoc signs Apple images.
 
 ## Toolchain and target platforms
 
-The native targets are `arm64-macos`, `arm64-linux`, `x86_64-linux`, and
-`x86_64-windows` (PE32+). The Wasm targets are `wasm32` and `wasm32-wasi`.
-Dunder owns the parser, type checker, code generation, relocations, image
-emission (Mach-O, ELF64, PE32+, Wasm), DWARF v4 debug info, macOS ad-hoc
-signing, and build driver (`dunder build`/`run`/`test`/`check`/`fmt`/`lsp`/`install`/`upgrade`).
+The native targets are `arm64-macos`, `arm64-ios`, `arm64-ios-simulator`,
+`arm64-linux`, `arm64-android`, `x86_64-linux`, and `x86_64-windows` (PE32+).
+The WebAssembly targets are `wasm32` and `wasm32-wasi`, and the bare-metal
+microcontroller target is `esp32`. Dunder owns the parser, type checker, code
+generation, relocations, native shared-library inspection, image and archive
+emission (Mach-O, ELF64, PE32+, BSD/SysV/COFF `ar`, Wasm, ESP32), DWARF v4
+debug info, Apple ad-hoc signing, and build driver
+(`dunder build`/`run`/`test`/`check`/`fmt`/`lsp`/`install`/`upgrade`/`explain`).
+All native targets support executable builds as well as C-ABI static libraries
+(`--staticlib`) and shared libraries (`--dylib`) exporting `@export` functions.
 A regular Dunder build never invokes LLVM, GCC, an external assembler, linker,
 or signer. Plain Linux images use direct system calls without libc. A program
 with reachable `extern` declarations (`@link(...) extern "<abi>" { ... }`)
@@ -220,18 +242,26 @@ embedded source text is regenerated, [selfhost/embed.ddr](../selfhost/embed.ddr)
 reads the same list. Regular file imports are resolved on disk relative to the
 importing file.
 
-The machine layer owns instruction encoding, linear register allocation, and
+The machine layer owns instruction encoding, shared linear-scan register
+allocation ([`regalloc.ddr`](../selfhost/backend/regalloc.ddr)), counted-loop
+auto-vectorization ([`loop_vec.ddr`](../selfhost/backend/loop_vec.ddr)), and
 branch range. The platform layer adapts entry points, system calls, metadata
-layout, and binary formats. The ARM64 targets share the encoder
-[`arm64_enc`](../selfhost/backend/arm64_enc.ddr) and
-[`arm64_isel`](../selfhost/backend/arm64_isel.ddr); x86-64/Linux and
-x86-64/Windows use [`x86_isel`](../selfhost/backend/x86_isel.ddr) +
+layout, and binary formats. The five ARM64 targets share the encoder
+[`arm64_enc`](../selfhost/backend/arm64_enc.ddr),
+[`arm64_isel`](../selfhost/backend/arm64_isel.ddr), and
+[`arm64_neon`](../selfhost/backend/arm64_neon.ddr); x86-64/Linux and
+x86-64/Windows use [`x86_isel`](../selfhost/backend/x86_isel.ddr),
+[`x86_sse`](../selfhost/backend/x86_sse.ddr), and
 [`x86_enc`](../selfhost/backend/x86_enc.ddr) with native System V and Win64
-ABIs respectively (without an emulated ARM64 register bank), and the Wasm
-targets use [`wasm_isel`](../selfhost/backend/wasm_isel.ddr) directly to typed
-Wasm locals, structured control flow, and per-signature `call_indirect`.
-Dunder's internal function ABI is not a public C ABI. See [the target
-platforms](targets.md) for verification and limitations.
+ABIs respectively (without an emulated ARM64 register bank); the Wasm targets
+use [`wasm_isel`](../selfhost/backend/wasm_isel.ddr) directly to typed Wasm
+locals, structured control flow, and per-signature `call_indirect`; and ESP32
+uses [`xtensa_isel`](../selfhost/backend/xtensa_isel.ddr),
+[`xtensa_enc`](../selfhost/backend/xtensa_enc.ddr), and
+[`esp_image`](../selfhost/backend/esp_image.ddr). Dunder's internal function
+ABI is not a public C ABI (use `@export` on `extern "C"` / `extern "system"`
+functions for C-ABI exports). See [the target platforms](targets.md) for
+verification and limitations.
 
 ## The build contract
 
@@ -247,8 +277,11 @@ fetched using Git, without a background daemon or user-written build scripts.
 durations and counts on stdout. An error reports a source position, a nonzero
 exit code from the command, and no partially written output.
 
-Unchanged project builds use build receipts under `dunder/builds` (including the
-compiler's identity) to reuse previously built binaries.
+Unchanged project builds use verified build receipts under `dunder/builds`
+(checked via [`build_receipt.ddr`](../selfhost/driver/build_receipt.ddr),
+including O(1) compiler identity via Mach-O `LC_UUID` / Linux
+`NT_GNU_BUILD_ID` and O(1) `kind == 5` native-library stamps) to reuse
+previously built binaries.
 [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) also implements
 per-function caching via `ssa_driver`'s `cache_dir` API (verified in the unit
 tests), whereas the CLI in `driver.ddr` currently passes an empty `cache_dir`
@@ -260,7 +293,7 @@ so `--incremental` instead performs a full build without a build receipt.
 A verified Dunder seed for the host platform first builds the compiler source
 tree under `selfhost/`. The new binary then builds the same tree again. Two
 consecutive builds must be byte-for-byte identical before the script publishes
-the compiler. It can then build programs for all six targets.
+the compiler. It can then build programs for all ten targets.
 [Seeds and rebuilding](../bootstrap/README.md).
 
 The Wasm backend ([`wasm_isel`](../selfhost/backend/wasm_isel.ddr) +

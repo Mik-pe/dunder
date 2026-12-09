@@ -1,9 +1,8 @@
 # SQLite
 
 `sqlite` is a source package for the system SQLite 3 library on native
-macOS and Linux. To migrate from `import std.sqlite as sqlite`, add
-the package to the application's `dunder.toml` and use `import sqlite`.
-With a sibling Dunder checkout, the dependency is
+macOS and Linux. Add the package to the application's `dunder.toml` and use
+`import sqlite`. With a sibling Dunder checkout, the dependency is
 
 ```toml
 [dependencies]
@@ -62,6 +61,31 @@ rows, such as `INSERT ... RETURNING` or `PRAGMA wal_checkpoint(TRUNCATE)`.
 `exec_batch(sql)` runs a multi-statement script without parameters and
 returns `Result<(), SqliteError>`.
 
+For lower-allocation bulk reads, `query_set(sql, &params)` (read-only) and
+`execute_set(sql, &params)` (effectful, on `Database`) return
+`Result<ResultSet, SqliteError>`. `ResultSet` stores column names once and packs
+all cells into a flat buffer, exposing `.len()`, `.is_empty()`,
+`.column_count()`, `.columns() -> &[]string`, `.column_name(index) -> Option<&str>`,
+`.column_index(name: &str) -> Option<i32>`, `.row(index) -> RowView`, and
+`.row_at(index) -> Option<RowView>`. Each borrowed `RowView` provides zero-copy
+access via `.len()`, `.col_name(col)`, `.column_name(col)`,
+`.column_index(name)`, `.value(col) -> Option<&SqlValue>`, `.is_null(col)`,
+`.as_i64(col)`, `.as_f64(col)`, `.as_str(col) -> Option<&str>`,
+`.as_bytes(col) -> Option<&[]u8>`, and by-name `field_is_null` / `field_i64` /
+`field_f64` / `field_str` / `field_bytes` helpers.
+
+For repeated execution or row-by-row streaming without re-parsing SQL,
+`prepare(sql)` returns `Result<Statement, SqliteError>`. `Statement` is an
+opaque `@resource(dispose)` handle that finalizes automatically on drop (or
+explicitly via `.finalize()`). It exposes `.param_count()`, `.column_count()`,
+`.columns()`, `.column_name(index)`; 1-based parameter binding via
+`.bind_null(index)`, `.bind_i64(index, value)`, `.bind_f64(index, value)`,
+`.bind_str(index, value: &str)`, `.bind_bytes(index, data: &[]u8)`,
+`.bind_value(index, val: &SqlValue)`, and `.bind_all(params: &[]SqlValue)`;
+execution via `.exec()`, `.query_set()`, or `.step() -> Result<bool, SqliteError>`
+with `.is_null(col)`, `.col_i64(col)`, `.col_f64(col)`, and `.col_value(col)`;
+and lifecycle controls `.reset()` and `.clear_bindings()`.
+
 Rows are read directly as typed values: `Row::len`, `column_name`,
 `column_index`, `value(index)` / `by_name(name)` (returning `Option<SqlValue>`),
 plus `is_null`, `get_i64`, `get_f64`, `get_text`, `get_blob` and the
@@ -71,9 +95,9 @@ embedded NUL and is validated as UTF-8, BLOB becomes `[]u8`, and SQL NULL
 becomes `SqlValue::Null`. Query failure returns no partial rows.
 
 `db.begin()` / `db.begin_immediate()` return `Result<Transaction,
-SqliteError>`. A `Transaction` offers the same `exec`/`query`/`query_one`/
-`execute_rows`/`exec_batch`, plus `commit()` and `rollback()`; dropping an
-active transaction rolls it back automatically (`dispose`). Only one
+SqliteError>`. A `Transaction` offers `exec`/`query`/`query_set`/`query_one`/
+`execute_rows`/`exec_batch`/`prepare`, plus `commit()` and `rollback()`;
+dropping an active transaction rolls it back automatically (`dispose`). Only one
 transaction can be active per connection.
 
 Limits are 4 KiB per path, 1 MiB per statement, 1,024 parameters, 16 MiB per

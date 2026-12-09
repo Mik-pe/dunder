@@ -87,7 +87,7 @@ checking selects them. The bound source and its source positions are reused
 between discovery rounds. Afterward, workers receive a frozen declaration
 image. Instances receive regular machine code and normal cleanup rules on
 native targets and Wasm.
-[HIR monomorphization](../selfhost/hir/hir_mono.ddr) · [HIR lowering](../selfhost/hir/hir_lower.ddr)
+[HIR monomorphization](../selfhost/hir/hir_mono.ddr) · [HIR lowering](../selfhost/hir/hir_lower.ddr) · [HIR resolution & expressions](../selfhost/hir/hir_resolve.ddr) · [`hir_expr.ddr`](../selfhost/hir/hir_expr.ddr) · [`hir_builtins.ddr`](../selfhost/hir/hir_builtins.ddr) · [`hir_subst.ddr`](../selfhost/hir/hir_subst.ddr)
 
 The compiler distinguishes between recursion with the same arguments and a
 recursive declaration that receives new arguments at each step. A chain of 70

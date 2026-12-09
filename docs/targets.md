@@ -167,21 +167,25 @@ standard library for all targets. Frozen Dunder compilers for the three native
 hosts can rebuild the sources offline. The bootstrap script verifies two
 byte-identical self-builds. [Rebuilding](../bootstrap/README.md)
 
-All seven targets compile through Dunder 1.0's shared unidirectional pipeline
+All ten targets compile through Dunder's shared unidirectional pipeline
 (`parser -> HIR -> MIR2 -> SSA MIR`) and then directly to each target's native
 instruction selector and binary format:
 
-- **ARM64 (`arm64-macos`, `arm64-linux`):**
-  [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) lowers verified SSA MIR
+- **ARM64 (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`, `arm64-linux`, `arm64-android`):**
+  [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) (with shared linear-scan
+  [`regalloc.ddr`](../selfhost/backend/regalloc.ddr) and NEON loop auto-vectorization
+  in [`arm64_neon.ddr`](../selfhost/backend/arm64_neon.ddr)) lowers verified SSA MIR
   directly to AArch64 machine code via the stateless encoder
   [`arm64_enc.ddr`](../selfhost/backend/arm64_enc.ddr) and
   [`object_module.ddr`](../selfhost/backend/object_module.ddr), which is then
   written as ad hoc-signed Mach-O ([`macho.ddr`](../selfhost/backend/macho.ddr))
   or ELF64 ([`elf.ddr`](../selfhost/backend/elf.ddr)).
 - **x86-64 (`x86_64-linux`, `x86_64-windows`):**
-  [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) lowers verified SSA MIR
-  directly to native System V AMD64 or Win64 ABI (without an emulated `%r15`
-  register bank) via the stateless encoder
+  [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) (native System V AMD64 or
+  Win64 ABI with shared [`regalloc.ddr`](../selfhost/backend/regalloc.ddr) and
+  SSE2 + runtime CPUID-dispatched AVX2 loop auto-vectorization in
+  [`x86_sse.ddr`](../selfhost/backend/x86_sse.ddr), without an emulated `%r15`
+  register bank) lowers verified SSA MIR via the stateless encoder
   [`x86_enc.ddr`](../selfhost/backend/x86_enc.ddr) and
   [`object_module.ddr`](../selfhost/backend/object_module.ddr) into ELF64
   ([`elf.ddr`](../selfhost/backend/elf.ddr)) or PE32+
@@ -265,9 +269,10 @@ xcrun simctl install booted build/Hello.app
 `build/arm64-android/lib<name>.so` (pass `--staticlib` to emit
 `build/arm64-android/lib<name>.a` instead).
 Android loads the library with Bionic and calls C symbols exported with
-`@export`. Each name must be unique and belong to a concrete `extern "C"`
-function in the root module. Arguments and the return value follow the C ABI.
-For a NativeActivity, the root module can start like this.
+`@export`. Each name must be unique and belong to a concrete `extern "C"` (or
+`extern "system"`) function in the root or any imported module. Arguments and
+the return value follow the C ABI. For a NativeActivity, the entry module can
+start like this.
 
 ```dunder
 capability unsafe

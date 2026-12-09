@@ -94,8 +94,8 @@ Run `dunder --skill <topic>` to read any reference guide offline directly from t
 | --- | --- | --- |
 | `syntax` | `dunder --skill syntax` | Declarations, primitives, strings, traits, `@derive`, generics, closures, control flow, modules, `@test` |
 | `ownership` | `dunder --skill ownership` | Copy/move, borrows, auto-reborrowing, disjoint fields, returned borrows (`from`), `@resource`, `region`, `@no_alloc`, DOD |
-| `stdlib` | `dunder --skill stdlib` | Prelude (`Option`, `Result`, `Map`, `Set`), `std.*` modules, `sys`, 2.0.0 API updates |
-| `concurrency-ffi` | `dunder --skill concurrency-ffi` | `task scope`, `Task<T>`, `Sendable`/`Sync`, `std.sync`, `unsafe`, `*const`/`*mut`, `@repr(C)`, `@link`, `extern "C"` |
+| `stdlib` | `dunder --skill stdlib` | Prelude (`Option`, `Result`, `Map`, `Set`), `std.*` modules, `sys`, `&str` vs `string` conventions |
+| `concurrency-ffi` | `dunder --skill concurrency-ffi` | `task scope`, `Task<T>`, `Sendable`/`Sync`, `std.sync`, `unsafe`, `*const`/`*mut`, `@repr(C)`, `@link`, `@export`, `extern "C"`, `--dylib`/`--staticlib`, `-L`/`--link` |
 | `packages-tooling` | `dunder --skill packages-tooling` | `dunder.toml`, bundled packages (`http`, `http_client`, `sqlite`, `cli`, `log`, `zlib`), CLI flags, error & trap codes |
 
 Use `dunder --skill --list` to list topics, `dunder --skill --all` to print the entire skill and all references together, or `dunder --skill --write [dir]` to write `SKILL.md` and `references/` to disk (defaults to `.agents/skills/dunder`).

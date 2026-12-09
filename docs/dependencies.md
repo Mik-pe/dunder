@@ -215,6 +215,11 @@ filename do not collide with each other or with the main program. `root` and
 Example names consist of ASCII letters, digits, `_`, and `-` without a leading
 `-`. `--example` cannot be combined with a positional `.ddr` file.
 
+Library projects (or projects whose primary demo is an example) can also set
+top-level `default_example = "<name>"` in `dunder.toml` (validated with the same
+example-name rules). When `dunder run` is invoked without `--example` or a
+positional `.ddr` file, Dunder automatically selects `default_example`.
+
 ### Tab completion in zsh
 
 Add this line to `~/.zshrc`, or run it directly in zsh to enable completion in

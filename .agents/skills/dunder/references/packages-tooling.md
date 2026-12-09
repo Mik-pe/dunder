@@ -1,4 +1,4 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.0.0)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.3.0)
 
 ## Project manifest (`dunder.toml`)
 
@@ -11,7 +11,7 @@ test_root = "tests/suite.ddr"
 
 [dependencies]
 utils = { path = "../utils", capabilities = ["filesystem"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.0.0", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.3.0", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
 
 [examples]
 demo = "examples/demo.ddr"      # `dunder run --example demo -- arg1 arg2`
@@ -40,7 +40,7 @@ frameworks = ["vendor/Foo.framework"]
 
 ## Bundled packages (`packages/`)
 
-| Package | `dunder.toml` grants | Key 2.0.0 APIs |
+| Package | `dunder.toml` grants | Key APIs |
 | --- | --- | --- |
 | **`http`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["c"]` | **2.0 `opaque struct Request`** (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Multiplexed server: `Handler` trait (`fn handle(&self, req: &Request) -> Response`), `ServerConfig::default()`, `serve(&listener, &cfg, &cancel, &handler)`. Helpers: `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`, streaming `BodyReader`. |
 | **`http_client`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"]` | `@resource(dispose) Client` (`Client::new()`, `.request(&Request)`, `.request_monitored(...)`, `.get(url)`, `.post(url, &[]u8)`, `.close()`). `Request` builder (`.get()`, `.post()`, `.header()`, `.with_body(move bytes)`, `.timeout()`, `.ca_bundle_path()`). One-shot `get`, `post`, `request`, `request_monitored_with_ca`. Uses system libcurl, verifies TLS, no auto-redirects. |
@@ -68,7 +68,7 @@ frameworks = ["vendor/Foo.framework"]
   - `dunder shim zsh`
 - **Discovery & help**:
   - `dunder --version`
-  - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-sim`, `arm64-android`, `esp32`)
+  - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, `esp32`)
   - `dunder --list-examples`
   - `dunder explain <CODE>` / `dunder explain --list`
   - `dunder --skill [topic | --list | --all | --write [dir]]`
@@ -81,7 +81,7 @@ frameworks = ["vendor/Foo.framework"]
 | `E2xxx` | Modules & names | `E2001` import/cycle/`.ddr`, `E2002` unknown ident, `E2003` unknown type/member, `E2004` private item, `E2005` duplicate, `E2006` missing `main`/`opaque struct`/`__` |
 | `E3xxx` | Types & patterns | `E3001` type mismatch/operator/`&mut` field, `E3002` missing return/field, `E3003` arity/index/range, `E3004` trait/`@derive`, `E3005` generics, `E3006` `match`, `E3007` const/cast, `E3099` `@resource` in `Fn` |
 | `E4xxx` | Ownership & borrows | `E4001` use after move/`?` in `defer`, `E4002` mutate immutable/shared, `E4003` borrow conflict/return borrow, `E4004` `@resource`/`Copy`/`Sync` static, `E4005` region/ptr escape |
-| `E5xxx` | Safety & effects | `E5001` missing `unsafe`, `E5002` missing `capability`/manifest grant, `E5003` FFI/`@repr(C)`/`native_libs`, `E5004` `task scope`/`Sendable`/`Sync`, `E5005` allocation in `@no_alloc` |
+| `E5xxx` | Safety & effects | `E5001` missing `unsafe`, `E5002` missing `capability`/manifest grant, `E5003` FFI/`@repr(C)`/`native_libs`/missing native exports, `E5004` `task scope`/`Sendable`/`Sync`, `E5005` allocation in `@no_alloc` |
 | `W1xxx` | Warnings | `W1001` unused local, `W1002` unused import, `W1003` unused private fn (`--unused-functions`) |
 
 ## Runtime trap exit codes (abort-only)

@@ -78,10 +78,9 @@ parentheses. Imported constructors are written, for example,
 
 Payloads can contain scalar types, function values, structs, fixed arrays,
 dynamic arrays, and other enums. Directly recursive values such as
-`enum Node { Next(Node) }` have no finite size and are rejected. A tree in
-today's arena dogfooding can instead use typed values with index handles into a
-separate buffer. Enums do not introduce a new allocator or ownership/borrowing
-model.
+`enum Node { Next(Node) }` have no finite size and are rejected. A tree can
+instead use typed values with index handles into a separate buffer or arena.
+Enums do not introduce a new allocator or ownership/borrowing model.
 
 ## Control flow with match
 
@@ -232,7 +231,7 @@ variant's contents takes ownership of it via a `move` parameter.
 ## Storage and dispatch
 
 An enum with data contains a tag and space for the largest variant's payload
-directly inside the value. In Dunder 1.0, all data enums — both `Copy` and
+directly inside the value. All data enums — both `Copy` and
 resource-owning, regardless of size — are stored inline as flat tagged unions
 (without heap allocation and without static singletons for fieldless variants;
 only `Option<extern "..." fn(...)>` uses null-pointer optimization). Tagging

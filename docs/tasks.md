@@ -61,14 +61,20 @@ fn main() {
 Audited bindings in `std.net`, `std.fs`, `std.crypto`, `std.time`, `std.sync`,
 and the `sqlite` package are marked `@thread_safe` so they may be called from
 workers with the corresponding granted capability, whereas arbitrary C FFI is
-still rejected without `unsafe`. `arena <size>` is checked by the frontend, but
-in 1.0.0 acts as an advisory clause (each worker thread allocates its own
-`ThreadArena` on demand instead). For in-memory coordination without a shared
-mutable heap, [`std.sync`](standard.md#modules) provides bounded channels via
+still rejected without `unsafe`. `arena <size>` is checked by the frontend and
+currently acts as an advisory clause (each worker thread allocates its own
+`ThreadArena` on demand instead). For in-memory coordination across threads,
+[`std.sync`](standard.md#modules) provides bounded channels via
 `channel<T>(capacity)` (`Sender<T>`/`Receiver<T>` and `select2`/`select2_cancel`),
-updatable frozen snapshots (`Published<T>` and `ReadGuard<T>`), `Semaphore`,
-`CancelToken` (integrated with [`std.signal`](standard.md#modules)), and scalar
-`AtomicI64` and `AtomicBool`.
+`Mutex<T>` / `@resource(dispose) MutexGuard<T>` and `Condvar`, updatable frozen
+snapshots (`Published<T>` and `ReadGuard<T>`), `Semaphore`, `CancelToken`
+(integrated with [`std.signal`](standard.md#modules)), `AtomicI64`,
+`AtomicU32`, `AtomicBool`, and one-time initialization (`Once`, `OnceU64`,
+`OncePtr`, `OnceCell<T>`, plus zero-allocation `StaticOnce`, `StaticOnceU64`,
+and `StaticOncePtr`). For lower-level OS threads (e.g., custom worker pools or
+FFI callbacks), [`std.thread`](standard.md#modules) provides `spawn_raw`,
+`@resource(dispose) ThreadHandle` (`join`/`detach`), `yield_now`, `sleep_ms`,
+`sleep_us`, `current_id`, and `available_parallelism`.
 
 Result values are retained until the scope ends or are taken over once by
 `.join()`.
@@ -215,19 +221,24 @@ between threads), while shared references across thread boundaries
 - Primitive numbers, `bool`, `rune`, `()`, `string`, and payloadless enums are both `Sendable` and `Sync`.
 - Payload enums (including `Result<T, E>`), owned/fixed arrays (`[]T`, `[T; N]`), transparent structs, and tuples inherit `Sendable` and `Sync` structurally from their parts.
 - **Verified safe `impl Sendable / Sync for Type {}`**: allowed in safe modules (without `capability unsafe`) for non-`@resource` `opaque struct` types (e.g., `Map<K, V>`, `Set<K>`, `MethodIndex`, `toml.Tree`, `alloc.Pool<T>`) and generic wrappers (`Reverse<T>`); the compiler structurally checks every private field and rejects `@resource` and raw pointers (`ptr`).
-- **`unsafe impl Sendable / Sync for Type {}`** (requires `capability unsafe`): required for unchecked overrides (`@resource`, raw pointers, or interior mutability). Movable handle resources such as `TcpStream`, `TcpListener`, `UdpSocket`, `fs.File`, and `sqlite.Database` have `unsafe impl Sendable` with strict `move` transfer (the sender's ownership slot is zeroed) but are **not** `Sync`, whereas thread-safe synchronization handles such as `sync.Sender<T>`, `sync.Receiver<T>`, `sync.Published<T>`, `sync.Semaphore`, `sync.CancelToken`, `sync.AtomicI64`, `sync.AtomicBool`, and `net.Waker` declare both `unsafe impl Sendable` and `unsafe impl Sync`.
+- **`unsafe impl Sendable / Sync for Type {}`** (requires `capability unsafe`): required for unchecked overrides (`@resource`, raw pointers, or interior mutability). Movable handle resources such as `TcpStream`, `TcpListener`, `UdpSocket`, `fs.File`, `sqlite.Database`, and `thread.ThreadHandle` have `unsafe impl Sendable` with strict `move` transfer (the sender's ownership slot is zeroed) but are **not** `Sync`, whereas thread-safe synchronization handles such as `sync.Sender<T>`, `sync.Receiver<T>`, `sync.Mutex<T>`, `sync.Condvar`, `sync.Published<T>`, `sync.Semaphore`, `sync.CancelToken`, `sync.AtomicI64`, `sync.AtomicU32`, `sync.AtomicBool`, `sync.Once`, `sync.OnceU64`, `sync.OncePtr`, `sync.OnceCell<T>`, `sync.StaticOnce`, `sync.StaticOnceU64`, `sync.StaticOncePtr`, and `net.Waker` declare both `unsafe impl Sendable` and `unsafe impl Sync`.
 
 Borrows, raw pointers (`ptr`), function values/closures, scratch views,
 `Task<R>`, and unclassified `@resource` or `opaque struct` types are neither
 `Sendable` nor `Sync` and are statically rejected. Strings, payload enums, and
 compound arrays go through dedicated isolated deep cloning so each thread gets
 completely separate allocations with its own reference counting in its arena
-without shared non-atomic counters. All cross-thread primitives in `std.sync`
-(`AtomicI64`, `AtomicBool`, `Semaphore`, `CancelToken`, `channel<T>` with
-`Sender`/`Receiver`, `Published`) and `std.net.Waker` allocate their shared
-state directly from OS pages (`mmap`/`munmap` on macOS/Linux,
-`VirtualAlloc`/`VirtualFree` on `x86_64-windows`) — never from a thread-local
-memory pool.
+without shared non-atomic counters. Cross-thread primitives in `std.sync`
+(`AtomicI64`, `AtomicU32`, `AtomicBool`, `Mutex<T>`, `Condvar`, `Semaphore`,
+`CancelToken`, `channel<T>` with `Sender`/`Receiver`, `Published<T>`, and
+`Once`/`OnceU64`/`OncePtr`/`OnceCell<T>`) allocate their shared state off
+thread-local arenas via a lock-free `SyncSlab` allocator backed by 64 KiB
+page-allocated blocks (ABA-safe free lists for 64 B / 128 B / 256 B slots,
+falling back to direct OS page mappings for larger buffers such as channel rings
+and `std.net.Waker` state) and sleep/wake using OS futexes (`__ulock_wait`/
+`__ulock_wake` on Darwin, `SYS_futex` on Linux/Android) — never from a
+thread-local memory pool. `StaticOnce`, `StaticOnceU64`, and `StaticOncePtr`
+store their state inline for zero-allocation `static` initialization.
 
 The worker may use local borrows, strings, scratch, and allocation in its own
 runtime as well as the capabilities explicitly granted via the scope's
@@ -254,7 +265,7 @@ Invalid capacity (`< 1`), closed or invalid scope at `.join()`, invalid
 `TYPE_DESC_TABLE` index, and errors from `pthread_create` or `pthread_join`
 exit the process with status 112. A failed join does not prove that the worker
 has exited; the error path must therefore neither read nor free its storage.
-Ordinary runtime traps and `panic()` inside a worker follow Dunder 1.0's
+Ordinary runtime traps and `panic()` inside a worker follow Dunder's
 abort-only contract (process exit without stack unwinding or
 `defer`/`dispose`); recoverable errors are returned via `Result<T, E>` and
 cooperative cancellation uses `std.sync.CancelToken` and `std.signal`.
@@ -306,4 +317,4 @@ The precisely identified, uniquely owned record temporary of a full expression
 can be transferred without an extra deep copy within the same runtime. Isolation
 copies on spawn/join are still needed between worker arenas.
 
-[Task program benchmarks](../benchmarks/tasks/README.md) · [Compiler benchmarks](../benchmarks/results.md)
+[Task program benchmarks](../benchmarks/tasks/README.md) · [Benchmark overview](../benchmarks/README.md)

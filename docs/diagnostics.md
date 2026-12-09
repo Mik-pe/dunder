@@ -36,7 +36,7 @@ The compiler provides built-in help at three levels:
   - `dunder <command> --help` and `dunder help <command>` show exact usage and valid flags for the command. (`dunder run prog.ddr -- --help` forwards `--help` to the user program.)
   - On a misspelled command (e.g., `dunder bild`), the closest command is suggested with `did you mean 'build'?`.
 - **Built-in agent skill and language references (`dunder --skill`)**:
-  - `dunder --skill` prints the bundled `SKILL.md` with core Dunder 2.0 guidelines, idioms, and a reference index.
+  - `dunder --skill` prints the bundled `SKILL.md` with core Dunder guidelines, idioms, and a reference index.
   - `dunder --skill <topic>` prints a specific reference (`syntax`, `ownership`, `stdlib`, `concurrency-ffi`, `packages-tooling`), `dunder --skill --list` lists topics, `dunder --skill --all` prints the complete bundle, and `dunder --skill --write [dir]` writes `SKILL.md` and `references/` to disk (default `.agents/skills/dunder`).
 - **In-depth error code explanation (`dunder explain`)**:
   - `dunder explain <CODE>` (e.g., `dunder explain E4003` or case-insensitive `dunder explain e4003`) displays an explanation, broken vs. fixed code examples, and resolution advice.
@@ -73,8 +73,9 @@ The compiler provides built-in help at three levels:
 | `E4005` | Regions & raw pointers | Borrow from a `region` or local scope escapes or reaches a raw pointer (`addr(...)`). |
 | `E5001` | `unsafe` | `unsafe` operation or `unsafe impl Sendable`/`Sync` without `capability unsafe` or an `unsafe` block. |
 | `E5002` | Capabilities | Use of `filesystem`, `network`, `process`, or `stdio` without module capability, manifest grant, or `with (...)`. |
-| `E5003` | FFI & target platform | Invalid C ABI type, `@repr(C)` error, missing `@link` binding, or target-dependent restriction. |
+| `E5003` | FFI & target platform | Invalid C ABI type, `@repr(C)` error, missing `@link` binding, target-dependent restriction, or local shared-library mismatch / missing exported symbol. |
 | `E5004` | Tasks & concurrency | Violation of `Sendable`, `Sync`, `Storable`, or task isolation in `spawn` / `Published<T>`. |
+| `E5005` | `@no_alloc` | Heap allocation or call to a non-`@no_alloc` function inside a `@no_alloc` function or `impl` block. |
 | `E9xxx` | Internal verification | Internal invariant failures in MIR2 (`E9001`) or SSA (`E9100`, `E9101`) that should never occur for user programs. |
 | `W1001` | Warning | Unused local variable. |
 | `W1002` | Warning | Unused import name. |

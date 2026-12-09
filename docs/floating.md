@@ -137,7 +137,7 @@ widened before computation and the result is rounded to `f32`. A module using
 the methods can write `import std.math`. Write `import std.math as _` to load
 the methods without a local module name.
 
-In Dunder 1.0's internal ABI, scalar floating-point arguments and returns pass in
+In Dunder's internal ABI, scalar floating-point arguments and returns pass in
 each target's floating-point registers: `d0`–`d7` and `d0` on ARM64,
 `xmm0`–`xmm7` and `xmm0` on x86-64/Linux (System V), and `xmm0`–`xmm3` (sharing
 positional slots with `rcx`–`r9`) and `xmm0` on x86-64/Windows, with excess
@@ -146,7 +146,7 @@ arguments on the stack. External C calls have a separate
 internal borrowing convention; `move` parameters and resource-owning returns
 transfer ownership.
 
-## Unsigned bit representations, FMA, and FPCR/MXCSR (1.2.0)
+## Unsigned bit representations, FMA, and FPCR/MXCSR
 
 - `x.to_u32_bits() -> u32` and `f32.from_u32_bits(u32) -> f32`, as well as
   `x.to_u64_bits() -> u64` and `f64.from_u64_bits(u64) -> f64` provide direct

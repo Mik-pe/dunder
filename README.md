@@ -101,7 +101,7 @@ suggestions in zsh, add `eval "$(dunder shim zsh)"` to `~/.zshrc`.
 Run `dunder explain <CODE>` (e.g., `dunder explain E4003`) to get an explanation and code example for an error code. [Diagnostics guidelines and error codes](docs/diagnostics.md)
 The same compiler can cross-compile for all targets. [Target platforms and runtimes](docs/targets.md)
 `build --app` packages a program for macOS or iOS as a `.app`.
-[App bundles for macOS](docs/app-bundles.md)
+[App bundles for macOS and iOS](docs/app-bundles.md)
 
 Run `./tools/install.sh` to install the self-built version in
 `$DUNDER_HOME/bin` (default `~/.dunder/bin`).

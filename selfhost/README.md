@@ -16,7 +16,9 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
    resolves dependencies, and selects the target. The [module loader](driver/modules.ddr) resolves
    imports and preserves source locations so errors point to the right file, line,
    and column. For unchanged project builds, the
-   [build receipt](driver/build_receipt.ddr) checks the SHA-256 of the inputs and the compiler.
+   [build receipt](driver/build_receipt.ddr) verifies the compiler identity and
+   input digests (including O(1) `kind == 5` build-ID / head-tail stamps for
+   large native shared libraries).
 2. The [lexer](frontend/lexer.ddr) and [parser](frontend/parser.ddr) build a
    lossless [AST](frontend/ast.ddr) and expand
    [`@derive`](frontend/derive.ddr). On syntax errors, the parser synchronizes to
@@ -47,8 +49,13 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
    [`x86_enc.ddr`](backend/x86_enc.ddr), [`wasm_bytes.ddr`](backend/wasm_bytes.ddr))
    into [`object_module.ddr`](backend/object_module.ddr) and the format emitters
    ([`macho.ddr`](backend/macho.ddr), [`elf.ddr`](backend/elf.ddr),
-   [`pe.ddr`](backend/pe.ddr), [`dwarf.ddr`](backend/dwarf.ddr)). The driver
-   publishes the executable only after a successful build.
+   [`pe.ddr`](backend/pe.ddr), [`archive.ddr`](backend/archive.ddr),
+   [`dwarf.ddr`](backend/dwarf.ddr)). For native shared-library linking and app
+   packaging, [`native_link.ddr`](driver/native_link.ddr) uses the pure sans-I/O
+   [`link_inspect.ddr`](backend/link_inspect.ddr) inspector to verify target
+   architecture and exports, inject auto-RPATHs, and stage local libraries beside
+   the output (or inside `.app` bundles via [`bundle.ddr`](driver/bundle.ddr)).
+   The driver publishes the executable or library only after a successful build.
    [`ssa_fragments.ddr`](backend/ssa_fragments.ddr) provides
    per-function caching via the `ssa_driver` API (CLI `--incremental` still passes
    `""` as `cache_dir` in [`driver.ddr`](driver/driver.ddr) and instead uses

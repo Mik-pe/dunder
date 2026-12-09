@@ -28,13 +28,21 @@ pointer width during type checking as well.
 ## Rebuilding a project and reusing check/run
 
 Regular `dunder build` from a project, `dunder run` (regardless of arguments
-after `--`), and `dunder check` reuse previous results when the compiler, build
-arguments, resolved sources, and embedded resources are identical. The compiler
-rereads the project and checks the SHA-256 of the inputs (and, for `build`/`run`,
-the published binary). A modified or deleted binary is rebuilt. Successful
-builds and runs save a receipt in the user's cache directory under
-`dunder/builds`, and successful `check` runs save a receipt under
-`dunder/checks`. On a cache hit, any warnings are printed again.
+after `--`), and `dunder check` reuse previous results when the compiler
+identity, build arguments, resolved sources, embedded resources, and any
+resolved local shared libraries are identical. The compiler identity uses the
+Mach-O `LC_UUID` on macOS, the ELF `NT_GNU_BUILD_ID` note on Linux (avoiding
+hashing the multi-megabyte compiler binary), or a SHA-256 fallback. On lookup,
+[`build_receipt.ddr`](../selfhost/driver/build_receipt.ddr) checks the SHA-256
+of source inputs and embedded files, validates resolved local shared libraries
+(`-L`/`--link`/`[native].lib_dirs`, including staged copies) in O(1) via their
+size and embedded build ID (`kind == 5` stamps: Mach-O `LC_UUID`, ELF
+`NT_GNU_BUILD_ID`, PE `TimeDateStamp` + `CheckSum`, falling back to full-file
+SHA-256 when absent), and verifies the published output binary. A modified or
+deleted binary or native library triggers a rebuild. Successful builds and runs
+save a receipt in the user's cache directory under `dunder/builds`, and
+successful `check` runs save a receipt under `dunder/checks`. On a cache hit,
+any warnings are printed again.
 
 Builds with `--timings`, `--agent`, `--debug`, `--app`, `--runtime-profile`, or
 `--incremental` (as well as `build` with an explicit source file) run the full
@@ -53,10 +61,10 @@ of the compiler binary). Restored fragments contain pre-generated
 `ObjectModule` parts with rodata, imports, and debug info that do not go
 through the SSA optimizer or ISel a second time.
 
-In Dunder 1.0's CLI driver (`selfhost/driver/driver.ddr`), an empty `cache_dir`
-(`""`) is currently passed to `ssa_driver`, so `--incremental` skips the project
-receipt in `dunder/builds` and performs a full v2 build instead of enabling the
-per-function cache.
+In the current CLI driver (`selfhost/driver/driver.ddr`), an empty `cache_dir`
+(`""`) is still passed to `ssa_driver.native_options`, so `--incremental` skips
+the project receipt in `dunder/builds` and performs a full build instead of
+enabling the per-function fragment cache.
 
 ## Measuring build pipeline phases
 
@@ -68,7 +76,7 @@ including counts of types, functions, and lowered bodies. The flag produces no
 timing output for `run` or `test` and does not report reuse counts.
 
 The `--timings=json` and `--profile-compiler` flags are not yet wired into the
-1.0 driver: `--timings=json` suppresses the text output without producing a
+CLI driver: `--timings=json` suppresses the text output without producing a
 JSON timing report, and `--profile-compiler` only forces single-threaded
 compilation (`--jobs 1`) together with `--timings` (without `compiler_detail`
 or `slowest_mir_functions`, which belonged to the older interface in

@@ -210,15 +210,15 @@ on macOS and Linux. On Windows, these calls return `sys.Status` with error code
 `45` (`IoError.Unsupported` via `.into_result()`).
 `Command::exec` and `Command::spawn` start a new Windows process.
 
-`children.insert(&mut child)` is a fallible
-transfer attempt: success leaves the child in the set and clears the source handle;
-`-1` leaves it unchanged in the caller. This requires a write borrow.
+`children.insert(move child)` transfers ownership of the child into the set and
+returns the slot index, or `-1` if the set is full (dropping the moved child).
 `children.try_insert(move child)` accepts the owner and returns
-`Result<i32, Child>`. `.Ok(slot)` contains the slot in the set. `.Err(child)`
-returns the child process handle to the caller. For result types with an
-empty payload (`Result<T, ()>`), the variant is written without parentheses (`.Ok`
-and `.Err`, respectively), and methods on `Result` are always written with parentheses:
-`.is_ok()`, `.is_err()`, `.unwrap_or(...)`, and `.unwrap_or_default()`.
+`Result<i32, Child>`: `.Ok(slot)` contains the slot in the set, while
+`.Err(child)` returns the child process handle to the caller on failure. For
+result types with an empty payload (`Result<T, ()>`), the variant is written
+without parentheses (`.Ok` and `.Err`, respectively), and methods on `Result` are
+always written with parentheses: `.is_ok()`, `.is_err()`, `.unwrap_or(...)`, and
+`.unwrap_or_default()`.
 `children.poll_io(timeout_ms)` waits for ready I/O and returns
 `Result<i32, sys.IoError>` with the number of ready pipe descriptors from `poll`;
 `children.wait_any(timeout_ms)` (`ChildSet::wait_any`) is an alias with the same return value
@@ -279,17 +279,21 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | Prelude (`runtime/prelude`) | Built-in traits `Ordering` (`Less`, `Equal`, `Greater`), `Eq`, `Ord`, `Hash`, `Display`, `Default`, `ReserveStatus`, generic `Map`/`Set`, `Option<T>` (`Some(T)`, `None` with `is_some`/`is_none`/`unwrap`/`expect`/`unwrap_or`/`unwrap_or_else`/`unwrap_or_default`/`map`/`and_then`/`ok_or`/`ok_or_else`/`?`), `Result<T, E>` (with `is_ok`/`is_err`/`unwrap`/`expect`/`unwrap_err`/`unwrap_or`/`unwrap_or_else`/`unwrap_or_default`/`map`/`map_err`/`and_then`/`ok`/`err`, `.Ok`/`.Err` without parentheses for `()`, and conditional `Eq`/`Ord`/`Hash`/`Display`), and implementations for primitives, `[]T`, and tuples. |
 | `std.cmp` | Trait-generic ordering and bounds: `min<T>`, `max<T>`, `clamp<T>` (`T: Ord + Storable`), `Ordering`/`Eq`/`Ord` (re-exported), and the `Reverse<T>` wrapper type with conditional `Eq`, `Ord`, `Hash`, `Display`, `Default`, and `Sendable`. |
 | `std.array` | `ints`, `strings`, `sum`, and generic algorithms (`reverse`, `sort`, `sort_by`, `is_sorted`, `binary_search`, `contains`, `index_of`, `equal`, `min_index`, `max_index`, `dedup`, `append`, `fill`, `resize`, `resize_with`, `repeat`, `join`) built on `Ord`/`Eq`/`Clone`/`Display`. `sort` and `sort_by` use in-place introsort with heapsort fallback, O(n log n); strings are compared as UTF-8 bytes. |
-| `std.map` | [`Map<K, V>`](#generic-collections) (`K: Hash + Storable`, `V: Storable`) with `Default`, conditional `Eq`, and `Sendable`. |
-| `std.set` | [`Set<K>`](#generic-collections) (`K: Hash + Storable`) built on `Map<K, bool>` with `Default`, conditional `Eq`, and `Sendable`. |
+| `std.map` | [`Map<K, V>`](#generic-collections) (`K: Hash + Storable`, `V: Storable`) using SwissTable-style `ctrl` tags with `get_ref`/`get_mut_ref`/`contains_ref`/`remove_ref`, `entry_or_insert`/`entry_or_insert_with`/`entry_modify_or_insert`/`entry_or_default`, `Default`, conditional `Eq`, `Sendable`, and `Sync`. |
+| `std.set` | [`Set<K>`](#generic-collections) (`K: Hash + Storable`) built on `Map<K, bool>` with `Default`, conditional `Eq`, `Sendable`, and `Sync`. |
+| `std.mem` | Safe ownership-preserving memory utilities behind `&mut T` without requiring `unsafe` at call sites: `swap<T: Storable>`, `replace<T: Storable>`, and `take<T: Default + Storable>`. |
 | `std.hash` | `hash(text)`, `mix`, `combine`, `of<T: Hash + Storable>`, `Hash`, and `Hasher` (with `Default`, `.write_u64`, `.write_i64`, `.write_bytes`, `.write_str`, `.finish`). |
 | `std.text` | `starts_with`, `ends_with`, `find` (`Option<i32>`), `contains`, `replace`, ASCII `lower`/`upper`, `lower_unicode`, `pad_left`/`pad_right`, `split`, `trim`. Padding repeats the pattern until the string reaches the desired number of Unicode scalars. An empty pattern defaults to spaces, and a longer input string keeps its length. |
 | `std.text.view` | Zero-allocation `&str` view helpers: `starts_with`, `ends_with`, `find` (`Option<i32>`), `contains`, `trim_start`, `trim_end`, `trim`, `strip_prefix`, `strip_suffix`, `before`, `after`, `scalar_at`. |
 | `std.path` | Paths without disk I/O. Normalization preserves drive roots such as `C:/` and network shares such as `//server/share`. The module includes `is_absolute`, `join`, `basename`, `dirname`, `extension` (`Option<string>`), `stem`, `with_extension`, and `normalize`. |
 | `std.time` | `monotonic_ns`, `monotonic_ms`, wall clock (`unix_now`, `unix_now_secs`, `unix_now_ms`), `UnixTime`, `DateTime`, `utc_from_unix`, `unix_from_utc`, `format_rfc3339`, `format_rfc3339_ms`, and `format_http_date`. |
 | `std.signal` | Portable signal handling for services (`Signal`: `Int`, `Pipe`, `Term`; `ignore_sigpipe`/`restore_sigpipe`, `install_shutdown_handler`, `shutdown_fd`, `shutdown_requested`, `take_shutdown_signal`, `SignalWatcher`). |
-| `std.sync` | Thread-safe coordination primitives without a shared mutable heap: bounded channels (`channel<T>`, `Sender<T>`, `Receiver<T>`, `TryRecv<T>`, `SendResult<T>`, `Select2<A, B>`, `select2`, `select2_cancel`, `select_ready`, `select_ready_cancel`), updatable frozen snapshots (`Published<T>`, `ReadGuard<T>`), `Semaphore`/`SemaphorePermit`, `CancelToken` (connected to `std.signal`), `AtomicI64`, and `AtomicBool`. |
+| `std.sync` | Thread-safe coordination primitives backed by lock-free `SyncSlab` + OS futexes: bounded channels (`channel<T>`, `Sender<T>`, `Receiver<T>`, `TryRecv<T>`, `SendResult<T>`, `Select2<A, B>`, `select2`, `select2_cancel`, `select_ready`, `select_ready_cancel`), `Mutex<T>` / `@resource(dispose) MutexGuard<T>`, `Condvar`, updatable frozen snapshots (`Published<T>`, `ReadGuard<T>`), `Semaphore`/`SemaphorePermit`, `CancelToken` (connected to `std.signal`), `AtomicI64`, `AtomicU32`, `AtomicBool`, and one-time initialization (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, plus zero-allocation `StaticOnce`, `StaticOnceU64`, `StaticOncePtr`). |
+| `std.thread` | OS thread creation and control (`spawn_raw`, `@resource(dispose) ThreadHandle` with `join`/`detach`, `yield_now`, `sleep_ms`, `sleep_us`, `current_id`, `available_parallelism`). |
+| `std.simd` | 16-byte-aligned 128-bit SIMD vector types (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) lowering to ARM64 NEON / x86-64 SSE with scalar fallbacks on Wasm and Xtensa. |
+| `std.vm` | Virtual memory allocation, page protection (`Prot`), and JIT W^X helpers (`alloc_rw`, `alloc_jit`, `protect`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`, `jit_write_enable`, `icache_invalidate`, `page_size`). |
 | `std.base64` | RFC 4648 Base64 and URL-safe Base64 (`encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`, `DecodeResult`) with strict checks for padding and trailing bits. |
-| `std.bytes` | Packed byte buffers (`[]u8`), `from_text`, `from_i32`, `to_i32`, `append_utf8`, `extend`, `pad`, `zeroed`, zero-filling, little-/big-endian encoding (`append_le`, `append_be`, `set_be`, `u16_le`, `u16_be`, `i16_be`, `u32_le`, `u32_be`, `i32_le`, `i32_be`, `i64_le`, `i64_be`, `u64_le`, `u64_be`), `hex`, `hex_u8`, and checked UTF-8 decoding (`decode`, `decode_range`). |
+| `std.bytes` | Packed byte buffers (`[]u8`), `StringBuilder`, `from_text`, `from_i32`, `to_i32`, `append_utf8`, `append_str`, `extend`, bulk `copy_range`/`copy_within`/`fill_range`/`fill`/`truncate`, `pad`, `zeroed`, `unsafe uninit`, little-/big-endian encoding (`append_le`, `append_be`, `set_be`, `u16_le`, `u16_be`, `i16_be`, `u32_le`, `u32_be`, `i32_le`, `i32_be`, `i64_le`, `i64_be`, `u64_le`, `u64_be`, `read_u16_le`/`read_u32_le`/`read_u64_le`/`read_u16_be`/`read_u32_be`/`read_u64_be`), `hex`, `hex_u8`, and checked UTF-8 decoding (`decode`, `decode_range`). |
 | `std.bytes.utf8` | Streaming UTF-8 prefix decoding (`decode_prefix(&bytes) -> Prefix`). |
 | `std.utf16` | UTF-16 encoding (`append`, `terminated`) for Win32 and FFI strings. |
 | `std.terminal` | Terminal size (`size`, `window_size`), raw mode (`RawMode`), and Unicode cell width (`columns`). |
@@ -301,7 +305,7 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | `std.io` | Stream traits (`Read`, `Write`, `BufRead: Read`, `Seek`), `SeekFrom`, `Line`, capability-gated `Stdin`/`Stdout`/`Stderr` (`capability stdio`), `read_stdin`/`read_stdin_bytes`/`read_stdin_limit`, low-level helpers `fd_read_chunk`/`fd_write_chunk`, and owned wrappers (`BufReader<R>`, `BufWriter<W>` with `FlushError<W>`, `Limited<R>`, `Cursor`, `Empty`, `Sink`) and generic algorithms (`copy`, `copy_limit`, `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`, `is_would_block`). |
 | `std.alloc` | General-purpose allocation API: `AllocError`, `Layout`, `layout_of<T>`, `layout_array<T>`, `Block`, the `RawAllocator` trait (`unsafe fn alloc`/`dealloc`/`alloc_zeroed`/`realloc`), `Global`, `System`, `Capped<A>`, `Stats`, `Tracking<A>`, `Bump<A>`, `OwnedBuf<A>` (`as_bytes`, `io.Write`), `Span`, `Arena<A>`/`FrozenArena<A>` (`freeze_arena`, `read_into_arena`), and generation-safe `Pool<T: Storable>`/`Id<T>`. |
 | `std.net` | Capability-gated TCP and UDP for IPv4/IPv6 (`TcpStream` implements `io.Read` and `io.Write`; `TcpListener`, `TcpStream`, and `UdpSocket` implement `Sendable`), `IpAddr`, `SocketAddr`, `PollSet`, `Waker` (`Sendable`), `StreamSet`, and `resolve`. |
-| `sys` / `std.sys` | macOS, Linux, and Windows files, arguments, byte output, UTF-8 decoding, clock, `sleep_ms`, process ID, `Metadata` (including `is_symlink`, `mode`, `uid`, `gid`, `nlink`, `dev`, `ino`, `mtime`), `IoError` (`Display`/`Eq`/`Hash`, including `Interrupted`, `NoSpace`, `UnexpectedEof`, `WriteZero`, `would_block`, `is_would_block`), `FileKind`, `Status`, low-level FD (`fd_read`/`fd_write`/`fd_close`), and the `unsafe` primitives `memory_zero`, `pool_alloc_try`, `pool_free`, `atomic_*_i64`, `envp`, and `linux_syscall`; see [sys](sys.md). |
+| `sys` / `std.sys` | Native OS files (macOS, iOS, Linux, Android, Windows), arguments, byte output, UTF-8 decoding, clock, `sleep_ms`, process ID, `Metadata` (including `is_symlink`, `mode`, `uid`, `gid`, `nlink`, `dev`, `ino`, `mtime`), `IoError` (`Display`/`Eq`/`Hash`, including `Interrupted`, `NoSpace`, `UnexpectedEof`, `WriteZero`, `would_block`, `is_would_block`), `FileKind`, `Status`, low-level FD (`fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_poll_ptr`/`fd_set_nonblocking`), and the `unsafe` primitives `memory_copy`, `memory_equal`, `memory_zero`, `pool_alloc_try`, `pool_free`, `atomic_*_i64`, `atomic_*_u32`, `atomic_fence`, `icache_invalidate`, `fp_get_*`/`fp_set_*` (`FpRounding`), `envp`, and `linux_syscall`; see [sys](sys.md). |
 | `std.random` | Random bytes from the operating system. `bytes(count)` creates a buffer and `fill(&mut buffer)` fills an existing one. Both return a `Result` with `sys.IoError`. |
 | `std.crypto` | Argon2id, HMAC-SHA256, HKDF-SHA256, constant-time equality, AES-256-GCM, Ed25519 signatures, `zeroize`, and `SecretBytes`. `crypto.random` reads bytes from `std.random`. See [Cryptography](crypto.md). |
 | `std.toml` / `std.toml.tree` | TOML parser (`toml.parse`), DOM tree (`Tree` with `Sendable` and `Default`), and JSON rendering; see [TOML](toml.md). |
@@ -317,7 +321,9 @@ Use `u32(bytes.u32_le(&data, offset))` for a typed 32-bit word
 or `bytes.i32_le(&data, offset)` for a signed bit pattern.
 `wire.Reader.read_u32_le` returns `u32` and advances the read position.
 
-Map and set use open addressing, linear probing, and tombstones.
+Map and set use SwissTable-style open addressing with 7-bit hash control tags
+(`ctrl`), quadratic/triangular probing, tombstones, and dense parallel
+`keys`/`values`/`hashes` arrays.
 Growth and rehashing are Dunder code. Updating an existing map key
 does not change the entry count. `Set.insert` returns true for a new value;
 `remove` returns true when something was removed. The iteration order of
@@ -338,9 +344,14 @@ read of the same borrow after the update causes a compile error.
 an empty separator returns one part with the entire text. `trim` removes ASCII space,
 tab, CR, and LF. `parse.integer`, `parse.hex`, `parse.i64_range`, `parse.u64_range`,
 and `parse.hex_u64_range` return error 1 for syntax and 2 for overflow; both
-`i64` and `u64` bounds are supported. `bytes` also has helpers for searching and buffers
-(`decode_range`, `find_byte`, `find_crlf`, `find_double_crlf`, `equals_text`,
-`equals_ascii_ci`, `extend_range`, `consume_prefix`, `append_decimal`, `append_u64`).
+`i64` and `u64` bounds are supported. `bytes` also has helpers for searching, bulk range edits, and string building
+(`decode_range`, `find_byte`, `find_byte_from`, `find_crlf`, `find_double_crlf`,
+`equals_text`, `equals_ascii_ci`, `append_str`, `extend_range`, `copy_range`,
+`copy_within`, `fill_range`, `fill`, `truncate`, `consume_prefix`,
+`append_decimal`, `append_i64`, `append_u64`, `append_hex_u64*`, and
+`StringBuilder` with `new`/`with_capacity`, `append_str`/`append_string`/
+`append_line`, `append_i64`/`append_i32`/`append_u64`/`append_u32`,
+`append_hex_u64*`, `append_char`, `push_ascii`, `to_string`, and `into_string`).
 `append_u64` appends the unsigned decimal representation to the end of the buffer.
 `bytes.decode(&data)` and `bytes.decode_range(&data, start, end)` return
 `Result<string, sys.IoError>` and can be used with `?`. An empty range
@@ -411,22 +422,30 @@ drop removed owners via the usual cleanup rules. A `.clone()` of the entire
 collection requires cloneable keys and values.
 `Set.take_at(index)` extracts an owned element by its index.
 
-`Map.index_of(key)` returns the entry's index or `-1`. `key_at(index)`
-and `value_at(index)` borrow the entry. `Map.at(key)` borrows the value and
+`Map.index_of(key)` returns the entry's index or `-1` (`find_index(key)`
+returns `Option<i32>`). `key_at(index)`, `value_at(index)`, and
+`value_at_mut(index)` borrow the entry. `Map.at(key)` borrows the value and
 requires the key to exist. `Set.at(index)` borrows the element at the index.
 `Map.with_value(key, f)` passes a read borrow of the value to the callback.
 `Map.update(key, f)` passes a write borrow. Both perform one lookup and call
 the callback once on a hit. On a missing key, the method returns `false` and
 skips the callback. This also works when the value is a unique resource.
-`Map.get_ref(key)` returns `.Some(&value)` on a hit and `.None` on a miss.
-The borrow belongs to the table and also works for unique resources.
+`Map.get_ref(key)` returns `Option<&V>` (`.Some(&value)` on a hit, `.None` on a
+miss) and `Map.get_mut_ref(&key)` returns `Option<&mut V>`; `contains_ref(&key)`
+and `remove_ref(&key)` likewise accept `&K` directly without copying or moving
+the key. The returned borrows belong to the table and also work for unique
+resources. For single-lookup insert-or-update patterns, `Map` provides
+`entry_or_insert(move key, move value) -> &mut V`,
+`entry_or_insert_with(move key, make) -> &mut V`,
+`entry_modify_or_insert(move key, modify, move value) -> &mut V`, and
+`entry_or_default(move key) -> &mut V` (when `V: Default`).
 `Map.get(key)` returns an owned `Option<V>` and requires `V: Clone`.
 `at_mut` and `get_mut` return a direct write borrow and require an existing key.
 `Map.get_or(key, move fallback)` and `Map.get_or_default(key)` (for `V: Default + Clone`)
 return a clone of the value or a fallback/default value for a missing key.
-`Map.keys()` and `Set.values()` clone all stored keys into a new array.
+`Map.keys()`, `Map.values()`, and `Set.values()` clone stored entries into a new array.
 Both `Map` and `Set` implement `Default`, `Eq` (when key/value are `Eq`), and
-conditional `Sendable`.
+conditional `Sendable` and `Sync`.
 Writing to the collection requires all borrows to have ended. Use the range
 `0..len()` to read entries in current order. Removal may swap
 the last remaining entry with the removed entry.
@@ -530,15 +549,17 @@ elements and checks each element's type. A custom encoder can call
 ## Bit operations
 
 Integers have explicit `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`,
-and `.shr` (as well as `.min`, `.max`, `.clamp`, `.rotate_left`, `.rotate_right`,
-`.swap_bytes`, `.reverse_bits`, `.leading_zeros`, `.trailing_zeros`,
-`.count_ones`, and `.count_zeros`). The shift count is converted to the receiver's
-integer type and masked directly by hardware (no 103 trap); on native targets
-`.shr` is a logical right shift, whereas Wasm uses an arithmetic right shift for
-signed integers. `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul` (as well as
-`.saturating_add`, `.saturating_sub`, `.saturating_mul`) select wrapping
-and saturating semantics explicitly; ordinary arithmetic retains its
-overflow checks. Byte encoding and SHA-256 dogfood these operations.
+`.shr`, and (for signed integers) `.ashr` (as well as `.min`, `.max`, `.clamp`,
+`.rotate_left`, `.rotate_right`, `.swap_bytes`, `.reverse_bits`,
+`.leading_zeros`, `.trailing_zeros`, `.count_ones`, and `.count_zeros`). The
+shift count is converted to the receiver's integer type and masked directly by
+hardware (no 103 trap); `.shr` is a logical (unsigned) right shift across all
+targets (including WebAssembly), whereas `.ashr` performs an explicit arithmetic
+(sign-extending) right shift on signed integers. `.wrapping_add`,
+`.wrapping_sub`, `.wrapping_mul` (as well as `.saturating_add`,
+`.saturating_sub`, `.saturating_mul`) select wrapping and saturating semantics
+explicitly; ordinary arithmetic retains its overflow checks. Byte encoding and
+SHA-256 use these operations.
 
 ## Streams and standard input
 
@@ -611,20 +632,26 @@ In `for item in &mut values`, `item` is an exclusive borrow of the current
 array element. The loop can write through the borrow and use `break` or
 `continue`. The array's storage remains locked until the end of the loop.
 
-## Low-level system modules (1.2.0)
+## Low-level system modules
 
 - **`std.simd`**: 16-byte-aligned 128-bit vectors (`V128`, `F32x4`,
   `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) with arithmetic, FMA,
   square root, min/max, `round_to_f32()`, byte swaps, saturating byte operations,
-  and `swizzle`.
-- **`std.vm`**: virtual memory and JIT memory management (`alloc_rw`,
-  `alloc_jit`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`,
+  and `swizzle` (hardware NEON on ARM64, SSE on x86-64, scalar fallback on Wasm
+  and Xtensa).
+- **`std.vm`**: virtual memory and JIT memory management (`Prot`, `alloc_rw`,
+  `alloc_jit`, `protect`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`,
   `jit_write_enable`, `icache_invalidate`, `page_size`).
-- **`std.thread`**: threads on top of OS thread APIs (`spawn_raw`, `ThreadHandle`,
-  `join`, `detach`, `yield_now`, `sleep_ms`, `sleep_us`, `current_id`,
+- **`std.thread`**: OS threads (`spawn_raw`, `@resource(dispose) ThreadHandle`
+  with `join`/`detach`, `yield_now`, `sleep_ms`, `sleep_us`, `current_id`,
   `available_parallelism`).
-- **`std.sync`**: `AtomicU32`, `Mutex`, and `Condvar` in addition to the existing
-  `AtomicI64`, `AtomicBool`, `Semaphore`, and channels.
+- **`std.sync`**: `AtomicU32`, `Mutex<T>` / `@resource(dispose) MutexGuard<T>`,
+  `Condvar`, and one-time initialization (`Once`, `OnceU64`, `OncePtr`,
+  `OnceCell<T>`, `StaticOnce`, `StaticOnceU64`, `StaticOncePtr`) in addition to
+  `AtomicI64`, `AtomicBool`, `Semaphore`, `CancelToken`, `Published<T>`, and
+  channels.
+- **`std.mem`**: safe ownership-preserving `swap`, `replace`, and `take` behind
+  `&mut T`.
 - **`sys`**: `atomic_*_u32`, `atomic_fence`, `icache_invalidate`, and
-  `fp_get_control`/`fp_set_control`/`fp_set_flush_to_zero`/`fp_set_rounding`
-  (`FpRounding`).
+  `fp_get_control`/`fp_set_control`/`fp_get_flush_to_zero`/`fp_set_flush_to_zero`/
+  `fp_get_rounding`/`fp_set_rounding` (`FpRounding`).

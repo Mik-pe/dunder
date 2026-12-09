@@ -3,7 +3,7 @@
 The target for the default profile is at least 100,000 source lines per second
 on a clean build and competitive runtime performance with safety checks enabled.
 Use the same compiler revision and profile for both measurements.
-[Benchmark tools](../benchmarks/README.md) · [Project builds on Apple M5 on November 25](../benchmarks/compiler/2026-11-25-project-builds/README.md) · [Dated results](../benchmarks/results.md)
+[Benchmark tools](../benchmarks/README.md) · [Incremental compilation](incremental.md) · [Code generation and SSA optimization](optimization.md)
 
 ## From command to finished ARM64 binary
 
@@ -56,10 +56,12 @@ directory. First, the return value in a private function with one caller is
 changed. Next, a small private function that can be inlined into 50 callers is
 changed. Each round uses new return values. A modified struct layout is
 compared byte-for-byte with a clean build of the same sources. Locked
-dependency sources may remain in Dunder's Git directory. *(In Dunder 1.0.0, the
-`unchanged` case reuses the project receipt in `build_receipt.ddr`, while
-`private-edit` and `private-inline-edit` perform full rebuilds until the
-per-function cache is wired into the CLI.)*
+dependency sources may remain in Dunder's Git directory. *(Unchanged project
+builds reuse the verified receipt in `build_receipt.ddr` — including O(1)
+compiler-identity and native-library stamps — while `private-edit` and
+`private-inline-edit` run the full parallel pipeline with shared linear-scan
+register allocation and NEON/SSE2/AVX2 auto-vectorization until the
+per-function fragment cache in `ssa_fragments.ddr` is wired into the CLI.)*
 
 ## What it means to compete with C and C++
 

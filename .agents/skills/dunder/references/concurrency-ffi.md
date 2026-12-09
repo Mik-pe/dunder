@@ -1,4 +1,4 @@
-# Dunder Concurrency (`task scope`, `std.sync`) & FFI Reference (2.0.0)
+# Dunder Concurrency (`task scope`, `std.sync`) & FFI Reference (2.3.0)
 
 ## Structured concurrency (`task scope`)
 
@@ -45,7 +45,7 @@ fn run_batch(jobs: []Job, prefix: string) -> i64 {
   - `@resource`, raw pointers, or interior mutability: requires `capability unsafe` and `unsafe impl Sendable for T {}` / `unsafe impl Sync for T {}`.
 - `task scope` is supported on native targets (not Wasm or `--runtime-profile`).
 
-## `std.sync` primitives (2.0.0: futex + `SyncSlab`, 0-FD channels)
+## `std.sync` primitives (futex + `SyncSlab`, 0-FD channels)
 
 ```dunder
 import std.sync as sync

@@ -47,9 +47,34 @@ const ZEROS: [u8; LIMIT] = [0; LIMIT]
 ```
 
 Integer constants can also specify the length in fixed-size array types such as
-`[u8; LIMIT]`. Constant arrays are built at compile time and shared as
+`[u8; LIMIT]`, and compile-time layout queries (`size_of(T)`, `align_of(T)`,
+and `offset_of(T, field)`) can be evaluated directly inside `const`
+expressions. Constant arrays are built at compile time and shared as
 read-only data without allocating a new array on each call. `@resource` types
 and runtime-dependent expressions are not allowed in `const`.
+
+### Module-level static storage
+
+Module-level zero-initialized static variables are declared with `static` or
+`static mut` (and exported with `pub static` / `pub static mut`):
+
+```dunder
+import std.sync as sync
+
+static INIT: sync.StaticOnce = sync.StaticOnce::new()
+static mut COUNTER: i64 = 0
+```
+
+- Static types must be statically storable (no heap allocations, borrows, or
+  `@resource`/`dispose` types).
+- Initializers must be zero-initialized (`0`, `false`, `zeroed()`, an all-zero
+  literal, or a zero-init constructor such as `sync.StaticOnce::new()`; calling
+  `zeroed()` on an `opaque` static requires `capability unsafe` or a safe
+  constructor).
+- Immutable `static` items require a `Sync` type (`E4004`) and can be read from
+  safe code without `unsafe` (they cannot be assigned to or mutably addressed).
+- Reading, writing, or taking the address of a `static mut` item requires an
+  `unsafe` block (in a module with `capability unsafe`).
 
 ## Types and expressions
 
@@ -105,8 +130,12 @@ zero exits with 102. Out-of-bounds array indices exit with 103, and a failed
 `assert` exits with 104. Converting from `i32` to a payloadless enum checks
 declared values and exits with 108 for unknown values; see
 [enums and match](enums.md). These rules also apply to optimized builds. For
-explicit wrapping arithmetic, the methods `.wrapping_add`, `.wrapping_sub`, and
-`.wrapping_mul` are provided (there are no wraparound infix operators).
+explicit wrapping or saturating arithmetic, the methods `.wrapping_add`,
+`.wrapping_sub`, `.wrapping_mul`, `.saturating_add`, `.saturating_sub`, and
+`.saturating_mul` are provided (there are no wraparound infix operators). Bit
+operations use `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`
+(logical right shift on all targets), and `.ashr` (arithmetic sign-extending
+right shift on signed integers).
 
 ### Assertions
 
@@ -385,7 +414,7 @@ read in `defer` keeps the borrow alive along every exit path (`return`, `?`,
 mutated; an element borrow locks the entire array. Moves, `replace`, and
 conflicting writes to borrowed storage are rejected. Origins behind `&mut T` are
 invariant, and overwriting stored borrow fields via an `&mut` function parameter
-is forbidden in 1.0.
+is forbidden.
 
 Temporary expressions may be borrowed directly in a call, such as `read(&f())`
 and `sum(&[1, 2])`, and are kept alive until the call completes. They may not
@@ -651,11 +680,32 @@ immediately drops the owner of the skipped component.
 `fn main()` runs at program startup and exits with code 0. With
 `fn main() -> i32`, the return value is used as the process's exit code. For
 example, `return 7` yields exit code 7, including through `dunder run`.
-`dunder build` and `dunder run` require an entry point in the root file.
+Executable builds (`dunder build` with default `kind = "bin"`, and `dunder run`)
+require `fn main()` in the root file. Library builds (`dunder build --staticlib`
+or `--dylib`, or `kind = "staticlib" | "dylib"` in `dunder.toml`) require no
+`main` and instead export concrete `@export("...") extern "C" fn` or
+`extern "system" fn` symbols.
 `dunder check` can also check a library module without `main`. A regular
 function without `->` returns `()`; it may use `return` without a value or
 reach the end of its body. A function with a return type must return a value of
 the matching type on all paths according to the rule above.
+
+### Function attributes
+
+- `@inline`, `@inline(always)`, and `@inline(never)` control inlining hints on
+  functions and `impl` methods.
+- `@no_alloc` statically enforces (`E5005`) that a function, method, or `impl`
+  block performs no heap allocation: non-empty `[]T` literals, string `+`,
+  escaping capturing closures, allocating intrinsics/methods, `task scope`,
+  unverified indirect calls, and calls to functions or `dispose` cleanups not
+  also marked `@no_alloc` are rejected at compile time (pre-reserved buffers
+  with `.try_push(val)` are permitted).
+- `@export("c_symbol")` exports a concrete `extern "C" fn` or
+  `extern "system" fn` with C-ABI compatible parameters and return type for
+  `--staticlib` and `--dylib` builds (requires `capability unsafe`).
+- `@requires(...)` attaches module capability requirements, and `@thread_safe`
+  certifies an `unsafe`/FFI function for `task scope` workers (see
+  [FFI](ffi.md) and [Isolated tasks](tasks.md)).
 
 `dunder run [file.ddr]` builds and runs the new binary. Build diagnostics go to
 stderr and the program's stdout is preserved. A compilation error never launches
@@ -1169,8 +1219,7 @@ one rune and `"e\u{301}"` has two; the strings compare unequal. Grapheme cluster
 iteration (UAX #29) and Unicode lowercase are available in
 [`std.text`](standard.md#modules) (`std.text.graphemes` and
 `std.text.lower_unicode`), whereas normalization, full case folding, and general
-Unicode classification are not yet supported. The dogfood word counter only
-recognizes the whitespace characters explicitly listed in its Dunder source.
+Unicode classification are not yet supported.
 
 Literals reside in the program image. Dynamic strings share a memory pool with
 arrays and are freed when the last owner disappears. Concatenation, slicing, and
@@ -1194,13 +1243,15 @@ C-ABI enums. Static C and UTF-16 string literals are written `c"..."`
 use `unsafe fn` (also in `trait` and `impl Trait for Type`), `unsafe { ... }`,
 `unsafe impl Sendable` / `unsafe impl Sync`,
 `addr_of(&place)` / `addr_of(&mut place)`, `bytes_view(&owner, base, length)`,
-`@link(...) extern "<abi>" { ... }` (including variadic `...` parameters and
-`static`/`static mut` data symbols), as well as top-level callbacks with
-`extern "<abi>" fn` and `Option<extern "<abi>" fn(...)>`.
+`@link(...) extern "<abi>" { ... }` (including `"C"` and `"system"` calling
+conventions, variadic `...` parameters, and `static`/`static mut` data symbols),
+`@export("name")` C-ABI entry points, module-level `static mut`, as well as
+top-level callbacks with `extern "<abi>" fn` and `Option<extern "<abi>" fn(...)>`.
 `capability filesystem`, `network`, `process`, and `stdio` govern access to
 delegable OS handles (all `sys.fd_*` as well as `sys.net_read`,
-`sys.net_write`, `sys.net_poll`, and `sys.net_close` in `std.sys` are
-`unsafe fn`). `@resource(dispose)` supports the cleanup method
+`sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`,
+`sys.net_set_nodelay`, `sys.net_shutdown_write`, and `sys.net_close` in
+`std.sys` are `unsafe fn`). `@resource(dispose)` supports the cleanup method
 `fn dispose(&self)` or `fn dispose(&mut self)`; destructuring a
 `@resource(dispose)` struct is rejected in safe code and allowed only inside
 `unsafe { ... }` in the declaring module. A `pub opaque struct` exposes the type

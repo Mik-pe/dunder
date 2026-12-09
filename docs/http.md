@@ -14,11 +14,17 @@ Import them with `import http` and `import http_client`. Network access requires
 [HTTP server package](../packages/http/) · [HTTP client package](../packages/http_client/)
 
 `http.read_request(&stream, max_body, timeout_ms)` reads a complete HTTP/1.0 or
-HTTP/1.1 request. The result contains `ok`, `status`, `error`, `method`,
-`target`, parallel `header_names`/`header_values`, and binary `body`. Header
-names are normalized to lowercase. `http.header(&request, name)` retrieves a
-value with that name, and `http.headers(&request, name)` returns all matching
-values in order.
+HTTP/1.1 request and returns an opaque `http.Request` value. Inspect it through
+its methods: `.ok()`, `.status()`, `.error()`, `.method()` / `.method_str()`,
+`.target()` / `.target_str()`, `.body()` / `.body_mut()`, `.raw_head()`,
+`.set_body(move body)`, `.append_body(&data)`, and `.set_error(status, move message)`.
+Headers are stored as byte spans over `raw_head` and matched ASCII
+case-insensitively via `.has_header(name)`, `.header(name)`, `.header_str(name)`,
+`.header_bytes(name)`, `.headers(name)`, `.header_count()`,
+`.header_name_at(index)`, and `.header_value_at(index)` (free functions
+`http.header(&request, name)`, `http.headers(&request, name)`, and
+`http.has_header(&request, name)` are also provided, along with
+`Request::from_parts(...)` and `Request::failed(status, move message)`).
 
 A server that needs to choose a limit or stream after inspecting the path calls
 `http.read_head(&stream, timeout_ms)` first. It consumes exactly the header
@@ -78,15 +84,35 @@ provided without a built-in router: `percent_encode` / `percent_decode` /
 `escape_html`. The module still includes no router or authorization policy.
 [HTTP and web tests](../tests/suites/test_http_web.ddr)
 
-`http_client.request(method, url, &names, &values, &body, timeout_ms, max_bytes)`
-returns `Response { ok, status, transport_code, body, error }`. `ok` applies to
-the transport; an HTTP 404 is a transport-level successful response with
-`status == 404`. The caller chooses how application status should be handled. The
-response body is binary, and its limit is checked before the callback appends
-more bytes. `transport_code` is the libcurl code (for example, 7 for failed
-connection, 28 for timeout, and 42 for aborted); successful HTTP transport and
-local validation errors have code 0. Classify transport errors using this code,
-not the OS-dependent message text.
+For ergonomic requests and connection reuse, `http_client` provides `Client`,
+`Request`, `HttpClientError` (`.code()`, `.message()`, `Display`, `Eq`), and
+one-shot `get`/`post` shorthands — all returning `Result<Response, HttpClientError>`:
+
+- `http_client.get(url)` and `http_client.post(url, &body)` perform one-shot
+  requests with default limits (30 s timeout, 16 MiB maximum response size).
+- `http_client.Request` builds custom requests via `Request::new(method, url)`,
+  `Request::get(url)`, `Request::post(url, move body)`, `.header(name, value)`,
+  `.headers(move names, move values)`, `.with_body(move body)`,
+  `.timeout(timeout_ms)`, `.max_response_bytes(max_bytes)`, and
+  `.ca_bundle_path(ca_bundle)`.
+- `http_client.Client` is a `@resource(dispose)` handle that reuses an
+  underlying libcurl easy handle across requests (resetting per-request options
+  between calls): `Client::new() -> Result<Client, HttpClientError>`,
+  `.request(&req)`, `.request_monitored(&req, monitor)`, `.get(url)`,
+  `.post(url, &body)`, and `.close()`.
+
+Lower-level free functions `http_client.request(method, url, &names, &values,
+&body, timeout_ms, max_bytes)` (as well as `request_with_ca`,
+`request_monitored`, and `request_monitored_with_ca`) return
+`Response { ok, status, transport_code, body, error }` directly. `ok` applies to
+the transport (and maps to `.Ok(resp)` in the `Result`-returning APIs); an HTTP
+404 is a transport-level successful response with `status == 404`. The caller
+chooses how application status should be handled. The response body is binary,
+and its limit is checked before the callback appends more bytes.
+`transport_code` is the libcurl code (for example, 7 for failed connection, 28
+for timeout, and 42 for aborted); successful HTTP transport and local validation
+errors have code 0. Classify transport errors using this code (or
+`HttpClientError.code()`), not the OS-dependent message text.
 
 The client uses the system's libcurl, verifies TLS certificates and hostnames,
 allows only HTTP/HTTPS, and does not follow redirects. A connection has at most
