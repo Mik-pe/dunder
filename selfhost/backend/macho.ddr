@@ -11,11 +11,18 @@ pub struct MachoConfig {
     rpaths: []string,
     entitlements: string,
     identifier: string,
+    install_name: string,
     overrides: []imports.LibraryOverride,
 }
 
+pub struct DylibExport {
+    name: string,
+    offset: i32,
+    size: i32,
+}
+
 pub fn default_config() -> MachoConfig {
-    MachoConfig { platform: target.MACOS, rpaths: [], entitlements: "", identifier: "dunder", overrides: [] }
+    MachoConfig { platform: target.MACOS, rpaths: [], entitlements: "", identifier: "dunder", install_name: "", overrides: [] }
 }
 
 const IOS_MINIMUM_MAJOR: i32 = 17
@@ -175,9 +182,9 @@ fn append_directory_with_entitlements(output: &mut []u8, signature_offset: i32, 
     bytes.extend(&mut output, &signature)
 }
 
-fn section(output: &mut []u8, label: string, seg: string, offset: i32, size: i32, code: bool) {
+fn section_vm(output: &mut []u8, label: string, seg: string, vm: i64, offset: i32, size: i32, code: bool) {
     name(&mut output, label); name(&mut output, seg)
-    bytes.append_le(&mut output, 4294967296 + i64(offset), 8)
+    bytes.append_le(&mut output, vm + i64(offset), 8)
     bytes.append_le(&mut output, i64(size), 8)
     bytes.append_le(&mut output, i64(offset), 4)
     if code {
@@ -186,6 +193,10 @@ fn section(output: &mut []u8, label: string, seg: string, offset: i32, size: i32
     } else {
         bytes.append_le(&mut output, 3, 4); bytes.pad(&mut output, 24)
     }
+}
+
+fn section(output: &mut []u8, label: string, seg: string, offset: i32, size: i32, code: bool) {
+    section_vm(&mut output, label, seg, 4294967296, offset, size, code)
 }
 
 fn dwarf_section(output: &mut []u8, label: string, vmaddr: i64, offset: i32, size: i32) {
@@ -318,7 +329,8 @@ pub fn image_debug_using(text: &[]u8, dbg: &dwarf.Bundle, signer: &Signer) -> []
     out
 }
 
-fn build_chained_fixups(specs: &[]imports.SymbolSpec, table: &imports.LibraryTable, seg_count: i32, got_seg_index: i32, got_off: i32, got_seg_size: i32) -> []u8 {
+fn build_chained_fixups_starts(specs: &[]imports.SymbolSpec, table: &imports.LibraryTable, seg_count: i32,
+                               got_seg_index: i32, got_off: i32, page_starts: &[]i32) -> []u8 {
     page := code_page_bytes()
     mut sym_pool: []u8 = [0]
     mut sym_offs: []i32 = []
@@ -340,7 +352,7 @@ fn build_chained_fixups(specs: &[]imports.SymbolSpec, table: &imports.LibraryTab
 
     starts_offset := 32
     got_seg_info_rel := align(4 + seg_count * 4, 8)
-    page_count := got_seg_size / page
+    page_count := page_starts.len
     seg_info_size := align(22 + page_count * 2, 4)
     starts_len := align(got_seg_info_rel + seg_info_size, 8)
     imports_offset := starts_offset + starts_len
@@ -374,8 +386,8 @@ fn build_chained_fixups(specs: &[]imports.SymbolSpec, table: &imports.LibraryTab
     bytes.append_le(&mut out, i64(got_off), 8)
     bytes.append_le(&mut out, 0, 4) // max_valid_pointer
     bytes.append_le(&mut out, i64(page_count), 2)
-    for _ in 0..page_count {
-        bytes.append_le(&mut out, 0, 2) // first fixup on each GOT page is at offset 0
+    for p in 0..page_count {
+        bytes.append_le(&mut out, i64(page_starts[p]), 2)
     }
     bytes.pad(&mut out, imports_offset - out.len)
 
@@ -400,6 +412,15 @@ fn build_chained_fixups(specs: &[]imports.SymbolSpec, table: &imports.LibraryTab
     bytes.extend(&mut out, &sym_pool)
     while out.len % 8 != 0 { out.push(0) }
     out
+}
+
+fn build_chained_fixups(specs: &[]imports.SymbolSpec, table: &imports.LibraryTable, seg_count: i32, got_seg_index: i32, got_off: i32, got_seg_size: i32) -> []u8 {
+    page := code_page_bytes()
+    page_count := got_seg_size / page
+    mut starts: []i32 = []
+    starts.reserve(page_count)
+    for _ in 0..page_count { starts.push(0) }
+    build_chained_fixups_starts(&specs, &table, seg_count, got_seg_index, got_off, &starts)
 }
 
 fn dynamic_commands_size(table: &imports.LibraryTable, config: &MachoConfig, has_got: bool, has_data: bool, has_debug: bool, has_symbols: bool) -> i32 {
@@ -660,6 +681,696 @@ pub fn dynamic_storage_debug_configured(text: &[]u8, specs: &[]imports.SymbolSpe
                                         sites: &[]i32, slots: &[]i32, globals: i32,
                                         dbg: &dwarf.Bundle, config: &MachoConfig, signer: &Signer) -> []u8 {
     build_dynamic_image(&text, &specs, &sites, &slots, globals, true, false, &dbg, &config, &signer)
+}
+
+fn str_lt_ascii(a: &string, b: &string) -> bool {
+    lim := if a.len < b.len { a.len } else { b.len }
+    for i in 0..lim {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len < b.len
+}
+
+fn uleb128_len(mut v: u64) -> i32 {
+    mut n := 1
+    while v >= 128 {
+        v = v.shr(7)
+        n += 1
+    }
+    n
+}
+
+fn append_uleb128(out: &mut []u8, mut v: u64) {
+    while true {
+        mut b := u8(v.bit_and(127))
+        v = v.shr(7)
+        if v != 0 { b = u8(i32(b).bit_or(128)) }
+        out.push(b)
+        if v == 0 { break }
+    }
+}
+
+struct ExportTrieNode {
+    is_terminal: bool,
+    sym_offset: u64,
+    edge_labels: []string,
+    edge_children: []i32,
+}
+
+fn trie_node_size(node: &ExportTrieNode, node_offs: &[]i32) -> i32 {
+    mut sz := 0
+    if node.is_terminal {
+        payload_len := uleb128_len(0) + uleb128_len(node.sym_offset)
+        sz += uleb128_len(u64(payload_len)) + payload_len
+    } else {
+        sz += 1
+    }
+    sz += 1 // child count byte
+    for i in 0..node.edge_labels.len {
+        sz += node.edge_labels[i].len + 1 + uleb128_len(u64(node_offs[node.edge_children[i]]))
+    }
+    sz
+}
+
+fn build_exports_trie(exports: &[]DylibExport, text_off: i32) -> []u8 {
+    if exports.len == 0 { return [0, 0, 0, 0, 0, 0, 0, 0] }
+    // Sort exports by C symbol name (ASCII)
+    mut order: []i32 = []
+    order.reserve(exports.len)
+    for i in 0..exports.len { order.push(i) }
+    for i in 1..order.len {
+        mut j := i
+        while j > 0 && str_lt_ascii(&exports[order[j]].name, &exports[order[j - 1]].name) {
+            order.swap(j - 1, j)
+            j -= 1
+        }
+    }
+
+    mut nodes: []ExportTrieNode = [ExportTrieNode { is_terminal: false, sym_offset: 0, edge_labels: [], edge_children: [] }]
+    for k in 0..order.len {
+        ex := &exports[order[k]]
+        sym := "_" + ex.name
+        sym_off := u64(text_off + ex.offset)
+        mut cur := 0
+        mut pos := 0
+        while pos < sym.len {
+            rem := sym[pos..sym.len]
+            mut match_ei := -1
+            for ei in 0..nodes[cur].edge_labels.len {
+                if nodes[cur].edge_labels[ei].len > 0 && nodes[cur].edge_labels[ei][0] == rem[0] {
+                    match_ei = ei; break
+                }
+            }
+            if match_ei < 0 {
+                cid := nodes.len
+                nodes.push(ExportTrieNode { is_terminal: true, sym_offset: sym_off, edge_labels: [], edge_children: [] })
+                nodes[cur].edge_labels.push(move rem)
+                nodes[cur].edge_children.push(cid)
+                break
+            }
+            lbl := nodes[cur].edge_labels[match_ei].clone()
+            child := nodes[cur].edge_children[match_ei]
+            lim := if lbl.len < rem.len { lbl.len } else { rem.len }
+            mut lcp := 0
+            while lcp < lim && lbl[lcp] == rem[lcp] { lcp += 1 }
+            if lcp == lbl.len {
+                if lcp == rem.len {
+                    nodes[child].is_terminal = true
+                    nodes[child].sym_offset = sym_off
+                    break
+                }
+                cur = child
+                pos += lcp
+            } else {
+                prefix := lbl[0..lcp]
+                suffix_old := lbl[lcp..lbl.len]
+                mid := nodes.len
+                if lcp == rem.len {
+                    nodes.push(ExportTrieNode {
+                        is_terminal: true, sym_offset: sym_off,
+                        edge_labels: [suffix_old], edge_children: [child],
+                    })
+                } else {
+                    suffix_new := rem[lcp..rem.len]
+                    leaf := mid + 1
+                    mut ml: []string = []
+                    mut mc: []i32 = []
+                    if suffix_old[0] < suffix_new[0] {
+                        ml.push(move suffix_old); mc.push(child)
+                        ml.push(move suffix_new); mc.push(leaf)
+                    } else {
+                        ml.push(move suffix_new); mc.push(leaf)
+                        ml.push(move suffix_old); mc.push(child)
+                    }
+                    nodes.push(ExportTrieNode { is_terminal: false, sym_offset: 0, edge_labels: move ml, edge_children: move mc })
+                    nodes.push(ExportTrieNode { is_terminal: true, sym_offset: sym_off, edge_labels: [], edge_children: [] })
+                }
+                nodes[cur].edge_labels[match_ei] = prefix
+                nodes[cur].edge_children[match_ei] = mid
+                break
+            }
+        }
+    }
+
+    mut node_offs: []i32 = []
+    node_offs.reserve(nodes.len)
+    for _ in 0..nodes.len { node_offs.push(0) }
+    mut changed := true
+    mut total_size := 0
+    while changed {
+        changed = false
+        mut cursor := 0
+        for ni in 0..nodes.len {
+            if node_offs[ni] != cursor {
+                node_offs[ni] = cursor
+                changed = true
+            }
+            cursor += trie_node_size(&nodes[ni], &node_offs)
+        }
+        total_size = cursor
+    }
+
+    mut out: []u8 = []
+    out.reserve(align(total_size, 8))
+    for ni in 0..nodes.len {
+        n := &nodes[ni]
+        if n.is_terminal {
+            payload_len := uleb128_len(0) + uleb128_len(n.sym_offset)
+            append_uleb128(&mut out, u64(payload_len))
+            append_uleb128(&mut out, 0) // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+            append_uleb128(&mut out, n.sym_offset)
+        } else {
+            out.push(0)
+        }
+        out.push(u8(n.edge_labels.len))
+        for ei in 0..n.edge_labels.len {
+            bytes.append_utf8(&mut out, n.edge_labels[ei].clone())
+            out.push(0)
+            append_uleb128(&mut out, u64(node_offs[n.edge_children[ei]]))
+        }
+    }
+    assert(out.len == total_size)
+    while out.len % 8 != 0 { out.push(0) }
+    out
+}
+
+fn dylib_install_name(config: &MachoConfig) -> string {
+    if config.install_name != "" { return config.install_name.clone() }
+    "@rpath/libdunder.dylib"
+}
+
+fn dylib_commands_size(table: &imports.LibraryTable, config: &MachoConfig, has_rel_ro: bool, has_got: bool,
+                       has_data: bool, has_debug: bool) -> i32 {
+    has_dc := has_rel_ro || has_got
+    id_name := dylib_install_name(&config)
+    // Base: __TEXT (72+80=152) + __LINKEDIT (72) + LC_ID_DYLIB + LC_BUILD_VERSION (24) + LC_UUID (24) +
+    //       LC_DYLD_EXPORTS_TRIE (16) + LC_SYMTAB (24) + LC_DYSYMTAB (80) + LC_CODE_SIGNATURE (16) = 408 + LC_ID_DYLIB
+    mut commands := 408 + align(25 + id_name.len, 8)
+    if has_dc {
+        nsects := (if has_rel_ro { 1 } else { 0 }) + (if has_got { 1 } else { 0 })
+        // __DATA_CONST (72 + 80*nsects) + LC_DYLD_CHAINED_FIXUPS (16)
+        commands += 72 + 80 * nsects + 16
+    }
+    if has_data { commands += 152 } // __DATA (72+80)
+    if has_debug { commands += 392 } // __DWARF (72 + 4*80)
+    for lib in &table.names { commands += align(25 + lib.len, 8) }
+    for rp in &config.rpaths { commands += align(13 + rp.len, 8) }
+    commands
+}
+
+pub fn dylib_text_offset_for_opts(specs: &[]imports.SymbolSpec, has_rel_ro: bool, globals: i32,
+                                  has_debug: bool, config: &MachoConfig) -> i32 {
+    table := imports.resolve_table(&specs, config.platform, .Glibc, &config.overrides)
+    commands := dylib_commands_size(&table, &config, has_rel_ro, specs.len > 0, globals > 0, has_debug)
+    align(32 + commands, code_page_bytes())
+}
+
+pub fn dylib_image_configured(text: &[]u8, text_only_len: i32, rodata_offset: i32, data: &[]u8, globals: i32,
+                              specs: &[]imports.SymbolSpec, sites: &[]i32, slots: &[]i32,
+                              exports: &[]DylibExport, rel_ro_offs: &[]i32, rel_ro_targets: &[]i64,
+                              has_debug: bool, has_symbols: bool, dbg: &dwarf.Bundle,
+                              config: &MachoConfig, signer: &Signer) -> []u8 {
+    table := imports.resolve_table(&specs, config.platform, .Glibc, &config.overrides)
+    page := code_page_bytes()
+    has_rel_ro := rel_ro_offs.len > 0
+    has_got := specs.len > 0
+    has_dc := has_rel_ro || has_got
+    has_data := globals > 0 || data.len > 0
+    data_vsize := if globals > data.len { globals } else { data.len }
+
+    commands := dylib_commands_size(&table, &config, has_rel_ro, has_got, has_data, has_debug)
+    // Base cmds: __TEXT, __LINKEDIT, LC_ID_DYLIB, LC_BUILD_VERSION, LC_UUID, LC_DYLD_EXPORTS_TRIE, LC_SYMTAB, LC_DYSYMTAB, LC_CODE_SIGNATURE = 9
+    mut ncmds := 9 + table.names.len + config.rpaths.len
+    mut seg_count := 2 // __TEXT, __LINKEDIT
+    if has_dc { ncmds += 2; seg_count += 1 } // __DATA_CONST + LC_DYLD_CHAINED_FIXUPS
+    if has_data { ncmds += 1; seg_count += 1 }
+    if has_debug { ncmds += 1; seg_count += 1 }
+
+    text_off := align(32 + commands, page)
+    // When has_rel_ro, rodata starts at page-aligned text_off + rodata_offset inside __DATA_CONST.
+    // Otherwise rodata (if any) lives in __TEXT right after text_only_len.
+    text_seg_end := if has_rel_ro {
+        assert(rodata_offset % page == 0)
+        text_off + rodata_offset
+    } else {
+        align(text_off + text.len, page)
+    }
+    text_seg_size := text_seg_end
+    text_sect_size := if has_rel_ro { text_only_len } else { text.len }
+    mut next_off := text_seg_size
+
+    dc_off := next_off
+    ro_len := if has_rel_ro { text.len - rodata_offset } else { 0 }
+    got_off := if has_rel_ro { align(dc_off + ro_len, 8) } else { dc_off }
+    got_len := specs.len * 8
+    dc_used := if has_got { (got_off - dc_off) + got_len } else { ro_len }
+    dc_seg_size := if has_dc { align(if dc_used > 0 { dc_used } else { 1 }, page) } else { 0 }
+    if has_dc { next_off += dc_seg_size }
+
+    data_off := next_off
+    data_seg_size := if has_data { align(data_vsize, page) } else { 0 }
+    if has_data { next_off += data_seg_size }
+
+    dwarf_off := next_off
+    abbrev_off := dwarf_off
+    info_off := abbrev_off + (if has_debug { dbg.abbrev.len } else { 0 })
+    line_off := info_off + (if has_debug { dbg.info.len } else { 0 })
+    str_off := line_off + (if has_debug { dbg.line.len } else { 0 })
+    dwarf_len := if has_debug { dbg.abbrev.len + dbg.info.len + dbg.line.len + dbg.str_tab.len } else { 0 }
+    mut dwarf_vmsize := 0
+    if has_debug {
+        next_off = align(dwarf_off + (if dwarf_len > 0 { dwarf_len } else { 1 }), page)
+        dwarf_vmsize = next_off - dwarf_off
+    }
+
+    linkedit := next_off
+    // Build __DATA_CONST chained fixups (both __const rebases and __got binds)
+    mut fixup_offs: []i32 = []
+    mut fixup_vals: []i64 = []
+    mut fixups: []u8 = []
+    if has_dc {
+        bind_bit: i64 = -9223372036854775808
+        for i in 0..rel_ro_offs.len {
+            fixup_offs.push(rel_ro_offs[i])
+            fixup_vals.push(rel_ro_targets[i].bit_and(68719476735)) // 36-bit target, bind=0
+        }
+        for i in 0..specs.len {
+            fixup_offs.push((got_off - dc_off) + i * 8)
+            fixup_vals.push(bind_bit.bit_or(i64(i).bit_and(16777215)))
+        }
+        // Sort fixups by offset inside __DATA_CONST
+        for i in 1..fixup_offs.len {
+            mut j := i
+            while j > 0 && fixup_offs[j] < fixup_offs[j - 1] {
+                fixup_offs.swap(j - 1, j)
+                fixup_vals.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        dc_pages := dc_seg_size / page
+        mut page_starts: []i32 = []
+        page_starts.reserve(dc_pages)
+        for _ in 0..dc_pages { page_starts.push(65535) } // DYLD_CHAINED_PTR_START_NONE
+        for i in 0..fixup_offs.len {
+            p := fixup_offs[i] / page
+            if page_starts[p] == 65535 { page_starts[p] = fixup_offs[i] % page }
+        }
+        fixups = build_chained_fixups_starts(&specs, &table, seg_count, 1, dc_off, &page_starts)
+    }
+    exports_trie := build_exports_trie(&exports, text_off)
+
+    // Build LC_SYMTAB (local optional debug/profiler syms, then extdef exports, then undef imports)
+    mut symtab: []u8 = []
+    mut strtab: []u8 = [0]
+    mut nlocalsym := 0
+    if has_debug || has_symbols {
+        for i in 0..dbg.sym_names.len {
+            nm := &dbg.sym_names[i]
+            mut is_exp := false
+            for ex in &exports { if ex.name == nm { is_exp = true; break } }
+            if is_exp { continue }
+            strx := strtab.len
+            strtab.push(95) // '_'
+            if nm != "" { bytes.append_utf8(&mut strtab, nm.clone()) }
+            strtab.push(0)
+            bytes.append_le(&mut symtab, i64(strx), 4)
+            symtab.push(14) // N_SECT (local)
+            symtab.push(1)  // __text
+            bytes.append_le(&mut symtab, 0, 2)
+            bytes.append_le(&mut symtab, dbg.sym_addrs[i], 8)
+            nlocalsym += 1
+        }
+    }
+    // Sort exports for symtab consistency
+    mut exp_order: []i32 = []
+    exp_order.reserve(exports.len)
+    for i in 0..exports.len { exp_order.push(i) }
+    for i in 1..exp_order.len {
+        mut j := i
+        while j > 0 && str_lt_ascii(&exports[exp_order[j]].name, &exports[exp_order[j - 1]].name) {
+            exp_order.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    iextdefsym := nlocalsym
+    nextdefsym := exp_order.len
+    for k in 0..exp_order.len {
+        ex := &exports[exp_order[k]]
+        strx := strtab.len
+        strtab.push(95) // '_'
+        bytes.append_utf8(&mut strtab, ex.name.clone())
+        strtab.push(0)
+        bytes.append_le(&mut symtab, i64(strx), 4)
+        symtab.push(15) // N_SECT | N_EXT
+        symtab.push(1)  // __text
+        bytes.append_le(&mut symtab, 0, 2)
+        bytes.append_le(&mut symtab, i64(text_off + ex.offset), 8)
+    }
+    iundefsym := iextdefsym + nextdefsym
+    nundefsym := specs.len
+    for i in 0..specs.len {
+        ord := table.ordinals[i]
+        weak_sym := specs[i].weak || table.weak[ord - 1]
+        strx := strtab.len
+        strtab.push(95) // '_'
+        bytes.append_utf8(&mut strtab, specs[i].name.clone())
+        strtab.push(0)
+        bytes.append_le(&mut symtab, i64(strx), 4)
+        symtab.push(1)  // N_UNDF | N_EXT
+        symtab.push(0)
+        mut desc := ord.bit_and(255).shl(8)
+        if weak_sym { desc = desc.bit_or(64) } // N_WEAK_REF
+        bytes.append_le(&mut symtab, i64(desc), 2)
+        bytes.append_le(&mut symtab, 0, 8)
+    }
+    while strtab.len % 8 != 0 { strtab.push(0) }
+    nsyms := nlocalsym + nextdefsym + nundefsym
+
+    fixups_off := linkedit
+    exports_off := fixups_off + fixups.len
+    symoff := exports_off + exports_trie.len
+    stroff := symoff + symtab.len
+    link_cursor := stroff + strtab.len
+
+    id_name := dylib_install_name(&config)
+    ident := if config.identifier != "" { config.identifier.clone() } else { id_name.clone() }
+    signature := align(link_cursor, page)
+    sig_size := signature_bytes_len(signature / page, ident.clone(), "", "")
+    link_size := signature + sig_size - linkedit
+
+    mut out: []u8 = []
+    out.reserve(signature + sig_size)
+    // mach_header_64: MH_DYLIB (6), flags = MH_NOUNDEFS|MH_DYLDLINK|MH_TWOLEVEL|MH_NO_REEXPORTED_DYLIBS (0x100085 = 1048709)
+    header: [i64; 8] = [4277009103, 16777228, 0, 6, i64(ncmds), i64(commands), 1048709, 0]
+    for field in &header { bytes.append_le(&mut out, field, 4) }
+
+    segment(&mut out, "__TEXT", 0, i64(text_seg_size), 0, i64(text_seg_size), 5, 1)
+    section_vm(&mut out, "__text", "__TEXT", 0, text_off, text_sect_size, true)
+
+    if has_dc {
+        dc_nsects := (if has_rel_ro { 1 } else { 0 }) + (if has_got { 1 } else { 0 })
+        segment_flagged(&mut out, "__DATA_CONST", i64(dc_off), i64(dc_seg_size), i64(dc_off), i64(dc_seg_size), 3, 3, dc_nsects, 16)
+        if has_rel_ro { section_vm(&mut out, "__const", "__DATA_CONST", 0, dc_off, ro_len, false) }
+        if has_got { section_vm(&mut out, "__got", "__DATA_CONST", 0, got_off, got_len, false) }
+    }
+    if has_data {
+        segment(&mut out, "__DATA", i64(data_off), i64(data_seg_size), i64(data_off), i64(data_seg_size), 3, 1)
+        section_vm(&mut out, "__data", "__DATA", 0, data_off, data_vsize, false)
+    }
+    if has_debug {
+        segment(&mut out, "__DWARF", i64(dwarf_off), i64(dwarf_vmsize), i64(dwarf_off), i64(dwarf_len), 1, 4)
+        dwarf_section(&mut out, "__debug_abbrev", i64(abbrev_off), abbrev_off, dbg.abbrev.len)
+        dwarf_section(&mut out, "__debug_info", i64(info_off), info_off, dbg.info.len)
+        dwarf_section(&mut out, "__debug_line", i64(line_off), line_off, dbg.line.len)
+        dwarf_section(&mut out, "__debug_str", i64(str_off), str_off, dbg.str_tab.len)
+    }
+    segment(&mut out, "__LINKEDIT", i64(linkedit), i64(align(link_size, page)), i64(linkedit), i64(link_size), 1, 0)
+
+    // LC_ID_DYLIB (0x0d = 13)
+    id_cmd_size := align(25 + id_name.len, 8)
+    id_cmd: [i64; 6] = [13, i64(id_cmd_size), 24, 2, 65536, 65536]
+    for field in &id_cmd { bytes.append_le(&mut out, field, 4) }
+    bytes.append_utf8(&mut out, id_name.clone())
+    bytes.pad(&mut out, id_cmd_size - 24 - id_name.len)
+
+    build_version(&mut out, config.platform)
+
+    // LC_UUID (0x1b = 27, 24 bytes): deterministic UUID from SHA-256 of install_name + text
+    mut uuid_in: []u8 = []
+    bytes.append_utf8(&mut uuid_in, id_name.clone())
+    uuid_in.push(0)
+    bytes.extend(&mut uuid_in, &text)
+    mut uuid_digest := sha256.digest_bytes(&uuid_in)
+    uuid_digest[6] = u8(i32(uuid_digest[6]).bit_and(15).bit_or(64))   // version 4
+    uuid_digest[8] = u8(i32(uuid_digest[8]).bit_and(63).bit_or(128))  // RFC 4122 variant
+    bytes.append_le(&mut out, 27, 4)
+    bytes.append_le(&mut out, 24, 4)
+    for ui in 0..16 { out.push(uuid_digest[ui]) }
+
+    for i in 0..table.names.len {
+        lib := &table.names[i]
+        size := align(25 + lib.len, 8)
+        cmd_id: i64 = if table.weak[i] { 2147483672 } else { 12 }
+        cmd: [i64; 6] = [cmd_id, i64(size), 24, 0, 65536, 65536]
+        for field in &cmd { bytes.append_le(&mut out, field, 4) }
+        bytes.append_utf8(&mut out, lib.clone()); bytes.pad(&mut out, size - 24 - lib.len)
+    }
+    for rp in &config.rpaths {
+        size := align(13 + rp.len, 8)
+        bytes.append_le(&mut out, 2147483676, 4)
+        bytes.append_le(&mut out, i64(size), 4)
+        bytes.append_le(&mut out, 12, 4)
+        bytes.append_utf8(&mut out, rp.clone()); bytes.pad(&mut out, size - 12 - rp.len)
+    }
+    if has_dc {
+        bytes.append_le(&mut out, 2147483700, 4) // LC_DYLD_CHAINED_FIXUPS
+        bytes.append_le(&mut out, 16, 4)
+        bytes.append_le(&mut out, i64(fixups_off), 4)
+        bytes.append_le(&mut out, i64(fixups.len), 4)
+    }
+    bytes.append_le(&mut out, 2147483699, 4) // LC_DYLD_EXPORTS_TRIE
+    bytes.append_le(&mut out, 16, 4)
+    bytes.append_le(&mut out, i64(exports_off), 4)
+    bytes.append_le(&mut out, i64(exports_trie.len), 4)
+    symcmd: [i64; 6] = [2, 24, i64(symoff), i64(nsyms), i64(stroff), i64(strtab.len)]
+    for field in &symcmd { bytes.append_le(&mut out, field, 4) }
+    // LC_DYSYMTAB (11, size 80)
+    dysym: [i64; 8] = [11, 80, i64(0), i64(nlocalsym), i64(iextdefsym), i64(nextdefsym), i64(iundefsym), i64(nundefsym)]
+    for field in &dysym { bytes.append_le(&mut out, field, 4) }
+    bytes.pad(&mut out, 48)
+    signing: [i64; 4] = [29, 16, i64(signature), i64(sig_size)]
+    for field in &signing { bytes.append_le(&mut out, field, 4) }
+    assert(out.len == 32 + commands)
+
+    bytes.pad(&mut out, text_off - out.len)
+    if has_rel_ro {
+        bytes.extend_range(&mut out, &text, 0, rodata_offset)
+    } else {
+        bytes.extend(&mut out, &text)
+    }
+    imports.relocate_at(&mut out, text_off, text_sect_size, got_off, data_off, specs.len, &sites, &slots)
+
+    if has_dc {
+        bytes.pad(&mut out, dc_off - out.len)
+        if has_rel_ro {
+            bytes.extend_range(&mut out, &text, rodata_offset, text.len)
+        }
+        bytes.pad(&mut out, dc_off + dc_seg_size - out.len)
+        for i in 0..fixup_offs.len {
+            off := fixup_offs[i]
+            p := off / page
+            next_stride := if i + 1 < fixup_offs.len && fixup_offs[i + 1] / page == p {
+                (fixup_offs[i + 1] - off) / 4
+            } else { 0 }
+            val := fixup_vals[i].bit_or(i64(next_stride).shl(51))
+            imports.set_le(&mut out, dc_off + off, val, 8)
+        }
+    }
+    if has_data {
+        bytes.pad(&mut out, data_off - out.len)
+        if data.len > 0 { bytes.extend(&mut out, &data) }
+        bytes.pad(&mut out, data_off + data_seg_size - out.len)
+    }
+    if has_debug {
+        bytes.pad(&mut out, dwarf_off - out.len)
+        bytes.extend(&mut out, &dbg.abbrev)
+        bytes.extend(&mut out, &dbg.info)
+        bytes.extend(&mut out, &dbg.line)
+        bytes.extend(&mut out, &dbg.str_tab)
+    }
+    bytes.pad(&mut out, linkedit - out.len)
+    if has_dc { bytes.extend(&mut out, &fixups) }
+    bytes.extend(&mut out, &exports_trie)
+    bytes.extend(&mut out, &symtab)
+    bytes.extend(&mut out, &strtab)
+    bytes.pad(&mut out, signature - out.len)
+    append_directory_with_entitlements(&mut out, signature, text_seg_size, sig_size, ident, "", "", "", &signer)
+    out
+}
+
+pub struct ObjReloc {
+    address: i32,
+    sym_index: i32,
+    pcrel: bool,
+    length: i32,
+    is_extern: bool,
+    kind: i32,
+}
+
+pub struct ObjSymbol {
+    name: string,
+    n_type: u8,
+    n_sect: u8,
+    n_desc: i32,
+    n_value: i64, // offset within section n_sect (0 for N_UNDF)
+}
+
+fn append_macho_relocs(out: &mut []u8, relocs: &[]ObjReloc) {
+    for r in &relocs {
+        bytes.append_le(&mut out, i64(r.address), 4)
+        mut word: i64 = i64(r.sym_index).bit_and(16777215)
+        if r.pcrel { word = word.bit_or(i64(1).shl(24)) }
+        word = word.bit_or(i64(r.length).bit_and(3).shl(25))
+        if r.is_extern { word = word.bit_or(i64(1).shl(27)) }
+        word = word.bit_or(i64(r.kind).bit_and(15).shl(28))
+        bytes.append_le(&mut out, word, 4)
+    }
+}
+
+fn obj_section(out: &mut []u8, sect_name: string, seg_name: string, vmaddr: i64, size: i32,
+               offset: i32, align_pow: i32, reloff: i32, nreloc: i32, flags: i64) {
+    name(&mut out, sect_name)
+    name(&mut out, seg_name)
+    bytes.append_le(&mut out, vmaddr, 8)
+    bytes.append_le(&mut out, i64(size), 8)
+    bytes.append_le(&mut out, i64(offset), 4)
+    bytes.append_le(&mut out, i64(align_pow), 4)
+    bytes.append_le(&mut out, i64(reloff), 4)
+    bytes.append_le(&mut out, i64(nreloc), 4)
+    bytes.append_le(&mut out, flags, 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 0, 4)
+}
+
+// Emits a relocatable ARM64 Mach-O MH_OBJECT (.o) suitable for BSD `ar` static libraries.
+pub fn object_file(text: &[]u8, rodata: &[]u8, rodata_has_relocs: bool, data: &[]u8, bss_bytes: i32,
+                   text_relocs: &[]ObjReloc, rodata_relocs: &[]ObjReloc,
+                   symbols: &[]ObjSymbol, nlocalsym: i32, nextdefsym: i32, nundefsym: i32,
+                   platform: i32) -> []u8 {
+    has_ro := rodata.len > 0
+    has_data := data.len > 0
+    has_bss := !has_data && bss_bytes > 0
+    mut nsects := 1
+    mut ro_sect := 0
+    mut data_sect := 0
+    mut bss_sect := 0
+    if has_ro { nsects += 1; ro_sect = nsects }
+    if has_data { nsects += 1; data_sect = nsects }
+    if has_bss { nsects += 1; bss_sect = nsects }
+
+    seg_cmd_size := 72 + 80 * nsects
+    sizeofcmds := seg_cmd_size + 24 + 24 + 80 // LC_SEGMENT_64 + LC_BUILD_VERSION + LC_SYMTAB + LC_DYSYMTAB
+    seg_fileoff := align(32 + sizeofcmds, 16)
+
+    // Assign section virtual addresses (contiguous inside unnamed segment) & file offsets
+    text_vm: i64 = 0
+    text_off := seg_fileoff
+    mut vm_cursor: i64 = i64(text.len)
+    mut file_cursor := text_off + text.len
+
+    mut ro_vm: i64 = 0
+    mut ro_off := 0
+    if has_ro {
+        vm_cursor = i64(align(i32(vm_cursor), 8))
+        file_cursor = align(file_cursor, 8)
+        ro_vm = vm_cursor
+        ro_off = file_cursor
+        vm_cursor += i64(rodata.len)
+        file_cursor += rodata.len
+    }
+    mut data_vm: i64 = 0
+    mut data_off := 0
+    if has_data {
+        vm_cursor = i64(align(i32(vm_cursor), 8))
+        file_cursor = align(file_cursor, 8)
+        data_vm = vm_cursor
+        data_off = file_cursor
+        vm_cursor += i64(data.len)
+        file_cursor += data.len
+    }
+    seg_filesize := file_cursor - seg_fileoff
+    mut bss_vm: i64 = 0
+    if has_bss {
+        vm_cursor = i64(align(i32(vm_cursor), 8))
+        bss_vm = vm_cursor
+        vm_cursor += i64(bss_bytes)
+    }
+    seg_vmsize := vm_cursor
+
+    // Relocations follow section contents
+    file_cursor = align(file_cursor, 4)
+    text_reloff := if text_relocs.len > 0 { file_cursor } else { 0 }
+    file_cursor += text_relocs.len * 8
+    ro_reloff := if rodata_relocs.len > 0 { file_cursor } else { 0 }
+    file_cursor += rodata_relocs.len * 8
+
+    // Build symtab + strtab (converting section-relative n_value -> segment vmaddr)
+    mut sect_vms: []i64 = [0, text_vm]
+    if has_ro { sect_vms.push(ro_vm) }
+    if has_data { sect_vms.push(data_vm) }
+    if has_bss { sect_vms.push(bss_vm) }
+
+    mut symtab: []u8 = []
+    mut strtab: []u8 = [0]
+    symtab.reserve(symbols.len * 16)
+    for sym in &symbols {
+        strx := strtab.len
+        if sym.name != "" { bytes.append_utf8(&mut strtab, sym.name.clone()) }
+        strtab.push(0)
+        bytes.append_le(&mut symtab, i64(strx), 4)
+        symtab.push(sym.n_type)
+        symtab.push(sym.n_sect)
+        bytes.append_le(&mut symtab, i64(sym.n_desc), 2)
+        si := i32(sym.n_sect)
+        val := if si > 0 && si < sect_vms.len { sect_vms[si] + sym.n_value } else { sym.n_value }
+        bytes.append_le(&mut symtab, val, 8)
+    }
+    while strtab.len % 8 != 0 { strtab.push(0) }
+
+    symoff := align(file_cursor, 8)
+    stroff := symoff + symtab.len
+    total_len := stroff + strtab.len
+
+    mut out: []u8 = []
+    out.reserve(total_len)
+    // mach_header_64: MH_OBJECT (1), flags = 0 (keep .text atomic so internal calls never split)
+    header: [i64; 8] = [4277009103, 16777228, 0, 1, 4, i64(sizeofcmds), 0, 0]
+    for f in &header { bytes.append_le(&mut out, f, 4) }
+
+    segment_flagged(&mut out, "", 0, seg_vmsize, i64(seg_fileoff), i64(seg_filesize), 7, 7, nsects, 0)
+    obj_section(&mut out, "__text", "__TEXT", text_vm, text.len, text_off, 4, text_reloff, text_relocs.len, 2147484672)
+    if has_ro {
+        ro_seg := if rodata_has_relocs { "__DATA_CONST" } else { "__TEXT" }
+        obj_section(&mut out, "__const", ro_seg, ro_vm, rodata.len, ro_off, 3, ro_reloff, rodata_relocs.len, 0)
+    }
+    if has_data {
+        obj_section(&mut out, "__data", "__DATA", data_vm, data.len, data_off, 3, 0, 0, 0)
+    }
+    if has_bss {
+        obj_section(&mut out, "__bss", "__DATA", bss_vm, bss_bytes, 0, 3, 0, 0, 1) // S_ZEROFILL
+    }
+    build_version(&mut out, platform)
+    symcmd: [i64; 6] = [2, 24, i64(symoff), i64(symbols.len), i64(stroff), i64(strtab.len)]
+    for f in &symcmd { bytes.append_le(&mut out, f, 4) }
+    dysym: [i64; 8] = [11, 80, 0, i64(nlocalsym), i64(nlocalsym), i64(nextdefsym), i64(nlocalsym + nextdefsym), i64(nundefsym)]
+    for f in &dysym { bytes.append_le(&mut out, f, 4) }
+    bytes.pad(&mut out, 48)
+    assert(out.len == 32 + sizeofcmds)
+
+    bytes.pad(&mut out, text_off - out.len)
+    bytes.extend(&mut out, &text)
+    if has_ro {
+        bytes.pad(&mut out, ro_off - out.len)
+        bytes.extend(&mut out, &rodata)
+    }
+    if has_data {
+        bytes.pad(&mut out, data_off - out.len)
+        bytes.extend(&mut out, &data)
+    }
+    if text_relocs.len > 0 {
+        bytes.pad(&mut out, text_reloff - out.len)
+        append_macho_relocs(&mut out, &text_relocs)
+    }
+    if rodata_relocs.len > 0 {
+        bytes.pad(&mut out, ro_reloff - out.len)
+        append_macho_relocs(&mut out, &rodata_relocs)
+    }
+    bytes.pad(&mut out, symoff - out.len)
+    bytes.extend(&mut out, &symtab)
+    bytes.extend(&mut out, &strtab)
+    assert(out.len == total_len)
+    out
 }
 
 fn le32(image: &[]u8, offset: i32) -> i32 {

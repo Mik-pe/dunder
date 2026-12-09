@@ -3,12 +3,19 @@
 // Bridges cleanly into existing macho.ddr, elf.ddr, pe.ddr, and dwarf.ddr emitters.
 
 import std.bytes as bytes
+import archive
 import arm64_enc
 import dwarf
 import elf
 import imports
 import macho
 import pe
+
+pub enum OutputKind {
+    Bin,
+    StaticLib,
+    Dylib,
+}
 
 pub enum TargetKind {
     Arm64Macos,
@@ -785,10 +792,15 @@ pub fn merge_fragment(dst: &mut ObjectModule, src: &ObjectModule) -> i32 {
 // --- Internal Relocation Resolution & Flat Native Image Adapters ---
 
 pub fn flatten_and_link(m: &ObjectModule, text_offset: i32, base_vaddr: i64) -> LinkedImageData {
+    ro_align := if m.target == .Arm64Android { elf.ANDROID_LOAD_ALIGN } else { 16 }
+    flatten_and_link_aligned(&m, text_offset, base_vaddr, ro_align)
+}
+
+pub fn flatten_and_link_aligned(m: &ObjectModule, text_offset: i32, base_vaddr: i64, rodata_align: i32) -> LinkedImageData {
     mut out: []u8 = []
-    out.reserve(m.text.len + 16 + m.rodata.len)
+    out.reserve(m.text.len + rodata_align + m.rodata.len)
     bytes.extend(&mut out, &m.text)
-    align_bytes(&mut out, if m.target == .Arm64Android { elf.ANDROID_LOAD_ALIGN } else { 16 })
+    align_bytes(&mut out, rodata_align)
     rodata_base := out.len
     bytes.extend(&mut out, &m.rodata)
 
@@ -1063,4 +1075,635 @@ pub fn emit_pe(m: &ObjectModule, cfg: &pe.PeConfig) -> []u8 {
     linked := flatten_and_link(&m, text_off, base_vaddr)
     assert(linked.ok)
     pe.image_configured(&linked.text, &linked.specs, &linked.sites, &linked.slots, linked.globals, &cfg)
+}
+
+fn str_lt_ascii_obj(a: &string, b: &string) -> bool {
+    lim := if a.len < b.len { a.len } else { b.len }
+    for i in 0..lim {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len < b.len
+}
+
+fn sorted_exported_text_syms(m: &ObjectModule) -> []i32 {
+    mut idxs: []i32 = []
+    for i in 0..m.symbols.len {
+        s := &m.symbols[i]
+        if s.is_exported && s.section == .Text && s.name != "" {
+            idxs.push(i)
+        }
+    }
+    for i in 1..idxs.len {
+        mut j := i
+        while j > 0 && str_lt_ascii_obj(&m.symbols[idxs[j]].name, &m.symbols[idxs[j - 1]].name) {
+            idxs.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    idxs
+}
+
+fn emit_macho_staticlib(m: &ObjectModule, member_name: string, cfg: &macho.MachoConfig,
+                        debug_info: bool, symbols_opt: bool) -> []u8 {
+    assert(is_darwin(m.target))
+    mut text_buf := m.text.clone()
+    mut rodata_buf := m.rodata.clone()
+    mut has_ro_abs64 := false
+    for r in &m.relocs {
+        if r.section == .Rodata && r.kind == .Abs64 { has_ro_abs64 = true; break }
+    }
+
+    has_ro := rodata_buf.len > 0
+    has_data := m.data.len > 0
+    mut globals := m.bss_bytes
+    if m.data.len > globals { globals = m.data.len }
+    mut data_buf: []u8 = []
+    if has_data {
+        bytes.extend(&mut data_buf, &m.data)
+        if globals > data_buf.len { bytes.pad(&mut data_buf, globals - data_buf.len) }
+    }
+    bss_only := if !has_data { globals } else { 0 }
+
+    mut next_sec := 2
+    ro_sec := if has_ro { s := next_sec; next_sec += 1; s } else { 0 }
+    glob_sec := if globals > 0 { s := next_sec; next_sec += 1; s } else { 0 }
+
+    // 1. Local section base symbols
+    mut syms: []macho.ObjSymbol = []
+    sym_text_base := syms.len
+    syms.push(macho.ObjSymbol { name: "l_dunder_text", n_type: 14, n_sect: 1, n_desc: 0, n_value: 0 })
+    sym_ro_base := if ro_sec > 0 {
+        id := syms.len
+        syms.push(macho.ObjSymbol { name: "l_dunder_rodata", n_type: 14, n_sect: u8(ro_sec), n_desc: 0, n_value: 0 })
+        id
+    } else { -1 }
+    sym_glob_base := if glob_sec > 0 {
+        id := syms.len
+        syms.push(macho.ObjSymbol { name: "l_dunder_globals", n_type: 14, n_sect: u8(glob_sec), n_desc: 0, n_value: 0 })
+        id
+    } else { -1 }
+
+    // Pre-create local symbols for any ADRP/global target offset outside signed 24-bit ADDEND range
+    mut large_reloc_sym: []i32 = []
+    large_reloc_sym.reserve(m.relocs.len)
+    for ri in 0..m.relocs.len {
+        r := m.relocs[ri]
+        mut sid := -1
+        if r.section == .Text && (r.kind == .Arm64AdrpAdd || r.kind == .Arm64AdrpLdr) {
+            sym := &m.symbols[r.sym_id]
+            off := i64(sym.offset) + r.addend
+            if off < 0 || off >= 8388608 {
+                sec := if sym.section == .Text { 1 } else { ro_sec }
+                sid = syms.len
+                syms.push(macho.ObjSymbol { name: "l_dunder_r" + ri.str(), n_type: 14, n_sect: u8(sec), n_desc: 0, n_value: off })
+            }
+        }
+        large_reloc_sym.push(sid)
+    }
+    mut large_glob_sym: []i32 = []
+    large_glob_sym.reserve(m.global_sites.len)
+    for gi in 0..m.global_sites.len {
+        boff := m.global_offs[gi]
+        mut sid := -1
+        if boff < 0 || boff >= 8388608 {
+            sid = syms.len
+            syms.push(macho.ObjSymbol { name: "l_dunder_g" + gi.str(), n_type: 14, n_sect: u8(glob_sec), n_desc: 0, n_value: i64(boff) })
+        }
+        large_glob_sym.push(sid)
+    }
+    if debug_info || symbols_opt {
+        for s in &m.symbols {
+            if s.kind == .Function && s.section == .Text && !s.is_exported && s.name != "" && s.size > 0 {
+                syms.push(macho.ObjSymbol { name: "l_" + s.name, n_type: 14, n_sect: 1, n_desc: 0, n_value: i64(s.offset) })
+            }
+        }
+    }
+    nlocalsym := syms.len
+
+    // 2. External defined (@export) symbols, sorted
+    exp_idxs := sorted_exported_text_syms(&m)
+    mut export_names: []string = []
+    export_names.reserve(exp_idxs.len)
+    for idx in &exp_idxs {
+        s := &m.symbols[idx]
+        export_names.push(s.name.clone())
+        syms.push(macho.ObjSymbol { name: "_" + s.name, n_type: 15, n_sect: 1, n_desc: 0, n_value: i64(s.offset) })
+    }
+    nextdefsym := export_names.len
+
+    // 3. Undefined external imports
+    mut undef_syms: []i32 = []
+    undef_syms.reserve(m.imports.len)
+    for imp in &m.imports {
+        undef_syms.push(syms.len)
+        desc := if imp.spec.weak || imp.spec.lib_weak { 64 } else { 0 } // N_WEAK_REF
+        syms.push(macho.ObjSymbol { name: "_" + imp.spec.name, n_type: 1, n_sect: 0, n_desc: desc, n_value: 0 })
+    }
+    nundefsym := m.imports.len
+
+    // 4. Patch internal calls and build section relocations
+    mut text_relocs: []macho.ObjReloc = []
+    mut ro_relocs: []macho.ObjReloc = []
+    for ri in 0..m.relocs.len {
+        r := m.relocs[ri]
+        sym := &m.symbols[r.sym_id]
+        if r.section == .Text {
+            if r.kind == .Arm64Branch26 || r.kind == .Arm64Call26 {
+                assert(sym.section == .Text)
+                dest := sym.offset + i32(r.addend)
+                word_delta := i64((dest - r.offset) / 4)
+                base_op: i64 = if r.kind == .Arm64Call26 { 0x94000000 } else { 0x14000000 }
+                put_le32(&mut text_buf, r.offset, (base_op + word_delta.bit_and(67108863)).bit_and(0xffffffff))
+            } else if r.kind == .Arm64AdrpAdd || r.kind == .Arm64AdrpLdr {
+                w0: i64 = (i64(0x90000000) + i64(r.reg)).bit_and(0xffffffff)
+                w1_base: i64 = if r.kind == .Arm64AdrpAdd { i64(0x91000000) } else { i64(0xf9400000) }
+                w1: i64 = (w1_base + i64(r.reg) * 32 + i64(r.reg)).bit_and(0xffffffff)
+                put_le32(&mut text_buf, r.offset, w0)
+                put_le32(&mut text_buf, r.offset + 4, w1)
+                mut target_sym := if sym.section == .Text { sym_text_base } else { sym_ro_base }
+                mut addend := sym.offset + i32(r.addend)
+                if large_reloc_sym[ri] >= 0 {
+                    target_sym = large_reloc_sym[ri]
+                    addend = 0
+                }
+                if addend != 0 {
+                    text_relocs.push(macho.ObjReloc { address: r.offset, sym_index: addend, pcrel: false, length: 2, is_extern: false, kind: 10 })
+                }
+                text_relocs.push(macho.ObjReloc { address: r.offset, sym_index: target_sym, pcrel: true, length: 2, is_extern: true, kind: 3 })
+                if addend != 0 {
+                    text_relocs.push(macho.ObjReloc { address: r.offset + 4, sym_index: addend, pcrel: false, length: 2, is_extern: false, kind: 10 })
+                }
+                text_relocs.push(macho.ObjReloc { address: r.offset + 4, sym_index: target_sym, pcrel: false, length: 2, is_extern: true, kind: 4 })
+            }
+        } else if r.section == .Rodata && r.kind == .Abs64 {
+            base_sym := if sym.section == .Text { sym_text_base } else { sym_ro_base }
+            put_le64(&mut rodata_buf, r.offset, i64(sym.offset) + r.addend)
+            ro_relocs.push(macho.ObjReloc { address: r.offset, sym_index: base_sym, pcrel: false, length: 3, is_extern: true, kind: 0 })
+        }
+    }
+    for gi in 0..m.global_sites.len {
+        site := m.global_sites[gi]
+        boff := m.global_offs[gi]
+        put_le32(&mut text_buf, site, i64(0x90000010))     // adrp x16, #0
+        put_le32(&mut text_buf, site + 4, i64(0x91000210)) // add x16, x16, #0
+        mut target_sym := sym_glob_base
+        mut addend := boff
+        if large_glob_sym[gi] >= 0 {
+            target_sym = large_glob_sym[gi]
+            addend = 0
+        }
+        if addend != 0 {
+            text_relocs.push(macho.ObjReloc { address: site, sym_index: addend, pcrel: false, length: 2, is_extern: false, kind: 10 })
+        }
+        text_relocs.push(macho.ObjReloc { address: site, sym_index: target_sym, pcrel: true, length: 2, is_extern: true, kind: 3 })
+        if addend != 0 {
+            text_relocs.push(macho.ObjReloc { address: site + 4, sym_index: addend, pcrel: false, length: 2, is_extern: false, kind: 10 })
+        }
+        text_relocs.push(macho.ObjReloc { address: site + 4, sym_index: target_sym, pcrel: false, length: 2, is_extern: true, kind: 4 })
+    }
+    for ii in 0..m.imports.len {
+        usym := undef_syms[ii]
+        for site in &m.imports[ii].sites {
+            put_le32(&mut text_buf, site, i64(0x90000010))     // adrp x16, #0
+            put_le32(&mut text_buf, site + 4, i64(0xf9400210)) // ldr x16, [x16, #0]
+            text_relocs.push(macho.ObjReloc { address: site, sym_index: usym, pcrel: true, length: 2, is_extern: true, kind: 5 })
+            text_relocs.push(macho.ObjReloc { address: site + 4, sym_index: usym, pcrel: false, length: 2, is_extern: true, kind: 6 })
+        }
+    }
+
+    plat := target_to_platform(m.target)
+    _ := cfg
+    obj_bytes := macho.object_file(&text_buf, &rodata_buf, has_ro_abs64, &data_buf, bss_only,
+        &text_relocs, &ro_relocs, &syms, nlocalsym, nextdefsym, nundefsym, plat)
+    archive.bsd_archive(member_name, &obj_bytes, &export_names)
+}
+
+pub fn emit_macho_kind(m: &ObjectModule, kind: OutputKind, archive_member: string, cfg: &macho.MachoConfig,
+                       signer: &macho.Signer, debug_info: bool, symbols: bool,
+                       producer: string, comp_dir: string, main_file: string) -> []u8 {
+    assert(is_darwin(m.target))
+    if kind == .Bin {
+        return emit_macho_opts(&m, &cfg, &signer, debug_info, symbols, producer, comp_dir, main_file)
+    }
+    if kind == .StaticLib {
+        return emit_macho_staticlib(&m, archive_member, &cfg, debug_info, symbols)
+    }
+    // MH_DYLIB
+    mut config := cfg.clone()
+    config.platform = target_to_platform(m.target)
+    mut has_rel_ro := false
+    for r in &m.relocs {
+        if r.section == .Rodata && r.kind == .Abs64 { has_rel_ro = true; break }
+    }
+    mut probe_specs: []imports.SymbolSpec = []
+    for i in 0..m.imports.len { probe_specs.push(clone_spec(&m.imports[i].spec)) }
+    mut probe_globals := m.bss_bytes
+    if m.data.len > probe_globals { probe_globals = m.data.len }
+
+    text_off := macho.dylib_text_offset_for_opts(&probe_specs, has_rel_ro, probe_globals, debug_info, &config)
+    ro_align := if has_rel_ro { macho.code_page_bytes() } else { 16 }
+    linked := flatten_and_link_aligned(&m, text_off, i64(text_off), ro_align)
+    assert(linked.ok)
+
+    mut exports: []macho.DylibExport = []
+    for idx in &sorted_exported_text_syms(&m) {
+        s := &m.symbols[idx]
+        exports.push(macho.DylibExport { name: s.name.clone(), offset: s.offset, size: s.size })
+    }
+    mut rel_ro_offs: []i32 = []
+    mut rel_ro_targets: []i64 = []
+    if has_rel_ro {
+        for r in &m.relocs {
+            if r.section == .Rodata && r.kind == .Abs64 {
+                sym := &m.symbols[r.sym_id]
+                dest_off := (if sym.section == .Text { sym.offset } else { linked.rodata_offset + sym.offset }) + i32(r.addend)
+                rel_ro_offs.push(r.offset)
+                rel_ro_targets.push(i64(text_off) + i64(dest_off))
+            }
+        }
+    }
+    dbg := if debug_info {
+        build_dwarf(&m, m.text.len, i64(text_off), producer, comp_dir, main_file)
+    } else if symbols {
+        build_symbol_bundle(&m, m.text.len, i64(text_off))
+    } else {
+        dwarf.Bundle { abbrev: [], info: [], str_tab: [], line: [], sym_names: [], sym_addrs: [], sym_sizes: [] }
+    }
+    macho.dylib_image_configured(&linked.text, m.text.len, linked.rodata_offset, &m.data, linked.globals,
+        &linked.specs, &linked.sites, &linked.slots, &exports, &rel_ro_offs, &rel_ro_targets,
+        debug_info, symbols && !debug_info, &dbg, &config, &signer)
+}
+
+fn emit_elf_staticlib(m: &ObjectModule, member_name: string, debug_info: bool, symbols_opt: bool) -> []u8 {
+    assert(is_elf(m.target))
+    machine := if m.target == .X86_64Linux { 62 } else { 183 }
+    mut text_buf := m.text.clone()
+    mut rodata_buf := m.rodata.clone()
+    mut has_ro_abs64 := false
+    for r in &m.relocs {
+        if r.section == .Rodata && r.kind == .Abs64 { has_ro_abs64 = true; break }
+    }
+
+    has_ro := rodata_buf.len > 0
+    has_data := m.data.len > 0
+    mut globals := m.bss_bytes
+    if m.data.len > globals { globals = m.data.len }
+    mut data_buf: []u8 = []
+    if has_data {
+        bytes.extend(&mut data_buf, &m.data)
+        if globals > data_buf.len { bytes.pad(&mut data_buf, globals - data_buf.len) }
+    }
+    bss_only := if !has_data { globals } else { 0 }
+
+    mut next_sec := 2
+    ro_sec := if has_ro { s := next_sec; next_sec += 1; s } else { 0 }
+    glob_sec := if globals > 0 { s := next_sec; next_sec += 1; s } else { 0 }
+
+    // 1. Local section symbols (1-based index because elf.relocatable_object prepends STN_UNDEF at index 0)
+    mut syms: []elf.ElfObjSym = []
+    sym_text := syms.len + 1
+    syms.push(elf.ElfObjSym { name: "", info: 3, shndx: 1, value: 0, size: 0 }) // STT_SECTION
+    sym_ro := if ro_sec > 0 {
+        id := syms.len + 1
+        syms.push(elf.ElfObjSym { name: "", info: 3, shndx: ro_sec, value: 0, size: 0 })
+        id
+    } else { 0 }
+    sym_glob := if glob_sec > 0 {
+        id := syms.len + 1
+        syms.push(elf.ElfObjSym { name: "", info: 3, shndx: glob_sec, value: 0, size: 0 })
+        id
+    } else { 0 }
+    if debug_info || symbols_opt {
+        for s in &m.symbols {
+            if s.kind == .Function && s.section == .Text && !s.is_exported && s.name != "" && s.size > 0 {
+                syms.push(elf.ElfObjSym { name: s.name.clone(), info: 2, shndx: 1, value: i64(s.offset), size: i64(s.size) }) // STB_LOCAL|STT_FUNC
+            }
+        }
+    }
+    first_global := syms.len + 1
+
+    // 2. Global defined (@export) symbols
+    exp_idxs := sorted_exported_text_syms(&m)
+    mut export_names: []string = []
+    export_names.reserve(exp_idxs.len)
+    for idx in &exp_idxs {
+        s := &m.symbols[idx]
+        export_names.push(s.name.clone())
+        syms.push(elf.ElfObjSym { name: s.name.clone(), info: 18, shndx: 1, value: i64(s.offset), size: i64(s.size) }) // STB_GLOBAL|STT_FUNC
+    }
+
+    // 3. Global undefined external imports
+    mut undef_syms: []i32 = []
+    undef_syms.reserve(m.imports.len)
+    for imp in &m.imports {
+        undef_syms.push(syms.len + 1)
+        bind := if imp.spec.weak || imp.spec.lib_weak { 2 } else { 1 } // STB_WEAK / STB_GLOBAL
+        stype := if imp.spec.kind == .DataObject { 1 } else { 2 }
+        syms.push(elf.ElfObjSym { name: imp.spec.name.clone(), info: u8(bind * 16 + stype), shndx: 0, value: 0, size: 0 })
+    }
+
+    mut text_relas: []elf.ElfRela = []
+    mut ro_relas: []elf.ElfRela = []
+    for r in &m.relocs {
+        sym := &m.symbols[r.sym_id]
+        if r.section == .Text {
+            if machine == 183 {
+                if r.kind == .Arm64Branch26 || r.kind == .Arm64Call26 {
+                    assert(sym.section == .Text)
+                    dest := sym.offset + i32(r.addend)
+                    word_delta := i64((dest - r.offset) / 4)
+                    base_op: i64 = if r.kind == .Arm64Call26 { 0x94000000 } else { 0x14000000 }
+                    put_le32(&mut text_buf, r.offset, (base_op + word_delta.bit_and(67108863)).bit_and(0xffffffff))
+                } else if r.kind == .Arm64AdrpAdd || r.kind == .Arm64AdrpLdr {
+                    w0: i64 = (i64(0x90000000) + i64(r.reg)).bit_and(0xffffffff)
+                    w1_base: i64 = if r.kind == .Arm64AdrpAdd { i64(0x91000000) } else { i64(0xf9400000) }
+                    w1: i64 = (w1_base + i64(r.reg) * 32 + i64(r.reg)).bit_and(0xffffffff)
+                    put_le32(&mut text_buf, r.offset, w0)
+                    put_le32(&mut text_buf, r.offset + 4, w1)
+                    target_sym := if sym.section == .Text { sym_text } else { sym_ro }
+                    addend := i64(sym.offset) + r.addend
+                    lo_type := if r.kind == .Arm64AdrpAdd { 277 } else { 286 } // ADD_ABS_LO12_NC / LDST64_ABS_LO12_NC
+                    text_relas.push(elf.ElfRela { offset: r.offset, sym_index: target_sym, reloc_type: 275, addend: addend })
+                    text_relas.push(elf.ElfRela { offset: r.offset + 4, sym_index: target_sym, reloc_type: lo_type, addend: addend })
+                }
+            } else {
+                if r.kind == .X86Rel32 || r.kind == .X86RipDisp32 {
+                    if sym.section == .Text {
+                        dest := sym.offset + i32(r.addend)
+                        put_le32(&mut text_buf, r.offset, i64(dest - (r.offset + 4)))
+                    } else {
+                        put_le32(&mut text_buf, r.offset, 0)
+                        text_relas.push(elf.ElfRela { offset: r.offset, sym_index: sym_ro, reloc_type: 2, addend: i64(sym.offset) + r.addend - 4 })
+                    }
+                }
+            }
+        } else if r.section == .Rodata && r.kind == .Abs64 {
+            target_sym := if sym.section == .Text { sym_text } else { sym_ro }
+            put_le64(&mut rodata_buf, r.offset, 0)
+            abs_type := if machine == 183 { 257 } else { 1 } // R_AARCH64_ABS64 / R_X86_64_64
+            ro_relas.push(elf.ElfRela { offset: r.offset, sym_index: target_sym, reloc_type: abs_type, addend: i64(sym.offset) + r.addend })
+        }
+    }
+    for gi in 0..m.global_sites.len {
+        site := m.global_sites[gi]
+        boff := m.global_offs[gi]
+        if machine == 183 {
+            put_le32(&mut text_buf, site, i64(0x90000010))
+            put_le32(&mut text_buf, site + 4, i64(0x91000210))
+            text_relas.push(elf.ElfRela { offset: site, sym_index: sym_glob, reloc_type: 275, addend: i64(boff) })
+            text_relas.push(elf.ElfRela { offset: site + 4, sym_index: sym_glob, reloc_type: 277, addend: i64(boff) })
+        } else {
+            put_le32(&mut text_buf, site, 0)
+            text_relas.push(elf.ElfRela { offset: site, sym_index: sym_glob, reloc_type: 2, addend: i64(boff) - 4 })
+        }
+    }
+    for ii in 0..m.imports.len {
+        usym := undef_syms[ii]
+        for site in &m.imports[ii].sites {
+            if machine == 183 {
+                put_le32(&mut text_buf, site, i64(0x90000010))
+                put_le32(&mut text_buf, site + 4, i64(0xf9400210))
+                text_relas.push(elf.ElfRela { offset: site, sym_index: usym, reloc_type: 311, addend: 0 })
+                text_relas.push(elf.ElfRela { offset: site + 4, sym_index: usym, reloc_type: 312, addend: 0 })
+            } else {
+                put_le32(&mut text_buf, site, 0)
+                text_relas.push(elf.ElfRela { offset: site, sym_index: usym, reloc_type: 9, addend: -4 }) // R_X86_64_GOTPCREL
+            }
+        }
+    }
+
+    obj_bytes := elf.relocatable_object(machine, &text_buf, &rodata_buf, has_ro_abs64, &data_buf, bss_only,
+        &text_relas, &ro_relas, &syms, first_global)
+    archive.sysv_archive(member_name, &obj_bytes, &export_names)
+}
+
+pub fn emit_elf_kind(m: &ObjectModule, kind: OutputKind, archive_member: string, cfg: &elf.ElfConfig,
+                     debug_info: bool, symbols: bool, producer: string, comp_dir: string, main_file: string) -> []u8 {
+    assert(is_elf(m.target))
+    if kind == .StaticLib {
+        return emit_elf_staticlib(&m, archive_member, debug_info, symbols)
+    }
+    if kind == .Dylib || m.target == .Arm64Android {
+        machine := if m.target == .X86_64Linux { 62 } else { 183 }
+        load_align := if machine == 183 { elf.ANDROID_LOAD_ALIGN } else { 4096 }
+        text_off := load_align
+        linked := flatten_and_link_aligned(&m, text_off, i64(text_off), load_align)
+        assert(linked.ok)
+        mut exports: []elf.SharedSymbol = []
+        for idx in &sorted_exported_text_syms(&m) {
+            s := &m.symbols[idx]
+            exports.push(elf.SharedSymbol { name: s.name.clone(), offset: s.offset, size: s.size })
+        }
+        mut relative: []i32 = []
+        for reloc in &m.relocs {
+            if reloc.kind == .Abs64 {
+                assert(reloc.section == .Rodata)
+                relative.push(linked.rodata_offset + reloc.offset)
+            }
+        }
+        dbg := if debug_info {
+            .Some(build_dwarf(&m, m.text.len, i64(text_off), producer, comp_dir, main_file))
+        } else if symbols {
+            .Some(build_symbol_bundle(&m, m.text.len, i64(text_off)))
+        } else {
+            Option<dwarf.Bundle>.None
+        }
+        return elf.shared_object(&linked.text, m.text.len, linked.rodata_offset, &m.data, linked.globals,
+            &linked.specs, &linked.sites, &linked.slots, &exports, &relative,
+            machine, target_to_platform(m.target), load_align, &cfg, &dbg)
+    }
+    emit_elf_opts(&m, &cfg, debug_info, symbols, producer, comp_dir, main_file)
+}
+
+fn emit_pe_staticlib(m: &ObjectModule, member_name: string) -> []u8 {
+    assert(m.target == .X86_64Windows)
+    mut text_buf := m.text.clone()
+    mut rdata_buf := m.rodata.clone()
+    align_bytes(&mut rdata_buf, 8)
+    imp_table_off := rdata_buf.len
+    if m.imports.len > 0 { bytes.pad(&mut rdata_buf, m.imports.len * 8) }
+
+    has_rdata := rdata_buf.len > 0
+    has_data := m.data.len > 0
+    mut globals := m.bss_bytes
+    if m.data.len > globals { globals = m.data.len }
+    mut data_buf: []u8 = []
+    if has_data {
+        bytes.extend(&mut data_buf, &m.data)
+        if globals > data_buf.len { bytes.pad(&mut data_buf, globals - data_buf.len) }
+    }
+    bss_only := if !has_data { globals } else { 0 }
+
+    mut next_sec := 2
+    rdata_sec := if has_rdata { s := next_sec; next_sec += 1; s } else { 0 }
+    glob_sec := if globals > 0 { s := next_sec; next_sec += 1; s } else { 0 }
+
+    mut syms: []pe.CoffSym = []
+    sym_text := syms.len
+    syms.push(pe.CoffSym { name: ".text", value: 0, section: 1, sym_type: 0, storage_class: 3 })
+    sym_rdata := if rdata_sec > 0 {
+        id := syms.len
+        syms.push(pe.CoffSym { name: ".rdata", value: 0, section: rdata_sec, sym_type: 0, storage_class: 3 })
+        id
+    } else { -1 }
+    sym_glob := if glob_sec > 0 {
+        id := syms.len
+        gname := if has_data { ".data" } else { ".bss" }
+        syms.push(pe.CoffSym { name: gname, value: 0, section: glob_sec, sym_type: 0, storage_class: 3 })
+        id
+    } else { -1 }
+
+    exp_idxs := sorted_exported_text_syms(&m)
+    mut export_names: []string = []
+    export_names.reserve(exp_idxs.len)
+    for idx in &exp_idxs {
+        s := &m.symbols[idx]
+        export_names.push(s.name.clone())
+        syms.push(pe.CoffSym { name: s.name.clone(), value: s.offset, section: 1, sym_type: 32, storage_class: 2 })
+    }
+    mut undef_syms: []i32 = []
+    undef_syms.reserve(m.imports.len)
+    for imp in &m.imports {
+        undef_syms.push(syms.len)
+        st := if imp.spec.kind == .DataObject { 0 } else { 32 }
+        syms.push(pe.CoffSym { name: imp.spec.name.clone(), value: 0, section: 0, sym_type: st, storage_class: 2 })
+    }
+
+    mut text_relocs: []pe.CoffReloc = []
+    mut rdata_relocs: []pe.CoffReloc = []
+    for r in &m.relocs {
+        sym := &m.symbols[r.sym_id]
+        if r.section == .Text {
+            if r.kind == .X86Rel32 || r.kind == .X86RipDisp32 {
+                if sym.section == .Text {
+                    dest := sym.offset + i32(r.addend)
+                    put_le32(&mut text_buf, r.offset, i64(dest - (r.offset + 4)))
+                } else {
+                    put_le32(&mut text_buf, r.offset, i64(sym.offset) + r.addend)
+                    text_relocs.push(pe.CoffReloc { vaddr: r.offset, sym_index: sym_rdata, reloc_type: 4 }) // IMAGE_REL_AMD64_REL32
+                }
+            }
+        } else if r.section == .Rodata && r.kind == .Abs64 {
+            target_sym := if sym.section == .Text { sym_text } else { sym_rdata }
+            put_le64(&mut rdata_buf, r.offset, i64(sym.offset) + r.addend)
+            rdata_relocs.push(pe.CoffReloc { vaddr: r.offset, sym_index: target_sym, reloc_type: 1 }) // IMAGE_REL_AMD64_ADDR64
+        }
+    }
+    for gi in 0..m.global_sites.len {
+        site := m.global_sites[gi]
+        boff := m.global_offs[gi]
+        put_le32(&mut text_buf, site, i64(boff))
+        text_relocs.push(pe.CoffReloc { vaddr: site, sym_index: sym_glob, reloc_type: 4 })
+    }
+    for ii in 0..m.imports.len {
+        slot_off := imp_table_off + ii * 8
+        rdata_relocs.push(pe.CoffReloc { vaddr: slot_off, sym_index: undef_syms[ii], reloc_type: 1 })
+        for site in &m.imports[ii].sites {
+            put_le32(&mut text_buf, site, i64(slot_off))
+            text_relocs.push(pe.CoffReloc { vaddr: site, sym_index: sym_rdata, reloc_type: 4 })
+        }
+    }
+
+    obj_bytes := pe.coff_object_file(&text_buf, &rdata_buf, &data_buf, bss_only, &text_relocs, &rdata_relocs, &syms)
+    archive.coff_archive(member_name, &obj_bytes, &export_names)
+}
+
+pub fn emit_pe_kind(m: &ObjectModule, kind: OutputKind, archive_member: string, cfg: &pe.PeConfig) -> []u8 {
+    assert(m.target == .X86_64Windows)
+    if kind == .Bin { return emit_pe(&m, &cfg) }
+    if kind == .StaticLib { return emit_pe_staticlib(&m, archive_member) }
+    // PE32+ DLL (ImageBase = 0x180000000 = 6442450944)
+    text_off := 4096
+    base_vaddr: i64 = i64(6442450944) + i64(text_off)
+    linked := flatten_and_link(&m, text_off, base_vaddr)
+    assert(linked.ok)
+    mut exports: []pe.DllExport = []
+    for idx in &sorted_exported_text_syms(&m) {
+        s := &m.symbols[idx]
+        exports.push(pe.DllExport { name: s.name.clone(), offset: s.offset })
+    }
+    mut reloc_offs: []i32 = []
+    for r in &m.relocs {
+        if r.kind == .Abs64 {
+            assert(r.section == .Rodata)
+            reloc_offs.push(linked.rodata_offset + r.offset)
+        }
+    }
+    pe.dll_configured(&linked.text, &linked.specs, &linked.sites, &linked.slots, linked.globals,
+        &exports, &reloc_offs, &cfg)
+}
+
+@test fn library_emitters_handle_rodata_abs64_and_all_native_formats() {
+    // 1. ARM64 Mach-O dylib & staticlib with .rodata Abs64 rebase/unsigned reloc + GOT import + BSS global
+    mut mm := new(.Arm64Macos)
+    // 24 bytes of code: adrp+ldr import site at 0, adrp+add global site at 8, ret at 16, ret at 20
+    arm_code: []u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        192, 3, 95, 214,
+        192, 3, 95, 214,
+    ]
+    _ := append_text(&mut mm, &arm_code, 4)
+    exp_sym := add_symbol(&mut mm, "api_fn", .Function, .Text, 0, 20, true)
+    helper_sym := add_symbol(&mut mm, "internal_fn", .Function, .Text, 20, 4, false)
+    _ := helper_sym
+    ro_blob: []u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    _ := append_rodata(&mut mm, &ro_blob, 8)
+    _ := add_reloc(&mut mm, .Rodata, 0, .Abs64, exp_sym, 0, 0)
+    imp_id := add_import(&mut mm, &imports.symbol_spec("c", "calloc"))
+    add_import_site(&mut mm, imp_id, 0)
+    boff := reserve_bss(&mut mm, 16, 8)
+    add_global_site(&mut mm, 8, boff)
+
+    mut mcfg := macho.default_config()
+    mcfg.install_name = "@rpath/libunit.dylib"
+    signer := macho.serial_signer()
+    mac_dylib := emit_macho_kind(&mm, .Dylib, "unit.o", &mcfg, &signer, false, false, "", "", "")
+    assert(bytes.u32_le(&mac_dylib, 0) == 4277009103 && bytes.u32_le(&mac_dylib, 12) == 6) // MH_DYLIB
+    mac_static := emit_macho_kind(&mm, .StaticLib, "unit.o", &mcfg, &signer, false, false, "", "", "")
+    assert(mac_static.len > 200 && mac_static[0] == 33 && mac_static[1] == 60) // "!<arch>\n"
+
+    // 2. ELF64 x86-64 shared object & staticlib with .rodata Abs64 + GOT import + BSS global
+    mut em := new(.X86_64Linux)
+    x86_code: []u8 = [
+        u8(0xff), u8(0x15), 0, 0, 0, 0, // call [rip+imp] (site at 2)
+        u8(0x48), u8(0x8d), u8(0x05), 0, 0, 0, 0, // lea rax, [rip+glob] (site at 9)
+        u8(0xc3), // ret
+    ]
+    _ := append_text(&mut em, &x86_code, 16)
+    e_exp := add_symbol(&mut em, "x64_api", .Function, .Text, 0, 14, true)
+    _ := append_rodata(&mut em, &ro_blob, 8)
+    _ := add_reloc(&mut em, .Rodata, 0, .Abs64, e_exp, 0, 0)
+    e_imp := add_import(&mut em, &imports.symbol_spec("c", "calloc"))
+    add_import_site(&mut em, e_imp, 2)
+    e_boff := reserve_bss(&mut em, 16, 8)
+    add_global_site(&mut em, 9, e_boff)
+
+    mut ecfg := elf.default_config()
+    ecfg.soname = "libunit.so"
+    elf_so := emit_elf_kind(&em, .Dylib, "unit.o", &ecfg, false, false, "", "", "")
+    assert(elf_so[0] == 127 && bytes.u16_le(&elf_so, 16) == 3 && bytes.u16_le(&elf_so, 18) == 62) // ET_DYN, EM_X86_64
+    elf_a := emit_elf_kind(&em, .StaticLib, "unit.o", &ecfg, false, false, "", "", "")
+    assert(elf_a.len > 200 && elf_a[0] == 33 && elf_a[1] == 60)
+
+    // 3. PE32+ DLL & COFF staticlib with .rodata Abs64 (.reloc DIR64) + import + BSS global
+    mut pm := new(.X86_64Windows)
+    _ := append_text(&mut pm, &x86_code, 16)
+    p_exp := add_symbol(&mut pm, "win_api", .Function, .Text, 0, 14, true)
+    _ := append_rodata(&mut pm, &ro_blob, 8)
+    _ := add_reloc(&mut pm, .Rodata, 0, .Abs64, p_exp, 0, 0)
+    p_imp := add_import(&mut pm, &imports.symbol_spec("kernel32", "GetProcessHeap"))
+    add_import_site(&mut pm, p_imp, 2)
+    p_boff := reserve_bss(&mut pm, 16, 8)
+    add_global_site(&mut pm, 9, p_boff)
+
+    mut pcfg := pe.default_config()
+    pcfg.dll_name = "unit.dll"
+    win_dll := emit_pe_kind(&pm, .Dylib, "unit.obj", &pcfg)
+    lfanew := i32(bytes.u32_le(&win_dll, 60))
+    assert(bytes.u16_le(&win_dll, lfanew + 22) == 0x2022) // IMAGE_FILE_DLL
+    assert(bytes.u32_le(&win_dll, lfanew + 24 + 112) > 0) // Export Directory RVA
+    assert(bytes.u32_le(&win_dll, lfanew + 24 + 152) > 0) // Base Relocation Directory RVA
+    win_lib := emit_pe_kind(&pm, .StaticLib, "unit.obj", &pcfg)
+    assert(win_lib.len > 200 && win_lib[0] == 33 && win_lib[1] == 60)
 }

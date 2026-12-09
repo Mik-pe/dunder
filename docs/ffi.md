@@ -843,6 +843,56 @@ the `vulkan` key is overridden as needed via `[target.arm64-macos.native.libs.vu
   uses `ucrtbase.dll` as the default UCRT. (Ordinal import is supported in
   `pe.ddr` but not yet from source attributes.)
 
+#### Exporting C-ABI static and dynamic libraries
+
+All native targets support exporting C-ABI libraries via `dunder build --staticlib`,
+`dunder build --dylib`, `dunder build --kind <bin|staticlib|dylib>`, or
+top-level `kind = "staticlib" | "dylib"` in `dunder.toml`:
+
+```dunder
+capability unsafe
+
+fn helper(x: i64) -> i64 { x * 2 }
+
+@export("mylib_compute")
+extern "C" fn mylib_compute(x: i64) -> i64 {
+    helper(x) + 1
+}
+```
+
+- **Exported symbols & hygiene**: Only `@export("...") extern "C"` (or
+  `extern "system"`) functions are exported with external linkage (`N_EXT` in
+  Mach-O, `STB_GLOBAL` in ELF, `IMAGE_SYM_CLASS_EXTERNAL` in COFF, and dynamic
+  export tables in `.dylib`/`.so`/`.dll`). Supported parameter/return types
+  include scalars, pointers, `@repr(C)` structs/unions, `@repr(<int>)` open
+  enums, `extern "C" fn`, and `Option<extern "C" fn>`. All internal functions
+  and runtime helpers remain local/hidden, allowing multiple Dunder static
+  libraries to be linked into one host binary without symbol collisions.
+- **Linking against shared libraries from Dunder**: A bare library name such as
+  `@link("mylib")` resolves automatically to `@rpath/libmylib.dylib` on
+  macOS/iOS, `libmylib.so` on Linux/Android, and `mylib.dll` on Windows
+  (matching `dunder build --dylib` output). On Windows, `@link("mylib.dll", delay = true)`
+  emits position-independent delay-load thunks (`LoadLibraryA` + `GetProcAddress`)
+  that resolve lazily on first call in both `.exe` and rebased `.dll` images.
+- **Mach-O (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`)**:
+  `--staticlib` emits an 8-byte-aligned BSD `ar` archive (`__.SYMDEF SORTED`)
+  wrapping an `MH_OBJECT` `.o`. `--dylib` emits an ad hoc-signed `MH_DYLIB`
+  with `LC_ID_DYLIB` (`@rpath/<basename>`), `LC_DYLD_EXPORTS_TRIE`,
+  `LC_DYLD_CHAINED_FIXUPS`, deterministic `LC_UUID`, and `LC_CODE_SIGNATURE`.
+- **ELF64 (`arm64-linux`, `x86_64-linux`, `arm64-android`)**:
+  `--staticlib` emits a SysV `ar` archive wrapping an `ET_REL` `.o` with
+  `.note.GNU-stack`. `--dylib` emits a position-independent `ET_DYN` shared
+  object with `DT_SONAME`, `PT_GNU_RELRO`, `.dynsym`, and `DT_GNU_HASH`.
+- **PE32+ (`x86_64-windows`)**:
+  `--staticlib` emits a COFF `.lib` archive wrapping an x86-64 COFF `.obj`.
+  `--dylib` emits a PE32+ `.dll` (`IMAGE_FILE_DLL`) with a sorted Export
+  Directory (`DataDirectory[0]`), 64-bit base relocations (`.reloc`,
+  `DataDirectory[5]`), and a default `DllMain` returning `TRUE`.
+- **Allocator isolation**: Library builds route Dunder heap allocations through
+  the host allocator (`calloc`/`free` on POSIX/Darwin, `GetProcessHeap` +
+  `HeapAlloc`/`HeapFree` on Windows) so calls from C, C++, or Rust do not leak
+  per-call thread-arena slabs.
+
 #### WebAssembly (`wasm32`, `wasm32-wasi`)
 
 - Reachable `extern` blocks become typed Wasm function imports under the

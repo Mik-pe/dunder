@@ -8,26 +8,22 @@ Dunder is a statically typed language with the `.ddr` file extension. The compil
 written in Dunder and builds programs for ARM64/macOS, ARM64/Linux, x86-64/Linux,
 Windows x86-64, WebAssembly, WASI, iOS on device and simulator,
 Android on ARM64, and ESP32 with Xtensa LX6.
-The compiler links native executables and signs macOS binaries. On macOS and Linux,
-builds can embed DWARF debug information with `-g`. The toolchain also includes
-a formatter (`dunder fmt`) and a language server (`dunder lsp`).
+The compiler emits native executables, static libraries (`.a` / `.lib`), and
+dynamic libraries (`.dylib` / `.so` / `.dll`), and ad hoc-signs macOS and iOS
+binaries without an external toolchain. On macOS and Linux, builds can embed
+DWARF debug information with `-g`. The toolchain also includes a formatter
+(`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **2.1.4** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
-as a preview for x86-64/Windows. `2.1` builds on the 2.0 DOD architecture with
-major runtime, codegen, WebAssembly, and compile-time improvements plus new
-developer and stdlib additions: built-in `dunder --skill` agent documentation,
-WebAssembly reachability DCE / `@export` / pointer borrow / full integer
-intrinsic & trap parity, signed arithmetic right shift (`.ashr`), zero-copy
-borrowed-key `Map`/`Set` lookups (`contains_ref`/`get_mut_ref`/`remove_ref`),
-`std.bytes` bulk allocations and `StringBuilder`, allocation-free streaming
-`for r in s.runes()`, ARM64 NEON and x86-64 SSE2 + runtime CPUID-dispatched
-AVX2 auto-vectorization (SoA `f32`/`f64`, AoS `f32`/`f64`, and checked signed
-`i64` sum), hot/cold loop layout, loop-exit-aware register coalescing,
-Granlund–Montgomery / Mersenne constant division and bitmask `Switch` lowering
-on both ARM64 and x86-64, SSA LICM/loop BCE versioning/load-store GVN, Linux
-ELF `NT_GNU_BUILD_ID` fast incremental cache identity, `default_example` in
-`dunder.toml`, 14–25% lower peak compiler memory, and ~365k LOC/s parallel
-self-host builds on ARM64/macOS.
+Dunder **2.2.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+x86-64/Windows. `2.2` adds zero-external-toolchain **static and dynamic C-ABI
+library export** (`--staticlib`, `--dylib`, `--kind <bin|staticlib|dylib>`, and
+`kind` in `dunder.toml`) across all seven native targets (Mach-O `MH_OBJECT`/BSD
+`ar` & `MH_DYLIB`, ELF64 `ET_REL`/SysV `ar` & `ET_DYN`, and PE32+ COFF `.obj`/`.lib`
+& `.dll`), cross-platform bare `@link("<name>")` shared-library resolution,
+executable PE32+ `delay = true` DLL thunks, expanded `@export` C-ABI coverage
+(`@repr(<int>)` open enums, `Option<extern "C" fn>`, `extern "system"`), and
+full Win64 runtime and ABI parity alongside the `2.1` DOD/vectorization
+architecture (~365k LOC/s parallel self-host builds on ARM64/macOS).
 [Installation, compatibility, and release notes](docs/releases.md)
 
 ```dunder

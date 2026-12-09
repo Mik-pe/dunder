@@ -5,6 +5,7 @@
 ```toml
 name = "myapp"
 version = "0.1.0"
+kind = "bin"                    # "bin" (default) | "staticlib" | "dylib"
 root = "src/main.ddr"
 test_root = "tests/suite.ddr"
 
@@ -51,7 +52,7 @@ frameworks = ["vendor/Foo.framework"]
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`).
 - **Test**: `dunder test [file.ddr] [-f|--filter <pat>] [--affected] [--timeout-ms N] [--offline] [--locked] [--jobs N]`
 - **Build & run**:
-  - `dunder build [file.ddr | --example name] [-o path] [--target T] [-g|--debug] [--symbols] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [--agent]`
+  - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [--agent]`
   - `dunder run [file.ddr | --example name] [options] [-- program-args...]`
   - `dunder install [file.ddr | --example name] [--dir D | --prefix D]`
 - **Project & tools**:

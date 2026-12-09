@@ -1,5 +1,57 @@
 # Distributing Dunder
 
+## Dunder 2.2
+
+### 2.2.0
+
+`2.2.0` adds zero-external-toolchain **static and dynamic C-ABI library export**
+across all seven native targets, seamless cross-platform shared-library linking
+(including runtime-executable Windows `delay = true` DLL loading), and broad
+Win64 runtime, ABI, and parallel compiler hardening:
+
+- **Native staticlib & dylib export (`archive.ddr`, `macho.ddr`, `elf.ddr`, `pe.ddr`, `object_module.ddr`, `cli.ddr`, `manifest.ddr`, `driver.ddr`, `build_receipt.ddr`)**:
+  - Added `--kind <bin|staticlib|dylib>`, `--staticlib`, and `--dylib` to
+    `dunder build`, plus top-level `kind = "bin" | "staticlib" | "dylib"` in
+    `dunder.toml` (with `build_receipt` cache-key invalidation, `dunder test`
+    and `--example` remaining executables, and `arm64-android` supporting both
+    `dylib` default and `--staticlib`).
+  - Added built-in archive writers (`selfhost/backend/archive.ddr`) for BSD
+    `__.SYMDEF SORTED` (8-byte aligned for Darwin), SysV `/` (Linux/Android),
+    and Microsoft COFF `.lib` (first BE + second LE linker members with `//`
+    longnames).
+  - Implemented relocatable object emitters (`MH_OBJECT`, ELF64 `ET_REL` with
+    `.note.GNU-stack`, COFF x86-64 `.obj` with `IMAGE_SCN_LNK_NRELOC_OVFL`)
+    and dynamic library emitters (ad hoc-signed `MH_DYLIB` with `LC_ID_DYLIB`,
+    `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_CHAINED_FIXUPS`, and deterministic
+    `LC_UUID`; ELF64 `ET_DYN` for ARM64 & x86-64 Linux/Android with `DT_SONAME`;
+    PE32+ `.dll` with sorted Export Directory, `.reloc` DIR64, and `DllMain`).
+  - Exported only `@export` symbols with external linkage while keeping all
+    internal functions and runtime helpers local/hidden so multiple Dunder
+    static libraries link into one host binary with zero symbol collisions, and
+    routed library-mode allocations through the host allocator (`calloc`/`free`
+    on POSIX/Darwin, `GetProcessHeap`/`HeapAlloc`/`HeapFree` on Windows).
+- **Cross-platform DLL / shared-library linking & `@export` C-ABI parity (`imports.ddr`, `pe.ddr`, `hir_resolve.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`, `regalloc.ddr`)**:
+  - Resolved bare `@link("<name>")` names uniformly across native targets:
+    `@rpath/lib<name>.dylib` on macOS/iOS, `lib<name>.so` on Linux/Android, and
+    `<name>.dll` on Windows (matching `dunder build --dylib` outputs while
+    preserving explicit paths, SONAMEs, and `[native.libs.*]` overrides).
+  - Implemented position-independent x86-64 `delay = true` resolver thunks in
+    `pe.ddr` (`LoadLibraryA` + `GetProcAddress`, initialized `DelayIAT`, and
+    `.reloc` DIR64 entries for rebased DLLs) so delay-loaded DLL calls execute
+    lazily at runtime in both `.exe` and `.dll` images.
+  - Extended `@export` to accept `@repr(<int>)` open C enums,
+    `Option<extern "C" fn(...)>`, and `extern "system"` functions.
+  - Fixed incoming/outgoing AAPCS64 HFA (`f32`/`f64` homogeneous float struct)
+    register passing on ARM64 and Win64 odd-size (`3`/`5`/`6`/`7`-byte)
+    aggregate pointer/`sret` ABI classification on x86-64.
+- **Windows x86-64 runtime & parallel compiler hardening (`x86_isel.ddr`, `pe.ddr`, `ssa_opt.ddr`, `driver.ddr`, `stdlib/sys/win*.ddr`)**:
+  - Fixed Win64 variadic floating-point ABI mirroring, resource/leaf drop paths,
+    binary-mode `fd_write`, trap stderr output, runtime argv/allocator, `&str`
+    comparison, 8 MiB PE stack reserve, and serial compiler passes on Windows.
+  - Fixed a parallel `task scope` 0-worker trap (`112`) in
+    `pass_inline_tracked_jobs` (`ssa_opt.ddr`) when a module with >= 64
+    functions narrowed to a single non-callee inline candidate (`par_cands.len == 1`).
+
 ## Dunder 2.1
 
 ### 2.1.4

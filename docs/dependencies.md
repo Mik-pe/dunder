@@ -26,7 +26,23 @@ be a Dunder identifier and must not be `std` or `sys`. The library's
 root = "src/lib.ddr"
 ```
 
-Library manifests do not need a `name`. The optional top-level `version` field
+Library manifests do not need a `name`. To build a native C-ABI archive or
+shared library directly with `dunder build`, set top-level `kind` in
+`dunder.toml` (`"bin"` by default, or `"staticlib"` / `"dylib"`):
+
+```toml
+name = "mathlib"
+kind = "staticlib"
+root = "src/lib.ddr"
+test_root = "tests/suite.ddr"
+```
+
+When `kind` is `"staticlib"` or `"dylib"`, `dunder build` emits
+`build/<target>/lib<name>.a` (or `<name>.lib` on Windows) or
+`build/<target>/lib<name>.dylib` / `.so` / `<name>.dll` by default, while
+`--kind <bin|staticlib|dylib>`, `--staticlib`, and `--dylib` override the
+manifest setting per build. `dunder test` and `--example` always compile
+executables regardless of `kind`. The optional top-level `version` field
 (also created by `dunder init`) is used, among other places, in `Info.plist` for
 macOS `.app` bundles. `import math` reads the root module; `import math.algebra`
 reads `algebra.ddr` in the root module's directory. If a manifest is absent, the

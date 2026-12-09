@@ -9,7 +9,7 @@ processor.
 | `arm64-macos` | Mach-O with ad hoc signature | macOS on Apple Silicon |
 | `arm64-ios` | Mach-O with iOS platform | iPhone and iPad with iOS 17 or later |
 | `arm64-ios-simulator` | Mach-O with simulator platform | iOS Simulator on Apple Silicon, iOS 17 or later |
-| `arm64-android` | ELF64, AArch64, shared library | Android with `arm64-v8a` and Bionic |
+| `arm64-android` | ELF64, AArch64, shared or static library | Android with `arm64-v8a` and Bionic |
 | `arm64-linux` | ELF64, AArch64 | Linux on ARM64 |
 | `x86_64-linux` | ELF64, x86-64 | Linux on x86-64 (SSE2 baseline) |
 | `wasm32` | WebAssembly module | Browser or standalone Wasm host with bulk memory operations |
@@ -30,8 +30,11 @@ dunder_bin="$(./tools/bootstrap.sh)"
 ```
 
 Output goes to `build/<target>/<name>` if `-o` is omitted. Wasm files get the
-`.wasm` extension, Windows binaries `.exe`, and ESP32 images `.bin`. The same
-rules apply to projects with `dunder.toml`. The target triples
+`.wasm` extension, Windows binaries `.exe`, and ESP32 images `.bin`. Library
+builds (`--staticlib`, `--dylib`, `--kind staticlib|dylib`, or `kind` in
+`dunder.toml`) write `lib<name>.a` / `<name>.lib` for static libraries and
+`lib<name>.dylib` / `lib<name>.so` / `<name>.dll` for dynamic libraries. The
+same rules apply to projects with `dunder.toml`. The target triples
 `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`,
 `wasm32-unknown-unknown`, `wasm32-wasip1`/`wasi`,
 `x86_64-pc-windows-msvc`/`windows`, `xtensa-esp32`/`xtensa-esp32-none`,
@@ -73,6 +76,43 @@ targets, the program heap grows dynamically with extra allocation pages (slabs)
 beyond the initial mapping (with up to `1 GiB` per individual allocation), and
 `sys.read_u8`/`read_u8_limit`/`read_text_limit` support up to `1 GiB`
 (`1,073,741,823` bytes).
+
+## Static and dynamic libraries
+
+Every native target (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`,
+`arm64-linux`, `x86_64-linux`, `arm64-android`, and `x86_64-windows`) can build
+standalone C-ABI static and dynamic libraries directly without an external
+compiler, assembler, archiver, or linker:
+
+```sh
+dunder build src/lib.ddr --staticlib                  # build/<target>/lib<name>.a (or <name>.lib)
+dunder build src/lib.ddr --dylib                      # build/<target>/lib<name>.dylib|.so (or <name>.dll)
+dunder build --target x86_64-linux --kind dylib       # cross-compile a Linux .so from macOS
+dunder build --target x86_64-windows --kind dylib     # cross-compile a Windows .dll
+```
+
+You can also set a package's default artifact kind in `dunder.toml` with
+`kind = "staticlib"` or `kind = "dylib"` (default `"bin"`). CLI flags
+(`--kind <bin|staticlib|dylib>`, `--staticlib`, `--dylib`) override `kind` for
+`dunder build`, while `dunder test` and `--example` always compile executables.
+
+| Target | `--staticlib` | `--dylib` |
+| --- | --- | --- |
+| `arm64-macos`, `arm64-ios`, `arm64-ios-simulator` | `lib<name>.a` (BSD archive + Mach-O `MH_OBJECT`) | `lib<name>.dylib` (ad hoc-signed `MH_DYLIB`, `@rpath/lib<name>.dylib`) |
+| `arm64-linux`, `x86_64-linux`, `arm64-android` | `lib<name>.a` (SysV archive + ELF64 `ET_REL`) | `lib<name>.so` (ELF64 `ET_DYN` with `DT_SONAME`) |
+| `x86_64-windows` | `<name>.lib` (COFF archive + x86-64 `.obj`) | `<name>.dll` (PE32+ DLL with Export Directory, `.reloc`, `DllMain`) |
+
+Library builds require at least one `@export("...") extern "C"` (or
+`extern "system"`) function and do not require `main`. Only `@export` symbols
+receive external linkage; all internal Dunder functions and runtime helpers
+stay local/hidden, so multiple Dunder static libraries can be linked into the
+same host binary without symbol collisions. Another Dunder program can link
+against a built shared library cross-platform with `@link("<name>")` (which
+resolves to `@rpath/lib<name>.dylib`, `lib<name>.so`, or `<name>.dll`, plus
+`--rpath @executable_path` / `--rpath '$ORIGIN'` on Darwin/Linux). Library
+builds use the host allocator (`calloc`/`free` on POSIX/Darwin,
+`HeapAlloc`/`HeapFree` on Windows) so allocations do not leak per-call arena
+slabs across C calls.
 
 ## WebAssembly
 
@@ -215,7 +255,9 @@ xcrun simctl install booted build/Hello.app
 
 ### Android
 
-`dunder build --target arm64-android` writes `build/arm64-android/lib<name>.so`.
+`dunder build --target arm64-android` defaults to `kind = "dylib"` and writes
+`build/arm64-android/lib<name>.so` (pass `--staticlib` to emit
+`build/arm64-android/lib<name>.a` instead).
 Android loads the library with Bionic and calls C symbols exported with
 `@export`. Each name must be unique and belong to a concrete `extern "C"`
 function in the root module. Arguments and the return value follow the C ABI.

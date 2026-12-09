@@ -10,12 +10,18 @@ pub struct UnwindEntry {
     saved_reg_mask: i32,
 }
 
+pub struct DllExport {
+    name: string,
+    offset: i32,
+}
+
 pub struct PeConfig {
     subsystem: i32,
     aslr: bool,
     dpi_aware: bool,
     utf8_codepage: bool,
     manifest_xml: string,
+    dll_name: string,
     unwind: []UnwindEntry,
     overrides: []imports.LibraryOverride,
 }
@@ -30,6 +36,7 @@ pub fn default_config() -> PeConfig {
         dpi_aware: false,
         utf8_codepage: false,
         manifest_xml: "",
+        dll_name: "",
         unwind: [],
         overrides: [],
     }
@@ -42,6 +49,7 @@ pub fn modern_config(subsystem: i32, dpi_aware: bool, utf8_codepage: bool) -> Pe
         dpi_aware: dpi_aware,
         utf8_codepage: utf8_codepage,
         manifest_xml: "",
+        dll_name: "",
         unwind: [],
         overrides: [],
     }
@@ -241,6 +249,7 @@ struct ImportLayout {
     rdata: []u8,
     sym_is_delay: []bool,
     sym_iat_rel: []i32,
+    sym_delay_desc_rel: []i32,
     import_dir_rel: i32,
     import_dir_size: i32,
     iat_size: i32,
@@ -253,7 +262,7 @@ fn build_imports(specs: &[]imports.SymbolSpec, overrides: &[]imports.LibraryOver
                  rdata_rva: i32, data_rva: i32, delay_data_base: i32) -> ImportLayout {
     if specs.len == 0 {
         return ImportLayout {
-            rdata: [], sym_is_delay: [], sym_iat_rel: [],
+            rdata: [], sym_is_delay: [], sym_iat_rel: [], sym_delay_desc_rel: [],
             import_dir_rel: 0, import_dir_size: 0, iat_size: 0,
             delay_dir_rel: 0, delay_dir_size: 0, delay_data_size: 0,
         }
@@ -276,10 +285,12 @@ fn build_imports(specs: &[]imports.SymbolSpec, overrides: &[]imports.LibraryOver
 
     mut sym_is_delay: []bool = []
     mut sym_iat_rel: []i32 = []
+    mut sym_delay_desc_rel: []i32 = []
     mut sym_hn_rel: []i32 = []
     for s in 0..specs.len {
         sym_is_delay.push(table.delay[table.ordinals[s] - 1])
         sym_iat_rel.push(0)
+        sym_delay_desc_rel.push(0)
         sym_hn_rel.push(0)
     }
 
@@ -403,6 +414,7 @@ fn build_imports(specs: &[]imports.SymbolSpec, overrides: &[]imports.LibraryOver
         copy_string(&mut rdata, group_name_rel[g], table.names[g].clone())
         for k in 0..group_syms[g].len {
             sid := group_syms[g][k]
+            sym_delay_desc_rel[sid] = desc_off
             mut thunk: i64 = 0
             if specs[sid].ordinal > 0 {
                 thunk = ord_flag.bit_or(i64(specs[sid].ordinal).bit_and(65535))
@@ -418,6 +430,7 @@ fn build_imports(specs: &[]imports.SymbolSpec, overrides: &[]imports.LibraryOver
         rdata: rdata,
         sym_is_delay: sym_is_delay,
         sym_iat_rel: sym_iat_rel,
+        sym_delay_desc_rel: sym_delay_desc_rel,
         import_dir_rel: import_dir_rel,
         import_dir_size: import_dir_size,
         iat_size: iat_size,
@@ -427,16 +440,210 @@ fn build_imports(specs: &[]imports.SymbolSpec, overrides: &[]imports.LibraryOver
     }
 }
 
+struct DelayCode {
+    code: []u8,
+    base_off: i32,
+    imgbase_disp_at: i32,
+    ll_disp_at: i32,
+    gpa_disp_at: i32,
+    delay_syms: []i32,
+    thunk_offs: []i32,
+    thunk_desc_at: []i32,
+    thunk_iat_at: []i32,
+}
+
+fn clone_specs_with_delay_helpers(specs: &[]imports.SymbolSpec) -> []imports.SymbolSpec {
+    mut out: []imports.SymbolSpec = []
+    out.reserve(specs.len + 2)
+    for s in &specs {
+        out.push(imports.SymbolSpec {
+            library: s.library.clone(),
+            name: s.name.clone(),
+            kind: s.kind,
+            weak: s.weak,
+            delay: s.delay,
+            lib_weak: s.lib_weak,
+            ordinal: s.ordinal,
+            version_lib: s.version_lib.clone(),
+            version_name: s.version_name.clone(),
+        })
+    }
+    out.push(imports.symbol_spec("kernel32", "LoadLibraryA"))
+    out.push(imports.symbol_spec("kernel32", "GetProcAddress"))
+    out
+}
+
+fn emit_bytes(out: &mut []u8, bs: &[]u8) {
+    for b in &bs { out.push(b) }
+}
+
+// Emits a position-independent Win64 delay-load resolver + per-symbol thunks.
+fn build_delay_code(base_off: i32, delay_syms: &[]i32) -> DelayCode {
+    mut c: []u8 = []
+    // Save callee-saved (rbx, r12) + all Win64 volatile arg regs (rcx, rdx, r8, r9, r10, r11, xmm0..xmm3)
+    save_regs: []u8 = [
+        0x53, 0x41, 0x54, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+        0x48, 0x83, 0xec, 0x68,
+        0x0f, 0x11, 0x44, 0x24, 0x20,
+        0x0f, 0x11, 0x4c, 0x24, 0x30,
+        0x0f, 0x11, 0x54, 0x24, 0x40,
+        0x0f, 0x11, 0x5c, 0x24, 0x50,
+    ]
+    emit_bytes(&mut c, &save_regs)
+    // lea rbx, [rip + disp_to_image_base]
+    c.push(0x48); c.push(0x8d); c.push(0x1d)
+    imgbase_disp_at := c.len
+    bytes.pad(&mut c, 4)
+    // mov r12d, [r10 + 8]; mov rax, [rbx + r12]; test rax, rax; jnz .have_hmod
+    hmod_check: []u8 = [0x45, 0x8b, 0x62, 0x08, 0x4a, 0x8b, 0x04, 0x23, 0x48, 0x85, 0xc0, 0x75, 0x00]
+    emit_bytes(&mut c, &hmod_check)
+    jnz_have_at := c.len - 1
+    // mov ecx, [r10 + 4]; lea rcx, [rbx + rcx]; call [rip + IAT_LoadLibraryA]
+    ll_prep: []u8 = [0x41, 0x8b, 0x4a, 0x04, 0x48, 0x8d, 0x0c, 0x0b, 0xff, 0x15]
+    emit_bytes(&mut c, &ll_prep)
+    ll_disp_at := c.len
+    bytes.pad(&mut c, 4)
+    // test rax, rax; jnz +1; int3; mov [rbx + r12], rax
+    ll_store: []u8 = [0x48, 0x85, 0xc0, 0x75, 0x01, 0xcc, 0x4a, 0x89, 0x04, 0x23]
+    emit_bytes(&mut c, &ll_store)
+    // .have_hmod:
+    c[jnz_have_at] = u8(c.len - (jnz_have_at + 1))
+    // Reload r10/r11, compute k*8 = r11 - (rbx + rvaIAT), read DelayINT[k]
+    gpa_prep: []u8 = [
+        0x4c, 0x8b, 0x54, 0x24, 0x70,
+        0x4c, 0x8b, 0x5c, 0x24, 0x68,
+        0x48, 0x89, 0xc1,
+        0x41, 0x8b, 0x52, 0x0c,
+        0x48, 0x01, 0xda,
+        0x4c, 0x89, 0xd8,
+        0x48, 0x29, 0xd0,
+        0x41, 0x8b, 0x52, 0x10,
+        0x48, 0x01, 0xda,
+        0x48, 0x8b, 0x14, 0x02,
+        0x48, 0x85, 0xd2,
+        0x78, 0x00,
+    ]
+    emit_bytes(&mut c, &gpa_prep)
+    js_ord_at := c.len - 1
+    // Name import: lea rdx, [rbx + rdx + 2]; jmp .do_gpa
+    name_path: []u8 = [0x48, 0x8d, 0x54, 0x13, 0x02, 0xeb, 0x00]
+    emit_bytes(&mut c, &name_path)
+    jmp_gpa_at := c.len - 1
+    // .is_ord: and edx, 0xffff
+    c[js_ord_at] = u8(c.len - (js_ord_at + 1))
+    ord_path: []u8 = [0x81, 0xe2, 0xff, 0xff, 0x00, 0x00]
+    emit_bytes(&mut c, &ord_path)
+    // .do_gpa: call [rip + IAT_GetProcAddress]
+    c[jmp_gpa_at] = u8(c.len - (jmp_gpa_at + 1))
+    c.push(0xff); c.push(0x15)
+    gpa_disp_at := c.len
+    bytes.pad(&mut c, 4)
+    // test rax, rax; jnz +1; int3; mov r11, [rsp+104]; mov [r11], rax; restore regs; jmp rax
+    finish: []u8 = [
+        0x48, 0x85, 0xc0, 0x75, 0x01, 0xcc,
+        0x4c, 0x8b, 0x5c, 0x24, 0x68,
+        0x49, 0x89, 0x03,
+        0x0f, 0x10, 0x44, 0x24, 0x20,
+        0x0f, 0x10, 0x4c, 0x24, 0x30,
+        0x0f, 0x10, 0x54, 0x24, 0x40,
+        0x0f, 0x10, 0x5c, 0x24, 0x50,
+        0x48, 0x83, 0xc4, 0x68,
+        0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x41, 0x5c, 0x5b,
+        0xff, 0xe0,
+    ]
+    emit_bytes(&mut c, &finish)
+
+    mut thunk_offs: []i32 = []
+    mut thunk_desc_at: []i32 = []
+    mut thunk_iat_at: []i32 = []
+    thunk_offs.reserve(delay_syms.len)
+    thunk_desc_at.reserve(delay_syms.len)
+    thunk_iat_at.reserve(delay_syms.len)
+    for _ in 0..delay_syms.len {
+        toff := c.len
+        thunk_offs.push(toff)
+        c.push(0x4c); c.push(0x8d); c.push(0x15) // lea r10, [rip + disp_desc]
+        thunk_desc_at.push(c.len)
+        bytes.pad(&mut c, 4)
+        c.push(0x4c); c.push(0x8d); c.push(0x1d) // lea r11, [rip + disp_iat]
+        thunk_iat_at.push(c.len)
+        bytes.pad(&mut c, 4)
+        c.push(0xe9) // jmp rel32 to helper (offset 0 within c)
+        rel_helper := 0 - (c.len + 4)
+        bytes.append_le(&mut c, i64(rel_helper), 4)
+    }
+    DelayCode {
+        code: move c,
+        base_off: base_off,
+        imgbase_disp_at: imgbase_disp_at,
+        ll_disp_at: ll_disp_at,
+        gpa_disp_at: gpa_disp_at,
+        delay_syms: delay_syms.clone(),
+        thunk_offs: move thunk_offs,
+        thunk_desc_at: move thunk_desc_at,
+        thunk_iat_at: move thunk_iat_at,
+    }
+}
+
+fn patch_delay_code(text_buf: &mut []u8, data_buf: &mut []u8, dc: &DelayCode,
+                    imp: &ImportLayout, ll_slot: i32, gpa_slot: i32,
+                    image_base: i64, text_rva: i32, rdata_rva: i32, data_rva: i32,
+                    reloc_rvas: &mut []i32, record_relocs: bool) {
+    base := dc.base_off
+    store_le32(&mut text_buf, base + dc.imgbase_disp_at, 0 - (text_rva + base + dc.imgbase_disp_at + 4))
+    ll_rva := rdata_rva + imp.sym_iat_rel[ll_slot]
+    gpa_rva := rdata_rva + imp.sym_iat_rel[gpa_slot]
+    store_le32(&mut text_buf, base + dc.ll_disp_at, ll_rva - (text_rva + base + dc.ll_disp_at + 4))
+    store_le32(&mut text_buf, base + dc.gpa_disp_at, gpa_rva - (text_rva + base + dc.gpa_disp_at + 4))
+    for k in 0..dc.delay_syms.len {
+        s := dc.delay_syms[k]
+        desc_rva := rdata_rva + imp.sym_delay_desc_rel[s]
+        iat_rva := data_rva + imp.sym_iat_rel[s]
+        store_le32(&mut text_buf, base + dc.thunk_desc_at[k], desc_rva - (text_rva + base + dc.thunk_desc_at[k] + 4))
+        store_le32(&mut text_buf, base + dc.thunk_iat_at[k], iat_rva - (text_rva + base + dc.thunk_iat_at[k] + 4))
+        thunk_va := image_base + i64(text_rva + base + dc.thunk_offs[k])
+        store_le64(&mut data_buf, imp.sym_iat_rel[s], thunk_va)
+        if record_relocs { reloc_rvas.push(iat_rva) }
+    }
+}
+
 pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32, slots: &[]i32,
                         globals: i32, config: &PeConfig) -> []u8 {
     assert(sites.len == slots.len)
     sec_align := 4096
     file_align := 512
+    image_base: i64 = 5368709120 // 0x140000000
 
-    // Detect if any symbols are delay-loaded so we know whether .data is required
+    // Detect if any symbols are delay-loaded so we know whether .data and delay thunks are required
     table_probe := imports.resolve_table(&specs, 5, .Glibc, &config.overrides)
-    mut has_delay := false
-    for d in &table_probe.delay { if d { has_delay = true; break } }
+    mut delay_syms: []i32 = []
+    for s in 0..specs.len {
+        if table_probe.delay[table_probe.ordinals[s] - 1] { delay_syms.push(s) }
+    }
+    has_delay := delay_syms.len > 0
+
+    mut patched_text: []u8 = []
+    mut delay_code := DelayCode {
+        code: [], base_off: 0, imgbase_disp_at: 0, ll_disp_at: 0, gpa_disp_at: 0,
+        delay_syms: [], thunk_offs: [], thunk_desc_at: [], thunk_iat_at: [],
+    }
+    mut ll_slot := -1
+    mut gpa_slot := -1
+    mut eff_specs: []imports.SymbolSpec = []
+    if has_delay {
+        ll_slot = specs.len
+        gpa_slot = specs.len + 1
+        eff_specs = clone_specs_with_delay_helpers(&specs)
+        delay_base := align(text.len, 16)
+        delay_code = build_delay_code(delay_base, &delay_syms)
+        patched_text.reserve(delay_base + delay_code.code.len)
+        bytes.extend(&mut patched_text, &text)
+        bytes.pad(&mut patched_text, delay_base - patched_text.len)
+        bytes.extend(&mut patched_text, &delay_code.code)
+    } else {
+        patched_text.reserve(text.len)
+        bytes.extend(&mut patched_text, &text)
+    }
 
     has_rdata := specs.len > 0
     has_data := globals > 0 || has_delay
@@ -461,7 +668,7 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
     // Dynamic header size: DOS(128) + PE(4) + COFF(20) + Opt(240) + num_sections * 40
     headers_size := align(392 + num_sections * 40, file_align)
     text_rva := align(headers_size, sec_align)
-    text_vsize := if text.len > 0 { text.len } else { 1 }
+    text_vsize := if patched_text.len > 0 { patched_text.len } else { 1 }
     text_raw_size := align(text_vsize, file_align)
     text_raw_off := headers_size
 
@@ -473,7 +680,11 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
     rdata_raw_off := next_file
     delay_data_base := align(globals, 8)
     // First pass to know rdata.len (independent of data_rva value)
-    probe_imp := build_imports(&specs, &config.overrides, rdata_rva, 0, delay_data_base)
+    probe_imp := if has_delay {
+        build_imports(&eff_specs, &config.overrides, rdata_rva, 0, delay_data_base)
+    } else {
+        build_imports(&specs, &config.overrides, rdata_rva, 0, delay_data_base)
+    }
     mut rdata_raw_size := 0
     if has_rdata {
         rdata_raw_size = align(probe_imp.rdata.len, file_align)
@@ -492,7 +703,19 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
     }
 
     // Final import tables with exact data_rva
-    imp := build_imports(&specs, &config.overrides, rdata_rva, data_rva, delay_data_base)
+    imp := if has_delay {
+        build_imports(&eff_specs, &config.overrides, rdata_rva, data_rva, delay_data_base)
+    } else {
+        build_imports(&specs, &config.overrides, rdata_rva, data_rva, delay_data_base)
+    }
+
+    mut data_buf: []u8 = []
+    if has_data { bytes.pad(&mut data_buf, data_vsize) }
+    mut reloc_rvas: []i32 = []
+    if has_delay {
+        patch_delay_code(&mut patched_text, &mut data_buf, &delay_code, &imp, ll_slot, gpa_slot,
+            image_base, text_rva, rdata_rva, data_rva, &mut reloc_rvas, has_reloc)
+    }
 
     pdata_rva := next_rva
     pdata_raw_off := next_file
@@ -517,7 +740,7 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
 
     reloc_rva := next_rva
     reloc_raw_off := next_file
-    reloc := if has_reloc { build_reloc_minimal(text_rva) } else { [] }
+    reloc := if has_reloc { build_reloc_dir64(text_rva, &reloc_rvas) } else { [] }
     mut reloc_raw_size := 0
     if has_reloc {
         reloc_raw_size = align(reloc.len, file_align)
@@ -527,13 +750,10 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
 
     size_of_image := next_rva
 
-    mut patched_text: []u8 = []
-    patched_text.reserve(text.len)
-    bytes.extend(&mut patched_text, &text)
     for i in 0..sites.len {
         site := sites[i]
         slot := slots[i]
-        assert(site >= 0 && site + 4 <= patched_text.len)
+        assert(site >= 0 && site + 4 <= text.len)
         mut target_rva := 0
         if slot < 0 {
             assert(has_data)
@@ -629,7 +849,7 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
         }
     }
 
-    append_section_header(&mut out, ".text", text.len, text_rva, text_raw_size, text_raw_off, i64(0x60000020))
+    append_section_header(&mut out, ".text", patched_text.len, text_rva, text_raw_size, text_raw_off, i64(0x60000020))
     if has_rdata {
         append_section_header(&mut out, ".rdata", imp.rdata.len, rdata_rva, rdata_raw_size, rdata_raw_off, i64(0x40000040))
     }
@@ -655,7 +875,8 @@ pub fn image_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32
         bytes.pad(&mut out, rdata_raw_size - imp.rdata.len)
     }
     if has_data {
-        bytes.pad(&mut out, data_raw_size)
+        bytes.extend(&mut out, &data_buf)
+        bytes.pad(&mut out, data_raw_size - data_buf.len)
     }
     if has_pdata {
         bytes.extend(&mut out, &pdata)
@@ -676,6 +897,491 @@ pub fn image(text: &[]u8, libraries: &[]string, symbols: &[]string, sites: &[]i3
     specs := imports.from_legacy(&libraries, &symbols, -1)
     cfg := default_config()
     image_configured(&text, &specs, &sites, &slots, globals, &cfg)
+}
+
+fn str_lt_ascii(a: &string, b: &string) -> bool {
+    lim := if a.len < b.len { a.len } else { b.len }
+    for i in 0..lim {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len < b.len
+}
+
+fn build_exports_dir(exports: &[]DllExport, dll_label: string, text_rva: i32, export_rva: i32) -> []u8 {
+    n := exports.len
+    mut order: []i32 = []
+    order.reserve(n)
+    for i in 0..n { order.push(i) }
+    for i in 1..order.len {
+        mut j := i
+        while j > 0 && str_lt_ascii(&exports[order[j]].name, &exports[order[j - 1]].name) {
+            order.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    funcs_rel := 40
+    names_rel := funcs_rel + n * 4
+    ords_rel := names_rel + n * 4
+    mut str_cursor := ords_rel + n * 2
+    dll_name_rel := str_cursor
+    str_cursor += dll_label.len + 1
+    mut name_rels: []i32 = []
+    name_rels.reserve(n)
+    for k in 0..n {
+        name_rels.push(str_cursor)
+        str_cursor += exports[order[k]].name.len + 1
+    }
+    mut out: []u8 = []
+    bytes.pad(&mut out, str_cursor)
+    // IMAGE_EXPORT_DIRECTORY (40 bytes)
+    store_le32(&mut out, 12, export_rva + dll_name_rel) // Name RVA
+    store_le32(&mut out, 16, 1)                         // Ordinal Base
+    store_le32(&mut out, 20, n)                         // NumberOfFunctions
+    store_le32(&mut out, 24, n)                         // NumberOfNames
+    store_le32(&mut out, 28, export_rva + funcs_rel)    // AddressOfFunctions
+    store_le32(&mut out, 32, export_rva + names_rel)    // AddressOfNames
+    store_le32(&mut out, 36, export_rva + ords_rel)     // AddressOfNameOrdinals
+    for k in 0..n {
+        ex := &exports[order[k]]
+        store_le32(&mut out, funcs_rel + k * 4, text_rva + ex.offset)
+        store_le32(&mut out, names_rel + k * 4, export_rva + name_rels[k])
+        store_le16(&mut out, ords_rel + k * 2, k)
+        copy_string(&mut out, name_rels[k], ex.name.clone())
+    }
+    copy_string(&mut out, dll_name_rel, dll_label)
+    out
+}
+
+fn build_reloc_dir64(fallback_rva: i32, reloc_rvas: &[]i32) -> []u8 {
+    if reloc_rvas.len == 0 { return build_reloc_minimal(fallback_rva) }
+    mut sorted := reloc_rvas.clone()
+    for i in 1..sorted.len {
+        mut j := i
+        while j > 0 && sorted[j] < sorted[j - 1] {
+            sorted.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    mut out: []u8 = []
+    mut idx := 0
+    while idx < sorted.len {
+        first_rva := sorted[idx]
+        page_rva := (first_rva / 4096) * 4096
+        mut end := idx
+        while end < sorted.len && (sorted[end] / 4096) * 4096 == page_rva {
+            end += 1
+        }
+        cnt := end - idx
+        padded := if cnt % 2 == 1 { cnt + 1 } else { cnt }
+        bytes.append_le(&mut out, i64(page_rva), 4)
+        bytes.append_le(&mut out, i64(8 + padded * 2), 4)
+        for k in idx..end {
+            off_in_page := sorted[k] % 4096
+            entry := i64(10).shl(12).bit_or(i64(off_in_page)) // IMAGE_REL_BASED_DIR64
+            bytes.append_le(&mut out, entry, 2)
+        }
+        if cnt % 2 == 1 { bytes.append_le(&mut out, 0, 2) }
+        idx = end
+    }
+    out
+}
+
+pub fn dll_configured(text: &[]u8, specs: &[]imports.SymbolSpec, sites: &[]i32, slots: &[]i32,
+                      globals: i32, exports: &[]DllExport, reloc_offs: &[]i32, config: &PeConfig) -> []u8 {
+    assert(sites.len == slots.len)
+    sec_align := 4096
+    file_align := 512
+    dll_image_base: i64 = 6442450944 // 0x180000000
+    dll_label := if config.dll_name != "" { config.dll_name.clone() } else { "dunder.dll" }
+
+    table_probe := imports.resolve_table(&specs, 5, .Glibc, &config.overrides)
+    mut delay_syms: []i32 = []
+    for s in 0..specs.len {
+        if table_probe.delay[table_probe.ordinals[s] - 1] { delay_syms.push(s) }
+    }
+    has_delay := delay_syms.len > 0
+
+    // Append minimal DllMain (`mov eax, 1; ret`) at 16B-aligned end of .text (+ optional delay-load stubs)
+    dllmain_off := align(text.len, 16)
+    mut full_text: []u8 = []
+    mut delay_code := DelayCode {
+        code: [], base_off: 0, imgbase_disp_at: 0, ll_disp_at: 0, gpa_disp_at: 0,
+        delay_syms: [], thunk_offs: [], thunk_desc_at: [], thunk_iat_at: [],
+    }
+    mut ll_slot := -1
+    mut gpa_slot := -1
+    mut eff_specs: []imports.SymbolSpec = []
+    if has_delay {
+        ll_slot = specs.len
+        gpa_slot = specs.len + 1
+        eff_specs = clone_specs_with_delay_helpers(&specs)
+        delay_base := align(dllmain_off + 6, 16)
+        delay_code = build_delay_code(delay_base, &delay_syms)
+        full_text.reserve(delay_base + delay_code.code.len)
+        bytes.extend(&mut full_text, &text)
+        bytes.pad(&mut full_text, dllmain_off - full_text.len)
+        full_text.push(u8(0xb8)); full_text.push(u8(1)); full_text.push(u8(0)); full_text.push(u8(0)); full_text.push(u8(0))
+        full_text.push(u8(0xc3))
+        bytes.pad(&mut full_text, delay_base - full_text.len)
+        bytes.extend(&mut full_text, &delay_code.code)
+    } else {
+        full_text.reserve(dllmain_off + 6)
+        bytes.extend(&mut full_text, &text)
+        bytes.pad(&mut full_text, dllmain_off - full_text.len)
+        full_text.push(u8(0xb8)); full_text.push(u8(1)); full_text.push(u8(0)); full_text.push(u8(0)); full_text.push(u8(0))
+        full_text.push(u8(0xc3))
+    }
+
+    has_rdata := true // always holds Export Directory (plus optional imports)
+    has_data := globals > 0 || has_delay
+    has_pdata := config.unwind.len > 0
+    has_reloc := true
+
+    mut num_sections := 3 // .text, .rdata, .reloc
+    if has_data { num_sections += 1 }
+    if has_pdata { num_sections += 1 }
+
+    headers_size := align(392 + num_sections * 40, file_align)
+    text_rva := align(headers_size, sec_align)
+    text_vsize := full_text.len
+    text_raw_size := align(text_vsize, file_align)
+    text_raw_off := headers_size
+
+    mut next_rva := text_rva + align(text_vsize, sec_align)
+    mut next_file := text_raw_off + text_raw_size
+
+    rdata_rva := next_rva
+    rdata_raw_off := next_file
+    delay_data_base := align(globals, 8)
+    probe_imp := if has_delay {
+        build_imports(&eff_specs, &config.overrides, rdata_rva, 0, delay_data_base)
+    } else {
+        build_imports(&specs, &config.overrides, rdata_rva, 0, delay_data_base)
+    }
+    export_rel := align(probe_imp.rdata.len, 4)
+    exports_bin := build_exports_dir(&exports, dll_label, text_rva, rdata_rva + export_rel)
+    rdata_vsize := export_rel + exports_bin.len
+    rdata_raw_size := align(rdata_vsize, file_align)
+    next_rva = rdata_rva + align(rdata_vsize, sec_align)
+    next_file = rdata_raw_off + rdata_raw_size
+
+    data_rva := next_rva
+    data_raw_off := next_file
+    data_vsize := if has_delay { delay_data_base + probe_imp.delay_data_size } else { globals }
+    mut data_raw_size := 0
+    if has_data {
+        data_raw_size = align(data_vsize, file_align)
+        next_rva = data_rva + align(data_vsize, sec_align)
+        next_file = data_raw_off + data_raw_size
+    }
+
+    imp := if has_delay {
+        build_imports(&eff_specs, &config.overrides, rdata_rva, data_rva, delay_data_base)
+    } else {
+        build_imports(&specs, &config.overrides, rdata_rva, data_rva, delay_data_base)
+    }
+    mut rdata_buf: []u8 = []
+    rdata_buf.reserve(rdata_vsize)
+    bytes.extend(&mut rdata_buf, &imp.rdata)
+    bytes.pad(&mut rdata_buf, export_rel - rdata_buf.len)
+    bytes.extend(&mut rdata_buf, &exports_bin)
+
+    mut data_buf: []u8 = []
+    if has_data { bytes.pad(&mut data_buf, data_vsize) }
+    mut reloc_rvas: []i32 = []
+    reloc_rvas.reserve(reloc_offs.len + delay_syms.len)
+    for ro in &reloc_offs { reloc_rvas.push(text_rva + ro) }
+    if has_delay {
+        patch_delay_code(&mut full_text, &mut data_buf, &delay_code, &imp, ll_slot, gpa_slot,
+            dll_image_base, text_rva, rdata_rva, data_rva, &mut reloc_rvas, true)
+    }
+
+    pdata_rva := next_rva
+    pdata_raw_off := next_file
+    mut pdata_rf_size := 0
+    pdata := build_pdata(&config.unwind, text_rva, pdata_rva, &mut pdata_rf_size)
+    mut pdata_raw_size := 0
+    if has_pdata {
+        pdata_raw_size = align(pdata.len, file_align)
+        next_rva = pdata_rva + align(pdata.len, sec_align)
+        next_file = pdata_raw_off + pdata_raw_size
+    }
+
+    reloc_rva := next_rva
+    reloc_raw_off := next_file
+    reloc := build_reloc_dir64(text_rva, &reloc_rvas)
+    reloc_raw_size := align(reloc.len, file_align)
+    next_rva = reloc_rva + align(reloc.len, sec_align)
+    next_file = reloc_raw_off + reloc_raw_size
+    size_of_image := next_rva
+
+    for i in 0..sites.len {
+        site := sites[i]
+        slot := slots[i]
+        assert(site >= 0 && site + 4 <= text.len)
+        mut target_rva := 0
+        if slot < 0 {
+            assert(has_data)
+            target_rva = data_rva + (-1 - slot)
+        } else {
+            assert(slot < imp.sym_iat_rel.len)
+            if imp.sym_is_delay[slot] { target_rva = data_rva + imp.sym_iat_rel[slot] }
+            else { target_rva = rdata_rva + imp.sym_iat_rel[slot] }
+        }
+        disp := target_rva - (text_rva + site + 4)
+        store_le32(&mut full_text, site, disp)
+    }
+
+    mut out: []u8 = []
+    out.reserve(next_file)
+    // DOS Header (128 bytes)
+    bytes.append_le(&mut out, 0x5A4D, 2)
+    bytes.pad(&mut out, 58)
+    bytes.append_le(&mut out, 128, 4)
+    bytes.pad(&mut out, 64)
+
+    // PE Signature + COFF Header (24 bytes) — IMAGE_FILE_DLL (0x2000) | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    bytes.append_le(&mut out, 0x00004550, 4)
+    bytes.append_le(&mut out, 0x8664, 2)
+    bytes.append_le(&mut out, i64(num_sections), 2)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 240, 2)
+    bytes.append_le(&mut out, 0x2022, 2)
+
+    // Optional Header PE32+ (240 bytes)
+    init_data_size := rdata_raw_size + data_raw_size + pdata_raw_size + reloc_raw_size
+    dll_chars: i64 = 0x0160 // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    subsys := if config.subsystem == 2 { 2 } else { 3 }
+    bytes.append_le(&mut out, 0x020B, 2)
+    out.push(u8(1)); out.push(u8(0))
+    bytes.append_le(&mut out, i64(text_raw_size), 4)
+    bytes.append_le(&mut out, i64(init_data_size), 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, i64(text_rva + dllmain_off), 4) // AddressOfEntryPoint -> DllMain
+    bytes.append_le(&mut out, i64(text_rva), 4)
+    bytes.append_le(&mut out, i64(6442450944), 8) // ImageBase 0x180000000
+    bytes.append_le(&mut out, i64(sec_align), 4)
+    bytes.append_le(&mut out, i64(file_align), 4)
+    bytes.append_le(&mut out, 6, 2); bytes.append_le(&mut out, 0, 2)
+    bytes.append_le(&mut out, 0, 2); bytes.append_le(&mut out, 0, 2)
+    bytes.append_le(&mut out, 6, 2); bytes.append_le(&mut out, 0, 2)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, i64(size_of_image), 4)
+    bytes.append_le(&mut out, i64(headers_size), 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, i64(subsys), 2)
+    bytes.append_le(&mut out, dll_chars, 2)
+    bytes.append_le(&mut out, 0x100000, 8)
+    bytes.append_le(&mut out, 0x1000, 8)
+    bytes.append_le(&mut out, 0x100000, 8)
+    bytes.append_le(&mut out, 0x1000, 8)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 16, 4)
+
+    for dir in 0..16 {
+        if dir == 0 {
+            bytes.append_le(&mut out, i64(rdata_rva + export_rel), 4)
+            bytes.append_le(&mut out, i64(exports_bin.len), 4)
+        } else if dir == 1 && imp.import_dir_size > 0 {
+            bytes.append_le(&mut out, i64(rdata_rva + imp.import_dir_rel), 4)
+            bytes.append_le(&mut out, i64(imp.import_dir_size), 4)
+        } else if dir == 3 && has_pdata {
+            bytes.append_le(&mut out, i64(pdata_rva), 4)
+            bytes.append_le(&mut out, i64(pdata_rf_size), 4)
+        } else if dir == 5 && has_reloc {
+            bytes.append_le(&mut out, i64(reloc_rva), 4)
+            bytes.append_le(&mut out, i64(reloc.len), 4)
+        } else if dir == 12 && imp.iat_size > 0 {
+            bytes.append_le(&mut out, i64(rdata_rva), 4)
+            bytes.append_le(&mut out, i64(imp.iat_size), 4)
+        } else if dir == 13 && imp.delay_dir_size > 0 {
+            bytes.append_le(&mut out, i64(rdata_rva + imp.delay_dir_rel), 4)
+            bytes.append_le(&mut out, i64(imp.delay_dir_size), 4)
+        } else {
+            bytes.append_le(&mut out, 0, 8)
+        }
+    }
+
+    append_section_header(&mut out, ".text", full_text.len, text_rva, text_raw_size, text_raw_off, i64(0x60000020))
+    if has_rdata {
+        append_section_header(&mut out, ".rdata", rdata_buf.len, rdata_rva, rdata_raw_size, rdata_raw_off, i64(0x40000040))
+    }
+    if has_data {
+        append_section_header(&mut out, ".data", data_vsize, data_rva, data_raw_size, data_raw_off, i64(0xC0000040))
+    }
+    if has_pdata {
+        append_section_header(&mut out, ".pdata", pdata.len, pdata_rva, pdata_raw_size, pdata_raw_off, i64(0x40000040))
+    }
+    append_section_header(&mut out, ".reloc", reloc.len, reloc_rva, reloc_raw_size, reloc_raw_off, i64(0x42000040))
+    assert(out.len <= headers_size)
+    bytes.pad(&mut out, headers_size - out.len)
+
+    bytes.extend(&mut out, &full_text)
+    bytes.pad(&mut out, text_raw_size - full_text.len)
+    bytes.extend(&mut out, &rdata_buf)
+    bytes.pad(&mut out, rdata_raw_size - rdata_buf.len)
+    if has_data {
+        bytes.extend(&mut out, &data_buf)
+        bytes.pad(&mut out, data_raw_size - data_buf.len)
+    }
+    if has_pdata {
+        bytes.extend(&mut out, &pdata)
+        bytes.pad(&mut out, pdata_raw_size - pdata.len)
+    }
+    bytes.extend(&mut out, &reloc)
+    bytes.pad(&mut out, reloc_raw_size - reloc.len)
+    out
+}
+
+pub struct CoffReloc {
+    vaddr: i32,
+    sym_index: i32,
+    reloc_type: i32, // 1 = IMAGE_REL_AMD64_ADDR64, 4 = IMAGE_REL_AMD64_REL32
+}
+
+pub struct CoffSym {
+    name: string,
+    value: i32,
+    section: i32,       // 0 = UNDEF, 1 = .text, 2 = .rdata, ...
+    sym_type: i32,      // 0x20 = function, 0 = other
+    storage_class: i32, // 2 = EXTERNAL, 3 = STATIC
+}
+
+fn append_coff_section_hdr(out: &mut []u8, label: string, raw_size: i32, raw_off: i32,
+                           rel_off: i32, rel_count: i32, base_chars: i64) {
+    assert(label.len <= 8)
+    bytes.append_utf8(&mut out, label)
+    bytes.pad(&mut out, 8 - label.len)
+    bytes.append_le(&mut out, 0, 4) // VirtualSize (0 in COFF .obj)
+    bytes.append_le(&mut out, 0, 4) // VirtualAddress (0 in COFF .obj)
+    bytes.append_le(&mut out, i64(raw_size), 4)
+    bytes.append_le(&mut out, i64(raw_off), 4)
+    bytes.append_le(&mut out, i64(rel_off), 4)
+    bytes.append_le(&mut out, 0, 4) // PointerToLinenumbers
+    ovf := rel_count >= 65535
+    hdr_rel_cnt := if ovf { 65535 } else { rel_count }
+    chars := if ovf { base_chars.bit_or(i64(0x01000000)) } else { base_chars } // IMAGE_SCN_LNK_NRELOC_OVFL
+    bytes.append_le(&mut out, i64(hdr_rel_cnt), 2)
+    bytes.append_le(&mut out, 0, 2) // NumberOfLinenumbers
+    bytes.append_le(&mut out, chars, 4)
+}
+
+fn append_coff_relocs(out: &mut []u8, relocs: &[]CoffReloc) {
+    if relocs.len >= 65535 {
+        bytes.append_le(&mut out, i64(relocs.len + 1), 4)
+        bytes.append_le(&mut out, 0, 4)
+        bytes.append_le(&mut out, 0, 2)
+    }
+    for r in &relocs {
+        bytes.append_le(&mut out, i64(r.vaddr), 4)
+        bytes.append_le(&mut out, i64(r.sym_index), 4)
+        bytes.append_le(&mut out, i64(r.reloc_type), 2)
+    }
+}
+
+fn coff_relocs_byte_len(count: i32) -> i32 {
+    if count == 0 { return 0 }
+    if count >= 65535 { return (count + 1) * 10 }
+    count * 10
+}
+
+// Emits a relocatable x86-64 COFF object file (.obj) suitable for Microsoft `.lib` archives.
+pub fn coff_object_file(text: &[]u8, rdata: &[]u8, data: &[]u8, bss_bytes: i32,
+                        text_relocs: &[]CoffReloc, rdata_relocs: &[]CoffReloc,
+                        symbols: &[]CoffSym) -> []u8 {
+    has_rdata := rdata.len > 0
+    has_data := data.len > 0
+    has_bss := !has_data && bss_bytes > 0
+    mut nsecs := 1
+    if has_rdata { nsecs += 1 }
+    if has_data { nsecs += 1 }
+    if has_bss { nsecs += 1 }
+
+    mut cursor := 20 + nsecs * 40
+    text_off := cursor
+    cursor += text.len
+    text_reloff := if text_relocs.len > 0 { cursor } else { 0 }
+    cursor += coff_relocs_byte_len(text_relocs.len)
+
+    mut rdata_off := 0
+    mut rdata_reloff := 0
+    if has_rdata {
+        cursor = align(cursor, 8)
+        rdata_off = cursor
+        cursor += rdata.len
+        rdata_reloff = if rdata_relocs.len > 0 { cursor } else { 0 }
+        cursor += coff_relocs_byte_len(rdata_relocs.len)
+    }
+    mut data_off := 0
+    if has_data {
+        cursor = align(cursor, 16)
+        data_off = cursor
+        cursor += data.len
+    }
+    symtab_off := cursor
+
+    mut strtab: []u8 = [0, 0, 0, 0] // first 4 bytes = total string table size
+    mut symtab: []u8 = []
+    symtab.reserve(symbols.len * 18)
+    for s in &symbols {
+        if s.name.len <= 8 {
+            bytes.append_utf8(&mut symtab, s.name.clone())
+            bytes.pad(&mut symtab, 8 - s.name.len)
+        } else {
+            off := strtab.len
+            bytes.append_utf8(&mut strtab, s.name.clone())
+            strtab.push(0)
+            bytes.append_le(&mut symtab, 0, 4)
+            bytes.append_le(&mut symtab, i64(off), 4)
+        }
+        bytes.append_le(&mut symtab, i64(s.value), 4)
+        bytes.append_le(&mut symtab, i64(s.section), 2)
+        bytes.append_le(&mut symtab, i64(s.sym_type), 2)
+        symtab.push(u8(s.storage_class))
+        symtab.push(0) // NumberOfAuxSymbols
+    }
+    store_le32(&mut strtab, 0, strtab.len)
+
+    mut out: []u8 = []
+    out.reserve(symtab_off + symtab.len + strtab.len)
+    // COFF File Header (20 bytes)
+    bytes.append_le(&mut out, 0x8664, 2)
+    bytes.append_le(&mut out, i64(nsecs), 2)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, i64(symtab_off), 4)
+    bytes.append_le(&mut out, i64(symbols.len), 4)
+    bytes.append_le(&mut out, 0, 2)
+    bytes.append_le(&mut out, 0, 2)
+
+    append_coff_section_hdr(&mut out, ".text", text.len, text_off, text_reloff, text_relocs.len, i64(0x60500020))
+    if has_rdata {
+        append_coff_section_hdr(&mut out, ".rdata", rdata.len, rdata_off, rdata_reloff, rdata_relocs.len, i64(0x40400040))
+    }
+    if has_data {
+        append_coff_section_hdr(&mut out, ".data", data.len, data_off, 0, 0, i64(0xC0500040))
+    }
+    if has_bss {
+        append_coff_section_hdr(&mut out, ".bss", bss_bytes, 0, 0, 0, i64(0xC0500080))
+    }
+
+    assert(out.len == text_off)
+    bytes.extend(&mut out, &text)
+    if text_relocs.len > 0 { append_coff_relocs(&mut out, &text_relocs) }
+    if has_rdata {
+        bytes.pad(&mut out, rdata_off - out.len)
+        bytes.extend(&mut out, &rdata)
+        if rdata_relocs.len > 0 { append_coff_relocs(&mut out, &rdata_relocs) }
+    }
+    if has_data {
+        bytes.pad(&mut out, data_off - out.len)
+        bytes.extend(&mut out, &data)
+    }
+    assert(out.len == symtab_off)
+    bytes.extend(&mut out, &symtab)
+    bytes.extend(&mut out, &strtab)
+    out
 }
 
 fn read_le16(raw: &[]u8, offset: i32) -> i32 {
@@ -728,4 +1434,30 @@ fn read_le32(raw: &[]u8, offset: i32) -> i64 {
     assert(0x1000 + 19 + disp2 == 0x2000 + 8)
     disp3 := i32(read_le32(&img, 0x200 + 22))
     assert(0x1000 + 26 + disp3 == 0x3000 + 8)
+}
+
+@test fn delay_load_emits_thunks_initialized_iat_and_dll_relocs() {
+    code: []u8 = [
+        u8(0xff), u8(0x15), u8(0), u8(0), u8(0), u8(0), // call [rip + delay_iat]
+        u8(0xc3),
+    ]
+    mut sp := imports.symbol_spec("mathlib", "calc_add")
+    sp.delay = true
+    specs: []imports.SymbolSpec = [move sp]
+    sites: []i32 = [2]
+    slots: []i32 = [0]
+    mut cfg := default_config()
+    cfg.dll_name = "caller.dll"
+    exps: []DllExport = [DllExport { name: "entry", offset: 0 }]
+    dll := dll_configured(&code, &specs, &sites, &slots, 0, &exps, &[], &cfg)
+    lfanew := i32(read_le32(&dll, 60))
+    opt := lfanew + 24
+    delay_rva := read_le32(&dll, opt + 216)
+    delay_sz := read_le32(&dll, opt + 220)
+    reloc_rva := read_le32(&dll, opt + 152)
+    reloc_sz := read_le32(&dll, opt + 156)
+    imp_rva := read_le32(&dll, opt + 120)
+    assert(delay_rva > 0 && delay_sz == 64)
+    assert(reloc_rva > 0 && reloc_sz >= 12)
+    assert(imp_rva > 0) // eager kernel32.dll LoadLibraryA + GetProcAddress helpers
 }
