@@ -14,16 +14,18 @@ binaries without an external toolchain. On macOS and Linux, builds can embed
 DWARF debug information with `-g`. The toolchain also includes a formatter
 (`dunder fmt`) and a language server (`dunder lsp`).
 
-Dunder **2.2.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
-x86-64/Windows. `2.2` adds zero-external-toolchain **static and dynamic C-ABI
-library export** (`--staticlib`, `--dylib`, `--kind <bin|staticlib|dylib>`, and
-`kind` in `dunder.toml`) across all seven native targets (Mach-O `MH_OBJECT`/BSD
-`ar` & `MH_DYLIB`, ELF64 `ET_REL`/SysV `ar` & `ET_DYN`, and PE32+ COFF `.obj`/`.lib`
-& `.dll`), cross-platform bare `@link("<name>")` shared-library resolution,
-executable PE32+ `delay = true` DLL thunks, expanded `@export` C-ABI coverage
-(`@repr(<int>)` open enums, `Option<extern "C" fn>`, `extern "system"`), and
-full Win64 runtime and ABI parity alongside the `2.1` DOD/vectorization
-architecture (~365k LOC/s parallel self-host builds on ARM64/macOS).
+Dunder **2.3.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
+x86-64/Windows. `2.3` adds zero-toolchain **fast local native shared-library
+linking** (`-L` / `--lib-dir`, `--link`, `--no-stage`, and `[native]` `lib_dirs`
+/ `stage` in `dunder.toml`) with sans-I/O O(1) windowed binary inspection across
+Mach-O (thin & Universal/Fat), stripped ELF64, and PE32+ DLLs, compile-time
+architecture and symbol verification (`E5003` with `"did you mean"` suggestions
+on both `build` and `check`), automatic `rpath` injection, O(1) build-ID receipt
+validation, and kernel Copy-on-Write staging (`clonefile` on macOS, `FICLONE` /
+`copy_file_range` on Linux, and `Contents/Frameworks/` staging for `--app`),
+building on `2.2`'s zero-toolchain `--staticlib`/`--dylib` export and `2.1`'s
+DOD/vectorization architecture (~365k LOC/s parallel self-host builds on
+ARM64/macOS).
 [Installation, compatibility, and release notes](docs/releases.md)
 
 ```dunder

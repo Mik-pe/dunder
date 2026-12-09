@@ -17,13 +17,16 @@ http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.0.0", subdir =
 demo = "examples/demo.ddr"      # `dunder run --example demo -- arg1 arg2`
 
 [native]
+lib_dirs = ["libs"]             # local shared-library search dirs (compile-time verify + auto-stage)
 rpath = ["$ORIGIN/../lib"]
+stage = true                    # default true; set false or override per lib in [native.libs.<key>]
 
 [target.x86_64-linux.native]
 libc = "glibc"                  # "glibc" | "musl" | "bionic"
 
 [target.arm64-macos.native.libs.vulkan]
 path = "@rpath/libMoltenVK.dylib"
+stage = true
 
 [app]
 subsystem = "console"           # "console" | "gui" (Windows)
@@ -48,13 +51,13 @@ frameworks = ["vendor/Foo.framework"]
 
 ## CLI commands & flags
 
-- **Check**: `dunder check [file.ddr | --example name] [--tests] [--unused-functions] [--agent] [--target T] [--offline] [--locked] [--jobs N]`
+- **Check**: `dunder check [file.ddr | --example name] [--tests] [--unused-functions] [--agent] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`).
-- **Test**: `dunder test [file.ddr] [-f|--filter <pat>] [--affected] [--timeout-ms N] [--offline] [--locked] [--jobs N]`
+- **Test**: `dunder test [file.ddr] [-f|--filter <pat>] [--affected] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
 - **Build & run**:
-  - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [--agent]`
+  - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
   - `dunder run [file.ddr | --example name] [options] [-- program-args...]`
-  - `dunder install [file.ddr | --example name] [--dir D | --prefix D]`
+  - `dunder install [file.ddr | --example name] [--dir D | --prefix D] [-L|--lib-dir D] [--link P] [--no-stage]`
 - **Project & tools**:
   - `dunder init [name] [--lib]`
   - `dunder fmt [--check | --stdout] [path...]`

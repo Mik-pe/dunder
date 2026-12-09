@@ -1,0 +1,3496 @@
+// Zero-copy, read-only, sans-I/O native shared-library inspector for compile-time
+// target verification, build-ID extraction, export checking, and error-path symbol
+// suggestions. Supports full-buffer inspection (small files) and O(1) targeted
+// range-read inspection via SliceWindow (50-100+ MB Mach-O thin/Fat, stripped
+// ELF64, and PE32+ DLLs without reading __TEXT, __DATA, or __DWARF).
+
+import std.bytes as bytes
+import ..target as targets
+import macho
+import elf
+import pe
+import imports
+import dwarf
+
+pub enum LibFormat { Unknown, MachODylib, ElfShared, PeDll }
+
+pub struct ByteRange {
+    offset: i64,
+    length: i32,
+}
+
+pub struct SliceWindow {
+    base_off: i64,
+    data: []u8,
+}
+
+pub struct HeaderProbe {
+    ok: bool,
+    error: string,
+    format: LibFormat,
+    target_match: bool,
+    actual_arch: string,
+    soname: string,
+    build_id: string,
+    has_reexports: bool,
+    // Set when a Mach-O Fat arm64 slice (or huge thin load command table) sits past `head`:
+    needs_slice_header: bool,
+    slice_header_range: ByteRange,
+    slice_off: i64,
+    slice_size: i64,
+    // Set for ELF64 when PT_DYNAMIC sits past `head`:
+    needs_dynamic: bool,
+    dynamic_range: ByteRange,
+    // Coalesced, capped metadata/export ranges not already covered by `head`:
+    ranges: []ByteRange,
+}
+
+pub struct InspectedLib {
+    ok: bool,
+    error: string,
+    format: LibFormat,
+    target_match: bool,
+    actual_arch: string,
+    soname: string,
+    build_id: string,
+    has_reexports: bool,
+
+    file_size: i64,
+
+    // Mach-O internal offsets (file-absolute)
+    macho_slice_off: i64,
+    macho_slice_size: i64,
+    macho_trie_off: i64,
+    macho_trie_size: i32,
+    macho_symoff: i64,
+    macho_nsyms: i32,
+    macho_stroff: i64,
+    macho_strsize: i32,
+    macho_iextdef: i32,
+    macho_nextdef: i32,
+    macho_has_dysymtab: bool,
+
+    // ELF64 internal offsets & PT_LOAD mapping (file-absolute)
+    elf_gnu_hash_off: i64,
+    elf_sysv_hash_off: i64,
+    elf_dynsym_off: i64,
+    elf_dynsym_end: i64,
+    elf_dynsym_entsize: i32,
+    elf_dynstr_off: i64,
+    elf_dynstr_size: i32,
+    elf_load_vaddrs: []u64,
+    elf_load_fileszs: []u64,
+    elf_load_offsets: []u64,
+
+    // PE32+ internal offsets & section table mapping (file-absolute)
+    pe_export_rva: i32,
+    pe_export_size: i32,
+    pe_num_names: i32,
+    pe_names_off: i64,
+    pe_sec_vaddrs: []i64,
+    pe_sec_vsizes: []i64,
+    pe_sec_raw_offs: []i64,
+    pe_sec_raw_sizes: []i64,
+}
+
+const MAX_SUGGEST_SCAN: i32 = 16384
+const MAX_TRIE_NODES: i32 = 65536
+const MAX_TRIE_DEPTH: i32 = 256
+const MAX_CHAIN_STEPS: i32 = 1048576
+const MAX_WINDOW_BYTES: i32 = 33554432       // 32 MiB per metadata window cap
+const HEADER_WINDOW_BYTES: i32 = 65536       // 64 KiB slice-header read size
+const COALESCE_GAP_BYTES: i64 = 4096
+
+// Mach-O constants
+const MH_MAGIC_64: i64 = 4277009103          // 0xFEEDFACF
+const MH_MAGIC_32: i64 = 4277009102          // 0xFEEDFACE
+const FAT_MAGIC_BE: i64 = 3405691582         // 0xCAFEBABE
+const FAT_MAGIC_64_BE: i64 = 3405691583      // 0xCAFEBABF
+const FAT_CIGAM_BE: i64 = 3199925962         // 0xBEBAFECA
+const FAT_CIGAM_64_BE: i64 = 3216703178      // 0xBFBAFECA
+const CPU_TYPE_X86: i64 = 7
+const CPU_TYPE_ARM: i64 = 12
+const CPU_TYPE_PPC: i64 = 18
+const CPU_TYPE_X86_64: i64 = 16777223        // 0x01000007
+const CPU_TYPE_ARM64: i64 = 16777228         // 0x0100000C
+const CPU_TYPE_PPC64: i64 = 16777234         // 0x01000012
+const MH_DYLIB: i64 = 6
+const LC_SYMTAB: i64 = 2
+const LC_DYSYMTAB: i64 = 11
+const LC_ID_DYLIB: i64 = 13
+const LC_SUB_UMBRELLA: i64 = 19
+const LC_SUB_LIBRARY: i64 = 21
+const LC_UUID: i64 = 27
+const LC_DYLD_INFO: i64 = 34                 // 0x22
+const LC_REEXPORT_DYLIB: i64 = 2147483679    // 0x8000001F
+const LC_DYLD_INFO_ONLY: i64 = 2147483682    // 0x80000022
+const LC_DYLD_EXPORTS_TRIE: i64 = 2147483699 // 0x80000033
+
+// ELF64 constants
+const ET_DYN: i32 = 3
+const EM_386: i32 = 3
+const EM_ARM: i32 = 40
+const EM_X86_64: i32 = 62
+const EM_AARCH64: i32 = 183
+const EM_RISCV: i32 = 243
+const PT_LOAD: i64 = 1
+const PT_DYNAMIC: i64 = 2
+const PT_NOTE: i64 = 4
+const DT_NULL: i64 = 0
+const DT_PLTGOT: i64 = 3
+const DT_HASH: i64 = 4
+const DT_STRTAB: i64 = 5
+const DT_SYMTAB: i64 = 6
+const DT_RELA: i64 = 7
+const DT_STRSZ: i64 = 10
+const DT_SYMENT: i64 = 11
+const DT_INIT: i64 = 12
+const DT_FINI: i64 = 13
+const DT_SONAME: i64 = 14
+const DT_REL: i64 = 17
+const DT_JMPREL: i64 = 23
+const DT_INIT_ARRAY: i64 = 25
+const DT_FINI_ARRAY: i64 = 26
+const DT_PREINIT_ARRAY: i64 = 32
+const DT_GNU_HASH: i64 = 1879047925          // 0x6FFFFEF5
+const DT_VERSYM: i64 = 1879048176            // 0x6FFFFFF0
+const DT_VERDEF: i64 = 1879048188            // 0x6FFFFFFC
+const DT_VERNEED: i64 = 1879048190           // 0x6FFFFFFE
+
+// PE constants
+const PE_MACHINE_X86: i32 = 332              // 0x014C
+const PE_MACHINE_ARM: i32 = 452              // 0x01C4
+const PE_MACHINE_X86_64: i32 = 34404         // 0x8664
+const PE_MACHINE_ARM64: i32 = 43620          // 0xAA64
+const PE_MAGIC_32: i32 = 267                 // 0x010B
+const PE_MAGIC_64: i32 = 523                 // 0x020B
+const IMAGE_FILE_DLL: i32 = 8192             // 0x2000
+const IMAGE_DEBUG_TYPE_CODEVIEW: i64 = 2
+
+fn zero_range() -> ByteRange { ByteRange { offset: 0, length: 0 } }
+
+fn empty_probe(ok: bool, err: string, fmt: LibFormat) -> HeaderProbe {
+    HeaderProbe {
+        ok: ok,
+        error: err.clone(),
+        format: fmt,
+        target_match: false,
+        actual_arch: "",
+        soname: "",
+        build_id: "",
+        has_reexports: false,
+        needs_slice_header: false,
+        slice_header_range: zero_range(),
+        slice_off: 0,
+        slice_size: 0,
+        needs_dynamic: false,
+        dynamic_range: zero_range(),
+        ranges: [],
+    }
+}
+
+fn err_probe(msg: string) -> HeaderProbe { empty_probe(false, msg, .Unknown) }
+
+fn empty_lib(ok: bool, err: string, fmt: LibFormat) -> InspectedLib {
+    InspectedLib {
+        ok: ok,
+        error: err.clone(),
+        format: fmt,
+        target_match: false,
+        actual_arch: "",
+        soname: "",
+        build_id: "",
+        has_reexports: false,
+        file_size: 0,
+        macho_slice_off: 0,
+        macho_slice_size: 0,
+        macho_trie_off: 0,
+        macho_trie_size: 0,
+        macho_symoff: 0,
+        macho_nsyms: 0,
+        macho_stroff: 0,
+        macho_strsize: 0,
+        macho_iextdef: 0,
+        macho_nextdef: 0,
+        macho_has_dysymtab: false,
+        elf_gnu_hash_off: -1,
+        elf_sysv_hash_off: -1,
+        elf_dynsym_off: -1,
+        elf_dynsym_end: -1,
+        elf_dynsym_entsize: 24,
+        elf_dynstr_off: -1,
+        elf_dynstr_size: 0,
+        elf_load_vaddrs: [],
+        elf_load_fileszs: [],
+        elf_load_offsets: [],
+        pe_export_rva: 0,
+        pe_export_size: 0,
+        pe_num_names: 0,
+        pe_names_off: -1,
+        pe_sec_vaddrs: [],
+        pe_sec_vsizes: [],
+        pe_sec_raw_offs: [],
+        pe_sec_raw_sizes: [],
+    }
+}
+
+fn err_lib(msg: string) -> InspectedLib { empty_lib(false, msg, .Unknown) }
+
+// ============================================================================
+// Bounds & window resolution primitives
+// ============================================================================
+
+fn in_bounds(raw: &[]u8, off: i64, size: i64) -> bool {
+    if off < 0 || size < 0 { return false }
+    n := i64(raw.len)
+    off <= n && size <= n - off
+}
+
+fn span_in_size(total: i64, rel_off: i64, size: i64) -> bool {
+    if total < 0 || rel_off < 0 || size < 0 { return false }
+    rel_off <= total && size <= total - rel_off
+}
+
+struct ResolvedLoc {
+    ok: bool,
+    win_idx: i32,   // -1 => in `head`, >= 0 => in `windows[win_idx].data`
+    local_off: i32,
+    avail: i32,
+}
+
+fn locate(head: &[]u8, windows: &[]SliceWindow, file_off: i64, need: i64) -> ResolvedLoc {
+    mut best := ResolvedLoc { ok: false, win_idx: -1, local_off: 0, avail: 0 }
+    if file_off < 0 || need < 0 { return best }
+    if file_off <= i64(head.len) && need <= i64(head.len) - file_off {
+        lo := i32(file_off)
+        best = ResolvedLoc { ok: true, win_idx: -1, local_off: lo, avail: head.len - lo }
+    }
+    for i in 0..windows.len {
+        w := &windows[i]
+        if w.base_off >= 0 && file_off >= w.base_off {
+            rel := file_off - w.base_off
+            if rel <= i64(w.data.len) && need <= i64(w.data.len) - rel {
+                lo := i32(rel)
+                av := w.data.len - lo
+                if !best.ok || av > best.avail {
+                    best = ResolvedLoc { ok: true, win_idx: i, local_off: lo, avail: av }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn validate_windows(head: &[]u8, windows: &[]SliceWindow, file_size: i64) -> bool {
+    if file_size < i64(head.len) { return false }
+    for w in &windows {
+        if w.base_off < 0 || i64(w.data.len) > file_size - w.base_off { return false }
+    }
+    true
+}
+
+fn add_range_needed(ranges: &mut []ByteRange, head_len: i32, file_size: i64, off: i64, len: i64) -> bool {
+    if len <= 0 { return true }
+    if !span_in_size(file_size, off, len) { return false }
+    if len > i64(MAX_WINDOW_BYTES) { return false }
+    if off + len <= i64(head_len) { return true }
+    ranges.push(ByteRange { offset: off, length: i32(len) })
+    true
+}
+
+fn coalesce_ranges(ranges: &mut []ByteRange) {
+    if ranges.len <= 1 { return }
+    for i in 1..ranges.len {
+        mut j := i
+        while j > 0 && ranges[j].offset < ranges[j - 1].offset {
+            ranges.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    mut merged: []ByteRange = []
+    merged.reserve(ranges.len)
+    for r in &ranges {
+        if merged.len == 0 {
+            merged.push(ByteRange { offset: r.offset, length: r.length })
+            continue
+        }
+        last_idx := merged.len - 1
+        cur_start := merged[last_idx].offset
+        cur_end := cur_start + i64(merged[last_idx].length)
+        r_end := r.offset + i64(r.length)
+        new_end := if r_end > cur_end { r_end } else { cur_end }
+        if r.offset <= cur_end + COALESCE_GAP_BYTES && new_end - cur_start <= i64(MAX_WINDOW_BYTES) {
+            merged[last_idx].length = i32(new_end - cur_start)
+        } else {
+            merged.push(ByteRange { offset: r.offset, length: r.length })
+        }
+    }
+    ranges.clear()
+    for m in &merged { ranges.push(ByteRange { offset: m.offset, length: m.length }) }
+}
+
+fn hex_range(raw: &[]u8, off: i32, len: i32) -> string {
+    if len <= 0 || !in_bounds(raw, i64(off), i64(len)) { return "" }
+    digits := "0123456789abcdef"
+    mut out: []u8 = []
+    out.reserve(len * 2)
+    for i in 0..len {
+        v := i32(raw[off + i])
+        out.push(u8(digits[v / 16]))
+        out.push(u8(digits[v % 16]))
+    }
+    match bytes.decode(&out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+fn read_cstr_bounded(raw: &[]u8, off: i32, end: i32) -> string {
+    if off < 0 || end <= off || end > raw.len { return "" }
+    limit := if end - off > 65536 { off + 65536 } else { end }
+    nul := match bytes.find_byte(raw, off, limit, 0) {
+        .Some(idx) => idx,
+        .None => limit,
+    }
+    if nul <= off { return "" }
+    match bytes.decode_range(raw, off, nul) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+fn read_cstr_win(head: &[]u8, windows: &[]SliceWindow, file_off: i64, max_end: i64) -> string {
+    if file_off < 0 || max_end <= file_off { return "" }
+    loc := locate(head, windows, file_off, 1)
+    if !loc.ok { return "" }
+    max_span := max_end - file_off
+    span := if max_span < i64(loc.avail) { i32(max_span) } else { loc.avail }
+    if loc.win_idx < 0 {
+        return read_cstr_bounded(head, loc.local_off, loc.local_off + span)
+    }
+    read_cstr_bounded(&windows[loc.win_idx].data, loc.local_off, loc.local_off + span)
+}
+
+fn cstr_equals(raw: &[]u8, off: i32, end: i32, expected: &string) -> bool {
+    if off < 0 || end <= off || end > raw.len { return false }
+    avail := end - off
+    if avail <= expected.len { return false }
+    for i in 0..expected.len {
+        if raw[off + i] != u8(expected[i]) { return false }
+    }
+    raw[off + expected.len] == 0
+}
+
+fn cstr_equals_prefixed(raw: &[]u8, off: i32, end: i32, prefix: u8, expected: &string) -> bool {
+    if off < 0 || end <= off || end > raw.len { return false }
+    avail := end - off
+    if avail <= expected.len + 1 { return false }
+    if raw[off] != prefix { return false }
+    for i in 0..expected.len {
+        if raw[off + 1 + i] != u8(expected[i]) { return false }
+    }
+    raw[off + 1 + expected.len] == 0
+}
+
+fn cstr_cmp_ascii(raw: &[]u8, off: i32, end: i32, target: &string) -> i32 {
+    if off < 0 || off >= end || end > raw.len { return -1 }
+    max_len := end - off
+    mut i := 0
+    while i < target.len && i < max_len {
+        rb := i32(raw[off + i])
+        if rb == 0 { return -1 }
+        tb := i32(target[i])
+        if rb < tb { return -1 }
+        if rb > tb { return 1 }
+        i += 1
+    }
+    if i == target.len {
+        if i < max_len && raw[off + i] == 0 { return 0 }
+        if i < max_len { return 1 }
+        return -1
+    }
+    -1
+}
+
+struct UlebResult {
+    ok: bool,
+    value: u64,
+    next: i32,
+}
+
+fn read_uleb128(raw: &[]u8, start: i32, end: i32) -> UlebResult {
+    if start < 0 || start >= end || end > raw.len {
+        return UlebResult { ok: false, value: 0, next: start }
+    }
+    mut result: u64 = 0
+    mut shift := 0
+    mut pos := start
+    while pos < end {
+        b := raw[pos]
+        pos += 1
+        low := u64(b.bit_and(127))
+        if shift >= 64 || (shift == 63 && low > u64(1)) {
+            return UlebResult { ok: false, value: 0, next: pos }
+        }
+        result = result.bit_or(low.shl(shift))
+        if b.bit_and(128) == 0 {
+            return UlebResult { ok: true, value: result, next: pos }
+        }
+        shift += 7
+        if shift > 70 {
+            return UlebResult { ok: false, value: 0, next: pos }
+        }
+    }
+    UlebResult { ok: false, value: 0, next: pos }
+}
+
+// ============================================================================
+// Mach-O inspection (thin 64-bit & Universal/Fat, full or windowed)
+// ============================================================================
+
+fn macho_arch_base(cputype: i64) -> string {
+    if cputype == CPU_TYPE_ARM64 { return "arm64" }
+    if cputype == CPU_TYPE_X86_64 { return "x86_64" }
+    if cputype == CPU_TYPE_X86 { return "x86" }
+    if cputype == CPU_TYPE_ARM { return "arm" }
+    if cputype == CPU_TYPE_PPC64 { return "ppc64" }
+    if cputype == CPU_TYPE_PPC { return "ppc" }
+    "unknown-macho"
+}
+
+fn macho_arch_name(cputype: i64, platform: i32) -> string {
+    base := macho_arch_base(cputype)
+    if targets.is_darwin(platform) { return base }
+    base + "-darwin"
+}
+
+struct FatPick {
+    ok: bool,
+    error: string,
+    slice_off: i64,
+    slice_size: i64,
+}
+
+fn parse_macho_fat_pick(head: &[]u8, magic_be: i64, file_size: i64) -> FatPick {
+    if head.len < 8 {
+        return FatPick { ok: false, error: "truncated Universal Mach-O header", slice_off: 0, slice_size: 0 }
+    }
+    is_64 := magic_be == FAT_MAGIC_64_BE || magic_be == FAT_CIGAM_64_BE
+    is_be := magic_be == FAT_MAGIC_BE || magic_be == FAT_MAGIC_64_BE
+    nfat := if is_be { bytes.u32_be(head, 4) } else { bytes.u32_le(head, 4) }
+    entry_size: i64 = if is_64 { 32 } else { 20 }
+    if nfat <= 0 || nfat > 64 {
+        return FatPick { ok: false, error: "invalid Universal Mach-O architecture count", slice_off: 0, slice_size: 0 }
+    }
+    header_end := 8 + nfat * entry_size
+    if !in_bounds(head, 0, header_end) {
+        return FatPick { ok: false, error: "truncated Universal Mach-O architecture table", slice_off: 0, slice_size: 0 }
+    }
+
+    mut best_off: i64 = -1
+    mut best_size: i64 = 0
+    mut best_exact := false
+    mut first_off: i64 = -1
+    mut first_size: i64 = 0
+
+    for i in 0..i32(nfat) {
+        pos := 8 + i * i32(entry_size)
+        cputype := if is_be { bytes.u32_be(head, pos) } else { bytes.u32_le(head, pos) }
+        cpusubtype := if is_be { bytes.u32_be(head, pos + 4) } else { bytes.u32_le(head, pos + 4) }
+        mut off_u: u64 = 0
+        mut size_u: u64 = 0
+        if is_64 {
+            off_u = if is_be { bytes.u64_be(head, pos + 8) } else { bytes.u64_le(head, pos + 8) }
+            size_u = if is_be { bytes.u64_be(head, pos + 16) } else { bytes.u64_le(head, pos + 16) }
+        } else {
+            off_u = u64(if is_be { bytes.u32_be(head, pos + 8) } else { bytes.u32_le(head, pos + 8) })
+            size_u = u64(if is_be { bytes.u32_be(head, pos + 12) } else { bytes.u32_le(head, pos + 12) })
+        }
+        if off_u < u64(header_end) || off_u > u64(file_size) || size_u > u64(file_size) - off_u || size_u < u64(28) {
+            return FatPick { ok: false, error: "Universal Mach-O slice exceeds file bounds", slice_off: 0, slice_size: 0 }
+        }
+        soff := i64(off_u)
+        ssize := i64(size_u)
+        if first_off < 0 {
+            first_off = soff
+            first_size = ssize
+        }
+        if cputype == CPU_TYPE_ARM64 {
+            is_standard_arm64 := cpusubtype.bit_and(16777215) == 0
+            if best_off < 0 || (is_standard_arm64 && !best_exact) {
+                best_off = soff
+                best_size = ssize
+                best_exact = is_standard_arm64
+            }
+        }
+    }
+
+    if best_off >= 0 {
+        return FatPick { ok: true, error: "", slice_off: best_off, slice_size: best_size }
+    }
+    if first_off >= 0 {
+        return FatPick { ok: true, error: "", slice_off: first_off, slice_size: first_size }
+    }
+    FatPick { ok: false, error: "Universal Mach-O contains no valid architecture slice", slice_off: 0, slice_size: 0 }
+}
+
+// Parses a Mach-O slice header located at `buf[buf_off..buf_off+buf_avail]` representing
+// bytes `[slice_off..slice_off+slice_size)` of the file.
+fn parse_macho_slice_buf(buf: &[]u8, buf_off: i32, buf_avail: i32,
+                         slice_off: i64, slice_size: i64, file_size: i64, platform: i32) -> InspectedLib {
+    if buf_off < 0 || buf_avail < 28 || !in_bounds(buf, i64(buf_off), i64(buf_avail)) {
+        return err_lib("truncated Mach-O header")
+    }
+    if !span_in_size(file_size, slice_off, slice_size) || slice_size < 28 {
+        return err_lib("Mach-O slice exceeds file bounds")
+    }
+
+    magic := bytes.u32_le(buf, buf_off)
+    if magic == MH_MAGIC_32 {
+        cputype32 := bytes.u32_le(buf, buf_off + 4)
+        filetype32 := bytes.u32_le(buf, buf_off + 12)
+        if filetype32 != MH_DYLIB {
+            return err_lib("32-bit Mach-O file is not a dynamic library (MH_DYLIB)")
+        }
+        mut out := empty_lib(true, "", .MachODylib)
+        out.file_size = file_size
+        out.target_match = false
+        out.actual_arch = macho_arch_name(cputype32, platform)
+        return out
+    }
+    if magic != MH_MAGIC_64 || buf_avail < 32 || slice_size < 32 {
+        return err_lib("unsupported or truncated 64-bit Mach-O header")
+    }
+
+    cputype := bytes.u32_le(buf, buf_off + 4)
+    filetype := bytes.u32_le(buf, buf_off + 12)
+    ncmds := bytes.u32_le(buf, buf_off + 16)
+    sizeofcmds := bytes.u32_le(buf, buf_off + 20)
+
+    if filetype != MH_DYLIB {
+        if filetype == 2 { return err_lib("Mach-O file is an executable, not a dynamic library") }
+        if filetype == 1 { return err_lib("Mach-O file is an object file, not a dynamic library") }
+        return err_lib("Mach-O file is not a dynamic library (MH_DYLIB)")
+    }
+    if !span_in_size(slice_size, 32, sizeofcmds) {
+        return err_lib("Mach-O load commands exceed file bounds")
+    }
+    if ncmds > sizeofcmds / 8 {
+        return err_lib("Mach-O load command count exceeds command buffer")
+    }
+    if 32 + sizeofcmds > i64(buf_avail) {
+        return err_lib("Mach-O load commands exceed provided header window")
+    }
+
+    mut lib := empty_lib(true, "", .MachODylib)
+    lib.file_size = file_size
+    lib.macho_slice_off = slice_off
+    lib.macho_slice_size = slice_size
+    lib.actual_arch = macho_arch_name(cputype, platform)
+    lib.target_match = targets.is_darwin(platform) && cputype == CPU_TYPE_ARM64
+
+    cmds_end := 32 + i32(sizeofcmds)
+    mut cursor := 32
+    mut dyld_info_trie_off: i64 = 0
+    mut dyld_info_trie_size := 0
+
+    for _ in 0..i32(ncmds) {
+        if cursor > cmds_end - 8 {
+            return err_lib("truncated Mach-O load command header")
+        }
+        cmd := bytes.u32_le(buf, buf_off + cursor)
+        cmdsize := bytes.u32_le(buf, buf_off + cursor + 4)
+        if cmdsize < 8 || cmdsize > i64(cmds_end - cursor) {
+            return err_lib("invalid Mach-O load command size")
+        }
+        csize := i32(cmdsize)
+
+        if cmd == LC_ID_DYLIB {
+            if csize < 24 { return err_lib("truncated LC_ID_DYLIB load command") }
+            name_off := bytes.u32_le(buf, buf_off + cursor + 8)
+            if name_off >= 24 && name_off < cmdsize {
+                lib.soname = read_cstr_bounded(buf, buf_off + cursor + i32(name_off), buf_off + cursor + csize)
+            }
+        } else if cmd == LC_UUID {
+            if csize >= 24 {
+                lib.build_id = "uuid:" + hex_range(buf, buf_off + cursor + 8, 16)
+            }
+        } else if cmd == LC_REEXPORT_DYLIB || cmd == LC_SUB_UMBRELLA || cmd == LC_SUB_LIBRARY {
+            lib.has_reexports = true
+        } else if cmd == LC_DYLD_EXPORTS_TRIE {
+            if csize < 16 { return err_lib("truncated LC_DYLD_EXPORTS_TRIE load command") }
+            dataoff := bytes.u32_le(buf, buf_off + cursor + 8)
+            datasize := bytes.u32_le(buf, buf_off + cursor + 12)
+            if datasize > 0 {
+                if !span_in_size(slice_size, dataoff, datasize) {
+                    return err_lib("Mach-O export trie exceeds file bounds")
+                }
+                if datasize > i64(MAX_WINDOW_BYTES) {
+                    return err_lib("Mach-O export trie exceeds 32 MiB safety limit")
+                }
+                lib.macho_trie_off = slice_off + dataoff
+                lib.macho_trie_size = i32(datasize)
+            }
+        } else if cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY {
+            if csize < 48 { return err_lib("truncated LC_DYLD_INFO load command") }
+            exp_off := bytes.u32_le(buf, buf_off + cursor + 40)
+            exp_size := bytes.u32_le(buf, buf_off + cursor + 44)
+            if exp_size > 0 {
+                if !span_in_size(slice_size, exp_off, exp_size) {
+                    return err_lib("Mach-O dyld export trie exceeds file bounds")
+                }
+                if exp_size > i64(MAX_WINDOW_BYTES) {
+                    return err_lib("Mach-O dyld export trie exceeds 32 MiB safety limit")
+                }
+                dyld_info_trie_off = slice_off + exp_off
+                dyld_info_trie_size = i32(exp_size)
+            }
+        } else if cmd == LC_SYMTAB {
+            if csize < 24 { return err_lib("truncated LC_SYMTAB load command") }
+            symoff := bytes.u32_le(buf, buf_off + cursor + 8)
+            nsyms := bytes.u32_le(buf, buf_off + cursor + 12)
+            stroff := bytes.u32_le(buf, buf_off + cursor + 16)
+            strsize := bytes.u32_le(buf, buf_off + cursor + 20)
+            if nsyms > 0 {
+                if !span_in_size(slice_size, symoff, nsyms * 16) || nsyms > 2147483647 {
+                    return err_lib("Mach-O symbol table exceeds file bounds")
+                }
+                lib.macho_symoff = slice_off + symoff
+                lib.macho_nsyms = i32(nsyms)
+            }
+            if strsize > 0 {
+                if !span_in_size(slice_size, stroff, strsize) || strsize > 2147483647 {
+                    return err_lib("Mach-O string table exceeds file bounds")
+                }
+                lib.macho_stroff = slice_off + stroff
+                lib.macho_strsize = i32(strsize)
+            }
+        } else if cmd == LC_DYSYMTAB {
+            if csize < 80 { return err_lib("truncated LC_DYSYMTAB load command") }
+            iext := bytes.u32_le(buf, buf_off + cursor + 16)
+            next := bytes.u32_le(buf, buf_off + cursor + 20)
+            if iext <= 2147483647 && next <= 2147483647 {
+                lib.macho_iextdef = i32(iext)
+                lib.macho_nextdef = i32(next)
+                lib.macho_has_dysymtab = true
+            }
+        }
+        cursor += csize
+    }
+
+    if lib.macho_trie_size == 0 && dyld_info_trie_size > 0 {
+        lib.macho_trie_off = dyld_info_trie_off
+        lib.macho_trie_size = dyld_info_trie_size
+    }
+
+    if lib.macho_has_dysymtab {
+        if lib.macho_iextdef < 0 || lib.macho_nextdef < 0 ||
+            i64(lib.macho_iextdef) + i64(lib.macho_nextdef) > i64(lib.macho_nsyms) {
+            return err_lib("Mach-O dysymtab extdef range exceeds symtab")
+        }
+    }
+
+    lib
+}
+
+fn probe_macho_slice_buf(buf: &[]u8, buf_off: i32, buf_avail: i32,
+                         slice_off: i64, slice_size: i64, head_len: i32,
+                         file_size: i64, platform: i32) -> HeaderProbe {
+    if buf_avail < 28 || !in_bounds(buf, i64(buf_off), i64(buf_avail)) {
+        return err_probe("truncated Mach-O header")
+    }
+    magic := bytes.u32_le(buf, buf_off)
+    if magic == MH_MAGIC_64 && buf_avail >= 32 {
+        filetype := bytes.u32_le(buf, buf_off + 12)
+        sizeofcmds := bytes.u32_le(buf, buf_off + 20)
+        if filetype == MH_DYLIB && span_in_size(slice_size, 32, sizeofcmds) && 32 + sizeofcmds > i64(buf_avail) {
+            need := 32 + sizeofcmds
+            if need > i64(MAX_WINDOW_BYTES) {
+                return err_probe("Mach-O load commands exceed 32 MiB safety limit")
+            }
+            mut p := empty_probe(true, "", .MachODylib)
+            p.needs_slice_header = true
+            p.slice_off = slice_off
+            p.slice_size = slice_size
+            p.slice_header_range = ByteRange { offset: slice_off, length: i32(need) }
+            return p
+        }
+    }
+
+    lib := parse_macho_slice_buf(buf, buf_off, buf_avail, slice_off, slice_size, file_size, platform)
+    if !lib.ok { return err_probe(lib.error) }
+
+    mut p := empty_probe(true, "", .MachODylib)
+    p.target_match = lib.target_match
+    p.actual_arch = lib.actual_arch.clone()
+    p.soname = lib.soname.clone()
+    p.build_id = lib.build_id.clone()
+    p.has_reexports = lib.has_reexports
+    p.slice_off = slice_off
+    p.slice_size = slice_size
+
+    if !lib.target_match { return p }
+
+    if lib.macho_trie_size > 0 {
+        if !add_range_needed(&mut p.ranges, head_len, file_size, lib.macho_trie_off, i64(lib.macho_trie_size)) {
+            return err_probe("Mach-O export trie exceeds safe window bounds")
+        }
+    } else if lib.macho_nsyms > 0 && lib.macho_strsize > 0 {
+        start_idx := if lib.macho_has_dysymtab { lib.macho_iextdef } else { 0 }
+        count := if lib.macho_has_dysymtab { lib.macho_nextdef } else { lib.macho_nsyms }
+        if count > 0 {
+            if !add_range_needed(&mut p.ranges, head_len, file_size,
+                                 lib.macho_symoff + i64(start_idx) * 16, i64(count) * 16) {
+                return err_probe("Mach-O symtab window exceeds safe bounds")
+            }
+            if !add_range_needed(&mut p.ranges, head_len, file_size, lib.macho_stroff, i64(lib.macho_strsize)) {
+                return err_probe("Mach-O strtab window exceeds safe bounds")
+            }
+        }
+    }
+    coalesce_ranges(&mut p.ranges)
+    p
+}
+
+fn macho_target_byte(symbol: &string, idx: i32) -> u8 {
+    if idx == 0 { return 95 } // '_'
+    u8(symbol[idx - 1])
+}
+
+fn macho_trie_has_export_buf(buf: &[]u8, trie_base: i32, trie_size: i32, symbol: &string) -> bool {
+    if trie_size <= 0 || !in_bounds(buf, i64(trie_base), i64(trie_size)) {
+        return false
+    }
+    trie_end := trie_base + trie_size
+    target_len := 1 + symbol.len
+
+    mut node_off := 0
+    mut pos := 0
+    mut steps := 0
+    max_steps := target_len + 4
+
+    while steps < max_steps {
+        steps += 1
+        if node_off < 0 || node_off >= trie_size { return false }
+        term := read_uleb128(buf, trie_base + node_off, trie_end)
+        if !term.ok { return false }
+        if pos == target_len {
+            return term.value > u64(0) && term.value <= u64(trie_end - term.next)
+        }
+        if term.value > u64(trie_end - term.next) { return false }
+        mut cur := term.next + i32(term.value)
+        if cur >= trie_end { return false }
+        child_count := i32(buf[cur])
+        cur += 1
+
+        want := macho_target_byte(symbol, pos)
+        mut matched_next_node := -1
+        mut matched_advance := 0
+
+        for _ in 0..child_count {
+            if cur >= trie_end { return false }
+            first := buf[cur]
+            if first != want {
+                nul := match bytes.find_byte(buf, cur, trie_end, 0) {
+                    .Some(idx) => idx,
+                    .None => { return false },
+                }
+                skip := read_uleb128(buf, nul + 1, trie_end)
+                if !skip.ok { return false }
+                cur = skip.next
+                continue
+            }
+            mut k := 0
+            mut edge_ok := true
+            while cur < trie_end {
+                b := buf[cur]
+                cur += 1
+                if b == 0 { break }
+                if pos + k >= target_len || b != macho_target_byte(symbol, pos + k) {
+                    edge_ok = false
+                    nul := match bytes.find_byte(buf, cur, trie_end, 0) {
+                        .Some(idx) => idx,
+                        .None => { return false },
+                    }
+                    cur = nul + 1
+                    break
+                }
+                k += 1
+            }
+            if cur > trie_end { return false }
+            child_uleb := read_uleb128(buf, cur, trie_end)
+            if !child_uleb.ok { return false }
+            cur = child_uleb.next
+            if edge_ok && k > 0 {
+                if child_uleb.value >= u64(trie_size) { return false }
+                matched_next_node = i32(child_uleb.value)
+                matched_advance = k
+                break
+            }
+        }
+
+        if matched_next_node < 0 { return false }
+        node_off = matched_next_node
+        pos += matched_advance
+    }
+    false
+}
+
+fn macho_symtab_has_export_buf(sym_buf: &[]u8, sym_base: i32, count: i32,
+                               str_buf: &[]u8, str_base: i32, str_size: i32,
+                               symbol: &string) -> bool {
+    if count <= 0 || str_size <= 0 { return false }
+    if !in_bounds(sym_buf, i64(sym_base), i64(count) * 16) { return false }
+    if !in_bounds(str_buf, i64(str_base), i64(str_size)) { return false }
+    str_end := str_base + str_size
+
+    for i in 0..count {
+        ent := sym_base + i * 16
+        n_type := i32(sym_buf[ent + 4])
+        // Must not be STAB (0xE0), must be N_EXT (0x01), not N_PEXT (0x10), and defined (N_TYPE != 0)
+        if n_type.bit_and(224) != 0 { continue }
+        if n_type.bit_and(1) == 0 { continue }
+        if n_type.bit_and(16) != 0 { continue }
+        if n_type.bit_and(14) == 0 { continue }
+        n_strx := bytes.u32_le(sym_buf, ent)
+        if n_strx <= 0 || n_strx >= i64(str_size) { continue }
+        if cstr_equals_prefixed(str_buf, str_base + i32(n_strx), str_end, 95, symbol) {
+            return true
+        }
+    }
+    false
+}
+
+fn macho_symtab_has_export_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow, symbol: &string) -> bool {
+    if lib.macho_nsyms <= 0 || lib.macho_strsize <= 0 { return false }
+    start_idx := if lib.macho_has_dysymtab { lib.macho_iextdef } else { 0 }
+    count := if lib.macho_has_dysymtab { lib.macho_nextdef } else { lib.macho_nsyms }
+    if start_idx < 0 || count <= 0 || i64(start_idx) + i64(count) > i64(lib.macho_nsyms) {
+        return false
+    }
+    sym_loc := locate(head, windows, lib.macho_symoff + i64(start_idx) * 16, i64(count) * 16)
+    str_loc := locate(head, windows, lib.macho_stroff, i64(lib.macho_strsize))
+    if !sym_loc.ok || !str_loc.ok { return false }
+    if sym_loc.win_idx < 0 {
+        if str_loc.win_idx < 0 {
+            return macho_symtab_has_export_buf(head, sym_loc.local_off, count, head, str_loc.local_off, lib.macho_strsize, symbol)
+        }
+        return macho_symtab_has_export_buf(head, sym_loc.local_off, count, &windows[str_loc.win_idx].data, str_loc.local_off, lib.macho_strsize, symbol)
+    }
+    if str_loc.win_idx < 0 {
+        return macho_symtab_has_export_buf(&windows[sym_loc.win_idx].data, sym_loc.local_off, count, head, str_loc.local_off, lib.macho_strsize, symbol)
+    }
+    macho_symtab_has_export_buf(&windows[sym_loc.win_idx].data, sym_loc.local_off, count, &windows[str_loc.win_idx].data, str_loc.local_off, lib.macho_strsize, symbol)
+}
+
+// ============================================================================
+// ELF64 inspection (program headers only — zero section-header dependency)
+// ============================================================================
+
+fn elf_arch_base(machine: i32) -> string {
+    if machine == EM_AARCH64 { return "arm64" }
+    if machine == EM_X86_64 { return "x86_64" }
+    if machine == EM_386 { return "x86" }
+    if machine == EM_ARM { return "arm" }
+    if machine == EM_RISCV { return "riscv64" }
+    "unknown-elf"
+}
+
+fn elf_arch_name(machine: i32, platform: i32) -> string {
+    base := elf_arch_base(machine)
+    if targets.is_linux(platform) || targets.is_android(platform) { return base }
+    base + "-elf"
+}
+
+fn elf_vaddr_to_off(vaddrs: &[]u64, fileszs: &[]u64, offsets: &[]u64, file_size: i64, vaddr: u64) -> i64 {
+    if file_size < 0 { return -1 }
+    fs_u := u64(file_size)
+    for i in 0..vaddrs.len {
+        va := vaddrs[i]
+        fsz := fileszs[i]
+        if vaddr >= va && vaddr - va < fsz {
+            delta := vaddr - va
+            off := offsets[i]
+            if off > fs_u || delta >= fs_u - off { return -1 }
+            return i64(off + delta)
+        }
+    }
+    -1
+}
+
+fn elf_containing_load_end(fileszs: &[]u64, offsets: &[]u64, file_size: i64, file_off: i64) -> i64 {
+    if file_off < 0 || file_size < 0 { return -1 }
+    fo := u64(file_off)
+    fs_u := u64(file_size)
+    for i in 0..offsets.len {
+        start := offsets[i]
+        fsz := fileszs[i]
+        if fo >= start && fo - start < fsz {
+            seg_end := start + fsz
+            if seg_end > fs_u { return file_size }
+            return i64(seg_end)
+        }
+    }
+    file_size
+}
+
+fn align4_i64(v: i64) -> i64 {
+    if v < 0 { return 0 }
+    (v + 3) / 4 * 4
+}
+
+fn scan_elf_note_buf(buf: &[]u8, off: i32, size: i32) -> string {
+    if size < 16 || !in_bounds(buf, i64(off), i64(size)) { return "" }
+    end := off + size
+    mut pos := off
+    mut iters := 0
+    while pos <= end - 12 && iters < 64 {
+        iters += 1
+        namesz := bytes.u32_le(buf, pos)
+        descsz := bytes.u32_le(buf, pos + 4)
+        ntype := bytes.u32_le(buf, pos + 8)
+        name_aligned := align4_i64(namesz)
+        desc_aligned := align4_i64(descsz)
+        rem := i64(end - pos)
+        if namesz > rem || descsz > rem || 12 + name_aligned > rem { break }
+        desc_off := pos + 12 + i32(name_aligned)
+        if namesz == 4 && ntype == 3 && descsz > 0 && descsz <= 64 &&
+            i64(desc_off) + descsz <= i64(end) &&
+            buf[pos + 12] == 71 && buf[pos + 13] == 78 && buf[pos + 14] == 85 && buf[pos + 15] == 0 {
+            return "buildid:" + hex_range(buf, desc_off, i32(descsz))
+        }
+        step: i64 = i64(12) + name_aligned + desc_aligned
+        if step <= 0 || step > rem { break }
+        pos += i32(step)
+    }
+    ""
+}
+
+struct ElfPhdrs {
+    ok: bool,
+    error: string,
+    machine: i32,
+    load_vaddrs: []u64,
+    load_fileszs: []u64,
+    load_offsets: []u64,
+    dyn_off: i64,
+    dyn_size: i64,
+    note_offs: []i64,
+    note_sizes: []i64,
+}
+
+fn parse_elf_phdrs(head: &[]u8, file_size: i64) -> ElfPhdrs {
+    mut out := ElfPhdrs {
+        ok: false, error: "", machine: 0,
+        load_vaddrs: [], load_fileszs: [], load_offsets: [],
+        dyn_off: -1, dyn_size: 0, note_offs: [], note_sizes: [],
+    }
+    if head.len < 64 { out.error = "truncated ELF64 header"; return out }
+    if head[4] != 2 { out.error = "unsupported ELF class (expected 64-bit ELF)"; return out }
+    if head[5] != 1 { out.error = "unsupported ELF endianness (expected little-endian)"; return out }
+
+    e_type := bytes.u16_le(head, 16)
+    e_machine := bytes.u16_le(head, 18)
+    e_phoff := bytes.u64_le(head, 32)
+    e_phentsize := bytes.u16_le(head, 54)
+    e_phnum := bytes.u16_le(head, 56)
+
+    if e_type != ET_DYN {
+        if e_type == 2 { out.error = "ELF file is an executable, not a shared library (ET_DYN)"; return out }
+        if e_type == 1 { out.error = "ELF file is an object file, not a shared library (ET_DYN)"; return out }
+        out.error = "ELF file is not a shared library (ET_DYN)"
+        return out
+    }
+    if e_phnum > 0 {
+        if e_phentsize < 56 { out.error = "invalid ELF64 program header entry size"; return out }
+        ph_total := u64(e_phnum) * u64(e_phentsize)
+        if e_phoff > u64(head.len) || ph_total > u64(head.len) - e_phoff {
+            out.error = "ELF64 program headers exceed file bounds"
+            return out
+        }
+    }
+
+    fs_u := u64(file_size)
+    out.machine = e_machine
+    for i in 0..e_phnum {
+        ph := i32(e_phoff) + i * e_phentsize
+        p_type := bytes.u32_le(head, ph)
+        p_offset := bytes.u64_le(head, ph + 8)
+        p_vaddr := bytes.u64_le(head, ph + 16)
+        p_filesz := bytes.u64_le(head, ph + 32)
+
+        if p_type == PT_LOAD {
+            if p_filesz > u64(0) && p_offset <= fs_u && p_filesz <= fs_u - p_offset {
+                out.load_vaddrs.push(p_vaddr)
+                out.load_fileszs.push(p_filesz)
+                out.load_offsets.push(p_offset)
+            }
+        } else if p_type == PT_DYNAMIC {
+            if p_offset > fs_u || p_filesz > fs_u - p_offset {
+                out.error = "ELF64 PT_DYNAMIC exceeds file bounds"
+                return out
+            }
+            out.dyn_off = i64(p_offset)
+            out.dyn_size = i64(p_filesz)
+        } else if p_type == PT_NOTE {
+            if p_filesz >= u64(16) && p_filesz <= u64(65536) && p_offset <= fs_u && p_filesz <= fs_u - p_offset {
+                out.note_offs.push(i64(p_offset))
+                out.note_sizes.push(i64(p_filesz))
+            }
+        }
+    }
+    out.ok = true
+    out
+}
+
+fn find_elf_build_id_win(ph: &ElfPhdrs, head: &[]u8, windows: &[]SliceWindow) -> string {
+    for i in 0..ph.note_offs.len {
+        noff := ph.note_offs[i]
+        nsz := i32(ph.note_sizes[i])
+        loc := locate(head, windows, noff, i64(nsz))
+        if !loc.ok { continue }
+        bid := if loc.win_idx < 0 {
+            scan_elf_note_buf(head, loc.local_off, nsz)
+        } else {
+            scan_elf_note_buf(&windows[loc.win_idx].data, loc.local_off, nsz)
+        }
+        if bid != "" { return bid }
+    }
+    ""
+}
+
+struct ElfDynInfo {
+    ok: bool,
+    error: string,
+    dynstr_off: i64,
+    dynstr_size: i32,
+    dynsym_off: i64,
+    dynsym_end: i64,
+    dynsym_entsize: i32,
+    gnu_hash_off: i64,
+    gnu_hash_end: i64,
+    sysv_hash_off: i64,
+    sysv_hash_end: i64,
+    has_soname: bool,
+    soname_off: i32,
+}
+
+fn elf_upper_bound_from_landmarks(ph: &ElfPhdrs, landmarks: &[]i64, file_size: i64, table_off: i64) -> i64 {
+    mut end := elf_containing_load_end(&ph.load_fileszs, &ph.load_offsets, file_size, table_off)
+    for lm in &landmarks {
+        if lm > table_off && lm < end { end = lm }
+    }
+    end
+}
+
+fn parse_elf_dynamic_buf(ph: &ElfPhdrs, dyn_buf: &[]u8, dyn_local_off: i32, dyn_len: i32, file_size: i64) -> ElfDynInfo {
+    mut info := ElfDynInfo {
+        ok: true, error: "",
+        dynstr_off: -1, dynstr_size: 0,
+        dynsym_off: -1, dynsym_end: -1, dynsym_entsize: 24,
+        gnu_hash_off: -1, gnu_hash_end: -1,
+        sysv_hash_off: -1, sysv_hash_end: -1,
+        has_soname: false, soname_off: 0,
+    }
+    if dyn_len < 16 || !in_bounds(dyn_buf, i64(dyn_local_off), i64(dyn_len)) { return info }
+
+    mut has_dynstr := false
+    mut dynstr_va: u64 = 0
+    mut dynstr_sz_u: u64 = 0
+    mut has_dynsym := false
+    mut dynsym_va: u64 = 0
+    mut syment_u: u64 = 24
+    mut has_gnu_hash := false
+    mut gnu_hash_va: u64 = 0
+    mut has_sysv_hash := false
+    mut sysv_hash_va: u64 = 0
+    mut has_soname := false
+    mut soname_off_u: u64 = 0
+    mut landmark_vas: []u64 = []
+
+    mut pos := dyn_local_off
+    dyn_end := dyn_local_off + dyn_len
+    while pos <= dyn_end - 16 {
+        tag := bytes.i64_le(dyn_buf, pos)
+        val := bytes.u64_le(dyn_buf, pos + 8)
+        pos += 16
+        if tag == DT_NULL { break }
+        if tag == DT_STRTAB { has_dynstr = true; dynstr_va = val }
+        else if tag == DT_STRSZ { dynstr_sz_u = val }
+        else if tag == DT_SYMTAB { has_dynsym = true; dynsym_va = val }
+        else if tag == DT_SYMENT { syment_u = val }
+        else if tag == DT_GNU_HASH { has_gnu_hash = true; gnu_hash_va = val }
+        else if tag == DT_HASH { has_sysv_hash = true; sysv_hash_va = val }
+        else if tag == DT_SONAME { has_soname = true; soname_off_u = val }
+        else if tag == DT_RELA || tag == DT_REL || tag == DT_JMPREL || tag == DT_VERSYM ||
+            tag == DT_VERDEF || tag == DT_VERNEED || tag == DT_INIT || tag == DT_FINI ||
+            tag == DT_PLTGOT || tag == DT_INIT_ARRAY || tag == DT_FINI_ARRAY || tag == DT_PREINIT_ARRAY {
+            landmark_vas.push(val)
+        }
+    }
+
+    if has_dynstr {
+        str_off := elf_vaddr_to_off(&ph.load_vaddrs, &ph.load_fileszs, &ph.load_offsets, file_size, dynstr_va)
+        if str_off >= 0 && dynstr_sz_u <= u64(file_size - str_off) && dynstr_sz_u <= u64(MAX_WINDOW_BYTES) {
+            info.dynstr_off = str_off
+            info.dynstr_size = i32(dynstr_sz_u)
+        }
+    }
+    if has_dynsym {
+        sym_off := elf_vaddr_to_off(&ph.load_vaddrs, &ph.load_fileszs, &ph.load_offsets, file_size, dynsym_va)
+        if sym_off >= 0 {
+            if syment_u < u64(24) || syment_u > u64(1024) {
+                info.ok = false
+                info.error = "invalid ELF64 DT_SYMENT size"
+                return info
+            }
+            info.dynsym_off = sym_off
+            info.dynsym_entsize = i32(syment_u)
+        }
+    }
+    if has_gnu_hash {
+        gh_off := elf_vaddr_to_off(&ph.load_vaddrs, &ph.load_fileszs, &ph.load_offsets, file_size, gnu_hash_va)
+        if gh_off >= 0 && span_in_size(file_size, gh_off, 16) {
+            info.gnu_hash_off = gh_off
+        }
+    }
+    if has_sysv_hash {
+        sh_off := elf_vaddr_to_off(&ph.load_vaddrs, &ph.load_fileszs, &ph.load_offsets, file_size, sysv_hash_va)
+        if sh_off >= 0 && span_in_size(file_size, sh_off, 8) {
+            info.sysv_hash_off = sh_off
+        }
+    }
+    if has_soname && info.dynstr_off >= 0 && soname_off_u < u64(info.dynstr_size) {
+        info.has_soname = true
+        info.soname_off = i32(soname_off_u)
+    }
+
+    // Collect all file-offset landmarks to tightly bound .dynsym / .gnu.hash / .hash
+    mut landmarks: []i64 = []
+    if info.dynstr_off >= 0 { landmarks.push(info.dynstr_off) }
+    if info.dynsym_off >= 0 { landmarks.push(info.dynsym_off) }
+    if info.gnu_hash_off >= 0 { landmarks.push(info.gnu_hash_off) }
+    if info.sysv_hash_off >= 0 { landmarks.push(info.sysv_hash_off) }
+    if ph.dyn_off >= 0 { landmarks.push(ph.dyn_off) }
+    for va in &landmark_vas {
+        o := elf_vaddr_to_off(&ph.load_vaddrs, &ph.load_fileszs, &ph.load_offsets, file_size, va)
+        if o >= 0 { landmarks.push(o) }
+    }
+
+    if info.dynsym_off >= 0 {
+        info.dynsym_end = elf_upper_bound_from_landmarks(ph, &landmarks, file_size, info.dynsym_off)
+    }
+    if info.gnu_hash_off >= 0 {
+        info.gnu_hash_end = elf_upper_bound_from_landmarks(ph, &landmarks, file_size, info.gnu_hash_off)
+    }
+    if info.sysv_hash_off >= 0 {
+        info.sysv_hash_end = elf_upper_bound_from_landmarks(ph, &landmarks, file_size, info.sysv_hash_off)
+    }
+    info
+}
+
+fn fill_elf_probe_from_dyn(ph: &ElfPhdrs, di: &ElfDynInfo, head: &[]u8, file_size: i64, platform: i32) -> HeaderProbe {
+    if !di.ok { return err_probe(di.error) }
+    mut p := empty_probe(true, "", .ElfShared)
+    p.actual_arch = elf_arch_name(ph.machine, platform)
+    p.target_match = ((platform == targets.ARM64_LINUX || platform == targets.ANDROID) && ph.machine == EM_AARCH64) ||
+        (platform == targets.X86_64_LINUX && ph.machine == EM_X86_64)
+
+    empty_wins: []SliceWindow = []
+    p.build_id = find_elf_build_id_win(ph, head, &empty_wins)
+    if di.has_soname && di.dynstr_off >= 0 && di.dynstr_off + i64(di.dynstr_size) <= i64(head.len) {
+        p.soname = read_cstr_bounded(head, i32(di.dynstr_off) + di.soname_off, i32(di.dynstr_off) + di.dynstr_size)
+    }
+    if !p.target_match { return p }
+
+    if p.build_id == "" {
+        for i in 0..ph.note_offs.len {
+            _ := add_range_needed(&mut p.ranges, head.len, file_size, ph.note_offs[i], ph.note_sizes[i])
+        }
+    }
+    if di.dynstr_off >= 0 && di.dynstr_size > 0 {
+        if !add_range_needed(&mut p.ranges, head.len, file_size, di.dynstr_off, i64(di.dynstr_size)) {
+            return err_probe("ELF64 DT_STRTAB exceeds safe window bounds")
+        }
+    }
+    if di.dynsym_off >= 0 && di.dynsym_end > di.dynsym_off {
+        if !add_range_needed(&mut p.ranges, head.len, file_size, di.dynsym_off, di.dynsym_end - di.dynsym_off) {
+            return err_probe("ELF64 DT_SYMTAB exceeds safe window bounds")
+        }
+    }
+    if di.gnu_hash_off >= 0 && di.gnu_hash_end > di.gnu_hash_off {
+        if !add_range_needed(&mut p.ranges, head.len, file_size, di.gnu_hash_off, di.gnu_hash_end - di.gnu_hash_off) {
+            return err_probe("ELF64 DT_GNU_HASH exceeds safe window bounds")
+        }
+    } else if di.sysv_hash_off >= 0 && di.sysv_hash_end > di.sysv_hash_off {
+        if !add_range_needed(&mut p.ranges, head.len, file_size, di.sysv_hash_off, di.sysv_hash_end - di.sysv_hash_off) {
+            return err_probe("ELF64 DT_HASH exceeds safe window bounds")
+        }
+    }
+    coalesce_ranges(&mut p.ranges)
+    p
+}
+
+fn inspect_elf_win(head: &[]u8, windows: &[]SliceWindow, file_size: i64, platform: i32) -> InspectedLib {
+    ph := parse_elf_phdrs(head, file_size)
+    if !ph.ok { return err_lib(ph.error) }
+
+    mut lib := empty_lib(true, "", .ElfShared)
+    lib.file_size = file_size
+    lib.actual_arch = elf_arch_name(ph.machine, platform)
+    lib.target_match = ((platform == targets.ARM64_LINUX || platform == targets.ANDROID) && ph.machine == EM_AARCH64) ||
+        (platform == targets.X86_64_LINUX && ph.machine == EM_X86_64)
+    lib.elf_load_vaddrs = ph.load_vaddrs.clone()
+    lib.elf_load_fileszs = ph.load_fileszs.clone()
+    lib.elf_load_offsets = ph.load_offsets.clone()
+    lib.build_id = find_elf_build_id_win(&ph, head, windows)
+
+    if ph.dyn_off < 0 || ph.dyn_size < 16 { return lib }
+
+    dyn_need := if ph.dyn_size > i64(MAX_WINDOW_BYTES) { i64(MAX_WINDOW_BYTES) } else { ph.dyn_size }
+    dyn_loc := locate(head, windows, ph.dyn_off, 16)
+    if !dyn_loc.ok { return lib }
+    dyn_len := if i64(dyn_loc.avail) < dyn_need { dyn_loc.avail } else { i32(dyn_need) }
+    di := if dyn_loc.win_idx < 0 {
+        parse_elf_dynamic_buf(&ph, head, dyn_loc.local_off, dyn_len, file_size)
+    } else {
+        parse_elf_dynamic_buf(&ph, &windows[dyn_loc.win_idx].data, dyn_loc.local_off, dyn_len, file_size)
+    }
+    if !di.ok { return err_lib(di.error) }
+
+    lib.elf_dynstr_off = di.dynstr_off
+    lib.elf_dynstr_size = di.dynstr_size
+    lib.elf_dynsym_off = di.dynsym_off
+    lib.elf_dynsym_end = di.dynsym_end
+    lib.elf_dynsym_entsize = di.dynsym_entsize
+    lib.elf_gnu_hash_off = di.gnu_hash_off
+    lib.elf_sysv_hash_off = di.sysv_hash_off
+
+    if di.has_soname && di.dynstr_off >= 0 {
+        lib.soname = read_cstr_win(head, windows, di.dynstr_off + i64(di.soname_off), di.dynstr_off + i64(di.dynstr_size))
+    }
+    lib
+}
+
+fn elf_gnu_hash_fn(name: &string) -> u64 {
+    mut h: u64 = 5381
+    for i in 0..name.len {
+        h = (h.shl(5) + h + u64(name[i])).bit_and(u64(4294967295))
+    }
+    h
+}
+
+fn elf_sysv_hash_fn(name: &string) -> u64 {
+    mut h: u64 = 0
+    for i in 0..name.len {
+        h = h.shl(4) + u64(name[i])
+        g := h.bit_and(u64(4026531840)) // 0xF0000000
+        if g != u64(0) { h = h.bit_xor(g.shr(24)) }
+        h = h.bit_and(u64(268435455))   // 0x0FFFFFFF
+    }
+    h
+}
+
+fn elf_sym_is_exported_in(sym_buf: &[]u8, ent: i32, dynstr_size: i32) -> i32 {
+    if !in_bounds(sym_buf, i64(ent), 24) { return -1 }
+    st_shndx := bytes.u16_le(sym_buf, ent + 6)
+    if st_shndx == 0 { return -1 } // SHN_UNDEF
+    st_info := i32(sym_buf[ent + 4])
+    bind := st_info.shr(4)
+    if bind != 1 && bind != 2 { return -1 } // STB_GLOBAL (1) or STB_WEAK (2)
+    vis := i32(sym_buf[ent + 5]).bit_and(3)
+    if vis == 2 || vis == 3 { return -1 }   // reject STV_HIDDEN (2) and STV_INTERNAL (3)
+    st_name := bytes.u32_le(sym_buf, ent)
+    if st_name <= 0 || st_name >= i64(dynstr_size) { return -1 }
+    i32(st_name)
+}
+
+fn elf_sym_is_exported_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow, sym_idx: i32) -> i32 {
+    if sym_idx <= 0 || lib.elf_dynsym_off < 0 || lib.elf_dynstr_off < 0 || lib.elf_dynstr_size <= 0 {
+        return -1
+    }
+    off64 := lib.elf_dynsym_off + i64(sym_idx) * i64(lib.elf_dynsym_entsize)
+    loc := locate(head, windows, off64, 24)
+    if !loc.ok { return -1 }
+    if loc.win_idx < 0 {
+        return elf_sym_is_exported_in(head, loc.local_off, lib.elf_dynstr_size)
+    }
+    elf_sym_is_exported_in(&windows[loc.win_idx].data, loc.local_off, lib.elf_dynstr_size)
+}
+
+fn elf_sym_matches_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow,
+                       str_loc: &ResolvedLoc, sym_idx: i32, symbol: &string) -> bool {
+    st_name := elf_sym_is_exported_win(lib, head, windows, sym_idx)
+    if st_name < 0 { return false }
+    if str_loc.win_idx < 0 {
+        return cstr_equals(head, str_loc.local_off + st_name, str_loc.local_off + lib.elf_dynstr_size, symbol)
+    }
+    cstr_equals(&windows[str_loc.win_idx].data, str_loc.local_off + st_name, str_loc.local_off + lib.elf_dynstr_size, symbol)
+}
+
+fn elf_gnu_hash_has_export_buf(lib: &InspectedLib, gh_buf: &[]u8, gh: i32,
+                               head: &[]u8, windows: &[]SliceWindow,
+                               str_loc: &ResolvedLoc, symbol: &string) -> bool {
+    if !in_bounds(gh_buf, i64(gh), 16) { return false }
+    nbuckets := bytes.u32_le(gh_buf, gh)
+    symoffset := bytes.u32_le(gh_buf, gh + 4)
+    bloom_size := bytes.u32_le(gh_buf, gh + 8)
+    bloom_shift := bytes.u32_le(gh_buf, gh + 12)
+    if nbuckets <= 0 || bloom_size <= 0 { return false }
+
+    bloom_bytes := bloom_size * 8
+    buckets_bytes := nbuckets * 4
+    if !in_bounds(gh_buf, i64(gh) + 16, bloom_bytes + buckets_bytes) { return false }
+
+    bloom_off := gh + 16
+    buckets_off := bloom_off + i32(bloom_bytes)
+    chains_off := buckets_off + i32(buckets_bytes)
+
+    h := elf_gnu_hash_fn(symbol)
+    word_idx := i32(h.shr(6) % u64(bloom_size))
+    word := bytes.u64_le(gh_buf, bloom_off + word_idx * 8)
+    bit1 := i32(h.bit_and(u64(63)))
+    bit2 := if bloom_shift < 32 { i32(h.shr(i32(bloom_shift)).bit_and(u64(63))) } else { 0 }
+    if word.shr(bit1).bit_and(word.shr(bit2)).bit_and(u64(1)) == u64(0) {
+        return false
+    }
+
+    bucket_idx := i32(h % u64(nbuckets))
+    mut sym_idx := bytes.u32_le(gh_buf, buckets_off + bucket_idx * 4)
+    if sym_idx == 0 || sym_idx < symoffset { return false }
+
+    h_masked := h.bit_and(u64(4294967294)) // ~1
+    mut steps := 0
+    while steps < MAX_CHAIN_STEPS {
+        steps += 1
+        chain_entry := i64(chains_off) + (sym_idx - symoffset) * 4
+        if !in_bounds(gh_buf, chain_entry, 4) { return false }
+        chain_val := bytes.u32_le(gh_buf, i32(chain_entry))
+        if u64(chain_val).bit_and(u64(4294967294)) == h_masked {
+            if sym_idx <= 2147483647 && elf_sym_matches_win(lib, head, windows, str_loc, i32(sym_idx), symbol) {
+                return true
+            }
+        }
+        if chain_val.bit_and(1) != 0 { return false }
+        sym_idx += 1
+    }
+    false
+}
+
+fn elf_sysv_hash_has_export_buf(lib: &InspectedLib, sh_buf: &[]u8, sh: i32,
+                                head: &[]u8, windows: &[]SliceWindow,
+                                str_loc: &ResolvedLoc, symbol: &string) -> bool {
+    if !in_bounds(sh_buf, i64(sh), 8) { return false }
+    nbucket := bytes.u32_le(sh_buf, sh)
+    nchain := bytes.u32_le(sh_buf, sh + 4)
+    if nbucket <= 0 || nchain <= 0 { return false }
+    if !in_bounds(sh_buf, i64(sh) + 8, (nbucket + nchain) * 4) { return false }
+
+    buckets_off := sh + 8
+    chains_off := buckets_off + i32(nbucket * 4)
+
+    h := elf_sysv_hash_fn(symbol)
+    b := i32(h % u64(nbucket))
+    mut idx := bytes.u32_le(sh_buf, buckets_off + b * 4)
+    mut steps: i64 = 0
+    max_steps := if nchain < i64(MAX_CHAIN_STEPS) { nchain } else { i64(MAX_CHAIN_STEPS) }
+    while idx > 0 && idx < nchain && steps < max_steps {
+        steps += 1
+        if idx <= 2147483647 && elf_sym_matches_win(lib, head, windows, str_loc, i32(idx), symbol) {
+            return true
+        }
+        idx = bytes.u32_le(sh_buf, chains_off + i32(idx) * 4)
+    }
+    false
+}
+
+fn elf_has_export_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow, symbol: &string) -> bool {
+    if lib.elf_dynstr_off < 0 || lib.elf_dynstr_size <= 0 { return false }
+    str_loc := locate(head, windows, lib.elf_dynstr_off, i64(lib.elf_dynstr_size))
+    if !str_loc.ok { return false }
+
+    if lib.elf_gnu_hash_off >= 0 {
+        gh_loc := locate(head, windows, lib.elf_gnu_hash_off, 16)
+        if !gh_loc.ok { return false }
+        if gh_loc.win_idx < 0 {
+            return elf_gnu_hash_has_export_buf(lib, head, gh_loc.local_off, head, windows, &str_loc, symbol)
+        }
+        return elf_gnu_hash_has_export_buf(lib, &windows[gh_loc.win_idx].data, gh_loc.local_off, head, windows, &str_loc, symbol)
+    }
+    if lib.elf_sysv_hash_off >= 0 {
+        sh_loc := locate(head, windows, lib.elf_sysv_hash_off, 8)
+        if !sh_loc.ok { return false }
+        if sh_loc.win_idx < 0 {
+            return elf_sysv_hash_has_export_buf(lib, head, sh_loc.local_off, head, windows, &str_loc, symbol)
+        }
+        return elf_sysv_hash_has_export_buf(lib, &windows[sh_loc.win_idx].data, sh_loc.local_off, head, windows, &str_loc, symbol)
+    }
+    if lib.elf_dynsym_off < 0 || lib.elf_dynsym_end <= lib.elf_dynsym_off || lib.elf_dynsym_entsize < 24 {
+        return false
+    }
+    max_syms64 := (lib.elf_dynsym_end - lib.elf_dynsym_off) / i64(lib.elf_dynsym_entsize)
+    limit := if max_syms64 > 65536 { 65536 } else { i32(max_syms64) }
+    for idx in 1..limit {
+        if elf_sym_matches_win(lib, head, windows, &str_loc, idx, symbol) { return true }
+    }
+    false
+}
+
+// ============================================================================
+// PE32+ DLL inspection (full or windowed + CodeView RSDS build_id)
+// ============================================================================
+
+fn pe_arch_base(machine: i32) -> string {
+    if machine == PE_MACHINE_X86_64 { return "x86_64" }
+    if machine == PE_MACHINE_X86 { return "x86" }
+    if machine == PE_MACHINE_ARM64 { return "arm64" }
+    if machine == PE_MACHINE_ARM { return "arm" }
+    "unknown-pe"
+}
+
+fn pe_arch_name(machine: i32, platform: i32) -> string {
+    base := pe_arch_base(machine)
+    if platform == targets.WINDOWS { return base }
+    base + "-windows"
+}
+
+fn pe_rva_to_off(vaddrs: &[]i64, vsizes: &[]i64, raw_offs: &[]i64, raw_sizes: &[]i64, file_size: i64, rva: i64) -> i64 {
+    if rva < 0 || file_size < 0 { return -1 }
+    for i in 0..vaddrs.len {
+        va := vaddrs[i]
+        rsz := raw_sizes[i]
+        vsz := vsizes[i]
+        span := if vsz > rsz { vsz } else { rsz }
+        if rva >= va && rva < va + span {
+            delta := rva - va
+            if delta >= rsz { return -1 }
+            off := raw_offs[i] + delta
+            if off >= 0 && off < file_size { return off }
+            return -1
+        }
+    }
+    -1
+}
+
+struct PeHeaderInfo {
+    ok: bool,
+    error: string,
+    machine: i32,
+    is_pe64: bool,
+    sec_vaddrs: []i64,
+    sec_vsizes: []i64,
+    sec_raw_offs: []i64,
+    sec_raw_sizes: []i64,
+    export_rva: i32,
+    export_size: i32,
+    export_off: i64,
+    debug_rva: i32,
+    debug_size: i32,
+    debug_off: i64,
+}
+
+fn parse_pe_headers(head: &[]u8, file_size: i64) -> PeHeaderInfo {
+    mut out := PeHeaderInfo {
+        ok: false, error: "", machine: 0, is_pe64: false,
+        sec_vaddrs: [], sec_vsizes: [], sec_raw_offs: [], sec_raw_sizes: [],
+        export_rva: 0, export_size: 0, export_off: -1,
+        debug_rva: 0, debug_size: 0, debug_off: -1,
+    }
+    if head.len < 64 { out.error = "truncated DOS/PE header"; return out }
+    e_lfanew := bytes.u32_le(head, 60)
+    if !in_bounds(head, e_lfanew, 24) {
+        out.error = "PE header offset exceeds file bounds"
+        return out
+    }
+    pe_off := i32(e_lfanew)
+    if head[pe_off] != 80 || head[pe_off + 1] != 69 || head[pe_off + 2] != 0 || head[pe_off + 3] != 0 {
+        out.error = "missing PE\\0\\0 signature"
+        return out
+    }
+    coff := pe_off + 4
+    machine := bytes.u16_le(head, coff)
+    num_sections := bytes.u16_le(head, coff + 2)
+    size_of_opt := bytes.u16_le(head, coff + 16)
+    characteristics := bytes.u16_le(head, coff + 18)
+
+    if characteristics.bit_and(IMAGE_FILE_DLL) == 0 {
+        out.error = "PE file is not a DLL (missing IMAGE_FILE_DLL)"
+        return out
+    }
+    opt := pe_off + 24
+    if !in_bounds(head, i64(opt), i64(size_of_opt)) || size_of_opt < 2 {
+        out.error = "truncated PE optional header"
+        return out
+    }
+    magic := bytes.u16_le(head, opt)
+    out.machine = machine
+
+    if machine != PE_MACHINE_X86_64 {
+        if magic != PE_MAGIC_32 && magic != PE_MAGIC_64 {
+            out.error = "invalid PE optional header magic"
+            return out
+        }
+        out.is_pe64 = magic == PE_MAGIC_64
+        out.ok = true
+        return out
+    }
+    if magic != PE_MAGIC_64 {
+        out.error = "expected PE32+ (64-bit) optional header"
+        return out
+    }
+    if size_of_opt < 112 {
+        out.error = "truncated PE32+ optional header"
+        return out
+    }
+    out.is_pe64 = true
+    num_rvas := bytes.u32_le(head, opt + 108)
+
+    sec_off := opt + size_of_opt
+    if !in_bounds(head, i64(sec_off), i64(num_sections) * 40) {
+        out.error = "PE section headers exceed file bounds"
+        return out
+    }
+    out.sec_vaddrs.reserve(num_sections)
+    out.sec_vsizes.reserve(num_sections)
+    out.sec_raw_offs.reserve(num_sections)
+    out.sec_raw_sizes.reserve(num_sections)
+    for i in 0..num_sections {
+        sh := sec_off + i * 40
+        vsz := bytes.u32_le(head, sh + 8)
+        va := bytes.u32_le(head, sh + 12)
+        rsz := bytes.u32_le(head, sh + 16)
+        roff := bytes.u32_le(head, sh + 20)
+        out.sec_vaddrs.push(va)
+        out.sec_vsizes.push(vsz)
+        out.sec_raw_offs.push(roff)
+        out.sec_raw_sizes.push(rsz)
+    }
+
+    if num_rvas >= 1 && size_of_opt >= 120 {
+        exp_rva := bytes.u32_le(head, opt + 112)
+        exp_size := bytes.u32_le(head, opt + 116)
+        if exp_rva > 0 && exp_size > 0 {
+            if exp_rva > 2147483647 || exp_size > i64(MAX_WINDOW_BYTES) {
+                out.error = "PE export directory exceeds safe bounds"
+                return out
+            }
+            exp_off := pe_rva_to_off(&out.sec_vaddrs, &out.sec_vsizes, &out.sec_raw_offs, &out.sec_raw_sizes, file_size, exp_rva)
+            if exp_off < 0 || !span_in_size(file_size, exp_off, 40) {
+                out.error = "PE export directory exceeds file bounds"
+                return out
+            }
+            out.export_rva = i32(exp_rva)
+            out.export_size = i32(exp_size)
+            out.export_off = exp_off
+        }
+    }
+
+    if num_rvas >= 7 && size_of_opt >= 168 {
+        dbg_rva := bytes.u32_le(head, opt + 160)
+        dbg_size := bytes.u32_le(head, opt + 164)
+        if dbg_rva > 0 && dbg_size >= 28 && dbg_rva <= 2147483647 && dbg_size <= 65536 {
+            dbg_off := pe_rva_to_off(&out.sec_vaddrs, &out.sec_vsizes, &out.sec_raw_offs, &out.sec_raw_sizes, file_size, dbg_rva)
+            if dbg_off >= 0 && span_in_size(file_size, dbg_off, dbg_size) {
+                out.debug_rva = i32(dbg_rva)
+                out.debug_size = i32(dbg_size)
+                out.debug_off = dbg_off
+            }
+        }
+    }
+    out.ok = true
+    out
+}
+
+fn parse_pe_rsds_buf(buf: &[]u8, off: i32) -> string {
+    if !in_bounds(buf, i64(off), 24) { return "" }
+    if buf[off] != 82 || buf[off + 1] != 83 || buf[off + 2] != 68 || buf[off + 3] != 83 { return "" } // "RSDS"
+    guid := hex_range(buf, off + 4, 16)
+    age := bytes.u32_le(buf, off + 20)
+    "pdb:" + guid + ":" + age.str()
+}
+
+// Scans PE Debug Directory in `head`/`windows` for CodeView RSDS.
+// Returns (build_id, missing_cv_range): if RSDS record isn't in `head`/`windows`, returns its 24-byte range.
+fn find_pe_build_id_win(pe_hdr: &PeHeaderInfo, head: &[]u8, windows: &[]SliceWindow, file_size: i64) -> (string, ByteRange) {
+    if pe_hdr.debug_off < 0 || pe_hdr.debug_size < 28 { return ("", zero_range()) }
+    dbg_loc := locate(head, windows, pe_hdr.debug_off, i64(pe_hdr.debug_size))
+    if !dbg_loc.ok {
+        want_len := i64(pe_hdr.debug_size) + 256
+        clamped := if pe_hdr.debug_off + want_len > file_size { file_size - pe_hdr.debug_off } else { want_len }
+        return ("", ByteRange { offset: pe_hdr.debug_off, length: i32(clamped) })
+    }
+    mut count := pe_hdr.debug_size / 28
+    if count > 64 { count = 64 }
+    mut missing_cv := zero_range()
+    for i in 0..count {
+        ent := dbg_loc.local_off + i * 28
+        dtype := if dbg_loc.win_idx < 0 { bytes.u32_le(head, ent + 12) } else { bytes.u32_le(&windows[dbg_loc.win_idx].data, ent + 12) }
+        if dtype != IMAGE_DEBUG_TYPE_CODEVIEW { continue }
+        dsize := if dbg_loc.win_idx < 0 { bytes.u32_le(head, ent + 16) } else { bytes.u32_le(&windows[dbg_loc.win_idx].data, ent + 16) }
+        if dsize < 24 { continue }
+        raw_ptr := if dbg_loc.win_idx < 0 { bytes.u32_le(head, ent + 24) } else { bytes.u32_le(&windows[dbg_loc.win_idx].data, ent + 24) }
+        mut cv_off: i64 = -1
+        if raw_ptr > 0 && span_in_size(file_size, raw_ptr, 24) {
+            cv_off = raw_ptr
+        } else {
+            rva_ptr := if dbg_loc.win_idx < 0 { bytes.u32_le(head, ent + 20) } else { bytes.u32_le(&windows[dbg_loc.win_idx].data, ent + 20) }
+            if rva_ptr > 0 {
+                mapped := pe_rva_to_off(&pe_hdr.sec_vaddrs, &pe_hdr.sec_vsizes, &pe_hdr.sec_raw_offs, &pe_hdr.sec_raw_sizes, file_size, rva_ptr)
+                if mapped >= 0 && span_in_size(file_size, mapped, 24) { cv_off = mapped }
+            }
+        }
+        if cv_off < 0 { continue }
+        cv_loc := locate(head, windows, cv_off, 24)
+        if !cv_loc.ok {
+            if missing_cv.length == 0 { missing_cv = ByteRange { offset: cv_off, length: 24 } }
+            continue
+        }
+        bid := if cv_loc.win_idx < 0 {
+            parse_pe_rsds_buf(head, cv_loc.local_off)
+        } else {
+            parse_pe_rsds_buf(&windows[cv_loc.win_idx].data, cv_loc.local_off)
+        }
+        if bid != "" { return (bid, zero_range()) }
+    }
+    ("", missing_cv)
+}
+
+fn inspect_pe_win(head: &[]u8, windows: &[]SliceWindow, file_size: i64, platform: i32) -> InspectedLib {
+    ph := parse_pe_headers(head, file_size)
+    if !ph.ok { return err_lib(ph.error) }
+
+    mut lib := empty_lib(true, "", .PeDll)
+    lib.file_size = file_size
+    lib.actual_arch = pe_arch_name(ph.machine, platform)
+    lib.target_match = platform == targets.WINDOWS && ph.machine == PE_MACHINE_X86_64
+    if ph.machine != PE_MACHINE_X86_64 { return lib }
+
+    lib.pe_sec_vaddrs = ph.sec_vaddrs.clone()
+    lib.pe_sec_vsizes = ph.sec_vsizes.clone()
+    lib.pe_sec_raw_offs = ph.sec_raw_offs.clone()
+    lib.pe_sec_raw_sizes = ph.sec_raw_sizes.clone()
+    lib.pe_export_rva = ph.export_rva
+    lib.pe_export_size = ph.export_size
+
+    (bid, _) := find_pe_build_id_win(&ph, head, windows, file_size)
+    lib.build_id = bid
+
+    if ph.export_off < 0 || ph.export_size == 0 { return lib }
+    exp_loc := locate(head, windows, ph.export_off, 40)
+    if !exp_loc.ok { return err_lib("PE export directory not present in provided windows") }
+
+    dll_name_rva := if exp_loc.win_idx < 0 { bytes.u32_le(head, exp_loc.local_off + 12) } else { bytes.u32_le(&windows[exp_loc.win_idx].data, exp_loc.local_off + 12) }
+    if dll_name_rva > 0 {
+        name_off := pe_rva_to_off(&lib.pe_sec_vaddrs, &lib.pe_sec_vsizes, &lib.pe_sec_raw_offs, &lib.pe_sec_raw_sizes, file_size, dll_name_rva)
+        if name_off >= 0 {
+            lib.soname = read_cstr_win(head, windows, name_off, file_size)
+        }
+    }
+
+    num_names := if exp_loc.win_idx < 0 { bytes.u32_le(head, exp_loc.local_off + 24) } else { bytes.u32_le(&windows[exp_loc.win_idx].data, exp_loc.local_off + 24) }
+    names_rva := if exp_loc.win_idx < 0 { bytes.u32_le(head, exp_loc.local_off + 32) } else { bytes.u32_le(&windows[exp_loc.win_idx].data, exp_loc.local_off + 32) }
+    if num_names > 0 {
+        names_off := pe_rva_to_off(&lib.pe_sec_vaddrs, &lib.pe_sec_vsizes, &lib.pe_sec_raw_offs, &lib.pe_sec_raw_sizes, file_size, names_rva)
+        if names_off < 0 || !span_in_size(file_size, names_off, num_names * 4) || num_names > 2147483647 {
+            return err_lib("PE export AddressOfNames exceeds file bounds")
+        }
+        lib.pe_num_names = i32(num_names)
+        lib.pe_names_off = names_off
+    }
+    lib
+}
+
+fn pe_has_export_in_names(lib: &InspectedLib, names_buf: &[]u8, names_local: i32, names_base_file: i64,
+                          head: &[]u8, windows: &[]SliceWindow, symbol: &string) -> bool {
+    if !in_bounds(names_buf, i64(names_local), i64(lib.pe_num_names) * 4) { return false }
+    mut lo := 0
+    mut hi := lib.pe_num_names - 1
+    while lo <= hi {
+        mid := lo + (hi - lo) / 2
+        name_rva := bytes.u32_le(names_buf, names_local + mid * 4)
+        name_off := pe_rva_to_off(&lib.pe_sec_vaddrs, &lib.pe_sec_vsizes, &lib.pe_sec_raw_offs, &lib.pe_sec_raw_sizes, lib.file_size, name_rva)
+        if name_off < 0 { return false }
+        mut cmp := -1
+        // Fast path: symbol string sits in the same Export Directory window as AddressOfNames
+        if name_off >= names_base_file && name_off - names_base_file < i64(names_buf.len) {
+            cmp = cstr_cmp_ascii(names_buf, i32(name_off - names_base_file), names_buf.len, symbol)
+        } else {
+            loc := locate(head, windows, name_off, 1)
+            if !loc.ok { return false }
+            cmp = if loc.win_idx < 0 {
+                cstr_cmp_ascii(head, loc.local_off, head.len, symbol)
+            } else {
+                cstr_cmp_ascii(&windows[loc.win_idx].data, loc.local_off, windows[loc.win_idx].data.len, symbol)
+            }
+        }
+        if cmp == 0 { return true }
+        if cmp < 0 { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    false
+}
+
+fn pe_has_export_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow, symbol: &string) -> bool {
+    if lib.pe_num_names <= 0 || lib.pe_names_off < 0 { return false }
+    nloc := locate(head, windows, lib.pe_names_off, i64(lib.pe_num_names) * 4)
+    if !nloc.ok { return false }
+    if nloc.win_idx < 0 {
+        return pe_has_export_in_names(lib, head, nloc.local_off, 0, head, windows, symbol)
+    }
+    w := &windows[nloc.win_idx]
+    pe_has_export_in_names(lib, &w.data, nloc.local_off, w.base_off, head, windows, symbol)
+}
+
+// ============================================================================
+// Public Sans-I/O Targeted Range-Read & Quick Build-ID API
+// ============================================================================
+
+pub fn inspect_header_ranges(head: &[]u8, file_size: i64, platform: i32) -> HeaderProbe {
+    if head.len < 4 || file_size < i64(head.len) {
+        return err_probe("file is too small to be a native shared library")
+    }
+    // ELF64
+    if head[0] == 127 && head[1] == 69 && head[2] == 76 && head[3] == 70 {
+        ph := parse_elf_phdrs(head, file_size)
+        if !ph.ok { return err_probe(ph.error) }
+        empty_wins: []SliceWindow = []
+        target_ok := ((platform == targets.ARM64_LINUX || platform == targets.ANDROID) && ph.machine == EM_AARCH64) ||
+            (platform == targets.X86_64_LINUX && ph.machine == EM_X86_64)
+        if !target_ok {
+            mut p := empty_probe(true, "", .ElfShared)
+            p.target_match = false
+            p.actual_arch = elf_arch_name(ph.machine, platform)
+            p.build_id = find_elf_build_id_win(&ph, head, &empty_wins)
+            return p
+        }
+        if ph.dyn_off < 0 || ph.dyn_size < 16 {
+            mut p := empty_probe(true, "", .ElfShared)
+            p.target_match = true
+            p.actual_arch = elf_arch_name(ph.machine, platform)
+            p.build_id = find_elf_build_id_win(&ph, head, &empty_wins)
+            return p
+        }
+        if ph.dyn_size > i64(MAX_WINDOW_BYTES) {
+            return err_probe("ELF64 PT_DYNAMIC exceeds 32 MiB safety limit")
+        }
+        if ph.dyn_off + ph.dyn_size <= i64(head.len) {
+            di := parse_elf_dynamic_buf(&ph, head, i32(ph.dyn_off), i32(ph.dyn_size), file_size)
+            return fill_elf_probe_from_dyn(&ph, &di, head, file_size, platform)
+        }
+        mut p := empty_probe(true, "", .ElfShared)
+        p.target_match = true
+        p.actual_arch = elf_arch_name(ph.machine, platform)
+        p.build_id = find_elf_build_id_win(&ph, head, &empty_wins)
+        p.needs_dynamic = true
+        p.dynamic_range = ByteRange { offset: ph.dyn_off, length: i32(ph.dyn_size) }
+        if p.build_id == "" {
+            for i in 0..ph.note_offs.len {
+                _ := add_range_needed(&mut p.ranges, head.len, file_size, ph.note_offs[i], ph.note_sizes[i])
+            }
+            coalesce_ranges(&mut p.ranges)
+        }
+        return p
+    }
+    // PE32+
+    if head[0] == 77 && head[1] == 90 {
+        ph := parse_pe_headers(head, file_size)
+        if !ph.ok { return err_probe(ph.error) }
+        mut p := empty_probe(true, "", .PeDll)
+        p.actual_arch = pe_arch_name(ph.machine, platform)
+        p.target_match = platform == targets.WINDOWS && ph.machine == PE_MACHINE_X86_64
+        if !p.target_match { return p }
+
+        empty_wins: []SliceWindow = []
+        (bid, dbg_need) := find_pe_build_id_win(&ph, head, &empty_wins, file_size)
+        p.build_id = bid
+        if dbg_need.length > 0 {
+            _ := add_range_needed(&mut p.ranges, head.len, file_size, dbg_need.offset, i64(dbg_need.length))
+        }
+        if ph.export_off >= 0 && ph.export_size > 0 {
+            if !add_range_needed(&mut p.ranges, head.len, file_size, ph.export_off, i64(ph.export_size)) {
+                return err_probe("PE export directory exceeds safe window bounds")
+            }
+            if ph.export_off + 40 <= i64(head.len) {
+                dll_name_rva := bytes.u32_le(head, i32(ph.export_off) + 12)
+                if dll_name_rva > 0 {
+                    noff := pe_rva_to_off(&ph.sec_vaddrs, &ph.sec_vsizes, &ph.sec_raw_offs, &ph.sec_raw_sizes, file_size, dll_name_rva)
+                    if noff >= 0 && noff < i64(head.len) {
+                        p.soname = read_cstr_bounded(head, i32(noff), head.len)
+                    }
+                }
+            }
+        }
+        coalesce_ranges(&mut p.ranges)
+        return p
+    }
+    // Universal/Fat Mach-O
+    magic_be := bytes.u32_be(head, 0)
+    if magic_be == FAT_MAGIC_BE || magic_be == FAT_MAGIC_64_BE ||
+        magic_be == FAT_CIGAM_BE || magic_be == FAT_CIGAM_64_BE {
+        pick := parse_macho_fat_pick(head, magic_be, file_size)
+        if !pick.ok { return err_probe(pick.error) }
+        if pick.slice_off + 32 <= i64(head.len) {
+            avail := head.len - i32(pick.slice_off)
+            return probe_macho_slice_buf(head, i32(pick.slice_off), avail,
+                                         pick.slice_off, pick.slice_size, head.len, file_size, platform)
+        }
+        read_len := if pick.slice_size < i64(HEADER_WINDOW_BYTES) { i32(pick.slice_size) } else { HEADER_WINDOW_BYTES }
+        mut p := empty_probe(true, "", .MachODylib)
+        p.needs_slice_header = true
+        p.slice_off = pick.slice_off
+        p.slice_size = pick.slice_size
+        p.slice_header_range = ByteRange { offset: pick.slice_off, length: read_len }
+        return p
+    }
+    // Thin Mach-O
+    magic_le := bytes.u32_le(head, 0)
+    if magic_le == MH_MAGIC_64 || magic_le == MH_MAGIC_32 {
+        return probe_macho_slice_buf(head, 0, head.len, 0, file_size, head.len, file_size, platform)
+    }
+    err_probe("unrecognized native library format")
+}
+
+pub fn inspect_slice_header(slice_head: &[]u8, slice_off: i64, slice_size: i64, platform: i32) -> HeaderProbe {
+    if slice_off < 0 || slice_size < 28 || slice_head.len < 28 {
+        return err_probe("truncated Mach-O slice header")
+    }
+    // Use head_len = 0 so export trie ranges are always emitted relative to the full file
+    // unless covered by slice_head itself (caller keeps slice_head in `windows`).
+    file_size := slice_off + slice_size
+    mut p := probe_macho_slice_buf(slice_head, 0, slice_head.len, slice_off, slice_size, 0, file_size, platform)
+    if !p.ok || p.needs_slice_header { return p }
+    // Drop ranges already completely inside `slice_head`
+    mut filtered: []ByteRange = []
+    slice_head_end := slice_off + i64(slice_head.len)
+    for r in &p.ranges {
+        if r.offset >= slice_off && r.offset + i64(r.length) <= slice_head_end { continue }
+        filtered.push(ByteRange { offset: r.offset, length: r.length })
+    }
+    p.ranges = move filtered
+    p
+}
+
+pub fn elf_tables_from_dynamic(head: &[]u8, dyn_win: &SliceWindow, file_size: i64, platform: i32) -> HeaderProbe {
+    if head.len < 64 || file_size < i64(head.len) {
+        return err_probe("truncated ELF64 header")
+    }
+    ph := parse_elf_phdrs(head, file_size)
+    if !ph.ok { return err_probe(ph.error) }
+    if ph.dyn_off < 0 || ph.dyn_size < 16 {
+        return err_probe("ELF64 file has no PT_DYNAMIC segment")
+    }
+    if dyn_win.base_off < 0 || ph.dyn_off < dyn_win.base_off {
+        return err_probe("ELF64 dynamic window does not cover PT_DYNAMIC")
+    }
+    rel := ph.dyn_off - dyn_win.base_off
+    if rel > i64(dyn_win.data.len) || i64(dyn_win.data.len) - rel < 16 {
+        return err_probe("ELF64 dynamic window is truncated")
+    }
+    avail := i64(dyn_win.data.len) - rel
+    dyn_len := if avail < ph.dyn_size { i32(avail) } else { i32(ph.dyn_size) }
+    di := parse_elf_dynamic_buf(&ph, &dyn_win.data, i32(rel), dyn_len, file_size)
+    fill_elf_probe_from_dyn(&ph, &di, head, file_size, platform)
+}
+
+pub fn inspect_from_windows(head: &[]u8, windows: &[]SliceWindow, file_size: i64, platform: i32) -> InspectedLib {
+    if head.len < 4 || !validate_windows(head, windows, file_size) {
+        return err_lib("invalid or truncated native library buffer")
+    }
+    // ELF64
+    if head[0] == 127 && head[1] == 69 && head[2] == 76 && head[3] == 70 {
+        return inspect_elf_win(head, windows, file_size, platform)
+    }
+    // PE32+
+    if head[0] == 77 && head[1] == 90 {
+        return inspect_pe_win(head, windows, file_size, platform)
+    }
+    // Universal/Fat Mach-O
+    magic_be := bytes.u32_be(head, 0)
+    if magic_be == FAT_MAGIC_BE || magic_be == FAT_MAGIC_64_BE ||
+        magic_be == FAT_CIGAM_BE || magic_be == FAT_CIGAM_64_BE {
+        pick := parse_macho_fat_pick(head, magic_be, file_size)
+        if !pick.ok { return err_lib(pick.error) }
+        sloc := locate(head, windows, pick.slice_off, 28)
+        if !sloc.ok { return err_lib("Universal Mach-O slice header not present in provided windows") }
+        if sloc.win_idx < 0 {
+            return parse_macho_slice_buf(head, sloc.local_off, sloc.avail, pick.slice_off, pick.slice_size, file_size, platform)
+        }
+        return parse_macho_slice_buf(&windows[sloc.win_idx].data, sloc.local_off, sloc.avail, pick.slice_off, pick.slice_size, file_size, platform)
+    }
+    // Thin Mach-O
+    magic_le := bytes.u32_le(head, 0)
+    if magic_le == MH_MAGIC_64 || magic_le == MH_MAGIC_32 {
+        // If caller read an expanded load-command window at offset 0, prefer it over `head`
+        for i in 0..windows.len {
+            if windows[i].base_off == 0 && windows[i].data.len > head.len {
+                return parse_macho_slice_buf(&windows[i].data, 0, windows[i].data.len, 0, file_size, file_size, platform)
+            }
+        }
+        return parse_macho_slice_buf(head, 0, head.len, 0, file_size, file_size, platform)
+    }
+    err_lib("unrecognized native library format")
+}
+
+fn quick_build_id_impl(head: &[]u8, windows: &[]SliceWindow, file_size: i64, platform: i32) -> (bool, string, ByteRange) {
+    if head.len < 4 || !validate_windows(head, windows, file_size) {
+        return (false, "", zero_range())
+    }
+    // ELF64 -> PT_NOTE NT_GNU_BUILD_ID
+    if head[0] == 127 && head[1] == 69 && head[2] == 76 && head[3] == 70 {
+        ph := parse_elf_phdrs(head, file_size)
+        if !ph.ok { return (false, "", zero_range()) }
+        bid := find_elf_build_id_win(&ph, head, windows)
+        if bid != "" { return (true, bid, zero_range()) }
+        // Request the first unread PT_NOTE range (or coalesced span)
+        mut nr: []ByteRange = []
+        for i in 0..ph.note_offs.len {
+            if !locate(head, windows, ph.note_offs[i], ph.note_sizes[i]).ok {
+                _ := add_range_needed(&mut nr, 0, file_size, ph.note_offs[i], ph.note_sizes[i])
+            }
+        }
+        coalesce_ranges(&mut nr)
+        if nr.len > 0 { return (true, "", ByteRange { offset: nr[0].offset, length: nr[0].length }) }
+        return (true, "", zero_range())
+    }
+    // PE32+ -> Debug Directory CodeView RSDS
+    if head[0] == 77 && head[1] == 90 {
+        ph := parse_pe_headers(head, file_size)
+        if !ph.ok { return (false, "", zero_range()) }
+        (bid, need) := find_pe_build_id_win(&ph, head, windows, file_size)
+        if bid != "" { return (true, bid, zero_range()) }
+        if need.length > 0 { return (true, "", need) }
+        return (true, "", zero_range())
+    }
+    // Universal/Fat Mach-O -> select arm64 slice LC_UUID
+    magic_be := bytes.u32_be(head, 0)
+    if magic_be == FAT_MAGIC_BE || magic_be == FAT_MAGIC_64_BE ||
+        magic_be == FAT_CIGAM_BE || magic_be == FAT_CIGAM_64_BE {
+        pick := parse_macho_fat_pick(head, magic_be, file_size)
+        if !pick.ok { return (false, "", zero_range()) }
+        sloc := locate(head, windows, pick.slice_off, 32)
+        if !sloc.ok {
+            read_len := if pick.slice_size < i64(HEADER_WINDOW_BYTES) { i32(pick.slice_size) } else { HEADER_WINDOW_BYTES }
+            return (true, "", ByteRange { offset: pick.slice_off, length: read_len })
+        }
+        p := if sloc.win_idx < 0 {
+            probe_macho_slice_buf(head, sloc.local_off, sloc.avail, pick.slice_off, pick.slice_size, head.len, file_size, platform)
+        } else {
+            probe_macho_slice_buf(&windows[sloc.win_idx].data, sloc.local_off, sloc.avail, pick.slice_off, pick.slice_size, 0, file_size, platform)
+        }
+        if !p.ok { return (false, "", zero_range()) }
+        if p.needs_slice_header { return (true, "", p.slice_header_range) }
+        return (true, p.build_id, zero_range())
+    }
+    // Thin Mach-O -> LC_UUID
+    magic_le := bytes.u32_le(head, 0)
+    if magic_le == MH_MAGIC_64 || magic_le == MH_MAGIC_32 {
+        mut best_win := -1
+        for i in 0..windows.len {
+            if windows[i].base_off == 0 && windows[i].data.len > head.len { best_win = i }
+        }
+        p := if best_win >= 0 {
+            probe_macho_slice_buf(&windows[best_win].data, 0, windows[best_win].data.len, 0, file_size, 0, file_size, platform)
+        } else {
+            probe_macho_slice_buf(head, 0, head.len, 0, file_size, head.len, file_size, platform)
+        }
+        if !p.ok { return (false, "", zero_range()) }
+        if p.needs_slice_header { return (true, "", p.slice_header_range) }
+        return (true, p.build_id, zero_range())
+    }
+    (false, "", zero_range())
+}
+
+pub fn quick_build_id(head: &[]u8, file_size: i64, platform: i32) -> (bool, string, ByteRange) {
+    empty_wins: []SliceWindow = []
+    quick_build_id_impl(head, &empty_wins, file_size, platform)
+}
+
+pub fn quick_build_id_windows(head: &[]u8, windows: &[]SliceWindow, file_size: i64, platform: i32) -> (bool, string, ByteRange) {
+    quick_build_id_impl(head, windows, file_size, platform)
+}
+
+pub fn quick_build_id_from_window(head: &[]u8, win: &SliceWindow, file_size: i64, platform: i32) -> (bool, string, ByteRange) {
+    wins: []SliceWindow = [SliceWindow { base_off: win.base_off, data: win.data.clone() }]
+    quick_build_id_impl(head, &wins, file_size, platform)
+}
+
+// ============================================================================
+// Public entry points: inspect_bytes, has_export[_windowed], suggest_exports[_windowed]
+// ============================================================================
+
+pub fn inspect_bytes(raw: &[]u8, platform: i32) -> InspectedLib {
+    empty_wins: []SliceWindow = []
+    inspect_from_windows(raw, &empty_wins, i64(raw.len), platform)
+}
+
+pub fn has_export_windowed(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow, symbol: string) -> bool {
+    if !lib.ok || symbol.len == 0 { return false }
+    match lib.format {
+        .MachODylib => {
+            if lib.macho_trie_size > 0 {
+                loc := locate(head, windows, lib.macho_trie_off, i64(lib.macho_trie_size))
+                if !loc.ok { return false }
+                if loc.win_idx < 0 {
+                    return macho_trie_has_export_buf(head, loc.local_off, lib.macho_trie_size, &symbol)
+                }
+                return macho_trie_has_export_buf(&windows[loc.win_idx].data, loc.local_off, lib.macho_trie_size, &symbol)
+            }
+            macho_symtab_has_export_win(lib, head, windows, &symbol)
+        },
+        .ElfShared => elf_has_export_win(lib, head, windows, &symbol),
+        .PeDll => pe_has_export_win(lib, head, windows, &symbol),
+        .Unknown => false,
+    }
+}
+
+pub fn has_export(lib: &InspectedLib, raw: &[]u8, symbol: string) -> bool {
+    empty_wins: []SliceWindow = []
+    has_export_windowed(lib, raw, &empty_wins, symbol)
+}
+
+// ============================================================================
+// Error-path export suggestions (bounded fuzzy ranking)
+// ============================================================================
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return u8(i32(b) + 32) }
+    b
+}
+
+fn to_lower_ascii_bytes(s: &string) -> []u8 {
+    mut out: []u8 = []
+    out.reserve(s.len)
+    for i in 0..s.len { out.push(ascii_lower_byte(u8(s[i]))) }
+    out
+}
+
+fn bytes_equal_u8(a: &[]u8, b: &[]u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+fn bytes_starts_with(hay: &[]u8, prefix: &[]u8) -> bool {
+    if prefix.len > hay.len { return false }
+    for i in 0..prefix.len { if hay[i] != prefix[i] { return false } }
+    true
+}
+
+fn bytes_contains(hay: &[]u8, needle: &[]u8) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    lim := hay.len - needle.len + 1
+    for start in 0..lim {
+        mut ok := true
+        for j in 0..needle.len {
+            if hay[start + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn abs_i32(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+// Optimal string alignment (Damerau-Levenshtein with adjacent transpositions).
+// Returns a value > max_dist if distance exceeds max_dist.
+fn edit_distance_bounded(a: &[]u8, b: &[]u8, max_dist: i32) -> i32 {
+    la := a.len
+    lb := b.len
+    if abs_i32(la - lb) > max_dist { return max_dist + 1 }
+    if la == 0 { return lb }
+    if lb == 0 { return la }
+    if la > 128 || lb > 128 { return max_dist + 1 }
+
+    cols := lb + 1
+    mut prev2: []i32 = []
+    mut prev1: []i32 = []
+    mut curr: []i32 = []
+    prev2.reserve(cols)
+    prev1.reserve(cols)
+    curr.reserve(cols)
+    for j in 0..cols {
+        prev2.push(j)
+        prev1.push(j)
+        curr.push(0)
+    }
+
+    for i in 1..(la + 1) {
+        curr[0] = i
+        mut row_min := i
+        ai := a[i - 1]
+        for j in 1..(lb + 1) {
+            cost := if ai == b[j - 1] { 0 } else { 1 }
+            mut best := prev1[j] + 1
+            ins := curr[j - 1] + 1
+            if ins < best { best = ins }
+            sub := prev1[j - 1] + cost
+            if sub < best { best = sub }
+            if i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == b[j - 1] {
+                trans := prev2[j - 2] + 1
+                if trans < best { best = trans }
+            }
+            curr[j] = best
+            if best < row_min { row_min = best }
+        }
+        if row_min > max_dist { return max_dist + 1 }
+        for j in 0..cols {
+            prev2[j] = prev1[j]
+            prev1[j] = curr[j]
+        }
+    }
+    prev1[lb]
+}
+
+fn score_candidate(needle_lc: &[]u8, cand: &string) -> i32 {
+    if cand.len == 0 { return -1 }
+    cand_lc := to_lower_ascii_bytes(cand)
+    diff := abs_i32(cand_lc.len - needle_lc.len)
+    if bytes_equal_u8(&cand_lc, needle_lc) { return 1 }
+    if bytes_starts_with(&cand_lc, needle_lc) || bytes_starts_with(needle_lc, &cand_lc) {
+        return 10 + diff
+    }
+    if bytes_contains(&cand_lc, needle_lc) || (cand_lc.len >= 3 && bytes_contains(needle_lc, &cand_lc)) {
+        return 50 + diff
+    }
+    mut max_dist := needle_lc.len / 3
+    if max_dist < 2 { max_dist = 2 }
+    if max_dist > 4 { max_dist = 4 }
+    d := edit_distance_bounded(&cand_lc, needle_lc, max_dist)
+    if d <= max_dist {
+        return 100 + d * 20 + diff
+    }
+    -1
+}
+
+fn str_lt_ascii(a: &string, b: &string) -> bool {
+    lim := if a.len < b.len { a.len } else { b.len }
+    for i in 0..lim {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len < b.len
+}
+
+fn consider_suggestion(best_names: &mut []string, best_scores: &mut []i32, limit: i32,
+                       needle_lc: &[]u8, move cand: string) {
+    sc := score_candidate(needle_lc, &cand)
+    if sc < 0 { return }
+    for existing in &best_names {
+        if existing == cand { return }
+    }
+    if best_names.len >= limit {
+        last := best_names.len - 1
+        if sc > best_scores[last] || (sc == best_scores[last] && !str_lt_ascii(&cand, &best_names[last])) {
+            return
+        }
+    }
+    best_names.push(move cand)
+    best_scores.push(sc)
+    mut idx := best_names.len - 1
+    while idx > 0 {
+        prev := idx - 1
+        better := best_scores[idx] < best_scores[prev] ||
+            (best_scores[idx] == best_scores[prev] && str_lt_ascii(&best_names[idx], &best_names[prev]))
+        if !better { break }
+        best_names.swap(prev, idx)
+        best_scores.swap(prev, idx)
+        idx = prev
+    }
+    while best_names.len > limit {
+        _ := best_names.pop()
+        _ := best_scores.pop()
+    }
+}
+
+fn strip_leading_underscore(s: string) -> string {
+    if s.len > 1 && s[0] == 95 { return s[1..s.len] }
+    s.clone()
+}
+
+fn suggest_macho_trie_buf(buf: &[]u8, trie_base: i32, trie_size: i32, needle_lc: &[]u8, limit: i32,
+                          best_names: &mut []string, best_scores: &mut []i32) {
+    if trie_size <= 0 || !in_bounds(buf, i64(trie_base), i64(trie_size)) { return }
+    trie_end := trie_base + trie_size
+
+    mut stk_node: []i32 = []
+    mut stk_cur: []i32 = []
+    mut stk_rem: []i32 = []
+    mut stk_plen: []i32 = []
+    mut prefix: []u8 = []
+
+    root_term := read_uleb128(buf, trie_base, trie_end)
+    if !root_term.ok || root_term.value > u64(trie_end - root_term.next) { return }
+    root_child_pos := root_term.next + i32(root_term.value)
+    if root_child_pos >= trie_end { return }
+    stk_node.push(0)
+    stk_cur.push(root_child_pos + 1)
+    stk_rem.push(i32(buf[root_child_pos]))
+    stk_plen.push(0)
+
+    mut visited := 1
+    mut scanned := 0
+
+    while stk_node.len > 0 && visited < MAX_TRIE_NODES && scanned < MAX_SUGGEST_SCAN {
+        top := stk_node.len - 1
+        if stk_rem[top] <= 0 {
+            plen := stk_plen[top]
+            _ := stk_node.pop()
+            _ := stk_cur.pop()
+            _ := stk_rem.pop()
+            _ := stk_plen.pop()
+            if prefix.len > plen { prefix.truncate(plen) }
+            continue
+        }
+        cur := stk_cur[top]
+        stk_rem[top] -= 1
+        if cur >= trie_end { stk_rem[top] = 0; continue }
+        nul := match bytes.find_byte(buf, cur, trie_end, 0) {
+            .Some(idx) => idx,
+            .None => { stk_rem[top] = 0; continue },
+        }
+        child_uleb := read_uleb128(buf, nul + 1, trie_end)
+        if !child_uleb.ok { stk_rem[top] = 0; continue }
+        stk_cur[top] = child_uleb.next
+
+        edge_len := nul - cur
+        if edge_len <= 0 || child_uleb.value >= u64(trie_size) { continue }
+        child_off := i32(child_uleb.value)
+        if child_off == 0 { continue }
+
+        saved_len := prefix.len
+        if saved_len + edge_len > 512 { continue }
+        for bi in cur..nul { prefix.push(buf[bi]) }
+
+        term := read_uleb128(buf, trie_base + child_off, trie_end)
+        if !term.ok || term.value > u64(trie_end - term.next) {
+            prefix.truncate(saved_len)
+            continue
+        }
+        if term.value > u64(0) {
+            scanned += 1
+            start_off := if prefix.len > 1 && prefix[0] == 95 { 1 } else { 0 }
+            match bytes.decode_range(&prefix, start_off, prefix.len) {
+                .Ok(sym) => consider_suggestion(&mut best_names, &mut best_scores, limit, needle_lc, move sym),
+                .Err(_) => {},
+            }
+        }
+        next_child_pos := term.next + i32(term.value)
+        if next_child_pos < trie_end {
+            cc := i32(buf[next_child_pos])
+            if cc > 0 && stk_node.len < MAX_TRIE_DEPTH {
+                visited += 1
+                stk_node.push(child_off)
+                stk_cur.push(next_child_pos + 1)
+                stk_rem.push(cc)
+                stk_plen.push(saved_len)
+                continue
+            }
+        }
+        prefix.truncate(saved_len)
+    }
+}
+
+fn suggest_macho_symtab_buf(sym_buf: &[]u8, sym_base: i32, count_in: i32,
+                            str_buf: &[]u8, str_base: i32, str_size: i32,
+                            needle_lc: &[]u8, limit: i32,
+                            best_names: &mut []string, best_scores: &mut []i32) {
+    mut count := count_in
+    if count <= 0 || str_size <= 0 { return }
+    if count > MAX_SUGGEST_SCAN { count = MAX_SUGGEST_SCAN }
+    if !in_bounds(sym_buf, i64(sym_base), i64(count) * 16) { return }
+    if !in_bounds(str_buf, i64(str_base), i64(str_size)) { return }
+    str_end := str_base + str_size
+
+    for i in 0..count {
+        ent := sym_base + i * 16
+        n_type := i32(sym_buf[ent + 4])
+        if n_type.bit_and(224) != 0 || n_type.bit_and(1) == 0 || n_type.bit_and(16) != 0 || n_type.bit_and(14) == 0 {
+            continue
+        }
+        n_strx := bytes.u32_le(sym_buf, ent)
+        if n_strx <= 0 || n_strx >= i64(str_size) { continue }
+        sym := strip_leading_underscore(read_cstr_bounded(str_buf, str_base + i32(n_strx), str_end))
+        if sym.len > 0 {
+            consider_suggestion(&mut best_names, &mut best_scores, limit, needle_lc, move sym)
+        }
+    }
+}
+
+fn suggest_macho_symtab_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow,
+                            needle_lc: &[]u8, limit: i32,
+                            best_names: &mut []string, best_scores: &mut []i32) {
+    if lib.macho_nsyms <= 0 || lib.macho_strsize <= 0 { return }
+    start_idx := if lib.macho_has_dysymtab { lib.macho_iextdef } else { 0 }
+    count := if lib.macho_has_dysymtab { lib.macho_nextdef } else { lib.macho_nsyms }
+    if start_idx < 0 || count <= 0 || i64(start_idx) + i64(count) > i64(lib.macho_nsyms) { return }
+    sym_loc := locate(head, windows, lib.macho_symoff + i64(start_idx) * 16, i64(count) * 16)
+    str_loc := locate(head, windows, lib.macho_stroff, i64(lib.macho_strsize))
+    if !sym_loc.ok || !str_loc.ok { return }
+    if sym_loc.win_idx < 0 {
+        if str_loc.win_idx < 0 {
+            suggest_macho_symtab_buf(head, sym_loc.local_off, count, head, str_loc.local_off, lib.macho_strsize, needle_lc, limit, &mut best_names, &mut best_scores)
+            return
+        }
+        suggest_macho_symtab_buf(head, sym_loc.local_off, count, &windows[str_loc.win_idx].data, str_loc.local_off, lib.macho_strsize, needle_lc, limit, &mut best_names, &mut best_scores)
+        return
+    }
+    if str_loc.win_idx < 0 {
+        suggest_macho_symtab_buf(&windows[sym_loc.win_idx].data, sym_loc.local_off, count, head, str_loc.local_off, lib.macho_strsize, needle_lc, limit, &mut best_names, &mut best_scores)
+        return
+    }
+    suggest_macho_symtab_buf(&windows[sym_loc.win_idx].data, sym_loc.local_off, count, &windows[str_loc.win_idx].data, str_loc.local_off, lib.macho_strsize, needle_lc, limit, &mut best_names, &mut best_scores)
+}
+
+fn elf_gnu_hash_sym_count_buf(gh_buf: &[]u8, gh: i32) -> i32 {
+    if !in_bounds(gh_buf, i64(gh), 16) { return 0 }
+    nbuckets := bytes.u32_le(gh_buf, gh)
+    symoffset := bytes.u32_le(gh_buf, gh + 4)
+    bloom_size := bytes.u32_le(gh_buf, gh + 8)
+    if nbuckets <= 0 || bloom_size <= 0 { return 0 }
+    bloom_bytes := bloom_size * 8
+    buckets_bytes := nbuckets * 4
+    if !in_bounds(gh_buf, i64(gh) + 16, bloom_bytes + buckets_bytes) { return 0 }
+    buckets_off := gh + 16 + i32(bloom_bytes)
+    chains_off := buckets_off + i32(buckets_bytes)
+
+    mut max_sym: i64 = 0
+    for i in 0..i32(nbuckets) {
+        b := bytes.u32_le(gh_buf, buckets_off + i * 4)
+        if b > max_sym { max_sym = b }
+    }
+    if max_sym < symoffset || max_sym == 0 { return 0 }
+    mut cur := max_sym
+    mut steps := 0
+    while steps < MAX_SUGGEST_SCAN {
+        steps += 1
+        ce := i64(chains_off) + (cur - symoffset) * 4
+        if !in_bounds(gh_buf, ce, 4) { break }
+        cv := bytes.u32_le(gh_buf, i32(ce))
+        if cv.bit_and(1) != 0 {
+            if cur + 1 <= 2147483647 { return i32(cur + 1) }
+            return MAX_SUGGEST_SCAN
+        }
+        cur += 1
+    }
+    if cur <= 2147483647 { i32(cur) } else { MAX_SUGGEST_SCAN }
+}
+
+fn suggest_elf_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow,
+                   needle_lc: &[]u8, limit: i32,
+                   best_names: &mut []string, best_scores: &mut []i32) {
+    if lib.elf_dynsym_off < 0 || lib.elf_dynstr_off < 0 || lib.elf_dynstr_size <= 0 { return }
+    str_loc := locate(head, windows, lib.elf_dynstr_off, i64(lib.elf_dynstr_size))
+    if !str_loc.ok { return }
+
+    mut start_idx := 1
+    mut end_idx := 1
+    if lib.elf_gnu_hash_off >= 0 {
+        gh_loc := locate(head, windows, lib.elf_gnu_hash_off, 16)
+        if gh_loc.ok {
+            so := if gh_loc.win_idx < 0 { bytes.u32_le(head, gh_loc.local_off + 4) } else { bytes.u32_le(&windows[gh_loc.win_idx].data, gh_loc.local_off + 4) }
+            if so > 1 && so <= 2147483647 { start_idx = i32(so) }
+            end_idx = if gh_loc.win_idx < 0 {
+                elf_gnu_hash_sym_count_buf(head, gh_loc.local_off)
+            } else {
+                elf_gnu_hash_sym_count_buf(&windows[gh_loc.win_idx].data, gh_loc.local_off)
+            }
+        }
+    } else if lib.elf_sysv_hash_off >= 0 {
+        sh_loc := locate(head, windows, lib.elf_sysv_hash_off, 8)
+        if sh_loc.ok {
+            nc := if sh_loc.win_idx < 0 { bytes.u32_le(head, sh_loc.local_off + 4) } else { bytes.u32_le(&windows[sh_loc.win_idx].data, sh_loc.local_off + 4) }
+            end_idx = if nc <= 2147483647 { i32(nc) } else { MAX_SUGGEST_SCAN }
+        }
+    } else if lib.elf_dynsym_end > lib.elf_dynsym_off && lib.elf_dynsym_entsize >= 24 {
+        cnt64 := (lib.elf_dynsym_end - lib.elf_dynsym_off) / i64(lib.elf_dynsym_entsize)
+        end_idx = if cnt64 > i64(MAX_SUGGEST_SCAN) { MAX_SUGGEST_SCAN } else { i32(cnt64) }
+    }
+
+    if end_idx <= start_idx { return }
+    if end_idx - start_idx > MAX_SUGGEST_SCAN { end_idx = start_idx + MAX_SUGGEST_SCAN }
+
+    for idx in start_idx..end_idx {
+        st_name := elf_sym_is_exported_win(lib, head, windows, idx)
+        if st_name < 0 { continue }
+        sym := if str_loc.win_idx < 0 {
+            read_cstr_bounded(head, str_loc.local_off + st_name, str_loc.local_off + lib.elf_dynstr_size)
+        } else {
+            read_cstr_bounded(&windows[str_loc.win_idx].data, str_loc.local_off + st_name, str_loc.local_off + lib.elf_dynstr_size)
+        }
+        if sym.len > 0 {
+            consider_suggestion(&mut best_names, &mut best_scores, limit, needle_lc, move sym)
+        }
+    }
+}
+
+fn suggest_pe_in_names(lib: &InspectedLib, names_buf: &[]u8, names_local: i32,
+                       head: &[]u8, windows: &[]SliceWindow,
+                       needle_lc: &[]u8, limit: i32,
+                       best_names: &mut []string, best_scores: &mut []i32) {
+    count := if lib.pe_num_names > MAX_SUGGEST_SCAN { MAX_SUGGEST_SCAN } else { lib.pe_num_names }
+    if !in_bounds(names_buf, i64(names_local), i64(count) * 4) { return }
+    for i in 0..count {
+        name_rva := bytes.u32_le(names_buf, names_local + i * 4)
+        name_off := pe_rva_to_off(&lib.pe_sec_vaddrs, &lib.pe_sec_vsizes, &lib.pe_sec_raw_offs, &lib.pe_sec_raw_sizes, lib.file_size, name_rva)
+        if name_off < 0 { continue }
+        sym := read_cstr_win(head, windows, name_off, lib.file_size)
+        if sym.len > 0 {
+            consider_suggestion(&mut best_names, &mut best_scores, limit, needle_lc, move sym)
+        }
+    }
+}
+
+fn suggest_pe_win(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow,
+                  needle_lc: &[]u8, limit: i32,
+                  best_names: &mut []string, best_scores: &mut []i32) {
+    if lib.pe_num_names <= 0 || lib.pe_names_off < 0 { return }
+    count := if lib.pe_num_names > MAX_SUGGEST_SCAN { MAX_SUGGEST_SCAN } else { lib.pe_num_names }
+    nloc := locate(head, windows, lib.pe_names_off, i64(count) * 4)
+    if !nloc.ok { return }
+    if nloc.win_idx < 0 {
+        suggest_pe_in_names(lib, head, nloc.local_off, head, windows, needle_lc, limit, &mut best_names, &mut best_scores)
+        return
+    }
+    suggest_pe_in_names(lib, &windows[nloc.win_idx].data, nloc.local_off, head, windows, needle_lc, limit, &mut best_names, &mut best_scores)
+}
+
+pub fn suggest_exports_windowed(lib: &InspectedLib, head: &[]u8, windows: &[]SliceWindow, needle: string, limit: i32) -> []string {
+    mut best_names: []string = []
+    mut best_scores: []i32 = []
+    if !lib.ok || limit <= 0 || needle.len == 0 { return best_names }
+    needle_lc := to_lower_ascii_bytes(&needle)
+
+    match lib.format {
+        .MachODylib => {
+            if lib.macho_trie_size > 0 {
+                loc := locate(head, windows, lib.macho_trie_off, i64(lib.macho_trie_size))
+                if loc.ok {
+                    if loc.win_idx < 0 {
+                        suggest_macho_trie_buf(head, loc.local_off, lib.macho_trie_size, &needle_lc, limit, &mut best_names, &mut best_scores)
+                    } else {
+                        suggest_macho_trie_buf(&windows[loc.win_idx].data, loc.local_off, lib.macho_trie_size, &needle_lc, limit, &mut best_names, &mut best_scores)
+                    }
+                }
+            } else {
+                suggest_macho_symtab_win(lib, head, windows, &needle_lc, limit, &mut best_names, &mut best_scores)
+            }
+        },
+        .ElfShared => suggest_elf_win(lib, head, windows, &needle_lc, limit, &mut best_names, &mut best_scores),
+        .PeDll => suggest_pe_win(lib, head, windows, &needle_lc, limit, &mut best_names, &mut best_scores),
+        .Unknown => {},
+    }
+    best_names
+}
+
+pub fn suggest_exports(lib: &InspectedLib, raw: &[]u8, needle: string, limit: i32) -> []string {
+    empty_wins: []SliceWindow = []
+    suggest_exports_windowed(lib, raw, &empty_wins, needle, limit)
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fn test_empty_dwarf() -> dwarf.Bundle {
+    dwarf.Bundle { abbrev: [], info: [], str_tab: [], line: [], sym_names: [], sym_addrs: [], sym_sizes: [] }
+}
+
+fn test_append_u32_le(out: &mut []u8, v: u64) {
+    for i in 0..4 { out.push(u8(v.shr(i * 8).bit_and(u64(255)))) }
+}
+
+fn test_append_u64_le(out: &mut []u8, v: u64) {
+    for i in 0..8 { out.push(u8(v.shr(i * 8).bit_and(u64(255)))) }
+}
+
+fn test_build_macho_dylib(install_name: string, names: &[]string) -> []u8 {
+    code: []u8 = [192, 3, 95, 214, 192, 3, 95, 214, 192, 3, 95, 214, 192, 3, 95, 214]
+    empty_data: []u8 = []
+    specs: []imports.SymbolSpec = [imports.symbol_spec("c", "printf")]
+    sites: []i32 = []
+    slots: []i32 = []
+    mut exports: []macho.DylibExport = []
+    for i in 0..names.len {
+        exports.push(macho.DylibExport { name: names[i].clone(), offset: (i % 4) * 4, size: 4 })
+    }
+    rel_offs: []i32 = []
+    rel_tgts: []i64 = []
+    mut cfg := macho.default_config()
+    cfg.install_name = install_name.clone()
+    dbg := test_empty_dwarf()
+    macho.dylib_image_configured(&code, code.len, code.len, &empty_data, 0,
+        &specs, &sites, &slots, &exports, &rel_offs, &rel_tgts,
+        false, false, &dbg, &cfg, &macho.serial_signer())
+}
+
+fn test_wrap_fat_macho(is_64: bool, cputypes: &[]i64, slices: &[][]u8) -> []u8 {
+    nfat := slices.len
+    entry_size := if is_64 { 32 } else { 20 }
+    header_len := 8 + nfat * entry_size
+    align_sz := 4096
+    mut offs: []i32 = []
+    mut cursor := (header_len + align_sz - 1) / align_sz * align_sz
+    for i in 0..nfat {
+        offs.push(cursor)
+        cursor = (cursor + slices[i].len + align_sz - 1) / align_sz * align_sz
+    }
+    mut out: []u8 = []
+    out.reserve(cursor)
+    bytes.append_be(&mut out, if is_64 { FAT_MAGIC_64_BE } else { FAT_MAGIC_BE }, 4)
+    bytes.append_be(&mut out, i64(nfat), 4)
+    for i in 0..nfat {
+        bytes.append_be(&mut out, cputypes[i], 4)
+        bytes.append_be(&mut out, 0, 4)
+        if is_64 {
+            bytes.append_be(&mut out, i64(offs[i]), 8)
+            bytes.append_be(&mut out, i64(slices[i].len), 8)
+            bytes.append_be(&mut out, 12, 4)
+            bytes.append_be(&mut out, 0, 4)
+        } else {
+            bytes.append_be(&mut out, i64(offs[i]), 4)
+            bytes.append_be(&mut out, i64(slices[i].len), 4)
+            bytes.append_be(&mut out, 12, 4)
+        }
+    }
+    for i in 0..nfat {
+        bytes.pad(&mut out, offs[i] - out.len)
+        bytes.extend(&mut out, &slices[i])
+    }
+    out
+}
+
+fn test_build_elf_so(machine: i32, platform: i32, soname: string, names: &[]string) -> []u8 {
+    code: []u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    empty_data: []u8 = []
+    specs: []imports.SymbolSpec = [imports.symbol_spec("c", "puts")]
+    sites: []i32 = []
+    slots: []i32 = []
+    mut exports: []elf.SharedSymbol = []
+    for i in 0..names.len {
+        exports.push(elf.SharedSymbol { name: names[i].clone(), offset: (i % 4) * 4, size: 4 })
+    }
+    relative: []i32 = []
+    mut cfg := elf.default_config()
+    cfg.soname = soname.clone()
+    no_dbg: Option<dwarf.Bundle> = .None
+    elf.shared_object(&code, code.len, code.len, &empty_data, 0,
+        &specs, &sites, &slots, &exports, &relative,
+        machine, platform, 4096, &cfg, &no_dbg)
+}
+
+fn test_build_pe_dll(dll_name: string, names: &[]string) -> []u8 {
+    code: []u8 = [195, 195, 195, 195, 195, 195, 195, 195]
+    specs: []imports.SymbolSpec = []
+    sites: []i32 = []
+    slots: []i32 = []
+    mut exports: []pe.DllExport = []
+    for i in 0..names.len {
+        exports.push(pe.DllExport { name: names[i].clone(), offset: i % 8 })
+    }
+    relocs: []i32 = []
+    mut cfg := pe.default_config()
+    cfg.dll_name = dll_name.clone()
+    pe.dll_configured(&code, &specs, &sites, &slots, 0, &exports, &relocs, &cfg)
+}
+
+@test fn macho_thin_dylib_inspect_export_uuid_and_suggest() {
+    names: []string = ["calc_add", "calc_add_ex", "calc_sub", "calc_mul", "alpha_init", "zeta_done"]
+    raw := test_build_macho_dylib("@rpath/libmathlib.dylib", &names)
+
+    lib := inspect_bytes(&raw, targets.MACOS)
+    assert(lib.ok)
+    assert(lib.format == .MachODylib)
+    assert(lib.target_match)
+    assert(lib.actual_arch == "arm64")
+    assert(lib.soname == "@rpath/libmathlib.dylib")
+    assert(!lib.has_reexports)
+    assert(lib.macho_trie_size > 0)
+    // LC_UUID build_id must be "uuid:" + 32 hex chars = 37 bytes
+    assert(lib.build_id.len == 37 && lib.build_id[0..5] == "uuid:")
+    (qok, qbid, qrng) := quick_build_id(&raw, i64(raw.len), targets.MACOS)
+    assert(qok && qbid == lib.build_id && qrng.length == 0)
+
+    for nm in &names { assert(has_export(&lib, &raw, nm.clone())) }
+    assert(!has_export(&lib, &raw, "calc"))
+    assert(!has_export(&lib, &raw, "calc_a"))
+    assert(!has_export(&lib, &raw, "calc_add_extra"))
+    assert(!has_export(&lib, &raw, "printf"))
+    assert(!has_export(&lib, &raw, ""))
+
+    assert(inspect_bytes(&raw, targets.IOS).target_match)
+    assert(inspect_bytes(&raw, targets.IOS_SIMULATOR).target_match)
+    linux_check := inspect_bytes(&raw, targets.ARM64_LINUX)
+    assert(linux_check.ok && linux_check.format == .MachODylib && !linux_check.target_match)
+    win_check := inspect_bytes(&raw, targets.WINDOWS)
+    assert(win_check.ok && win_check.format == .MachODylib && !win_check.target_match)
+
+    s1 := suggest_exports(&lib, &raw, "calc_ad", 3)
+    assert(s1.len >= 1 && s1[0] == "calc_add")
+    s2 := suggest_exports(&lib, &raw, "clac_add", 3)
+    assert(s2.len >= 1 && s2[0] == "calc_add")
+    s3 := suggest_exports(&lib, &raw, "CALC_SUB", 3)
+    assert(s3.len >= 1 && s3[0] == "calc_sub")
+    s4 := suggest_exports(&lib, &raw, "completely_unrelated_xyz", 3)
+    assert(s4.len == 0)
+}
+
+@test fn macho_universal_fat_32_and_64_selects_arm64_slice() {
+    arm_names: []string = ["arm_only_fn", "shared_entry"]
+    x64_names: []string = ["x64_only_fn"]
+    arm_slice := test_build_macho_dylib("@rpath/libuni.dylib", &arm_names)
+    mut x64_slice := test_build_macho_dylib("@rpath/libuni_x64.dylib", &x64_names)
+    imports.set_le(&mut x64_slice, 4, CPU_TYPE_X86_64, 4)
+
+    cputypes: []i64 = [CPU_TYPE_X86_64, CPU_TYPE_ARM64]
+    slices: [][]u8 = [x64_slice.clone(), arm_slice.clone()]
+
+    fat32 := test_wrap_fat_macho(false, &cputypes, &slices)
+    lib32 := inspect_bytes(&fat32, targets.MACOS)
+    assert(lib32.ok && lib32.format == .MachODylib && lib32.target_match)
+    assert(lib32.soname == "@rpath/libuni.dylib")
+    assert(lib32.build_id.len == 37)
+    assert(has_export(&lib32, &fat32, "arm_only_fn"))
+    assert(has_export(&lib32, &fat32, "shared_entry"))
+    assert(!has_export(&lib32, &fat32, "x64_only_fn"))
+    sug := suggest_exports(&lib32, &fat32, "arm_only_f", 2)
+    assert(sug.len == 1 && sug[0] == "arm_only_fn")
+
+    fat64 := test_wrap_fat_macho(true, &cputypes, &slices)
+    lib64 := inspect_bytes(&fat64, targets.MACOS)
+    assert(lib64.ok && lib64.format == .MachODylib && lib64.target_match)
+    assert(lib64.soname == "@rpath/libuni.dylib")
+    assert(has_export(&lib64, &fat64, "arm_only_fn"))
+    assert(!has_export(&lib64, &fat64, "x64_only_fn"))
+
+    only_x64_cpus: []i64 = [CPU_TYPE_X86_64]
+    only_x64_slices: [][]u8 = [x64_slice]
+    fat_x64 := test_wrap_fat_macho(false, &only_x64_cpus, &only_x64_slices)
+    lib_x64 := inspect_bytes(&fat_x64, targets.MACOS)
+    assert(lib_x64.ok && lib_x64.format == .MachODylib && !lib_x64.target_match)
+    assert(lib_x64.actual_arch == "x86_64")
+}
+
+@test fn macho_symtab_fallback_reexports_and_wrong_arch_and_executable_rejected() {
+    names: []string = ["fallback_one", "fallback_two"]
+    mut raw := test_build_macho_dylib("@rpath/libfb.dylib", &names)
+
+    ncmds := i32(bytes.u32_le(&raw, 16))
+    mut cursor := 32
+    for _ in 0..ncmds {
+        cmd := bytes.u32_le(&raw, cursor)
+        csize := i32(bytes.u32_le(&raw, cursor + 4))
+        if cmd == LC_DYLD_EXPORTS_TRIE {
+            imports.set_le(&mut raw, cursor + 12, 0, 4)
+        }
+        cursor += csize
+    }
+    lib := inspect_bytes(&raw, targets.MACOS)
+    assert(lib.ok && lib.macho_trie_size == 0)
+    assert(has_export(&lib, &raw, "fallback_one"))
+    assert(has_export(&lib, &raw, "fallback_two"))
+    assert(!has_export(&lib, &raw, "printf"))
+    assert(!has_export(&lib, &raw, "missing"))
+    sug := suggest_exports(&lib, &raw, "fallback_on", 2)
+    assert(sug.len >= 1 && sug[0] == "fallback_one")
+
+    mut reexp := raw.clone()
+    mut rc := 32
+    for _ in 0..ncmds {
+        cmd := bytes.u32_le(&reexp, rc)
+        csize := i32(bytes.u32_le(&reexp, rc + 4))
+        if cmd == 12 { imports.set_le(&mut reexp, rc, LC_REEXPORT_DYLIB, 4) }
+        rc += csize
+    }
+    assert(inspect_bytes(&reexp, targets.MACOS).has_reexports)
+
+    mut wrong_arch := raw.clone()
+    imports.set_le(&mut wrong_arch, 4, CPU_TYPE_X86_64, 4)
+    wa := inspect_bytes(&wrong_arch, targets.MACOS)
+    assert(wa.ok && !wa.target_match && wa.actual_arch == "x86_64")
+
+    code: []u8 = [192, 3, 95, 214]
+    exe := macho.image(&code)
+    assert(!inspect_bytes(&exe, targets.MACOS).ok)
+}
+
+@test fn elf64_arm64_x86_64_and_stripped_so_inspection() {
+    names: []string = ["vec_dot", "vec_norm", "vec_scale", "matrix_mul"]
+    so_arm := test_build_elf_so(EM_AARCH64, targets.ARM64_LINUX, "libvec.so.1", &names)
+    so_x64 := test_build_elf_so(EM_X86_64, targets.X86_64_LINUX, "libvec_x64.so.1", &names)
+
+    lib_arm := inspect_bytes(&so_arm, targets.ARM64_LINUX)
+    assert(lib_arm.ok && lib_arm.format == .ElfShared && lib_arm.target_match)
+    assert(lib_arm.actual_arch == "arm64")
+    assert(lib_arm.soname == "libvec.so.1")
+    for nm in &names { assert(has_export(&lib_arm, &so_arm, nm.clone())) }
+    assert(!has_export(&lib_arm, &so_arm, "puts"))
+    assert(!has_export(&lib_arm, &so_arm, "vec_missing"))
+
+    assert(inspect_bytes(&so_arm, targets.ANDROID).target_match)
+    mismatch := inspect_bytes(&so_arm, targets.X86_64_LINUX)
+    assert(mismatch.ok && !mismatch.target_match && mismatch.actual_arch == "arm64")
+    mac_mismatch := inspect_bytes(&so_arm, targets.MACOS)
+    assert(mac_mismatch.ok && !mac_mismatch.target_match)
+
+    lib_x64 := inspect_bytes(&so_x64, targets.X86_64_LINUX)
+    assert(lib_x64.ok && lib_x64.format == .ElfShared && lib_x64.target_match)
+    assert(lib_x64.actual_arch == "x86_64" && lib_x64.soname == "libvec_x64.so.1")
+    assert(has_export(&lib_x64, &so_x64, "matrix_mul"))
+    arm_mismatch := inspect_bytes(&so_x64, targets.ARM64_LINUX)
+    assert(arm_mismatch.ok && !arm_mismatch.target_match && arm_mismatch.actual_arch == "x86_64")
+
+    shoff := i32(bytes.i64_le(&so_arm, 40))
+    mut stripped: []u8 = []
+    bytes.extend_range(&mut stripped, &so_arm, 0, shoff)
+    imports.set_le(&mut stripped, 40, 0, 8)
+    imports.set_le(&mut stripped, 60, 0, 2)
+    imports.set_le(&mut stripped, 62, 0, 2)
+    lib_stripped := inspect_bytes(&stripped, targets.ARM64_LINUX)
+    assert(lib_stripped.ok && lib_stripped.target_match && lib_stripped.soname == "libvec.so.1")
+    assert(has_export(&lib_stripped, &stripped, "vec_dot"))
+    assert(has_export(&lib_stripped, &stripped, "matrix_mul"))
+    assert(!has_export(&lib_stripped, &stripped, "puts"))
+    sug := suggest_exports(&lib_stripped, &stripped, "vec_do", 2)
+    assert(sug.len >= 1 && sug[0] == "vec_dot")
+
+    code: []u8 = [0, 0, 0, 0]
+    elf_exe := elf.image(&code)
+    assert(!inspect_bytes(&elf_exe, targets.ARM64_LINUX).ok)
+}
+
+fn test_build_gnu_note_bytes() -> []u8 {
+    // First note: dummy ABI tag (type=1, namesz=4 "GNU\0", descsz=4) to test multi-note scanning
+    mut note: []u8 = []
+    bytes.append_le(&mut note, 4, 4)
+    bytes.append_le(&mut note, 4, 4)
+    bytes.append_le(&mut note, 1, 4)
+    note.push(71); note.push(78); note.push(85); note.push(0)
+    bytes.append_le(&mut note, 0x01020304, 4)
+    // Second note: NT_GNU_BUILD_ID (type=3, namesz=4 "GNU\0", descsz=16)
+    bytes.append_le(&mut note, 4, 4)
+    bytes.append_le(&mut note, 16, 4)
+    bytes.append_le(&mut note, 3, 4)
+    note.push(71); note.push(78); note.push(85); note.push(0)
+    for bi in 0..16 { note.push(u8(0xa0 + bi)) }
+    note
+}
+
+fn test_build_synthetic_gnu_hash_so(with_gnu_hash: bool) -> []u8 {
+    seg_off := 4096
+    seg_va: u64 = u64(0x200000)
+
+    mut payload: []u8 = []
+    dynstr_rel := payload.len
+    payload.push(0)
+    soname_str := payload.len - dynstr_rel
+    bytes.append_utf8(&mut payload, "libgnuhash.so.2"); payload.push(0)
+    sym_names: []string = ["imported_fn", "pub_alpha", "weak_beta", "hidden_sym", "intern_sym", "local_sym", "pub_gamma"]
+    mut sym_str_offs: []i32 = []
+    for s in &sym_names {
+        sym_str_offs.push(payload.len - dynstr_rel)
+        bytes.append_utf8(&mut payload, s.clone()); payload.push(0)
+    }
+    dynstr_size := payload.len - dynstr_rel
+    while payload.len % 8 != 0 { payload.push(0) }
+
+    mut b0_names: []i32 = []
+    mut b1_names: []i32 = []
+    for k in 1..sym_names.len {
+        h := elf_gnu_hash_fn(&sym_names[k])
+        if h % u64(2) == u64(0) { b0_names.push(k) } else { b1_names.push(k) }
+    }
+    mut ordered_k: []i32 = []
+    for k in &b0_names { ordered_k.push(k) }
+    for k in &b1_names { ordered_k.push(k) }
+
+    dynsym_rel := payload.len
+    bytes.pad(&mut payload, 24)
+    bytes.append_le(&mut payload, i64(sym_str_offs[0]), 4)
+    payload.push(18); payload.push(0)
+    bytes.append_le(&mut payload, 0, 2)
+    bytes.pad(&mut payload, 16)
+    for k in &ordered_k {
+        bytes.append_le(&mut payload, i64(sym_str_offs[k]), 4)
+        mut bind := 1
+        mut vis := 0
+        if k == 2 { bind = 2 }
+        else if k == 3 { vis = 2 }
+        else if k == 4 { vis = 3 }
+        else if k == 5 { bind = 0 }
+        payload.push(u8(bind * 16 + 2))
+        payload.push(u8(vis))
+        bytes.append_le(&mut payload, 1, 2)
+        bytes.pad(&mut payload, 16)
+    }
+
+    gnu_hash_rel := payload.len
+    bloom_shift := 6
+    mut bloom0: u64 = 0
+    mut bloom1: u64 = 0
+    mut chains: []u64 = []
+    for idx in 0..ordered_k.len {
+        h := elf_gnu_hash_fn(&sym_names[ordered_k[idx]])
+        word_i := h.shr(6) % u64(2)
+        mask := u64(1).shl(i32(h.bit_and(u64(63)))).bit_or(u64(1).shl(i32(h.shr(bloom_shift).bit_and(u64(63)))))
+        if word_i == u64(0) { bloom0 = bloom0.bit_or(mask) } else { bloom1 = bloom1.bit_or(mask) }
+        is_end := (idx == b0_names.len - 1) || (idx == ordered_k.len - 1)
+        mut cv := h.bit_and(u64(4294967294))
+        if is_end { cv = cv.bit_or(u64(1)) }
+        chains.push(cv)
+    }
+    b0_start := if b0_names.len > 0 { 2 } else { 0 }
+    b1_start := if b1_names.len > 0 { 2 + b0_names.len } else { 0 }
+    if with_gnu_hash {
+        bytes.append_le(&mut payload, 2, 4)
+        bytes.append_le(&mut payload, 2, 4)
+        bytes.append_le(&mut payload, 2, 4)
+        bytes.append_le(&mut payload, i64(bloom_shift), 4)
+        test_append_u64_le(&mut payload, bloom0)
+        test_append_u64_le(&mut payload, bloom1)
+        bytes.append_le(&mut payload, i64(b0_start), 4)
+        bytes.append_le(&mut payload, i64(b1_start), 4)
+        for cv in &chains { test_append_u32_le(&mut payload, cv) }
+        while payload.len % 8 != 0 { payload.push(0) }
+    }
+
+    note_rel := payload.len
+    note_bin := test_build_gnu_note_bytes()
+    bytes.extend(&mut payload, &note_bin)
+    while payload.len % 8 != 0 { payload.push(0) }
+
+    dyn_rel := payload.len
+    bytes.append_le(&mut payload, DT_SONAME, 8); bytes.append_le(&mut payload, i64(soname_str), 8)
+    bytes.append_le(&mut payload, DT_STRTAB, 8); test_append_u64_le(&mut payload, seg_va + u64(dynstr_rel))
+    bytes.append_le(&mut payload, DT_STRSZ, 8);  bytes.append_le(&mut payload, i64(dynstr_size), 8)
+    bytes.append_le(&mut payload, DT_SYMTAB, 8); test_append_u64_le(&mut payload, seg_va + u64(dynsym_rel))
+    bytes.append_le(&mut payload, DT_SYMENT, 8); bytes.append_le(&mut payload, 24, 8)
+    if with_gnu_hash {
+        bytes.append_le(&mut payload, DT_GNU_HASH, 8); test_append_u64_le(&mut payload, seg_va + u64(gnu_hash_rel))
+    }
+    bytes.append_le(&mut payload, DT_NULL, 8); bytes.append_le(&mut payload, 0, 8)
+    dyn_size := payload.len - dyn_rel
+
+    mut out: []u8 = []
+    out.reserve(seg_off + payload.len)
+    out.push(127); bytes.append_utf8(&mut out, "ELF")
+    out.push(2); out.push(1); out.push(1); bytes.pad(&mut out, 9)
+    bytes.append_le(&mut out, i64(ET_DYN), 2)
+    bytes.append_le(&mut out, i64(EM_X86_64), 2)
+    bytes.append_le(&mut out, 1, 4)
+    bytes.append_le(&mut out, 0, 8)
+    bytes.append_le(&mut out, 64, 8)
+    bytes.append_le(&mut out, 0, 8)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 64, 2)
+    bytes.append_le(&mut out, 56, 2)
+    bytes.append_le(&mut out, 3, 2)
+    bytes.append_le(&mut out, 0, 2); bytes.append_le(&mut out, 0, 2); bytes.append_le(&mut out, 0, 2)
+
+    // PT_LOAD
+    bytes.append_le(&mut out, PT_LOAD, 4); bytes.append_le(&mut out, 4, 4)
+    bytes.append_le(&mut out, i64(seg_off), 8)
+    test_append_u64_le(&mut out, seg_va); test_append_u64_le(&mut out, seg_va)
+    bytes.append_le(&mut out, i64(payload.len), 8); bytes.append_le(&mut out, i64(payload.len), 8)
+    bytes.append_le(&mut out, 4096, 8)
+
+    // PT_DYNAMIC
+    bytes.append_le(&mut out, PT_DYNAMIC, 4); bytes.append_le(&mut out, 6, 4)
+    bytes.append_le(&mut out, i64(seg_off + dyn_rel), 8)
+    test_append_u64_le(&mut out, seg_va + u64(dyn_rel))
+    test_append_u64_le(&mut out, seg_va + u64(dyn_rel))
+    bytes.append_le(&mut out, i64(dyn_size), 8); bytes.append_le(&mut out, i64(dyn_size), 8)
+    bytes.append_le(&mut out, 8, 8)
+
+    // PT_NOTE
+    bytes.append_le(&mut out, PT_NOTE, 4); bytes.append_le(&mut out, 4, 4)
+    bytes.append_le(&mut out, i64(seg_off + note_rel), 8)
+    test_append_u64_le(&mut out, seg_va + u64(note_rel))
+    test_append_u64_le(&mut out, seg_va + u64(note_rel))
+    bytes.append_le(&mut out, i64(note_bin.len), 8); bytes.append_le(&mut out, i64(note_bin.len), 8)
+    bytes.append_le(&mut out, 4, 8)
+
+    bytes.pad(&mut out, seg_off - out.len)
+    bytes.extend(&mut out, &payload)
+    out
+}
+
+@test fn elf64_gnu_hash_visibility_build_id_and_linear_fallback() {
+    raw_gh := test_build_synthetic_gnu_hash_so(true)
+    lib_gh := inspect_bytes(&raw_gh, targets.X86_64_LINUX)
+    assert(lib_gh.ok && lib_gh.format == .ElfShared && lib_gh.target_match)
+    assert(lib_gh.soname == "libgnuhash.so.2")
+    assert(lib_gh.build_id == "buildid:a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
+    assert(lib_gh.elf_gnu_hash_off >= 0 && lib_gh.elf_sysv_hash_off < 0)
+
+    (qok, qbid, qrng) := quick_build_id(&raw_gh, i64(raw_gh.len), targets.X86_64_LINUX)
+    assert(qok && qbid == lib_gh.build_id && qrng.length == 0)
+
+    assert(has_export(&lib_gh, &raw_gh, "pub_alpha"))
+    assert(has_export(&lib_gh, &raw_gh, "weak_beta"))
+    assert(has_export(&lib_gh, &raw_gh, "pub_gamma"))
+    assert(!has_export(&lib_gh, &raw_gh, "imported_fn"))
+    assert(!has_export(&lib_gh, &raw_gh, "hidden_sym"))
+    assert(!has_export(&lib_gh, &raw_gh, "intern_sym"))
+    assert(!has_export(&lib_gh, &raw_gh, "local_sym"))
+    assert(!has_export(&lib_gh, &raw_gh, "does_not_exist"))
+
+    sug := suggest_exports(&lib_gh, &raw_gh, "pub_alph", 3)
+    assert(sug.len >= 1 && sug[0] == "pub_alpha")
+    sug_hid := suggest_exports(&lib_gh, &raw_gh, "hidden_sym", 3)
+    assert(sug_hid.len == 0)
+
+    raw_lin := test_build_synthetic_gnu_hash_so(false)
+    lib_lin := inspect_bytes(&raw_lin, targets.X86_64_LINUX)
+    assert(lib_lin.ok && lib_lin.elf_gnu_hash_off < 0 && lib_lin.elf_sysv_hash_off < 0)
+    assert(has_export(&lib_lin, &raw_lin, "pub_alpha"))
+    assert(has_export(&lib_lin, &raw_lin, "weak_beta"))
+    assert(has_export(&lib_lin, &raw_lin, "pub_gamma"))
+    assert(!has_export(&lib_lin, &raw_lin, "hidden_sym"))
+    assert(!has_export(&lib_lin, &raw_lin, "imported_fn"))
+}
+
+@test fn pe32_plus_dll_inspect_bsearch_wrong_arch_and_exe_rejected() {
+    names: []string = [
+        "aaa_first", "calc_add", "calc_div", "calc_mul", "calc_sub",
+        "forward_target", "mid_entry", "zzz_last",
+    ]
+    raw := test_build_pe_dll("mathlib.dll", &names)
+
+    lib := inspect_bytes(&raw, targets.WINDOWS)
+    assert(lib.ok && lib.format == .PeDll && lib.target_match)
+    assert(lib.actual_arch == "x86_64")
+    assert(lib.soname == "mathlib.dll")
+    assert(lib.build_id == "") // no Debug Directory RSDS
+    assert(lib.pe_num_names == names.len)
+
+    for nm in &names { assert(has_export(&lib, &raw, nm.clone())) }
+    assert(!has_export(&lib, &raw, "000_before"))
+    assert(!has_export(&lib, &raw, "calc_add_2"))
+    assert(!has_export(&lib, &raw, "calc_mid"))
+    assert(!has_export(&lib, &raw, "zzzz_after"))
+    assert(!has_export(&lib, &raw, ""))
+
+    sug := suggest_exports(&lib, &raw, "calc_sb", 3)
+    assert(sug.len >= 1 && sug[0] == "calc_sub")
+
+    mac_chk := inspect_bytes(&raw, targets.MACOS)
+    assert(mac_chk.ok && mac_chk.format == .PeDll && !mac_chk.target_match)
+
+    lfanew := i32(bytes.u32_le(&raw, 60))
+    mut x86_dll := raw.clone()
+    imports.set_le(&mut x86_dll, lfanew + 4, i64(PE_MACHINE_X86), 2)
+    imports.set_le(&mut x86_dll, lfanew + 24, i64(PE_MAGIC_32), 2)
+    lx86 := inspect_bytes(&x86_dll, targets.WINDOWS)
+    assert(lx86.ok && lx86.format == .PeDll && !lx86.target_match && lx86.actual_arch == "x86")
+
+    mut arm64_dll := raw.clone()
+    imports.set_le(&mut arm64_dll, lfanew + 4, i64(PE_MACHINE_ARM64), 2)
+    larm := inspect_bytes(&arm64_dll, targets.WINDOWS)
+    assert(larm.ok && larm.format == .PeDll && !larm.target_match && larm.actual_arch == "arm64")
+
+    code: []u8 = [195]
+    elibs: []string = []
+    esyms: []string = []
+    esites: []i32 = []
+    eslots: []i32 = []
+    pe_exe := pe.image(&code, &elibs, &esyms, &esites, &eslots, 0)
+    assert(!inspect_bytes(&pe_exe, targets.WINDOWS).ok)
+}
+
+@test fn truncated_and_malformed_inputs_never_trap() {
+    empty: []u8 = []
+    assert(!inspect_bytes(&empty, targets.MACOS).ok)
+
+    garbage: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert(!inspect_bytes(&garbage, targets.MACOS).ok)
+
+    names: []string = ["foo_bar"]
+    real_macho := test_build_macho_dylib("@rpath/t.dylib", &names)
+    real_elf := test_build_elf_so(EM_AARCH64, targets.ARM64_LINUX, "libt.so", &names)
+    real_pe := test_build_pe_dll("t.dll", &names)
+    cputypes: []i64 = [CPU_TYPE_ARM64]
+    slices: [][]u8 = [real_macho.clone()]
+    real_fat := test_wrap_fat_macho(false, &cputypes, &slices)
+
+    cut_lens: []i32 = [0, 1, 2, 3, 4, 7, 8, 15, 16, 23, 24, 31, 32, 48, 63, 64, 128, 256, 512]
+    for cl in &cut_lens {
+        if cl < real_macho.len {
+            mut p: []u8 = []; bytes.extend_range(&mut p, &real_macho, 0, cl)
+            r := inspect_bytes(&p, targets.MACOS)
+            _ := has_export(&r, &p, "foo_bar")
+            _ := suggest_exports(&r, &p, "foo", 3)
+            _ := inspect_header_ranges(&p, i64(p.len), targets.MACOS)
+        }
+        if cl < real_fat.len {
+            mut p: []u8 = []; bytes.extend_range(&mut p, &real_fat, 0, cl)
+            r := inspect_bytes(&p, targets.MACOS)
+            _ := has_export(&r, &p, "foo_bar")
+            _ := inspect_header_ranges(&p, i64(p.len), targets.MACOS)
+        }
+        if cl < real_elf.len {
+            mut p: []u8 = []; bytes.extend_range(&mut p, &real_elf, 0, cl)
+            r := inspect_bytes(&p, targets.ARM64_LINUX)
+            _ := has_export(&r, &p, "foo_bar")
+            _ := suggest_exports(&r, &p, "foo", 3)
+            _ := inspect_header_ranges(&p, i64(p.len), targets.ARM64_LINUX)
+        }
+        if cl < real_pe.len {
+            mut p: []u8 = []; bytes.extend_range(&mut p, &real_pe, 0, cl)
+            r := inspect_bytes(&p, targets.WINDOWS)
+            _ := has_export(&r, &p, "foo_bar")
+            _ := suggest_exports(&r, &p, "foo", 3)
+            _ := inspect_header_ranges(&p, i64(p.len), targets.WINDOWS)
+        }
+    }
+
+    mut cyclic_macho := real_macho.clone()
+    lib_m := inspect_bytes(&cyclic_macho, targets.MACOS)
+    assert(lib_m.ok && lib_m.macho_trie_size >= 8)
+    to := i32(lib_m.macho_trie_off)
+    cyclic_macho[to] = 0
+    cyclic_macho[to + 1] = 1
+    cyclic_macho[to + 2] = 95
+    cyclic_macho[to + 3] = 0
+    cyclic_macho[to + 4] = 0
+    assert(!has_export(&lib_m, &cyclic_macho, "aaaa"))
+    _ := suggest_exports(&lib_m, &cyclic_macho, "aaaa", 3)
+
+    for k in 0..lib_m.macho_trie_size { cyclic_macho[to + k] = 255 }
+    assert(!has_export(&lib_m, &cyclic_macho, "foo_bar"))
+    _ := suggest_exports(&lib_m, &cyclic_macho, "foo_bar", 3)
+
+    mut elf32 := real_elf.clone(); elf32[4] = 1
+    assert(!inspect_bytes(&elf32, targets.ARM64_LINUX).ok)
+    mut elfbe := real_elf.clone(); elfbe[5] = 2
+    assert(!inspect_bytes(&elfbe, targets.ARM64_LINUX).ok)
+
+    mut elf_cyc := real_elf.clone()
+    lib_e := inspect_bytes(&elf_cyc, targets.ARM64_LINUX)
+    assert(lib_e.ok && lib_e.elf_sysv_hash_off >= 0)
+    sh := i32(lib_e.elf_sysv_hash_off)
+    nb := i32(bytes.u32_le(&elf_cyc, sh))
+    nc := i32(bytes.u32_le(&elf_cyc, sh + 4))
+    for bi in 0..nb { imports.set_le(&mut elf_cyc, sh + 8 + bi * 4, 1, 4) }
+    for ci in 0..nc { imports.set_le(&mut elf_cyc, sh + 8 + nb * 4 + ci * 4, 1, 4) }
+    assert(!has_export(&lib_e, &elf_cyc, "missing_sym"))
+
+    mut bad_pe := real_pe.clone()
+    imports.set_le(&mut bad_pe, 60, 2147483640, 4)
+    assert(!inspect_bytes(&bad_pe, targets.WINDOWS).ok)
+
+    mut bad_pe2 := real_pe.clone()
+    lib_p := inspect_bytes(&bad_pe2, targets.WINDOWS)
+    assert(lib_p.ok && lib_p.pe_export_rva > 0)
+    exp_off := i32(pe_rva_to_off(&lib_p.pe_sec_vaddrs, &lib_p.pe_sec_vsizes, &lib_p.pe_sec_raw_offs, &lib_p.pe_sec_raw_sizes, i64(bad_pe2.len), i64(lib_p.pe_export_rva)))
+    imports.set_le(&mut bad_pe2, exp_off + 24, 2000000000, 4)
+    assert(!inspect_bytes(&bad_pe2, targets.WINDOWS).ok)
+}
+
+@test fn macho_dyld_info_only_and_32bit_wrong_arch() {
+    mut trie: []u8 = []
+    trie.push(0); trie.push(1)
+    bytes.append_utf8(&mut trie, "_info_fn"); trie.push(0)
+    trie.push(12)
+    assert(trie.len == 12)
+    trie.push(2); trie.push(0); trie.push(0); trie.push(0)
+
+    mut out: []u8 = []
+    bytes.append_le(&mut out, MH_MAGIC_64, 4)
+    bytes.append_le(&mut out, CPU_TYPE_ARM64, 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, MH_DYLIB, 4)
+    bytes.append_le(&mut out, 1, 4)
+    bytes.append_le(&mut out, 48, 4)
+    bytes.append_le(&mut out, 0, 4)
+    bytes.append_le(&mut out, 0, 4)
+    trie_off := 80
+    bytes.append_le(&mut out, LC_DYLD_INFO_ONLY, 4)
+    bytes.append_le(&mut out, 48, 4)
+    bytes.pad(&mut out, 32)
+    bytes.append_le(&mut out, i64(trie_off), 4)
+    bytes.append_le(&mut out, i64(trie.len), 4)
+    assert(out.len == trie_off)
+    bytes.extend(&mut out, &trie)
+
+    lib := inspect_bytes(&out, targets.MACOS)
+    assert(lib.ok && lib.format == .MachODylib && lib.target_match)
+    assert(lib.macho_trie_off == i64(trie_off) && lib.macho_trie_size == trie.len)
+    assert(has_export(&lib, &out, "info_fn"))
+    assert(!has_export(&lib, &out, "other_fn"))
+    sug := suggest_exports(&lib, &out, "info_f", 2)
+    assert(sug.len == 1 && sug[0] == "info_fn")
+
+    mut m32: []u8 = []
+    bytes.append_le(&mut m32, MH_MAGIC_32, 4)
+    bytes.append_le(&mut m32, CPU_TYPE_X86, 4)
+    bytes.append_le(&mut m32, 3, 4)
+    bytes.append_le(&mut m32, MH_DYLIB, 4)
+    bytes.pad(&mut m32, 12)
+    lib32 := inspect_bytes(&m32, targets.MACOS)
+    assert(lib32.ok && lib32.format == .MachODylib && !lib32.target_match && lib32.actual_arch == "x86")
+}
+
+@test fn pe_forwarder_export_and_zero_exports_dll() {
+    names: []string = ["fwd_alloc", "normal_fn"]
+    mut raw := test_build_pe_dll("fwd.dll", &names)
+    lib := inspect_bytes(&raw, targets.WINDOWS)
+    assert(lib.ok && lib.pe_export_rva > 0 && lib.pe_export_size > 40)
+
+    exp_off := i32(pe_rva_to_off(&lib.pe_sec_vaddrs, &lib.pe_sec_vsizes, &lib.pe_sec_raw_offs, &lib.pe_sec_raw_sizes, i64(raw.len), i64(lib.pe_export_rva)))
+    funcs_rva := bytes.u32_le(&raw, exp_off + 28)
+    funcs_off := i32(pe_rva_to_off(&lib.pe_sec_vaddrs, &lib.pe_sec_vsizes, &lib.pe_sec_raw_offs, &lib.pe_sec_raw_sizes, i64(raw.len), funcs_rva))
+    imports.set_le(&mut raw, funcs_off, i64(lib.pe_export_rva + 40), 4)
+
+    lib_fwd := inspect_bytes(&raw, targets.WINDOWS)
+    assert(lib_fwd.ok && lib_fwd.target_match)
+    assert(has_export(&lib_fwd, &raw, "fwd_alloc"))
+    assert(has_export(&lib_fwd, &raw, "normal_fn"))
+
+    mut noexp := raw.clone()
+    lfanew := i32(bytes.u32_le(&noexp, 60))
+    imports.set_le(&mut noexp, lfanew + 24 + 112, 0, 4)
+    imports.set_le(&mut noexp, lfanew + 24 + 116, 0, 4)
+    lib_empty := inspect_bytes(&noexp, targets.WINDOWS)
+    assert(lib_empty.ok && lib_empty.format == .PeDll && lib_empty.target_match)
+    assert(!has_export(&lib_empty, &noexp, "fwd_alloc"))
+    assert(suggest_exports(&lib_empty, &noexp, "fwd", 3).len == 0)
+}
+
+// ============================================================================
+// Sparse 60 MB windowed tests (zero 60 MB allocation!)
+// ============================================================================
+
+@test fn windowed_sparse_60mb_thin_and_fat_macho() {
+    // Construct a synthetic 60 MB thin Mach-O header (< 256 bytes) whose export trie lives at 55 MB!
+    virtual_size: i64 = 60000000
+    trie_file_off: i64 = 55000000
+
+    mut trie: []u8 = []
+    trie.push(0); trie.push(1)
+    bytes.append_utf8(&mut trie, "_big_"); trie.push(0)
+    trie.push(9) // node 1 at offset 9
+    assert(trie.len == 9)
+    // node 1: non-terminal, 2 children: "add" -> node 2 (off 21), "sub" -> node 3 (off 25)
+    trie.push(0); trie.push(2)
+    bytes.append_utf8(&mut trie, "add"); trie.push(0); trie.push(21)
+    bytes.append_utf8(&mut trie, "sub"); trie.push(0); trie.push(25)
+    assert(trie.len == 21)
+    trie.push(2); trie.push(0); trie.push(0); trie.push(0) // node 2 at 21
+    assert(trie.len == 25)
+    trie.push(2); trie.push(0); trie.push(0); trie.push(0) // node 3 at 25
+
+    id_name := "@rpath/libhuge50.dylib"
+    id_csize := (25 + id_name.len + 7) / 8 * 8
+    sizeofcmds := id_csize + 24 + 16 // LC_ID_DYLIB + LC_UUID + LC_DYLD_EXPORTS_TRIE
+
+    mut thin_head: []u8 = []
+    bytes.append_le(&mut thin_head, MH_MAGIC_64, 4)
+    bytes.append_le(&mut thin_head, CPU_TYPE_ARM64, 4)
+    bytes.append_le(&mut thin_head, 0, 4)
+    bytes.append_le(&mut thin_head, MH_DYLIB, 4)
+    bytes.append_le(&mut thin_head, 3, 4)
+    bytes.append_le(&mut thin_head, i64(sizeofcmds), 4)
+    bytes.append_le(&mut thin_head, 0, 4)
+    bytes.append_le(&mut thin_head, 0, 4)
+    // LC_ID_DYLIB
+    bytes.append_le(&mut thin_head, LC_ID_DYLIB, 4)
+    bytes.append_le(&mut thin_head, i64(id_csize), 4)
+    bytes.append_le(&mut thin_head, 24, 4)
+    bytes.append_le(&mut thin_head, 2, 4); bytes.append_le(&mut thin_head, 65536, 4); bytes.append_le(&mut thin_head, 65536, 4)
+    bytes.append_utf8(&mut thin_head, id_name.clone())
+    bytes.pad(&mut thin_head, id_csize - 24 - id_name.len)
+    // LC_UUID
+    bytes.append_le(&mut thin_head, LC_UUID, 4); bytes.append_le(&mut thin_head, 24, 4)
+    for ui in 0..16 { thin_head.push(u8(0x10 + ui)) }
+    // LC_DYLD_EXPORTS_TRIE at 55 MB
+    bytes.append_le(&mut thin_head, LC_DYLD_EXPORTS_TRIE, 4); bytes.append_le(&mut thin_head, 16, 4)
+    bytes.append_le(&mut thin_head, trie_file_off, 4); bytes.append_le(&mut thin_head, i64(trie.len), 4)
+
+    // 1) Thin 60 MB probe + quick_build_id + windowed inspection
+    probe := inspect_header_ranges(&thin_head, virtual_size, targets.MACOS)
+    assert(probe.ok && probe.format == .MachODylib && probe.target_match)
+    assert(probe.soname == "@rpath/libhuge50.dylib")
+    assert(probe.build_id == "uuid:101112131415161718191a1b1c1d1e1f")
+    assert(!probe.needs_slice_header && probe.ranges.len == 1)
+    assert(probe.ranges[0].offset == trie_file_off && probe.ranges[0].length == trie.len)
+
+    (qok, qbid, qrng) := quick_build_id(&thin_head, virtual_size, targets.MACOS)
+    assert(qok && qbid == probe.build_id && qrng.length == 0)
+
+    wins: []SliceWindow = [SliceWindow { base_off: trie_file_off, data: trie.clone() }]
+    lib := inspect_from_windows(&thin_head, &wins, virtual_size, targets.MACOS)
+    assert(lib.ok && lib.target_match && lib.build_id == probe.build_id && lib.soname == "@rpath/libhuge50.dylib")
+    assert(has_export_windowed(&lib, &thin_head, &wins, "big_add"))
+    assert(has_export_windowed(&lib, &thin_head, &wins, "big_sub"))
+    assert(!has_export_windowed(&lib, &thin_head, &wins, "big_mul"))
+    sugs := suggest_exports_windowed(&lib, &thin_head, &wins, "big_ad", 3)
+    assert(sugs.len >= 1 && sugs[0] == "big_add")
+
+    // 2) Universal/Fat 90 MB: x86_64 slice at 4096 (29 MB), arm64 slice at 30_000_000 (60 MB)
+    fat_total: i64 = 90000000
+    arm_slice_off: i64 = 30000000
+    mut fat_head: []u8 = []
+    bytes.append_be(&mut fat_head, FAT_MAGIC_BE, 4)
+    bytes.append_be(&mut fat_head, 2, 4)
+    // x86_64 slice
+    bytes.append_be(&mut fat_head, CPU_TYPE_X86_64, 4); bytes.append_be(&mut fat_head, 3, 4)
+    bytes.append_be(&mut fat_head, 4096, 4); bytes.append_be(&mut fat_head, 29000000, 4); bytes.append_be(&mut fat_head, 12, 4)
+    // arm64 slice at 30 MB
+    bytes.append_be(&mut fat_head, CPU_TYPE_ARM64, 4); bytes.append_be(&mut fat_head, 0, 4)
+    bytes.append_be(&mut fat_head, arm_slice_off, 4); bytes.append_be(&mut fat_head, virtual_size, 4); bytes.append_be(&mut fat_head, 12, 4)
+
+    fp1 := inspect_header_ranges(&fat_head, fat_total, targets.MACOS)
+    assert(fp1.ok && fp1.needs_slice_header && fp1.slice_off == arm_slice_off && fp1.slice_size == virtual_size)
+    assert(fp1.slice_header_range.offset == arm_slice_off && fp1.slice_header_range.length == HEADER_WINDOW_BYTES)
+
+    // quick_build_id on Fat returns 1 follow-up range, then resolves LC_UUID
+    (fqok1, fqbid1, fqrng1) := quick_build_id(&fat_head, fat_total, targets.MACOS)
+    assert(fqok1 && fqbid1 == "" && fqrng1.offset == arm_slice_off)
+    slice_win := SliceWindow { base_off: arm_slice_off, data: thin_head.clone() }
+    (fqok2, fqbid2, fqrng2) := quick_build_id_from_window(&fat_head, &slice_win, fat_total, targets.MACOS)
+    assert(fqok2 && fqbid2 == "uuid:101112131415161718191a1b1c1d1e1f" && fqrng2.length == 0)
+
+    fp2 := inspect_slice_header(&thin_head, fp1.slice_off, fp1.slice_size, targets.MACOS)
+    assert(fp2.ok && !fp2.needs_slice_header && fp2.target_match && fp2.ranges.len == 1)
+    assert(fp2.ranges[0].offset == arm_slice_off + trie_file_off && fp2.ranges[0].length == trie.len)
+
+    fat_wins: []SliceWindow = [
+        SliceWindow { base_off: arm_slice_off, data: thin_head.clone() },
+        SliceWindow { base_off: arm_slice_off + trie_file_off, data: trie.clone() },
+    ]
+    flib := inspect_from_windows(&fat_head, &fat_wins, fat_total, targets.MACOS)
+    assert(flib.ok && flib.target_match && flib.build_id == "uuid:101112131415161718191a1b1c1d1e1f")
+    assert(has_export_windowed(&flib, &fat_head, &fat_wins, "big_add"))
+    assert(!has_export_windowed(&flib, &fat_head, &fat_wins, "missing"))
+}
+
+@test fn windowed_sparse_60mb_stripped_elf64_and_pe32_plus() {
+    // 1) Sparse 60 MB stripped ELF64 x86_64 .so:
+    //    PT_LOAD #0 covers metadata at file_off=50_000_000, vaddr=0x4000000
+    //    PT_NOTE at 40_000_000 (past 64 KiB!), PT_DYNAMIC at 50_000_000 + dyn_rel
+    elf_total: i64 = 60000000
+    meta_off: i64 = 50000000
+    meta_va: u64 = u64(0x4000000)
+    note_off: i64 = 40000000
+    note_bin := test_build_gnu_note_bytes()
+
+    mut meta: []u8 = []
+    // .dynstr
+    dynstr_rel := meta.len
+    meta.push(0)
+    so_off := meta.len - dynstr_rel
+    bytes.append_utf8(&mut meta, "libhuge.so.9"); meta.push(0)
+    fn_off := meta.len - dynstr_rel
+    bytes.append_utf8(&mut meta, "sparse_compute"); meta.push(0)
+    dynstr_sz := meta.len - dynstr_rel
+    while meta.len % 8 != 0 { meta.push(0) }
+    // .dynsym (sym 0 undef, sym 1 sparse_compute global func)
+    dynsym_rel := meta.len
+    bytes.pad(&mut meta, 24)
+    bytes.append_le(&mut meta, i64(fn_off), 4)
+    meta.push(18); meta.push(0); bytes.append_le(&mut meta, 1, 2); bytes.pad(&mut meta, 16)
+    // .gnu.hash (nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=6)
+    gh_rel := meta.len
+    h := elf_gnu_hash_fn(&"sparse_compute")
+    bloom := u64(1).shl(i32(h.bit_and(u64(63)))).bit_or(u64(1).shl(i32(h.shr(6).bit_and(u64(63)))))
+    bytes.append_le(&mut meta, 1, 4); bytes.append_le(&mut meta, 1, 4)
+    bytes.append_le(&mut meta, 1, 4); bytes.append_le(&mut meta, 6, 4)
+    test_append_u64_le(&mut meta, bloom)
+    bytes.append_le(&mut meta, 1, 4)
+    test_append_u32_le(&mut meta, h.bit_or(u64(1)))
+    while meta.len % 8 != 0 { meta.push(0) }
+    // .dynamic
+    dyn_rel := meta.len
+    bytes.append_le(&mut meta, DT_SONAME, 8); bytes.append_le(&mut meta, i64(so_off), 8)
+    bytes.append_le(&mut meta, DT_STRTAB, 8); test_append_u64_le(&mut meta, meta_va + u64(dynstr_rel))
+    bytes.append_le(&mut meta, DT_STRSZ, 8);  bytes.append_le(&mut meta, i64(dynstr_sz), 8)
+    bytes.append_le(&mut meta, DT_SYMTAB, 8); test_append_u64_le(&mut meta, meta_va + u64(dynsym_rel))
+    bytes.append_le(&mut meta, DT_SYMENT, 8); bytes.append_le(&mut meta, 24, 8)
+    bytes.append_le(&mut meta, DT_GNU_HASH, 8); test_append_u64_le(&mut meta, meta_va + u64(gh_rel))
+    bytes.append_le(&mut meta, DT_NULL, 8); bytes.append_le(&mut meta, 0, 8)
+    dyn_sz := meta.len - dyn_rel
+
+    mut elf_head: []u8 = []
+    elf_head.push(127); bytes.append_utf8(&mut elf_head, "ELF")
+    elf_head.push(2); elf_head.push(1); elf_head.push(1); bytes.pad(&mut elf_head, 9)
+    bytes.append_le(&mut elf_head, i64(ET_DYN), 2); bytes.append_le(&mut elf_head, i64(EM_X86_64), 2)
+    bytes.append_le(&mut elf_head, 1, 4); bytes.append_le(&mut elf_head, 0, 8)
+    bytes.append_le(&mut elf_head, 64, 8); bytes.append_le(&mut elf_head, 0, 8); bytes.append_le(&mut elf_head, 0, 4)
+    bytes.append_le(&mut elf_head, 64, 2); bytes.append_le(&mut elf_head, 56, 2); bytes.append_le(&mut elf_head, 3, 2)
+    bytes.append_le(&mut elf_head, 0, 2); bytes.append_le(&mut elf_head, 0, 2); bytes.append_le(&mut elf_head, 0, 2)
+    // PT_LOAD covering meta at 50 MB
+    bytes.append_le(&mut elf_head, PT_LOAD, 4); bytes.append_le(&mut elf_head, 4, 4)
+    bytes.append_le(&mut elf_head, meta_off, 8)
+    test_append_u64_le(&mut elf_head, meta_va); test_append_u64_le(&mut elf_head, meta_va)
+    bytes.append_le(&mut elf_head, i64(meta.len), 8); bytes.append_le(&mut elf_head, i64(meta.len), 8)
+    bytes.append_le(&mut elf_head, 4096, 8)
+    // PT_DYNAMIC at 50 MB + dyn_rel
+    bytes.append_le(&mut elf_head, PT_DYNAMIC, 4); bytes.append_le(&mut elf_head, 6, 4)
+    bytes.append_le(&mut elf_head, meta_off + i64(dyn_rel), 8)
+    test_append_u64_le(&mut elf_head, meta_va + u64(dyn_rel)); test_append_u64_le(&mut elf_head, meta_va + u64(dyn_rel))
+    bytes.append_le(&mut elf_head, i64(dyn_sz), 8); bytes.append_le(&mut elf_head, i64(dyn_sz), 8)
+    bytes.append_le(&mut elf_head, 8, 8)
+    // PT_NOTE at 40 MB
+    bytes.append_le(&mut elf_head, PT_NOTE, 4); bytes.append_le(&mut elf_head, 4, 4)
+    bytes.append_le(&mut elf_head, note_off, 8)
+    test_append_u64_le(&mut elf_head, u64(0x3000000)); test_append_u64_le(&mut elf_head, u64(0x3000000))
+    bytes.append_le(&mut elf_head, i64(note_bin.len), 8); bytes.append_le(&mut elf_head, i64(note_bin.len), 8)
+    bytes.append_le(&mut elf_head, 4, 8)
+
+    // Step 1: header probe sees PT_DYNAMIC past head and requests it
+    ep1 := inspect_header_ranges(&elf_head, elf_total, targets.X86_64_LINUX)
+    assert(ep1.ok && ep1.format == .ElfShared && ep1.target_match && ep1.needs_dynamic)
+    assert(ep1.dynamic_range.offset == meta_off + i64(dyn_rel) && ep1.dynamic_range.length == dyn_sz)
+
+    // quick_build_id requests PT_NOTE at 40 MB, then resolves buildid
+    (eqok1, eqbid1, eqrng1) := quick_build_id(&elf_head, elf_total, targets.X86_64_LINUX)
+    assert(eqok1 && eqbid1 == "" && eqrng1.offset == note_off && eqrng1.length == note_bin.len)
+    note_win := SliceWindow { base_off: note_off, data: note_bin.clone() }
+    (eqok2, eqbid2, eqrng2) := quick_build_id_from_window(&elf_head, &note_win, elf_total, targets.X86_64_LINUX)
+    assert(eqok2 && eqbid2 == "buildid:a0a1a2a3a4a5a6a7a8a9aaabacadaeaf" && eqrng2.length == 0)
+
+    // Step 2: elf_tables_from_dynamic returns coalesced ranges (note at 40 MB + tables at 50 MB)
+    mut dyn_bytes: []u8 = []
+    bytes.extend_range(&mut dyn_bytes, &meta, dyn_rel, dyn_rel + dyn_sz)
+    dyn_win := SliceWindow { base_off: meta_off + i64(dyn_rel), data: move dyn_bytes }
+    ep2 := elf_tables_from_dynamic(&elf_head, &dyn_win, elf_total, targets.X86_64_LINUX)
+    assert(ep2.ok && ep2.ranges.len == 2) // note at 40 MB + coalesced dynstr/dynsym/gnu_hash at 50 MB!
+    assert(ep2.ranges[0].offset == note_off)
+    assert(ep2.ranges[1].offset == meta_off)
+
+    // Step 3: inspect_from_windows + has_export_windowed + suggest_exports_windowed
+    elf_wins: []SliceWindow = [
+        SliceWindow { base_off: note_off, data: note_bin.clone() },
+        SliceWindow { base_off: meta_off, data: meta.clone() },
+    ]
+    elib := inspect_from_windows(&elf_head, &elf_wins, elf_total, targets.X86_64_LINUX)
+    assert(elib.ok && elib.target_match && elib.soname == "libhuge.so.9")
+    assert(elib.build_id == "buildid:a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
+    assert(has_export_windowed(&elib, &elf_head, &elf_wins, "sparse_compute"))
+    assert(!has_export_windowed(&elib, &elf_head, &elf_wins, "other_sym"))
+    esugs := suggest_exports_windowed(&elib, &elf_head, &elf_wins, "sparse_comp", 2)
+    assert(esugs.len == 1 && esugs[0] == "sparse_compute")
+
+    // 2) Sparse 60 MB PE32+ DLL: .rdata section at raw_off = 50_000_000, rva = 0x3000000
+    //    containing Export Directory + Debug Directory + CodeView RSDS!
+    pe_total: i64 = 60000000
+    rdata_off: i64 = 50000000
+    rdata_rva: i64 = 0x3000000
+
+    // Build Export Directory (1 export: "win_huge_fn") + Debug Directory + RSDS inside rdata
+    mut rdata: []u8 = []
+    // IMAGE_EXPORT_DIRECTORY (40 bytes) + funcs(4) + names(4) + ords(2) + pad(2) + strings
+    exp_rel := 0
+    dll_str_rel := 52
+    sym_str_rel := dll_str_rel + 12 // "huge64.dll\0" = 11 bytes + 1 pad
+    bytes.pad(&mut rdata, 52)
+    imports.set_le(&mut rdata, 12, rdata_rva + i64(dll_str_rel), 4)
+    imports.set_le(&mut rdata, 16, 1, 4)
+    imports.set_le(&mut rdata, 20, 1, 4)
+    imports.set_le(&mut rdata, 24, 1, 4)
+    imports.set_le(&mut rdata, 28, rdata_rva + 40, 4)
+    imports.set_le(&mut rdata, 32, rdata_rva + 44, 4)
+    imports.set_le(&mut rdata, 36, rdata_rva + 48, 4)
+    imports.set_le(&mut rdata, 40, 0x1000, 4)
+    imports.set_le(&mut rdata, 44, rdata_rva + i64(sym_str_rel), 4)
+    imports.set_le(&mut rdata, 48, 0, 2)
+    bytes.append_utf8(&mut rdata, "huge64.dll"); rdata.push(0); rdata.push(0)
+    assert(rdata.len == sym_str_rel)
+    bytes.append_utf8(&mut rdata, "win_huge_fn"); rdata.push(0)
+    exp_sz := rdata.len - exp_rel
+    while rdata.len % 4 != 0 { rdata.push(0) }
+
+    // IMAGE_DEBUG_DIRECTORY (28 bytes) immediately followed by RSDS (24 bytes + pdb name)
+    dbg_rel := rdata.len
+    rsds_rel := dbg_rel + 28
+    bytes.append_le(&mut rdata, 0, 4) // Characteristics
+    bytes.append_le(&mut rdata, 0, 4) // TimeDateStamp
+    bytes.append_le(&mut rdata, 0, 4) // Major/MinorVersion
+    bytes.append_le(&mut rdata, IMAGE_DEBUG_TYPE_CODEVIEW, 4)
+    bytes.append_le(&mut rdata, 32, 4) // SizeOfData
+    bytes.append_le(&mut rdata, rdata_rva + i64(rsds_rel), 4) // AddressOfRawData
+    bytes.append_le(&mut rdata, rdata_off + i64(rsds_rel), 4) // PointerToRawData
+    // RSDS record
+    rdata.push(82); rdata.push(83); rdata.push(68); rdata.push(83) // "RSDS"
+    for gi in 0..16 { rdata.push(u8(0xb0 + gi)) }
+    bytes.append_le(&mut rdata, 7, 4) // Age = 7
+    bytes.append_utf8(&mut rdata, "h.pdb"); bytes.pad(&mut rdata, 3)
+
+    // Minimal PE32+ header in pe_head (< 512 bytes)
+    mut pe_head: []u8 = []
+    bytes.append_le(&mut pe_head, 0x5A4D, 2); bytes.pad(&mut pe_head, 58)
+    bytes.append_le(&mut pe_head, 128, 4); bytes.pad(&mut pe_head, 64)
+    bytes.append_le(&mut pe_head, 0x00004550, 4)
+    bytes.append_le(&mut pe_head, i64(PE_MACHINE_X86_64), 2)
+    bytes.append_le(&mut pe_head, 1, 2) // 1 section (.rdata)
+    bytes.pad(&mut pe_head, 12)
+    bytes.append_le(&mut pe_head, 240, 2)
+    bytes.append_le(&mut pe_head, i64(IMAGE_FILE_DLL + 34), 2)
+    // Optional header PE32+ (240 bytes)
+    opt_start := pe_head.len
+    bytes.pad(&mut pe_head, 240)
+    imports.set_le(&mut pe_head, opt_start, i64(PE_MAGIC_64), 2)
+    imports.set_le(&mut pe_head, opt_start + 108, 16, 4) // NumberOfRvaAndSizes
+    imports.set_le(&mut pe_head, opt_start + 112, rdata_rva + i64(exp_rel), 4) // DataDirectory[0] Export RVA
+    imports.set_le(&mut pe_head, opt_start + 116, i64(exp_sz), 4)
+    imports.set_le(&mut pe_head, opt_start + 160, rdata_rva + i64(dbg_rel), 4) // DataDirectory[6] Debug RVA
+    imports.set_le(&mut pe_head, opt_start + 164, 28, 4)
+    // Section header: .rdata at raw_off = 50 MB, rva = 0x3000000
+    bytes.append_utf8(&mut pe_head, ".rdata"); bytes.pad(&mut pe_head, 2)
+    bytes.append_le(&mut pe_head, i64(rdata.len), 4)
+    bytes.append_le(&mut pe_head, rdata_rva, 4)
+    bytes.append_le(&mut pe_head, i64(rdata.len), 4)
+    bytes.append_le(&mut pe_head, rdata_off, 4)
+    bytes.pad(&mut pe_head, 16)
+
+    pp := inspect_header_ranges(&pe_head, pe_total, targets.WINDOWS)
+    assert(pp.ok && pp.format == .PeDll && pp.target_match)
+    // Export dir + debug dir are contiguous -> coalesced into 1 single ByteRange at 50 MB!
+    assert(pp.ranges.len == 1 && pp.ranges[0].offset == rdata_off)
+
+    // quick_build_id on PE requests debug dir (+ contiguous RSDS), then resolves "pdb:...:7"
+    (pqok1, pqbid1, pqrng1) := quick_build_id(&pe_head, pe_total, targets.WINDOWS)
+    assert(pqok1 && pqbid1 == "" && pqrng1.offset == rdata_off + i64(dbg_rel))
+    mut dbg_slice: []u8 = []
+    bytes.extend_range(&mut dbg_slice, &rdata, dbg_rel, rdata.len)
+    pe_dbg_win := SliceWindow { base_off: rdata_off + i64(dbg_rel), data: move dbg_slice }
+    (pqok2, pqbid2, pqrng2) := quick_build_id_from_window(&pe_head, &pe_dbg_win, pe_total, targets.WINDOWS)
+    assert(pqok2 && pqbid2 == "pdb:b0b1b2b3b4b5b6b7b8b9babbbcbdbebf:7" && pqrng2.length == 0)
+
+    pe_wins: []SliceWindow = [SliceWindow { base_off: rdata_off, data: rdata.clone() }]
+    plib := inspect_from_windows(&pe_head, &pe_wins, pe_total, targets.WINDOWS)
+    assert(plib.ok && plib.target_match && plib.soname == "huge64.dll")
+    assert(plib.build_id == "pdb:b0b1b2b3b4b5b6b7b8b9babbbcbdbebf:7")
+    assert(has_export_windowed(&plib, &pe_head, &pe_wins, "win_huge_fn"))
+    assert(!has_export_windowed(&plib, &pe_head, &pe_wins, "missing_fn"))
+    psugs := suggest_exports_windowed(&plib, &pe_head, &pe_wins, "win_huge", 2)
+    assert(psugs.len == 1 && psugs[0] == "win_huge_fn")
+
+    // Safety cap tests: >32 MiB export trie and invalid SliceWindow rejected gracefully
+    mut huge_trie_hdr: []u8 = []
+    bytes.append_le(&mut huge_trie_hdr, MH_MAGIC_64, 4); bytes.append_le(&mut huge_trie_hdr, CPU_TYPE_ARM64, 4)
+    bytes.append_le(&mut huge_trie_hdr, 0, 4); bytes.append_le(&mut huge_trie_hdr, MH_DYLIB, 4)
+    bytes.append_le(&mut huge_trie_hdr, 1, 4); bytes.append_le(&mut huge_trie_hdr, 16, 4)
+    bytes.append_le(&mut huge_trie_hdr, 0, 4); bytes.append_le(&mut huge_trie_hdr, 0, 4)
+    bytes.append_le(&mut huge_trie_hdr, LC_DYLD_EXPORTS_TRIE, 4); bytes.append_le(&mut huge_trie_hdr, 16, 4)
+    bytes.append_le(&mut huge_trie_hdr, 4096, 4); bytes.append_le(&mut huge_trie_hdr, i64(MAX_WINDOW_BYTES) + 4096, 4)
+    assert(!inspect_header_ranges(&huge_trie_hdr, 100000000, targets.MACOS).ok)
+
+    bad_wins: []SliceWindow = [SliceWindow { base_off: pe_total - 4, data: [1, 2, 3, 4, 5, 6, 7, 8] }]
+    assert(!inspect_from_windows(&pe_head, &bad_wins, pe_total, targets.WINDOWS).ok)
+
+    // Boundary-straddling table test: head covers first 20 bytes of .gnu.hash, while full window
+    // in `windows` covers all of it -> locate() must pick the larger window, not truncated head!
+    straddle_so := test_build_synthetic_gnu_hash_so(true)
+    full_lib := inspect_bytes(&straddle_so, targets.X86_64_LINUX)
+    assert(full_lib.ok && full_lib.elf_gnu_hash_off > 64)
+    cut := i32(full_lib.elf_gnu_hash_off) + 20 // inside .gnu.hash header, before buckets/chains!
+    mut partial_head: []u8 = []
+    bytes.extend_range(&mut partial_head, &straddle_so, 0, cut)
+    mut tail_data: []u8 = []
+    bytes.extend_range(&mut tail_data, &straddle_so, i32(full_lib.elf_gnu_hash_off), straddle_so.len)
+    tail_wins: []SliceWindow = [SliceWindow { base_off: full_lib.elf_gnu_hash_off, data: move tail_data }]
+    slib := inspect_from_windows(&partial_head, &tail_wins, i64(straddle_so.len), targets.X86_64_LINUX)
+    assert(slib.ok && has_export_windowed(&slib, &partial_head, &tail_wins, "pub_alpha"))
+    assert(has_export_windowed(&slib, &partial_head, &tail_wins, "weak_beta"))
+    assert(!has_export_windowed(&slib, &partial_head, &tail_wins, "hidden_sym"))
+}

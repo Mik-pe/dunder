@@ -1,4 +1,5 @@
 capability filesystem
+import ..backend.link_inspect as link_inspect
 import cache_io
 import cli
 import manifest
@@ -6,6 +7,9 @@ import modules
 import paths
 import std.bytes as bytes
 import std.fs as fs
+import std.io as io
+import std.parse as decimal
+import std.text as text
 import std.wire as wire
 import sys
 
@@ -79,9 +83,16 @@ fn write_common_key_fields(raw: &mut []u8, options: &cli.Options, identity: stri
     field(&mut raw, options.subsystem)
     strings(&mut raw, &options.rpaths)
     field(&mut raw, options.libc)
+    strings(&mut raw, &options.lib_dirs)
+    strings(&mut raw, &options.link_libs)
+    flag_byte(&mut raw, options.no_stage)
+    field(&mut raw, options.manifest_dir)
     field(&mut raw, options.native_config.target)
     strings(&mut raw, &options.native_config.rpath)
+    strings(&mut raw, &options.native_config.lib_dirs)
     field(&mut raw, options.native_config.libc)
+    flag_byte(&mut raw, options.native_config.stage)
+    flag_byte(&mut raw, options.native_config.stage_set)
     number(&mut raw, options.native_libs.len)
     for nl in &options.native_libs {
         field(&mut raw, nl.target)
@@ -92,6 +103,8 @@ fn write_common_key_fields(raw: &mut []u8, options: &cli.Options, identity: stri
         field(&mut raw, nl.dll)
         flag_byte(&mut raw, nl.weak)
         flag_byte(&mut raw, nl.delay)
+        flag_byte(&mut raw, nl.stage)
+        flag_byte(&mut raw, nl.stage_set)
     }
     field(&mut raw, options.app_config.subsystem)
     flag_byte(&mut raw, options.app_config.dpi_aware)
@@ -145,6 +158,149 @@ fn read_verified_payload(path: string, host: i32) -> Option<[]u8> {
     .Some(move payload)
 }
 
+const NATIVE_HEAD_CAP: i32 = 65536
+const NATIVE_TAIL_CAP: i32 = 4096
+const NATIVE_MAX_WINDOW: i32 = 33554432
+
+fn read_exact_at(reader: &mut fs.FileReader, offset: i64, length: i32) -> Option<[]u8> {
+    if offset < 0 || length < 0 || length > NATIVE_MAX_WINDOW { return .None }
+    mut out: []u8 = []
+    if length == 0 { return .Some(move out) }
+    match reader.seek(io.SeekFrom::Start(offset)) {
+        .Ok(_) => {},
+        .Err(_) => { return .None },
+    }
+    out.reserve(length)
+    while out.len < length {
+        want := length - out.len
+        match reader.read(&mut out, want) {
+            .Ok(n) => {
+                if n <= 0 { return .None }
+            },
+            .Err(_) => { return .None },
+        }
+    }
+    .Some(move out)
+}
+
+fn hash_head_and_tail(size: i64, head: &[]u8, head_len: i32, tail: &[]u8, tail_off: i32, tail_len: i32, host_platform: i32) -> string {
+    mut buf: []u8 = []
+    buf.reserve(head_len + tail_len + 16)
+    bytes.append_le(&mut buf, size, 8)
+    bytes.append_le(&mut buf, i64(head_len), 4)
+    if head_len > 0 { sys.bytes_extend(&mut buf, &head, 0, head_len) }
+    bytes.append_le(&mut buf, i64(tail_len), 4)
+    if tail_len > 0 { sys.bytes_extend(&mut buf, &tail, tail_off, tail_len) }
+    cache_io.host_hash(&buf, host_platform)
+}
+
+pub fn compute_native_lib_stamp(path: string, size: i64, mtime: i64, platform: i32, build_id: string, head: &[]u8, host_platform: i32) -> string {
+    if size < 0 { return "" }
+    if build_id != "" {
+        return "id:" + platform.str() + ":" + build_id
+    }
+    want_head := if size < i64(NATIVE_HEAD_CAP) { i32(size) } else { NATIVE_HEAD_CAP }
+    tail_off := if size > i64(NATIVE_TAIL_CAP) { size - i64(NATIVE_TAIL_CAP) } else { i64(0) }
+    want_tail := i32(size - tail_off)
+    if head.len >= want_head {
+        if i64(head.len) >= size {
+            digest := hash_head_and_tail(size, &head, want_head, &head, i32(tail_off), want_tail, host_platform)
+            return "meta:" + mtime.str() + ":" + digest
+        }
+        mut reader := match fs.FileReader::open(path) {
+            .Ok(f) => f,
+            .Err(_) => { return "" },
+        }
+        tail := match read_exact_at(&mut reader, tail_off, want_tail) {
+            .Some(buf) => buf,
+            .None => { return "" },
+        }
+        digest := hash_head_and_tail(size, &head, want_head, &tail, 0, want_tail, host_platform)
+        return "meta:" + mtime.str() + ":" + digest
+    }
+    mut reader := match fs.FileReader::open(path) {
+        .Ok(f) => f,
+        .Err(_) => { return "" },
+    }
+    read_head := match read_exact_at(&mut reader, 0, want_head) {
+        .Some(buf) => buf,
+        .None => { return "" },
+    }
+    if size <= i64(NATIVE_HEAD_CAP) {
+        digest := hash_head_and_tail(size, &read_head, want_head, &read_head, i32(tail_off), want_tail, host_platform)
+        return "meta:" + mtime.str() + ":" + digest
+    }
+    tail := match read_exact_at(&mut reader, tail_off, want_tail) {
+        .Some(buf) => buf,
+        .None => { return "" },
+    }
+    digest := hash_head_and_tail(size, &read_head, want_head, &tail, 0, want_tail, host_platform)
+    "meta:" + mtime.str() + ":" + digest
+}
+
+fn read_quick_build_id(path: string, size: i64, platform: i32) -> (bool, string) {
+    if size <= 0 { return (false, "") }
+    mut reader := match fs.FileReader::open(path) {
+        .Ok(f) => f,
+        .Err(_) => { return (false, "") },
+    }
+    head_len := if size < i64(NATIVE_HEAD_CAP) { i32(size) } else { NATIVE_HEAD_CAP }
+    head := match read_exact_at(&mut reader, 0, head_len) {
+        .Some(buf) => buf,
+        .None => { return (false, "") },
+    }
+    mut windows: []link_inspect.SliceWindow = []
+    mut res := link_inspect.quick_build_id(&head, size, platform)
+    for _ in 0..8 {
+        if !res.0 { return (false, "") }
+        if res.1 != "" || res.2.length <= 0 { return (true, res.1) }
+        rng := res.2
+        if rng.offset < 0 || rng.length > NATIVE_MAX_WINDOW || rng.offset > size - i64(rng.length) {
+            return (false, "")
+        }
+        chunk := match read_exact_at(&mut reader, rng.offset, rng.length) {
+            .Some(buf) => buf,
+            .None => { return (false, "") },
+        }
+        windows.push(link_inspect.SliceWindow { base_off: rng.offset, data: move chunk })
+        res = link_inspect.quick_build_id_windows(&head, &windows, size, platform)
+    }
+    if !res.0 { return (false, "") }
+    (true, res.1)
+}
+
+fn validate_native_lib_stamp(path: string, expected_size: i64, expected_stamp: string, host: i32) -> bool {
+    meta := sys.metadata(path)
+    if !meta.ok || !meta.is_file || meta.size != expected_size { return false }
+    if text.starts_with(expected_stamp, "id:") {
+        mut sep := -1
+        for i in 3..expected_stamp.len {
+            if expected_stamp[i] == 58 { sep = i; break }
+        }
+        if sep <= 3 || sep + 1 >= expected_stamp.len { return false }
+        plat_res := decimal.i64_range(expected_stamp, 3, sep)
+        if !plat_res.ok || plat_res.value < 0 || plat_res.value > 2147483647 { return false }
+        expected_bid := expected_stamp[(sep + 1)..expected_stamp.len]
+        (ok, actual_bid) := read_quick_build_id(path, expected_size, i32(plat_res.value))
+        return ok && actual_bid == expected_bid
+    }
+    if text.starts_with(expected_stamp, "meta:") {
+        mut sep := -1
+        for i in 5..expected_stamp.len {
+            if expected_stamp[i] == 58 { sep = i; break }
+        }
+        if sep <= 5 || sep + 1 >= expected_stamp.len { return false }
+        mtime_res := decimal.i64_range(expected_stamp, 5, sep)
+        if !mtime_res.ok || meta.mtime != mtime_res.value { return false }
+        expected_hash := expected_stamp[(sep + 1)..expected_stamp.len]
+        if expected_hash.len != 64 { return false }
+        empty_head: []u8 = []
+        actual_stamp := compute_native_lib_stamp(path, expected_size, meta.mtime, 0, "", &empty_head, host)
+        return actual_stamp == expected_stamp
+    }
+    false
+}
+
 fn validate_inputs(r: &mut wire.Reader, payload: &[]u8, receipt: &Receipt, options: &cli.Options, host: i32) -> bool {
     while r.ok && r.remaining(&payload) > 0 {
         kind := r.read_u8(&payload)
@@ -167,6 +323,11 @@ fn validate_inputs(r: &mut wire.Reader, payload: &[]u8, receipt: &Receipt, optio
             root := manifest.package_dir(path, &options.deps.pkg_dirs, &options.deps.pkg_entries)
             canonical := if root != "" { cache_io.root_from(receipt.directory, root) } else { "" }
             if canonical != expected { return false }
+        } else if kind == 5 {
+            size := r.read_i64_le(&payload)
+            expected := r.read_str(&payload)
+            if !r.ok || size < 0 || expected == "" { return false }
+            if !validate_native_lib_stamp(path, size, expected, host) { return false }
         } else { return false }
     }
     if !r.finish(&payload) { return false }
@@ -178,7 +339,7 @@ fn append_inputs_and_write(path: string, raw: &mut []u8, inputs: &modules.BuildI
     for i in 0..inputs.files.len {
         fpath := &inputs.files[i]
         exists := inputs.present[i]
-        if exists && inputs.seen_content.contains(fpath.clone()) { continue }
+        if exists && (inputs.seen_content.contains(fpath.clone()) || inputs.seen_native_lib.contains(fpath.clone())) { continue }
         raw.push(if exists { u8(4) } else { u8(0) })
         wire.put_str(&mut raw, fpath.clone())
     }
@@ -192,6 +353,12 @@ fn append_inputs_and_write(path: string, raw: &mut []u8, inputs: &modules.BuildI
         wire.put_str(&mut raw, inputs.content_files[i].clone())
         wire.put_i64_le(&mut raw, inputs.content_size[i])
         wire.put_str(&mut raw, inputs.content_digest[i].clone())
+    }
+    for i in 0..inputs.native_lib_files.len {
+        raw.push(5)
+        wire.put_str(&mut raw, inputs.native_lib_files[i].clone())
+        wire.put_i64_le(&mut raw, inputs.native_lib_size[i])
+        wire.put_str(&mut raw, inputs.native_lib_stamp[i].clone())
     }
     for i in 0..inputs.pkg_roots.len {
         raw.push(3)
@@ -291,4 +458,196 @@ pub fn record_check(receipt: &Receipt, inputs: &modules.BuildInputs, modules_cou
     assert(val.modules == 7 && val.warnings == "warn-line")
     bad := Receipt { path: receipt.path.clone(), objects: "", key: "wrong-key", directory: cwd.value.clone() }
     assert(lookup_check(&bad, &opts, host).is_none())
+}
+
+@test fn native_linking_options_invalidate_receipt_key() {
+    host := if target_is("macos") { 0 } else if target_is("arm64-linux") { 1 } else if target_is("x86_64-linux") { 2 } else { 5 }
+    mut opts := cli.default_options(host, 1)
+    opts.input = "main.ddr"
+    opts.output = "build/out"
+    k0 := prepare(&opts, host).key
+    assert(k0 != "")
+
+    opts.lib_dirs.push("libs")
+    k1 := prepare(&opts, host).key
+    assert(k1 != k0)
+
+    opts.link_libs.push("libs/libfoo.dylib")
+    k2 := prepare(&opts, host).key
+    assert(k2 != k1)
+
+    opts.no_stage = true
+    k3 := prepare(&opts, host).key
+    assert(k3 != k2)
+
+    opts.manifest_dir = "/tmp/proj"
+    k4 := prepare(&opts, host).key
+    assert(k4 != k3)
+
+    opts.native_config.lib_dirs.push("vendor/lib")
+    k5 := prepare(&opts, host).key
+    assert(k5 != k4)
+
+    opts.native_config.stage = false
+    opts.native_config.stage_set = true
+    k6 := prepare(&opts, host).key
+    assert(k6 != k5)
+
+    mut ov := manifest.empty_native_lib_override("", "foo")
+    ov.path = "libs/libfoo.dylib"
+    opts.native_libs.push(move ov)
+    k7 := prepare(&opts, host).key
+    assert(k7 != k6)
+
+    opts.native_libs[0].stage = false
+    opts.native_libs[0].stage_set = true
+    k8 := prepare(&opts, host).key
+    assert(k8 != k7)
+}
+
+fn test_put_u16_le(buf: &mut []u8, off: i32, val: i32) {
+    buf[off] = u8(val.bit_and(255))
+    buf[off + 1] = u8(val.shr(8).bit_and(255))
+}
+
+fn test_put_u32_le(buf: &mut []u8, off: i32, val: i64) {
+    buf[off] = u8(val.bit_and(255))
+    buf[off + 1] = u8(val.shr(8).bit_and(255))
+    buf[off + 2] = u8(val.shr(16).bit_and(255))
+    buf[off + 3] = u8(val.shr(24).bit_and(255))
+}
+
+fn test_put_u64_le(buf: &mut []u8, off: i32, val: i64) {
+    test_put_u32_le(&mut buf, off, val.bit_and(4294967295))
+    test_put_u32_le(&mut buf, off + 4, val.shr(32).bit_and(4294967295))
+}
+
+fn test_alloc_buf(len: i32, fill: u8) -> []u8 {
+    mut b: []u8 = []
+    b.reserve(len)
+    for _ in 0..len { b.push(fill) }
+    b
+}
+
+@test fn native_lib_kind5_stamps_validate_and_invalidate_in_o1() {
+    temp := fs.temp_dir("dunder-kind5-")
+    cwd := fs.cwd()
+    assert(temp.ok && cwd.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    host := if target_is("macos") { 0 } else if target_is("arm64-linux") { 1 } else if target_is("x86_64-linux") { 2 } else { 5 }
+    opts := cli.default_options(host, 1)
+
+    // 1. Mach-O > 64 KiB with LC_UUID in first 64 KiB (0-hop id: stamp)
+    mut macho_buf := test_alloc_buf(131072, u8(0))
+    test_put_u32_le(&mut macho_buf, 0, 4277009103) // MH_MAGIC_64 (0xFEEDFACF)
+    test_put_u32_le(&mut macho_buf, 4, 16777228)   // CPU_TYPE_ARM64 (0x0100000C)
+    test_put_u32_le(&mut macho_buf, 12, 6)         // MH_DYLIB
+    test_put_u32_le(&mut macho_buf, 16, 1)         // ncmds = 1
+    test_put_u32_le(&mut macho_buf, 20, 24)        // sizeofcmds = 24
+    test_put_u32_le(&mut macho_buf, 32, 27)        // LC_UUID
+    test_put_u32_le(&mut macho_buf, 36, 24)        // cmdsize
+    for i in 0..16 { macho_buf[40 + i] = u8(i + 1) }
+
+    macho_path := paths.join(temp.value, "libbig.dylib")
+    assert(sys.write_bytes(macho_path, &macho_buf).is_ok())
+    m_meta := sys.metadata(macho_path)
+    assert(m_meta.ok && m_meta.size == 131072)
+    mut m_head: []u8 = []
+    sys.bytes_extend(&mut m_head, &macho_buf, 0, 65536)
+    (m_ok, m_bid, _) := link_inspect.quick_build_id(&m_head, m_meta.size, 0)
+    assert(m_ok && m_bid == "uuid:0102030405060708090a0b0c0d0e0f10")
+    m_stamp := compute_native_lib_stamp(macho_path, m_meta.size, m_meta.mtime, 0, m_bid, &m_head, host)
+    assert(m_stamp == "id:0:uuid:0102030405060708090a0b0c0d0e0f10")
+
+    r_macho := Receipt { path: paths.join(temp.value, "r_macho"), objects: "", key: "k-macho", directory: cwd.value.clone() }
+    mut in_macho := modules.build_inputs()
+    in_macho.tracking = true
+    in_macho.native_lib(macho_path, m_meta.size, m_stamp)
+    record_check(&r_macho, &in_macho, 1, "", host)
+    assert(lookup_check(&r_macho, &opts, host).is_some())
+
+    // Mutating UUID byte at identical file size must invalidate receipt!
+    macho_buf[40] = u8(99)
+    assert(sys.write_bytes(macho_path, &macho_buf).is_ok())
+    assert(lookup_check(&r_macho, &opts, host).is_none())
+
+    // 2. ELF64 > 64 KiB with PT_NOTE at offset 100000 (1-hop ByteRange id: stamp)
+    mut elf_buf := test_alloc_buf(131072, u8(0))
+    elf_buf[0] = 127; elf_buf[1] = 69; elf_buf[2] = 76; elf_buf[3] = 70
+    elf_buf[4] = 2; elf_buf[5] = 1; elf_buf[6] = 1 // ELF64, LE, v1
+    test_put_u16_le(&mut elf_buf, 16, 3)   // ET_DYN
+    test_put_u16_le(&mut elf_buf, 18, 183) // EM_AARCH64
+    test_put_u32_le(&mut elf_buf, 20, 1)
+    test_put_u64_le(&mut elf_buf, 32, 64)  // e_phoff = 64
+    test_put_u16_le(&mut elf_buf, 54, 56)  // e_phentsize = 56
+    test_put_u16_le(&mut elf_buf, 56, 1)   // e_phnum = 1
+    // PT_NOTE program header at offset 64 pointing to offset 100000, size 36
+    test_put_u32_le(&mut elf_buf, 64, 4)        // PT_NOTE
+    test_put_u32_le(&mut elf_buf, 68, 4)        // PF_R
+    test_put_u64_le(&mut elf_buf, 72, 100000)   // p_offset
+    test_put_u64_le(&mut elf_buf, 80, 100000)   // p_vaddr
+    test_put_u64_le(&mut elf_buf, 88, 100000)   // p_paddr
+    test_put_u64_le(&mut elf_buf, 96, 36)       // p_filesz
+    test_put_u64_le(&mut elf_buf, 104, 36)      // p_memsz
+    test_put_u64_le(&mut elf_buf, 112, 4)       // p_align
+    // Note at 100000: namesz=4 ("GNU\0"), descsz=20, type=3 (NT_GNU_BUILD_ID)
+    test_put_u32_le(&mut elf_buf, 100000, 4)
+    test_put_u32_le(&mut elf_buf, 100004, 20)
+    test_put_u32_le(&mut elf_buf, 100008, 3)
+    elf_buf[100012] = 71; elf_buf[100013] = 78; elf_buf[100014] = 85; elf_buf[100015] = 0
+    for i in 0..20 { elf_buf[100016 + i] = u8(0xa0 + i) }
+
+    elf_path := paths.join(temp.value, "libbig.so")
+    assert(sys.write_bytes(elf_path, &elf_buf).is_ok())
+    e_meta := sys.metadata(elf_path)
+    assert(e_meta.ok && e_meta.size == 131072)
+    (e_ok, e_bid) := read_quick_build_id(elf_path, e_meta.size, 1)
+    assert(e_ok && text.starts_with(e_bid, "buildid:a0a1a2"))
+    mut e_head: []u8 = []
+    sys.bytes_extend(&mut e_head, &elf_buf, 0, 65536)
+    e_stamp := compute_native_lib_stamp(elf_path, e_meta.size, e_meta.mtime, 1, e_bid, &e_head, host)
+
+    r_elf := Receipt { path: paths.join(temp.value, "r_elf"), objects: "", key: "k-elf", directory: cwd.value.clone() }
+    mut in_elf := modules.build_inputs()
+    in_elf.tracking = true
+    in_elf.native_lib(elf_path, e_meta.size, e_stamp)
+    record_check(&r_elf, &in_elf, 2, "", host)
+    assert(lookup_check(&r_elf, &opts, host).is_some())
+
+    // Mutating build-id byte at offset 100016 (past 64 KiB!) must invalidate receipt!
+    elf_buf[100016] = u8(0xff)
+    assert(sys.write_bytes(elf_path, &elf_buf).is_ok())
+    assert(lookup_check(&r_elf, &opts, host).is_none())
+
+    // 3. No build_id > 64 KiB file -> meta:<mtime>:<head_tail_hash>
+    mut raw_buf := test_alloc_buf(131072, u8(7))
+    raw_buf[0] = 42
+    raw_buf[131071] = 84
+    raw_path := paths.join(temp.value, "libnobid.bin")
+    assert(sys.write_bytes(raw_path, &raw_buf).is_ok())
+    r_meta := sys.metadata(raw_path)
+    assert(r_meta.ok && r_meta.size == 131072)
+    mut r_head: []u8 = []
+    sys.bytes_extend(&mut r_head, &raw_buf, 0, 65536)
+    empty_head: []u8 = []
+    stamp_with_head := compute_native_lib_stamp(raw_path, r_meta.size, r_meta.mtime, 0, "", &r_head, host)
+    stamp_from_disk := compute_native_lib_stamp(raw_path, r_meta.size, r_meta.mtime, 0, "", &empty_head, host)
+    assert(text.starts_with(stamp_with_head, "meta:") && stamp_with_head == stamp_from_disk)
+
+    r_raw := Receipt { path: paths.join(temp.value, "r_raw"), objects: "", key: "k-raw", directory: cwd.value.clone() }
+    mut in_raw := modules.build_inputs()
+    in_raw.tracking = true
+    in_raw.native_lib(raw_path, r_meta.size, stamp_with_head)
+    record_check(&r_raw, &in_raw, 3, "", host)
+    assert(lookup_check(&r_raw, &opts, host).is_some())
+
+    // Mutate last byte (tail 4 KiB) preserving size -> must invalidate!
+    raw_buf[131071] = 85
+    assert(sys.write_bytes(raw_path, &raw_buf).is_ok())
+    assert(lookup_check(&r_raw, &opts, host).is_none())
+
+    // Malformed stamps always reject
+    assert(!validate_native_lib_stamp(raw_path, r_meta.size, "bogus:123", host))
+    assert(!validate_native_lib_stamp(raw_path, r_meta.size, "id:notnum:uuid:00", host))
+    assert(!validate_native_lib_stamp(raw_path, r_meta.size, "meta:notnum:abc", host))
 }

@@ -1,0 +1,660 @@
+capability process, filesystem, stdio
+
+import .harness as harness
+import std.bytes as bytes
+import std.fs as fs
+import std.text as text
+import sys
+
+fn u16_le(raw: &[]u8, off: i32) -> i32 { i32(bytes.u16_le(&raw, off)) }
+fn u32_le(raw: &[]u8, off: i32) -> i64 { i64(bytes.u32_le(&raw, off)) }
+fn i64_le(raw: &[]u8, off: i32) -> i64 { bytes.i64_le(&raw, off) }
+
+fn read_cstr(raw: &[]u8, off: i32) -> string {
+    if off < 0 || off >= raw.len { return "" }
+    mut end := off
+    while end < raw.len && raw[end] != 0 { end += 1 }
+    bytes.decode_range(&raw, off, end).unwrap_or_default()
+}
+
+fn macho_has_cmd_str(img: &[]u8, target_cmd: i64, str_off_field: i32, expected: string) -> bool {
+    if img.len < 32 { return false }
+    ncmds := i32(u32_le(&img, 16))
+    mut off := 32
+    for _ in 0..ncmds {
+        if off + 8 > img.len { return false }
+        cmd := u32_le(&img, off)
+        sz := i32(u32_le(&img, off + 4))
+        if sz < 8 { return false }
+        if cmd == target_cmd && off + str_off_field + 4 <= img.len {
+            rel := i32(u32_le(&img, off + str_off_field))
+            if read_cstr(&img, off + rel) == expected { return true }
+        }
+        off += sz
+    }
+    false
+}
+
+fn elf_dyn_val(img: &[]u8, target_tag: i64) -> i64 {
+    if img.len < 64 { return -1 }
+    phoff := i32(i64_le(&img, 32))
+    phnum := u16_le(&img, 56)
+    for i in 0..phnum {
+        ph := phoff + i * 56
+        if ph + 56 > img.len { return -1 }
+        if u32_le(&img, ph) != 2 { continue }
+        start := i32(i64_le(&img, ph + 8))
+        sz := i32(i64_le(&img, ph + 32))
+        mut at := start
+        while at + 16 <= start + sz && at + 16 <= img.len {
+            k := i64_le(&img, at)
+            if k == target_tag { return i64_le(&img, at + 8) }
+            if k == 0 { return -1 }
+            at += 16
+        }
+    }
+    -1
+}
+
+fn elf_has_needed(img: &[]u8, expected: string) -> bool {
+    strtab_va := elf_dyn_val(&img, 5)
+    if strtab_va < 0 { return false }
+    base: i64 = if u16_le(&img, 16) == 3 { 0 } else { 4194304 }
+    strtab := i32(strtab_va - base)
+    phoff := i32(i64_le(&img, 32))
+    phnum := u16_le(&img, 56)
+    for i in 0..phnum {
+        ph := phoff + i * 56
+        if ph + 56 > img.len { return false }
+        if u32_le(&img, ph) != 2 { continue }
+        start := i32(i64_le(&img, ph + 8))
+        sz := i32(i64_le(&img, ph + 32))
+        mut at := start
+        while at + 16 <= start + sz && at + 16 <= img.len {
+            k := i64_le(&img, at)
+            if k == 1 && read_cstr(&img, strtab + i32(i64_le(&img, at + 8))) == expected { return true }
+            if k == 0 { break }
+            at += 16
+        }
+    }
+    false
+}
+
+fn elf_runpath(img: &[]u8) -> string {
+    strtab_va := elf_dyn_val(&img, 5)
+    rp_off := elf_dyn_val(&img, 29)
+    if strtab_va < 0 || rp_off < 0 { return "" }
+    base: i64 = if u16_le(&img, 16) == 3 { 0 } else { 4194304 }
+    read_cstr(&img, i32(strtab_va - base) + i32(rp_off))
+}
+
+fn host_target_name() -> string {
+    if target_is("macos") { return "arm64-macos" }
+    if target_is("arm64-linux") { return "arm64-linux" }
+    if target_is("x86_64-linux") { return "x86_64-linux" }
+    "x86_64-windows"
+}
+
+fn host_dylib_name(stem: string) -> string {
+    if target_is("macos") { return "lib" + stem + ".dylib" }
+    if target_is("windows") { return stem + ".dll" }
+    "lib" + stem + ".so"
+}
+
+fn lib_source(add_bias: i64, include_compute: bool) -> string {
+    mut s := "capability unsafe\n"
+    if include_compute {
+        s += f"@export(\"foo_compute\")\nextern \"C\" fn foo_compute(a: i64, b: i64) -> i64 {{ a * 10 + b + {add_bias} }}\n"
+    }
+    s += "@export(\"foo_triple\")\nextern \"C\" fn foo_triple(x: i64) -> i64 { x * 3 }\n"
+    s
+}
+
+fn app_source() -> string {
+    "capability unsafe\n" +
+        "@link(\"foo\")\n" +
+        "extern \"C\" {\n" +
+        "    fn foo_compute(a: i64, b: i64) -> i64\n" +
+        "    fn foo_triple(x: i64) -> i64\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    unsafe {\n" +
+        "        v := foo_compute(4, 2)\n" +
+        "        t := foo_triple(7)\n" +
+        "        print(f\"{v}:{t}\")\n" +
+        "    }\n" +
+        "}\n"
+}
+
+fn check_host_linking_and_diagnostics(compiler: string, work: string) -> bool {
+    root := work + "/host_link"
+    libs := root + "/libs"
+    out_link := root + "/out_link"
+    out_nostage := root + "/out_nostage"
+    if !fs.mkdir_all(libs).ok || !fs.mkdir_all(out_link).ok || !fs.mkdir_all(out_nostage).ok {
+        return harness.fail("cannot create host_link dirs")
+    }
+
+    lib_src := root + "/libfoo.ddr"
+    app_src := root + "/app.ddr"
+    typo_src := root + "/app_typo.ddr"
+    weak_src := root + "/app_weak.ddr"
+    test_src := root + "/app_test.ddr"
+
+    typo_code := "capability unsafe\n" +
+        "@link(\"foo\")\n" +
+        "extern \"C\" {\n" +
+        "    fn foo_comput(a: i64, b: i64) -> i64\n" +
+        "}\n" +
+        "fn main() { unsafe { print(foo_comput(1, 2)) } }\n"
+    weak_code := "capability unsafe\n" +
+        "@link(\"foo\")\n" +
+        "extern \"C\" {\n" +
+        "    fn foo_compute(a: i64, b: i64) -> i64\n" +
+        "    @weak fn foo_maybe_missing() -> i64\n" +
+        "}\n" +
+        "fn main() { unsafe { _ := foo_compute(1, 2); _ := foo_maybe_missing } }\n"
+    test_code := "capability unsafe\n" +
+        "@link(\"foo\")\n" +
+        "extern \"C\" {\n" +
+        "    fn foo_compute(a: i64, b: i64) -> i64\n" +
+        "}\n" +
+        "@test fn calls_local_dylib() { unsafe { assert(foo_compute(4, 2) == 42) } }\n"
+
+    if !sys.write_text(lib_src, lib_source(0, true)).ok ||
+       !sys.write_text(app_src, app_source()).ok ||
+       !sys.write_text(typo_src, typo_code).ok ||
+       !sys.write_text(weak_src, weak_code).ok ||
+       !sys.write_text(test_src, test_code).ok {
+        return harness.fail("cannot write host_link fixtures")
+    }
+
+    dylib_file := libs + "/" + host_dylib_name("foo")
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["build", lib_src.clone(), "--dylib", "-o", dylib_file.clone()], root, 0, false, 60000, &mut out) {
+        return false
+    }
+
+    // (a) `dunder run app.ddr -L libs` (and -L=libs, -Llibs, --lib-dir libs) with ZERO --rpath and ZERO manual copy
+    if !target_is("windows") {
+        for flag_set in [
+            ["run", app_src.clone(), "-L", "libs"],
+            ["run", app_src.clone(), "-L=libs"],
+            ["run", app_src.clone(), "-Llibs"],
+            ["run", app_src.clone(), "--lib-dir", libs.clone()],
+        ] {
+            if !harness.run_checked_timeout(compiler, flag_set, root, 0, false, 60000, &mut out) { return false }
+            if text.trim(out.stdout_text()) != "42:21" {
+                return harness.fail("unexpected dunder run -L output: " + out.stdout_text())
+            }
+        }
+
+        // `dunder build app.ddr --link libs/libfoo.*` with ZERO --rpath and ZERO manual copy
+        linked_bin := out_link + "/app"
+        if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--link", dylib_file.clone(), "-o", linked_bin.clone()], root, 0, false, 60000, &mut out) {
+            return false
+        }
+        staged_lib := out_link + "/" + host_dylib_name("foo")
+        if !sys.metadata(staged_lib.clone()).is_file {
+            return harness.fail("expected auto-staged library next to output: " + staged_lib)
+        }
+        bin_bytes := sys.read_u8(linked_bin.clone())
+        if !bin_bytes.ok || bin_bytes.value.len < 64 {
+            return harness.fail("cannot read built linked binary")
+        }
+        if target_is("macos") {
+            if !macho_has_cmd_str(&bin_bytes.value, 2147483676, 8, "@executable_path") {
+                return harness.fail("expected auto LC_RPATH @executable_path on macOS binary")
+            }
+            if !macho_has_cmd_str(&bin_bytes.value, 12, 8, "@rpath/libfoo.dylib") {
+                return harness.fail("expected LC_LOAD_DYLIB @rpath/libfoo.dylib on macOS binary")
+            }
+        } else {
+            if elf_runpath(&bin_bytes.value) != "$ORIGIN" {
+                return harness.fail("expected auto DT_RUNPATH $ORIGIN on Linux binary, got: " + elf_runpath(&bin_bytes.value))
+            }
+            if !elf_has_needed(&bin_bytes.value, "libfoo.so") {
+                return harness.fail("expected DT_NEEDED libfoo.so on Linux binary")
+            }
+        }
+        if !harness.run_checked_timeout(linked_bin, [], root, 0, false, 30000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "42:21" {
+            return harness.fail("unexpected linked binary output: " + out.stdout_text())
+        }
+
+        // `dunder test` with `-L libs`
+        if !harness.run_checked_timeout(compiler, ["test", test_src.clone(), "-L", libs.clone(), "-o", root + "/test_out"], root, 0, false, 60000, &mut out) {
+            return false
+        }
+    }
+
+    // (b) Compile-time missing symbol rejection (E5003) with "did you mean" on BOTH build & check & --agent
+    if !harness.run_checked_timeout(compiler, ["build", typo_src.clone(), "-L", libs.clone(), "-o", root + "/typo_bin"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    b_err := out.stderr_text()
+    if !text.contains(b_err, "E5003") || !text.contains(b_err, "symbol 'foo_comput' is not exported by") || !text.contains(b_err, "did you mean 'foo_compute'") {
+        return harness.fail("expected E5003 + did you mean on build, got:\n" + b_err)
+    }
+
+    if !harness.run_checked_timeout(compiler, ["check", typo_src.clone(), "-L", libs.clone()], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    c_err := out.stderr_text()
+    if !text.contains(c_err, "E5003") || !text.contains(c_err, "did you mean 'foo_compute'") {
+        return harness.fail("expected E5003 + did you mean on check, got:\n" + c_err)
+    }
+
+    if !harness.run_checked_timeout(compiler, ["check", typo_src.clone(), "-L", libs.clone(), "--agent"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if harness.agent_error_message(out.stdout_text(), typo_src, "symbol 'foo_comput' is not exported by", "E5003").len == 0 {
+        return false
+    }
+
+    // @weak symbol must NOT be rejected by compile-time export check
+    if !harness.run_checked_timeout(compiler, ["check", weak_src.clone(), "-L", libs.clone()], root, 0, false, 60000, &mut out) {
+        return false
+    }
+
+    // Missing explicit --link path must fail cleanly
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--link", root + "/missing_lib.dylib", "-o", root + "/miss_bin"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "cannot find native library") {
+        return harness.fail("expected missing --link error, got: " + out.stderr_text())
+    }
+
+    // --no-stage verifies exports but must NOT copy the library or inject auto-rpath
+    ns_bin := out_nostage + "/app_nostage"
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "-L", libs.clone(), "--no-stage", "-o", ns_bin.clone()], root, 0, false, 60000, &mut out) {
+        return false
+    }
+    if sys.metadata(out_nostage + "/" + host_dylib_name("foo")).ok {
+        return harness.fail("--no-stage unexpectedly staged shared library")
+    }
+    ns_bytes := sys.read_u8(ns_bin)
+    if !ns_bytes.ok || ns_bytes.value.len < 64 { return harness.fail("cannot read --no-stage binary") }
+    if target_is("macos") {
+        if macho_has_cmd_str(&ns_bytes.value, 2147483676, 8, "@executable_path") {
+            return harness.fail("--no-stage unexpectedly added @executable_path LC_RPATH")
+        }
+    } else if !target_is("windows") {
+        if elf_runpath(&ns_bytes.value) != "" {
+            return harness.fail("--no-stage unexpectedly added DT_RUNPATH: " + elf_runpath(&ns_bytes.value))
+        }
+    }
+    true
+}
+
+fn check_cross_arch_and_staging(compiler: string, work: string) -> bool {
+    root := work + "/cross_link"
+    win_libs := root + "/win_libs"
+    win_out := root + "/win_out"
+    lin_x64_libs := root + "/lin_x64_libs"
+    lin_x64_out := root + "/lin_x64_out"
+    mac_libs := root + "/mac_libs"
+    if !fs.mkdir_all(win_libs).ok || !fs.mkdir_all(win_out).ok ||
+       !fs.mkdir_all(lin_x64_libs).ok || !fs.mkdir_all(lin_x64_out).ok || !fs.mkdir_all(mac_libs).ok {
+        return harness.fail("cannot create cross_link dirs")
+    }
+
+    lib_src := root + "/libfoo.ddr"
+    app_src := root + "/app.ddr"
+    typo_src := root + "/app_typo.ddr"
+    typo_code := "capability unsafe\n@link(\"foo\") extern \"C\" { fn foo_comput(a: i64, b: i64) -> i64 }\nfn main() { unsafe { print(foo_comput(1, 2)) } }\n"
+    if !sys.write_text(lib_src, lib_source(0, true)).ok ||
+       !sys.write_text(app_src, app_source()).ok ||
+       !sys.write_text(typo_src, typo_code).ok {
+        return harness.fail("cannot write cross_link fixtures")
+    }
+
+    win_dll := win_libs + "/foo.dll"
+    lin_x64_so := lin_x64_libs + "/libfoo.so"
+    mac_dylib := mac_libs + "/libfoo.dylib"
+
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["build", lib_src.clone(), "--target", "x86_64-windows", "--dylib", "-o", win_dll.clone()], root, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build", lib_src.clone(), "--target", "x86_64-linux", "--dylib", "-o", lin_x64_so.clone()], root, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build", lib_src.clone(), "--target", "arm64-macos", "--dylib", "-o", mac_dylib.clone()], root, 0, false, 60000, &mut out) { return false }
+
+    // (c) Compile-time architecture & format mismatch rejection
+    // 1. x86_64-linux .so passed to --target arm64-linux (via --link and via -L)
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "arm64-linux", "--link", lin_x64_so.clone(), "-o", root + "/bad_arm64"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "built for x86_64") || !text.contains(out.stderr_text(), "arm64-linux") {
+        return harness.fail("expected x86_64 vs arm64-linux mismatch error, got: " + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "arm64-linux", "-L", lin_x64_libs.clone(), "-o", root + "/bad_arm64_dir"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "built for x86_64") || !text.contains(out.stderr_text(), "arm64-linux") {
+        return harness.fail("expected -L x86_64 vs arm64-linux mismatch error, got: " + out.stderr_text())
+    }
+
+    // 2. Mach-O .dylib passed to --target x86_64-windows
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "x86_64-windows", "--link", mac_dylib.clone(), "-o", root + "/bad_win.exe"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "not x86_64-windows") {
+        return harness.fail("expected Mach-O vs x86_64-windows mismatch error, got: " + out.stderr_text())
+    }
+
+    // 3. PE .dll passed to --target x86_64-linux
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "x86_64-linux", "--link", win_dll.clone(), "-o", root + "/bad_lin"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "not x86_64-linux") {
+        return harness.fail("expected PE vs x86_64-linux mismatch error, got: " + out.stderr_text())
+    }
+
+    // 4. Truncated/malformed binary must fail cleanly with exit 1 (never trap 101..112!)
+    corrupt := root + "/corrupt.so"
+    corrupt_bytes: []u8 = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0]
+    if !sys.write_u8(corrupt.clone(), &corrupt_bytes).ok { return harness.fail("cannot write corrupt.so") }
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "x86_64-linux", "--link", corrupt, "-o", root + "/bad_corrupt"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "cannot inspect native library") {
+        return harness.fail("expected clean inspect error on truncated ELF, got: " + out.stderr_text())
+    }
+
+    // (d) Cross-compilation verification & staging: x86_64-windows foo.dll + app.exe -L win_libs
+    win_exe := win_out + "/app.exe"
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "x86_64-windows", "-L", win_libs.clone(), "-o", win_exe.clone()], root, 0, false, 60000, &mut out) {
+        return false
+    }
+    staged_dll := win_out + "/foo.dll"
+    if !sys.metadata(staged_dll.clone()).is_file {
+        return harness.fail("expected cross-staged Windows foo.dll next to app.exe")
+    }
+    src_dll_b := sys.read_u8(win_dll)
+    dst_dll_b := sys.read_u8(staged_dll)
+    if !src_dll_b.ok || !dst_dll_b.ok || !bytes.equal(&src_dll_b.value, &dst_dll_b.value) {
+        return harness.fail("staged Windows foo.dll bytes do not match source foo.dll")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", typo_src.clone(), "--target", "x86_64-windows", "-L", win_libs.clone(), "-o", win_out + "/typo.exe"], root, 1, false, 60000, &mut out) {
+        return false
+    }
+    if !text.contains(out.stderr_text(), "E5003") || !text.contains(out.stderr_text(), "did you mean 'foo_compute'") {
+        return harness.fail("expected Windows PE export typo diagnostic, got: " + out.stderr_text())
+    }
+
+    // Cross-compilation verification & staging: x86_64-linux libfoo.so + app_lin -L lin_x64_libs
+    lin_exe := lin_x64_out + "/app_lin"
+    if !harness.run_checked_timeout(compiler, ["build", app_src.clone(), "--target", "x86_64-linux", "-L", lin_x64_libs.clone(), "-o", lin_exe.clone()], root, 0, false, 60000, &mut out) {
+        return false
+    }
+    if !sys.metadata(lin_x64_out + "/libfoo.so").is_file {
+        return harness.fail("expected cross-staged Linux libfoo.so next to app_lin")
+    }
+    lin_bytes := sys.read_u8(lin_exe)
+    if !lin_bytes.ok || elf_runpath(&lin_bytes.value) != "$ORIGIN" || !elf_has_needed(&lin_bytes.value, "libfoo.so") {
+        return harness.fail("cross-built x86_64-linux binary missing $ORIGIN DT_RUNPATH or libfoo.so DT_NEEDED")
+    }
+    true
+}
+
+fn check_manifest_incremental_and_switching(compiler: string, work: string) -> bool {
+    // (e) & (g) dunder.toml [native] lib_dirs, stage = false + per-lib stage = true, incremental fast-staging,
+    // receipt invalidation on rebuilt/removed symbol, and switching -L directories with same-size libs!
+    proj := work + "/manifest_proj"
+    proj_libs := proj + "/libs"
+    if !fs.mkdir_all(proj_libs).ok { return harness.fail("cannot create manifest_proj dirs") }
+
+    if !sys.write_text(proj + "/dunder.toml", "name = \"linked-app\"\nversion = \"0.1.0\"\nroot = \"main.ddr\"\n\n[native]\nlib_dirs = [\"libs\"]\n").ok ||
+       !sys.write_text(proj + "/libfoo.ddr", lib_source(0, true)).ok ||
+       !sys.write_text(proj + "/main.ddr", app_source()).ok {
+        return harness.fail("cannot write manifest_proj fixtures")
+    }
+
+    proj_dylib := proj_libs + "/" + host_dylib_name("foo")
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/libfoo.ddr", "--dylib", "-o", proj_dylib.clone()], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+
+    if !target_is("windows") {
+        // ZERO CLI flags: dunder.toml [native] lib_dirs resolves, verifies, stages, and runs!
+        if !harness.run_checked_timeout(compiler, ["run"], proj, 0, false, 60000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "42:21" {
+            return harness.fail("expected 42:21 from dunder run with [native] lib_dirs, got: " + out.stdout_text())
+        }
+        staged := proj + "/build/" + host_target_name() + "/" + host_dylib_name("foo")
+        m1 := sys.metadata(staged.clone())
+        if !m1.ok || !m1.is_file { return harness.fail("expected staged dylib in build/<target>/") }
+
+        // Second run: receipt hit preserves staged file inode (0 copy!)
+        if !harness.run_checked_timeout(compiler, ["run"], proj, 0, false, 60000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "42:21" { return harness.fail("unexpected cached run output") }
+        m2 := sys.metadata(staged.clone())
+        if !m2.ok || m2.ino != m1.ino {
+            return harness.fail("expected cached run to preserve staged library inode")
+        }
+
+        // Delete staged lib -> next `dunder run` MUST invalidate receipt and re-stage cleanly!
+        if !sys.remove_file(staged.clone()).ok { return harness.fail("cannot remove staged lib") }
+        if !harness.run_checked_timeout(compiler, ["run"], proj, 0, false, 60000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "42:21" || !sys.metadata(staged.clone()).is_file {
+            return harness.fail("deleting staged library did not re-stage on next run")
+        }
+
+        // Rebuild libfoo with changed return value (+100 bias, same code/page size!) -> MUST re-stage!
+        if !sys.write_text(proj + "/libfoo.ddr", lib_source(100, true)).ok { return harness.fail("cannot update libfoo.ddr") }
+        if !harness.run_checked_timeout(compiler, ["build", proj + "/libfoo.ddr", "--dylib", "-o", proj_dylib.clone()], proj, 0, false, 60000, &mut out) {
+            return false
+        }
+        if !harness.run_checked_timeout(compiler, ["run"], proj, 0, false, 60000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "142:21" {
+            return harness.fail("rebuilt libfoo was not re-staged (expected 142:21, got: " + out.stdout_text() + ")")
+        }
+
+        // Rebuild libfoo REMOVING foo_compute -> MUST invalidate receipt and fail with E5003 (NOT stale cache hit!)
+        if !sys.write_text(proj + "/libfoo.ddr", lib_source(0, false)).ok { return harness.fail("cannot update libfoo.ddr without compute") }
+        if !harness.run_checked_timeout(compiler, ["build", proj + "/libfoo.ddr", "--dylib", "-o", proj_dylib.clone()], proj, 0, false, 60000, &mut out) {
+            return false
+        }
+        if !harness.run_checked_timeout(compiler, ["run"], proj, 1, false, 60000, &mut out) { return false }
+        if !text.contains(out.stderr_text(), "E5003") || !text.contains(out.stderr_text(), "symbol 'foo_compute' is not exported") {
+            return harness.fail("removing symbol from libfoo did not invalidate receipt with E5003: " + out.stderr_text())
+        }
+
+        // Incremental single-file staging: inode preserved on identical rebuild; switching -L dir_a -> -L dir_b re-stages even for same-size older dylib!
+        sw_dir := work + "/switch_dirs"
+        dir_a := sw_dir + "/dir_a"
+        dir_b := sw_dir + "/dir_b"
+        sw_out := sw_dir + "/out"
+        if !fs.mkdir_all(dir_a).ok || !fs.mkdir_all(dir_b).ok || !fs.mkdir_all(sw_out).ok {
+            return harness.fail("cannot create switch_dirs")
+        }
+        if !sys.write_text(sw_dir + "/lib_a.ddr", lib_source(1, true)).ok ||
+           !sys.write_text(sw_dir + "/lib_b.ddr", lib_source(2, true)).ok ||
+           !sys.write_text(sw_dir + "/app.ddr", app_source()).ok {
+            return harness.fail("cannot write switch_dirs fixtures")
+        }
+        if !harness.run_checked_timeout(compiler, ["build", sw_dir + "/lib_b.ddr", "--dylib", "-o", dir_b + "/" + host_dylib_name("foo")], sw_dir, 0, false, 60000, &mut out) { return false }
+        if !harness.run_checked_timeout(compiler, ["build", sw_dir + "/lib_a.ddr", "--dylib", "-o", dir_a + "/" + host_dylib_name("foo")], sw_dir, 0, false, 60000, &mut out) { return false }
+
+        sw_bin := sw_out + "/app"
+        sw_staged := sw_out + "/" + host_dylib_name("foo")
+        if !harness.run_checked_timeout(compiler, ["build", sw_dir + "/app.ddr", "-L", dir_a.clone(), "-o", sw_bin.clone()], sw_dir, 0, false, 60000, &mut out) { return false }
+        ino1 := sys.metadata(sw_staged.clone()).ino
+        if !harness.run_checked_timeout(compiler, ["build", sw_dir + "/app.ddr", "-L", dir_a.clone(), "-o", sw_bin.clone()], sw_dir, 0, false, 60000, &mut out) { return false }
+        ino2 := sys.metadata(sw_staged.clone()).ino
+        if ino1 != ino2 {
+            return harness.fail("expected incremental rebuild with unchanged lib to preserve staged inode")
+        }
+        if !harness.run_checked_timeout(sw_bin.clone(), [], sw_dir, 0, false, 30000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "43:21" { return harness.fail("expected 43:21 from dir_a, got: " + out.stdout_text()) }
+
+        // Switch to dir_b (built BEFORE dir_a and identical page-aligned size!)
+        if !harness.run_checked_timeout(compiler, ["build", sw_dir + "/app.ddr", "-L", dir_b.clone(), "-o", sw_bin.clone()], sw_dir, 0, false, 60000, &mut out) { return false }
+        if !harness.run_checked_timeout(sw_bin, [], sw_dir, 0, false, 30000, &mut out) { return false }
+        if text.trim(out.stdout_text()) != "44:21" {
+            return harness.fail("switching -L dir_a -> dir_b left stale staged library (expected 44:21, got: " + out.stdout_text() + ")")
+        }
+    }
+
+    // Per-library stage override: [native] stage = false + [native.libs.foo] stage = true stages foo ONLY, NOT bar!
+    ov_proj := work + "/stage_override_proj"
+    ov_libs := ov_proj + "/libs"
+    if !fs.mkdir_all(ov_libs).ok { return harness.fail("cannot create stage_override_proj dirs") }
+    ov_toml := "name = \"ov-app\"\nversion = \"0.1.0\"\nroot = \"main.ddr\"\n\n" +
+        "[native]\nlib_dirs = [\"libs\"]\nstage = false\n\n" +
+        "[native.libs.foo]\nstage = true\n"
+    ov_main := "capability unsafe\n" +
+        "@link(\"foo\") extern \"C\" { fn foo_compute(a: i64, b: i64) -> i64 }\n" +
+        "@link(\"bar\") extern \"C\" { fn bar_val() -> i64 }\n" +
+        "fn main() { unsafe { _ := foo_compute(1, 2); _ := bar_val() } }\n"
+    bar_src := "capability unsafe\n@export(\"bar_val\") extern \"C\" fn bar_val() -> i64 { 99 }\n"
+    if !sys.write_text(ov_proj + "/dunder.toml", ov_toml).ok ||
+       !sys.write_text(ov_proj + "/main.ddr", ov_main).ok ||
+       !sys.write_text(ov_proj + "/libfoo.ddr", lib_source(0, true)).ok ||
+       !sys.write_text(ov_proj + "/libbar.ddr", bar_src).ok {
+        return harness.fail("cannot write stage_override_proj fixtures")
+    }
+    if !harness.run_checked_timeout(compiler, ["build", ov_proj + "/libfoo.ddr", "--dylib", "-o", ov_libs + "/" + host_dylib_name("foo")], ov_proj, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build", ov_proj + "/libbar.ddr", "--dylib", "-o", ov_libs + "/" + host_dylib_name("bar")], ov_proj, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build"], ov_proj, 0, false, 60000, &mut out) { return false }
+    ov_build := ov_proj + "/build/" + host_target_name()
+    if !sys.metadata(ov_build + "/" + host_dylib_name("foo")).is_file {
+        return harness.fail("expected [native.libs.foo] stage = true to override [native] stage = false")
+    }
+    if sys.metadata(ov_build + "/" + host_dylib_name("bar")).ok {
+        return harness.fail("expected bar to stay unstaged under [native] stage = false")
+    }
+
+    // Dylib-linking-dylib: auto-RPATH uses @loader_path on macOS and $ORIGIN on Linux, staging transitive libfoo next to libmid!
+    if !target_is("windows") {
+        mid_dir := work + "/dylib_chain"
+        mid_out := mid_dir + "/out"
+        if !fs.mkdir_all(mid_out).ok { return harness.fail("cannot create dylib_chain dirs") }
+        mid_src := "capability unsafe\n" +
+            "@link(\"foo\") extern \"C\" { fn foo_compute(a: i64, b: i64) -> i64 }\n" +
+            "@export(\"mid_call\") extern \"C\" fn mid_call(x: i64) -> i64 { unsafe { foo_compute(x, 7) } }\n"
+        if !sys.write_text(mid_dir + "/mid.ddr", mid_src).ok { return harness.fail("cannot write mid.ddr") }
+        mid_dy := mid_out + "/" + host_dylib_name("mid")
+        if !harness.run_checked_timeout(compiler, ["build", mid_dir + "/mid.ddr", "--dylib", "-L", ov_libs.clone(), "-o", mid_dy.clone()], mid_dir, 0, false, 60000, &mut out) {
+            return false
+        }
+        if !sys.metadata(mid_out + "/" + host_dylib_name("foo")).is_file {
+            return harness.fail("expected transitive libfoo staged next to libmid")
+        }
+        mid_bytes := sys.read_u8(mid_dy)
+        if !mid_bytes.ok || mid_bytes.value.len < 64 { return harness.fail("cannot read libmid") }
+        if target_is("macos") {
+            if !macho_has_cmd_str(&mid_bytes.value, 2147483676, 8, "@loader_path") {
+                return harness.fail("expected @loader_path LC_RPATH on macOS dylib linking another local dylib")
+            }
+        } else {
+            if elf_runpath(&mid_bytes.value) != "$ORIGIN" {
+                return harness.fail("expected $ORIGIN DT_RUNPATH on Linux dylib linking another local dylib")
+            }
+        }
+    }
+    true
+}
+
+fn check_macos_app_bundle_staging(compiler: string, work: string) -> bool {
+    // (f) macOS --app bundle staging: staged into Contents/Frameworks/ with @executable_path/../Frameworks rpath!
+    root := work + "/app_bundle"
+    mac_libs := root + "/libs"
+    out_dir := root + "/out"
+    if !fs.mkdir_all(mac_libs).ok || !fs.mkdir_all(out_dir).ok {
+        return harness.fail("cannot create app_bundle dirs")
+    }
+    lib_src := root + "/libfoo.ddr"
+    app_src := root + "/app.ddr"
+    if !sys.write_text(lib_src, lib_source(0, true)).ok ||
+       !sys.write_text(app_src, app_source()).ok {
+        return harness.fail("cannot write app_bundle fixtures")
+    }
+
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["build", lib_src, "--target", "arm64-macos", "--dylib", "-o", mac_libs + "/libfoo.dylib"], root, 0, false, 60000, &mut out) {
+        return false
+    }
+    bundle_path := out_dir + "/Demo.app"
+    if !harness.run_checked_timeout(compiler, ["build", app_src, "--target", "arm64-macos", "--app", "-L", mac_libs, "-o", bundle_path.clone()], root, 0, false, 60000, &mut out) {
+        return false
+    }
+
+    fw_dylib := bundle_path + "/Contents/Frameworks/libfoo.dylib"
+    if !sys.metadata(fw_dylib).is_file {
+        return harness.fail("expected staged dylib inside Demo.app/Contents/Frameworks/libfoo.dylib")
+    }
+    if sys.metadata(out_dir + "/libfoo.dylib").ok {
+        return harness.fail("--app unexpectedly staged loose libfoo.dylib outside Demo.app")
+    }
+    exe_path := bundle_path + "/Contents/MacOS/Demo"
+    exe_bytes := sys.read_u8(exe_path.clone())
+    if !exe_bytes.ok || exe_bytes.value.len < 64 { return harness.fail("cannot read Demo.app executable") }
+    if !macho_has_cmd_str(&exe_bytes.value, 2147483676, 8, "@executable_path/../Frameworks") {
+        return harness.fail("Demo.app executable missing LC_RPATH @executable_path/../Frameworks")
+    }
+    if !macho_has_cmd_str(&exe_bytes.value, 12, 8, "@rpath/libfoo.dylib") {
+        return harness.fail("Demo.app executable missing LC_LOAD_DYLIB @rpath/libfoo.dylib")
+    }
+
+    if target_is("macos") {
+        if !harness.run_checked_timeout("/usr/bin/codesign", ["--verify", "--strict", bundle_path], root, 0, false, 30000, &mut out) {
+            return false
+        }
+        if !harness.run_checked_timeout(exe_path, [], root, 0, false, 30000, &mut out) {
+            return false
+        }
+        if text.trim(out.stdout_text()) != "42:21" {
+            return harness.fail("unexpected Demo.app output: " + out.stdout_text())
+        }
+
+        // Regression (#15/#16): dylib with @rpath/subdir/libsub.dylib LC_ID_DYLIB must emit flat @rpath/libsub.dylib when staged
+        sub_dir := work + "/subdir_install_name"
+        sub_libs := sub_dir + "/libs"
+        sub_out := sub_dir + "/out"
+        if !fs.mkdir_all(sub_libs).ok || !fs.mkdir_all(sub_out).ok {
+            return harness.fail("cannot create subdir_install_name dirs")
+        }
+        if !sys.write_text(sub_dir + "/sub.c", "#include <stdint.h>\nint64_t sub_val(int64_t x) { return x + 700; }\n").ok ||
+           !sys.write_text(sub_dir + "/app.ddr", "capability unsafe\n@link(\"sub\") extern \"C\" { fn sub_val(x: i64) -> i64 }\nfn main() { unsafe { print(sub_val(77)) } }\n").ok {
+            return harness.fail("cannot write subdir_install_name fixtures")
+        }
+        if !harness.run_checked_timeout("/usr/bin/clang", ["-dynamiclib", "-Wl,-install_name,@rpath/subdir/libsub.dylib", sub_dir + "/sub.c", "-o", sub_libs + "/libsub.dylib"], sub_dir, 0, false, 60000, &mut out) {
+            return false
+        }
+        sub_exe := sub_out + "/app"
+        if !harness.run_checked_timeout(compiler, ["build", sub_dir + "/app.ddr", "-L", sub_libs, "-o", sub_exe.clone()], sub_dir, 0, false, 60000, &mut out) {
+            return false
+        }
+        sub_bytes := sys.read_u8(sub_exe.clone())
+        if !sub_bytes.ok || !macho_has_cmd_str(&sub_bytes.value, 12, 8, "@rpath/libsub.dylib") {
+            return harness.fail("expected flat LC_LOAD_DYLIB @rpath/libsub.dylib for subdir install_name dylib")
+        }
+        if !harness.run_checked_timeout(sub_exe, [], sub_dir, 0, false, 30000, &mut out) {
+            return false
+        }
+        if text.trim(out.stdout_text()) != "777" {
+            return harness.fail("unexpected subdir install_name output: " + out.stdout_text())
+        }
+    }
+    true
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    if cli.extra_args.len > 0 { _ := sys.eprint("unexpected argument: " + cli.extra_args[0]); return 2 }
+
+    tmp := fs.temp_dir("dunder-native-linking-")
+    if !tmp.ok { _ := sys.eprint("temp_dir failed"); return 1 }
+    work := tmp.value
+    defer { _ := fs.remove_all(work) }
+
+    if !check_host_linking_and_diagnostics(cli.compiler, work) { return 1 }
+    if !check_cross_arch_and_staging(cli.compiler, work) { return 1 }
+    if !check_manifest_incremental_and_switching(cli.compiler, work) { return 1 }
+    if !check_macos_app_bundle_staging(cli.compiler, work) { return 1 }
+
+    print("PASS fast native linking, compile-time verification, auto-RPATH, cross-staging, and app bundle staging")
+    0
+}

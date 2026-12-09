@@ -72,8 +72,20 @@ linking):
 sqlite = { path = "../dunder/packages/sqlite", capabilities = ["filesystem", "unsafe"], native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"] }
 ```
 
-See [FFI and manifest policy](ffi.md) for the `[native]`, `[native.libs.*]`,
-`[target.<target>.native]`, and `[app]` sections.
+Projects that link local native shared libraries can also list search
+directories under `[native]` (resolved relative to `dunder.toml`) so `dunder build`,
+`dunder run`, `dunder check`, and `dunder test` verify exports at compile time
+and stage libraries automatically without manual `--rpath` flags:
+
+```toml
+[native]
+lib_dirs = ["libs"]
+stage = true
+```
+
+See [FFI and manifest policy](ffi.md) for the full `[native]`, `[native.libs.*]`,
+`[target.<target>.native]`, and `[app]` sections as well as `-L` / `--lib-dir`,
+`--link`, and `--no-stage`.
 
 ## Selecting a Git version
 

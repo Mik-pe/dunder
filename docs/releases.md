@@ -1,5 +1,53 @@
 # Distributing Dunder
 
+## Dunder 2.3
+
+### 2.3.0
+
+`2.3.0` adds zero-toolchain **fast local native shared-library linking** with
+O(1) windowed binary inspection, compile-time target and symbol verification,
+automatic `rpath` injection, O(1) build-ID build receipts, and kernel
+Copy-on-Write staging across macOS, Linux, Windows, iOS, and Android:
+
+- **Ergonomic CLI & `dunder.toml` native linking (`cli.ddr`, `manifest.ddr`, `driver.ddr`)**:
+  - Added `-L <dir>` / `--lib-dir <dir>` (repeatable; accepts `-L=<dir>`,
+    `-L<dir>`, `--lib-dir=<dir>`), `--link <path>` (repeatable), and
+    `--no-stage` across `build`, `run`, `check`, `test`, `build-tests`, and
+    `install`.
+  - Added `[native]` / `[target.<t>.native]` `lib_dirs = [...]` and
+    `stage = true|false`, plus per-library `[native.libs.<key>]` `stage`
+    overrides resolved relative to `dunder.toml` (preserving `@rpath`,
+    `@loader_path`, `@executable_path`, and `$ORIGIN` loader paths).
+- **Sans-I/O O(1) windowed shared-library inspector (`selfhost/backend/link_inspect.ddr`)**:
+  - Reads only headers and exact export/metadata ranges (bounded by 32 MiB
+    window caps and 64-bit offsets; never reads `__TEXT`, `__DATA`, or
+    `__DWARF`, keeping peak RSS ~6 MB even on 50+ MB libraries).
+  - Supports **Mach-O** (thin 64-bit & Universal/Fat 32/64-bit, `LC_ID_DYLIB`,
+    `LC_UUID`, `LC_DYLD_EXPORTS_TRIE` / `LC_DYLD_INFO` radix trie lookup,
+    `LC_SYMTAB` fallback, and `LC_REEXPORT_DYLIB` umbrella detection), **ELF64**
+    (program-header-only so stripped `.so` files work, `DT_SONAME`, `PT_NOTE`
+    `NT_GNU_BUILD_ID`, `DT_GNU_HASH` + Bloom filter, SysV `DT_HASH`, and
+    visibility-checked `.dynsym` fallback), and **PE32+ DLLs** (section-mapped
+    Export Directory binary search including forwarders, plus CodeView `RSDS`
+    debug GUID extraction).
+- **Compile-time verification, auto-RPATH, O(1) receipts & kernel CoW staging (`native_link.ddr`, `bundle.ddr`, `modules.ddr`, `build_receipt.ddr`)**:
+  - Zero-cost fast path for pure Dunder and standard system libraries (0 disk
+    I/O).
+  - Rejects architecture/format mismatches and missing non-weak symbols at
+    compile time during both `dunder build` and `dunder check` (`E5003` with
+    bounded Damerau-Levenshtein `"did you mean ...?"` suggestions, respecting
+    `@weak` imports and Mach-O umbrella re-exports).
+  - Automatically stages resolved local shared libraries next to outputs — or
+    into `Contents/Frameworks/` (macOS) / `Frameworks/` (iOS) before code
+    signing for `--app` bundles — and injects deduplicated runtime search paths
+    (`@executable_path`, `@loader_path`, `@executable_path/../Frameworks`,
+    `@executable_path/Frameworks`, or `$ORIGIN`).
+  - Uses kernel zero-copy Copy-on-Write staging (`clonefile` on macOS APFS,
+    libc-free `FICLONE` ioctl + `copy_file_range` on Linux, and bounded 64 KiB
+    streaming fallbacks) with O(1) build-ID / exact-byte no-op skipping and
+    `kind == 5` O(1) build-receipt validation so rebuilding or swapping libraries
+    invalidates receipts and re-stages immediately.
+
 ## Dunder 2.2
 
 ### 2.2.0

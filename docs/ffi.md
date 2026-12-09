@@ -672,10 +672,13 @@ root = "src/main.ddr"
 gfx = { path = "../gfx", capabilities = ["unsafe"], native_libs = ["metal", "objc", "vulkan", "d3d12", "dxgi"] }
 
 [native]
+lib_dirs = ["libs"]
 rpath = ["$ORIGIN/../lib"]
+stage = true
 
 [native.libs.vulkan]
 weak = false
+stage = true
 
 [target.arm64-macos.native]
 rpath = ["@executable_path/../Frameworks"]
@@ -709,8 +712,10 @@ Summary of schema fields:
 | --- | --- | --- |
 | `[dependencies.<name>].native_libs` | `[]string` (default `[]`) | Allowed logical library keys or `["*"]`. |
 | `[native].rpath` / `[target.<t>.native].rpath` | `[]string` | Paths for `LC_RPATH` (Mach-O) or `DT_RUNPATH` (ELF64). |
+| `[native].lib_dirs` / `[target.<t>.native].lib_dirs` | `[]string` | Local shared-library search directories (relative to `dunder.toml` unless absolute), merged root → family → exact target. |
+| `[native].stage` / `[target.<t>.native].stage` | `bool` (default `true`) | Controls whether resolved local shared libraries are automatically copied next to the output binary (or into `Frameworks/` for `--app`) with auto-RPATH. |
 | `[native].libc` / `[target.<t>.native].libc` | `"glibc"` \| `"musl"` \| `"bionic"` | Linux selects dynamic linker and libc SONAME (default `"glibc"`). `"bionic"` is Android's default and may be specified in Android's target section. |
-| `[native.libs.<key>]` / `[target.<t>.native.libs.<key>]` | Table | Overrides the key `<key>` with fields `path`, `framework`, `soname`, `dll` (strings) as well as `weak`, `delay` (booleans). |
+| `[native.libs.<key>]` / `[target.<t>.native.libs.<key>]` | Table | Overrides the key `<key>` with fields `path`, `framework`, `soname`, `dll` (strings) as well as `weak`, `delay`, `stage` (booleans). Per-library `stage` overrides `[native].stage` unless `--no-stage` is passed. |
 | `[app].subsystem` | `"console"` \| `"gui"` | Windows PE32+ subsystem (`CUI = 3` default, `GUI = 2`). |
 | `[app].dpi_aware` | `bool` | Embeds `PerMonitorV2` DPI awareness in the Windows `.rsrc` manifest. |
 | `[app].utf8` | `bool` | Embeds `<activeCodePage>UTF-8</activeCodePage>` in the Windows `.rsrc` manifest. |
@@ -730,10 +735,46 @@ Summary of schema fields:
 - `--subsystem console|gui` — selects the Windows PE32+ subsystem.
 - `--rpath <path>` — adds an `LC_RPATH`/`DT_RUNPATH` entry (repeatable).
 - `--libc gnu|musl` — selects the Linux libc ABI and `PT_INTERP`.
+- `-L <dir>` / `--lib-dir <dir>` — adds a local shared-library search directory (repeatable; also accepts `-L=<dir>`, `-L<dir>`, `--lib-dir=<dir>`).
+- `--link <path>` — explicitly links, verifies, and stages a local shared library (`.dylib`, `.so`, or `.dll`; repeatable).
+- `--no-stage` — verifies local shared libraries at compile time without copying them next to the output or adding automatic RPATH entries.
 
-All `[native]`, `[app]`, `native_libs`, and CLI linking settings are included in
-the build receipt (`build_receipt`) so that a changed link or packaging choice
+All `[native]`, `[app]`, `native_libs`, and CLI linking settings — plus the
+contents of resolved and staged local libraries — are included in the build
+receipt (`build_receipt`) so that a changed link choice or rebuilt library
 always invalidates a previously cached build.
+
+#### Local shared-library verification, auto-RPATH, and staging
+
+For pure Dunder programs and standard OS libraries, local library inspection is
+skipped with zero disk I/O. When `-L` / `--lib-dir`, `--link`, `[native].lib_dirs`,
+or a local file path in `@link(...)` / `[native.libs.<key>]` is present, the
+compiler resolves each reachable external library in priority order:
+
+1. Explicit `--link <path>` (matched by filename, SONAME/install name, or normalized stem such as `libfoo.dylib` / `libfoo.so.1` / `foo.dll` → `foo`).
+2. `[native.libs.<key>]` override pointing to an existing local file (relative to `dunder.toml`).
+3. Direct local path in `@link("./libfoo.dylib")` / `@link("libs/foo.dll")`.
+4. Search directories (`-L` / `--lib-dir`, followed by `[native].lib_dirs`).
+
+Each resolved library is inspected directly in-process without external tools
+(Mach-O thin 64-bit and Universal/Fat export trie + symtab fallback; ELF64
+program-header-only `DT_GNU_HASH` / `DT_HASH`, working on stripped `.so` files;
+PE32+ `AddressOfNames` binary search):
+
+- **Compile-time target & export checks (`E5003`)**: Architecture/format
+  mismatches (e.g., an `x86_64` Linux `.so` linked into an `arm64-linux` build,
+  or a Mach-O `.dylib` linked into an `x86_64-windows` build) and missing
+  non-weak symbols are rejected during both `dunder build` and `dunder check`
+  with `"did you mean ...?"` suggestions (Mach-O umbrella re-exports and `@weak`
+  imports are respected).
+- **Automatic staging & RPATH**: Unless `--no-stage`, `stage = false`, or
+  `--staticlib` is active, resolved local libraries are atomically staged next
+  to the output binary — or into `Contents/Frameworks/` (macOS) / `Frameworks/`
+  (iOS) before code signing for `--app` bundles — and the matching RPATH
+  (`@executable_path`, `@loader_path` for dylibs, `@executable_path/../Frameworks`
+  or `@executable_path/Frameworks` for `--app`, and `$ORIGIN` on Linux/Android)
+  is automatically added without duplicates. Unchanged byte-identical staged
+  libraries are skipped in place on rebuilds without rewriting.
 
 ### 4.2 Built-in logical library registry
 
@@ -871,9 +912,14 @@ extern "C" fn mylib_compute(x: i64) -> i64 {
 - **Linking against shared libraries from Dunder**: A bare library name such as
   `@link("mylib")` resolves automatically to `@rpath/libmylib.dylib` on
   macOS/iOS, `libmylib.so` on Linux/Android, and `mylib.dll` on Windows
-  (matching `dunder build --dylib` output). On Windows, `@link("mylib.dll", delay = true)`
-  emits position-independent delay-load thunks (`LoadLibraryA` + `GetProcAddress`)
-  that resolve lazily on first call in both `.exe` and rebased `.dll` images.
+  (matching `dunder build --dylib` output). Pass `-L <dir>`, `--link <path>`, or
+  configure `[native] lib_dirs = [...]` in `dunder.toml` to verify architecture
+  and exports at compile time, inject the platform RPATH automatically, and
+  stage the shared library beside the output (or into `Frameworks/` for `--app`)
+  with zero manual `--rpath` flags or copying. On Windows,
+  `@link("mylib.dll", delay = true)` emits position-independent delay-load
+  thunks (`LoadLibraryA` + `GetProcAddress`) that resolve lazily on first call
+  in both `.exe` and rebased `.dll` images.
 - **Mach-O (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`)**:
   `--staticlib` emits an 8-byte-aligned BSD `ar` archive (`__.SYMDEF SORTED`)
   wrapping an `MH_OBJECT` `.o`. `--dylib` emits an ad hoc-signed `MH_DYLIB`

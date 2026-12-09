@@ -66,7 +66,8 @@ the file to the target platform to run it there (or `dunder flash` for ESP32).
 targets. The `-g` / `--debug` flag (supported for `build`, `run`, and `install`)
 emits DWARF v4 debug information and symbol tables for macOS and Linux. For
 fine-grained binary control, `--subsystem console|gui` (Windows),
-`--rpath <path>` (Darwin/Linux), and `--libc gnu|musl` (Linux) are also
+`--rpath <path>` (Darwin/Linux), `--libc gnu|musl` (Linux), `-L` / `--lib-dir <dir>`,
+`--link <path>`, and `--no-stage` (local shared-library verification and staging) are also
 available. `dunder lsp` starts a JSON-RPC language server over standard streams.
 x86-64/macOS is not yet an execution target.
 
@@ -107,12 +108,17 @@ Library builds require at least one `@export("...") extern "C"` (or
 receive external linkage; all internal Dunder functions and runtime helpers
 stay local/hidden, so multiple Dunder static libraries can be linked into the
 same host binary without symbol collisions. Another Dunder program can link
-against a built shared library cross-platform with `@link("<name>")` (which
-resolves to `@rpath/lib<name>.dylib`, `lib<name>.so`, or `<name>.dll`, plus
-`--rpath @executable_path` / `--rpath '$ORIGIN'` on Darwin/Linux). Library
-builds use the host allocator (`calloc`/`free` on POSIX/Darwin,
-`HeapAlloc`/`HeapFree` on Windows) so allocations do not leak per-call arena
-slabs across C calls.
+against a built shared library cross-platform with `@link("<name>")` plus
+`-L <dir>`, `--link <path>`, or `[native] lib_dirs = [...]` in `dunder.toml` —
+with zero manual `--rpath` flags or file copying. The compiler verifies the
+library's target architecture and exported symbols at compile time (including
+during cross-compilation, reporting `E5003` with suggestions on mismatches),
+injects the appropriate runtime search path (`@executable_path`, `@loader_path`,
+`@executable_path/../Frameworks`, or `$ORIGIN`), and stages the library next to
+the output binary (or inside `Contents/Frameworks/` for `--app` bundles; pass
+`--no-stage` or `stage = false` to opt out). Library builds use the host
+allocator (`calloc`/`free` on POSIX/Darwin, `HeapAlloc`/`HeapFree` on Windows)
+so allocations do not leak per-call arena slabs across C calls.
 
 ## WebAssembly
 

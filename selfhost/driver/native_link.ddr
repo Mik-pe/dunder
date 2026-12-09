@@ -1,0 +1,1797 @@
+capability filesystem, unsafe
+
+import build_receipt
+import cache_io
+import cli
+import manifest
+import modules
+import paths
+import ..backend.elf
+import ..backend.imports
+import ..backend.link_inspect as link_inspect
+import ..backend.macho
+import ..backend.pe
+import ..frontend.diagnostics as diag
+import ..hir.hir_body as hb
+import ..hir.hir_types as ht
+import ..mir2.mir_body as mb
+import ..target as targets
+import std.bytes as bytes
+import std.fs as fs
+import std.io as io
+import std.text as text
+import sys
+
+@link(macos = "c")
+extern "C" {
+    @link_name("clonefile")
+    fn macos_clonefile(src: ptr, dst: ptr, flags: u32) -> i32
+}
+
+const SMALL_LIB_BYTES: i64 = 65536
+const STREAM_EQ_LIMIT_BYTES: i64 = 262144
+const HEADER_READ_BYTES: i32 = 65536
+const MAX_WINDOW_BYTES: i32 = 33554432
+const COPY_CHUNK_BYTES: i32 = 65536
+const LINUX_SYS_IOCTL: i64 = 29
+const LINUX_SYS_COPY_FILE_RANGE: i64 = 285
+const LINUX_FICLONE: i64 = 1074041865 // 0x40049409
+
+pub struct StagedLib {
+    src_path: string,
+    staged_name: string,
+    file_size: i64,
+    mtime: i64,
+    build_id: string,
+    content_hash: string,
+    stamp: string,
+    small_raw: []u8,
+}
+
+pub struct LinkPlan {
+    ok: bool,
+    error: string,
+    diagnostics: []diag.Diagnostic,
+    staged: []StagedLib,
+    auto_rpath: string,
+}
+
+pub fn empty_plan() -> LinkPlan {
+    LinkPlan {
+        ok: true,
+        error: "",
+        diagnostics: [],
+        staged: [],
+        auto_rpath: "",
+    }
+}
+
+struct ReachableImport {
+    raw_lib: string,
+    sym_name: string,
+    weak: bool,
+    delay: bool,
+    is_data: bool,
+    file_id: i32,
+    span_start: i32,
+    span_end: i32,
+}
+
+struct CachedLib {
+    path: string,
+    canon_key: string,
+    head: []u8,
+    windows: []link_inspect.SliceWindow,
+    insp: link_inspect.InspectedLib,
+    file_size: i64,
+    mtime: i64,
+    content_hash: string,
+    stamp: string,
+    is_small_full: bool,
+    probe_error: string,
+    arch_checked: bool,
+    arch_ok: bool,
+}
+
+struct InspectCache {
+    entries: []CachedLib,
+    by_canon: Map<string, i32>,
+}
+
+fn new_inspect_cache() -> InspectCache {
+    InspectCache {
+        entries: [],
+        by_canon: Map<string, i32>::new(),
+    }
+}
+
+// =========================================================================
+// Path, Name Normalization & Standard Library Classification Helpers
+// =========================================================================
+
+fn lower_ascii(value: string) -> string {
+    mut has_upper := false
+    for i in 0..value.len {
+        b := value[i]
+        if b >= 65 && b <= 90 { has_upper = true; break }
+    }
+    if !has_upper { return value.clone() }
+    mut out: []u8 = []
+    out.reserve(value.len)
+    for i in 0..value.len {
+        b := value[i]
+        if b >= 65 && b <= 90 { out.push(b + u8(32)) }
+        else { out.push(b) }
+    }
+    sys.decode_u8(&out).value
+}
+
+fn ends_with_ci(value: string, suffix_lower: string) -> bool {
+    if value.len < suffix_lower.len { return false }
+    start := value.len - suffix_lower.len
+    for i in 0..suffix_lower.len {
+        mut a := value[start + i]
+        if a >= 65 && a <= 90 { a = a + u8(32) }
+        if a != suffix_lower[i] { return false }
+    }
+    true
+}
+
+fn eq_str(a: string, b: string, ci: bool) -> bool {
+    if !ci { return a == b }
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        mut ca := a[i]
+        mut cb := b[i]
+        if ca >= 65 && ca <= 90 { ca = ca + u8(32) }
+        if cb >= 65 && cb <= 90 { cb = cb + u8(32) }
+        if ca != cb { return false }
+    }
+    true
+}
+
+fn has_dot(value: string) -> bool {
+    for i in 0..value.len {
+        if value[i] == 46 { return true }
+    }
+    false
+}
+
+fn has_slash(value: string) -> bool {
+    for i in 0..value.len {
+        if value[i] == 47 || value[i] == 92 { return true }
+    }
+    false
+}
+
+fn file_basename(p: string) -> string {
+    mut end := p.len
+    while end > 1 && (p[end - 1] == 47 || p[end - 1] == 92) { end -= 1 }
+    mut start := 0
+    for i in 0..end {
+        if p[i] == 47 || p[i] == 92 { start = i + 1 }
+    }
+    p[start..end]
+}
+
+fn find_so_suffix(name: string) -> i32 {
+    if name.len < 3 { return -1 }
+    for i in 0..(name.len - 2) {
+        if name[i] == 46 && name[i + 1] == 115 && name[i + 2] == 111 {
+            if i + 3 == name.len || name[i + 3] == 46 { return i }
+        }
+    }
+    -1
+}
+
+fn strip_trailing_numeric_dots(s: string) -> string {
+    mut end := s.len
+    while end > 0 {
+        mut dot := -1
+        mut i := end - 1
+        while i >= 0 {
+            if s[i] == 46 { dot = i; break }
+            i -= 1
+        }
+        if dot <= 0 || dot + 1 >= end { break }
+        mut all_digits := true
+        for k in (dot + 1)..end {
+            if s[k] < 48 || s[k] > 57 { all_digits = false; break }
+        }
+        if !all_digits { break }
+        end = dot
+    }
+    s[0..end]
+}
+
+fn normalized_lib_stem(filename: string) -> (string, string, string) {
+    base := file_basename(filename)
+    mut full := base.clone()
+    so_pos := find_so_suffix(base)
+    if so_pos > 0 {
+        full = base[0..so_pos]
+    } else if ends_with_ci(base, ".dylib") && base.len > 6 {
+        full = base[0..(base.len - 6)]
+    } else if ends_with_ci(base, ".dll") && base.len > 4 {
+        full = base[0..(base.len - 4)]
+    }
+    unver := strip_trailing_numeric_dots(full.clone())
+    bare := if full.len > 3 && text.starts_with(full, "lib") { full[3..full.len] } else { full.clone() }
+    unver_bare := if unver.len > 3 && text.starts_with(unver, "lib") { unver[3..unver.len] } else { unver.clone() }
+    (full, bare, unver_bare)
+}
+
+pub fn lib_matches_key(link_path: string, soname: string, raw_lib: string, platform: i32) -> bool {
+    ci := platform == targets.WINDOWS
+    if eq_str(link_path, raw_lib, ci) { return true }
+    base := file_basename(link_path)
+    if eq_str(base, raw_lib, ci) { return true }
+    if soname != "" {
+        if eq_str(soname, raw_lib, ci) || eq_str(file_basename(soname), raw_lib, ci) { return true }
+    }
+    (full, bare, unver_bare) := normalized_lib_stem(base.clone())
+    if eq_str(full, raw_lib, ci) || eq_str(bare, raw_lib, ci) || eq_str(unver_bare, raw_lib, ci) {
+        return true
+    }
+    if has_slash(raw_lib) || has_dot(raw_lib) {
+        raw_base := file_basename(raw_lib)
+        if eq_str(base, raw_base, ci) { return true }
+    }
+    false
+}
+
+fn looks_like_local_path(raw: string) -> bool {
+    if raw == "" { return false }
+    if text.starts_with(raw, "@") || text.starts_with(raw, "$") || text.starts_with(raw, "framework:") {
+        return false
+    }
+    if has_slash(raw) { return true }
+    if ends_with_ci(raw, ".dylib") || ends_with_ci(raw, ".dll") { return true }
+    find_so_suffix(raw) > 0
+}
+
+fn is_system_dir_path(p: string) -> bool {
+    text.starts_with(p, "/System/Library/") || text.starts_with(p, "/usr/lib/") ||
+        text.starts_with(p, "/usr/lib64/") || text.starts_with(p, "/lib/") ||
+        text.starts_with(p, "/lib64/")
+}
+
+fn is_standard_system_lib(raw: string, platform: i32) -> bool {
+    if raw == "" || raw == "__missing_link" { return true }
+    if text.starts_with(raw, "framework:") { return true }
+    if raw == "c" || raw == "dl" || raw == "m" || raw == "pthread" || raw == "ucrt" {
+        return true
+    }
+    if targets.is_darwin(platform) {
+        return raw == "objc" || raw == "metal" || raw == "appkit" || raw == "cocoa" ||
+            raw == "uikit" || raw == "foundation" || raw == "quartzcore" ||
+            raw == "coregraphics" || raw == "corevideo"
+    }
+    if platform == targets.WINDOWS {
+        k := lower_ascii(raw)
+        return k == "c" || k == "msvcrt" || k == "ucrt" || k == "m" || k == "kernel32" ||
+            k == "dl" || k == "pthread" || k == "user32" || k == "gdi32" || k == "ole32" ||
+            k == "ws2_32" || k == "d3d12" || k == "dxgi" || k == "d3dcompiler" ||
+            k == "advapi32" || k == "shell32"
+    }
+    if targets.is_android(platform) {
+        return raw == "android" || raw == "log" || raw == "EGL" || raw == "GLESv2" ||
+            raw == "GLESv3" || raw == "jnigraphics" || raw == "mediandk" || raw == "aaudio"
+    }
+    false
+}
+
+fn effective_manifest_dir(options: &cli.Options) -> string {
+    if options.manifest_dir != "" { return options.manifest_dir.clone() }
+    if options.deps.pkg_dirs.len > 0 { return options.deps.pkg_dirs[0].clone() }
+    ""
+}
+
+fn resolve_active_manifest_overrides(entries: &[]manifest.NativeLibOverride, platform: i32) -> []manifest.NativeLibOverride {
+    mut keys: []string = []
+    mut best_idx: []i32 = []
+    mut best_prio: []i32 = []
+    for i in 0..entries.len {
+        entry := &entries[i]
+        if !manifest.target_key_matches(platform, entry.target) { continue }
+        prio := manifest.target_key_priority(entry.target)
+        mut found := -1
+        for k in 0..keys.len {
+            if keys[k] == entry.key { found = k; break }
+        }
+        if found < 0 {
+            keys.push(entry.key.clone())
+            best_idx.push(i)
+            best_prio.push(prio)
+        } else if prio >= best_prio[found] {
+            best_idx[found] = i
+            best_prio[found] = prio
+        }
+    }
+    mut out: []manifest.NativeLibOverride = []
+    out.reserve(best_idx.len)
+    for idx in &best_idx {
+        out.push(entries[idx].clone())
+    }
+    out
+}
+
+fn find_manifest_override(overrides: &[]manifest.NativeLibOverride, key: string) -> i32 {
+    for i in 0..overrides.len {
+        if overrides[i].key == key { return i }
+    }
+    -1
+}
+
+fn override_has_local_candidate(ov: &manifest.NativeLibOverride, platform: i32) -> bool {
+    if targets.is_darwin(platform) && ov.framework != "" { return false }
+    if ov.path != "" && !manifest.is_loader_relative_path(ov.path.clone()) { return true }
+    if platform == targets.WINDOWS && ov.dll != "" && !manifest.is_loader_relative_path(ov.dll.clone()) { return true }
+    if (targets.is_linux(platform) || targets.is_android(platform)) && ov.soname != "" &&
+        !manifest.is_loader_relative_path(ov.soname.clone()) {
+        return true
+    }
+    false
+}
+
+fn resolve_override_local_file(ov: &manifest.NativeLibOverride, mdir: string, platform: i32) -> string {
+    if targets.is_darwin(platform) && ov.framework != "" { return "" }
+    if ov.path != "" && !manifest.is_loader_relative_path(ov.path.clone()) {
+        cand := manifest.resolve_manifest_path(mdir.clone(), ov.path.clone())
+        if sys.metadata(cand.clone()).is_file { return cand }
+    }
+    if platform == targets.WINDOWS && ov.dll != "" && !manifest.is_loader_relative_path(ov.dll.clone()) {
+        cand := manifest.resolve_manifest_path(mdir.clone(), ov.dll.clone())
+        if sys.metadata(cand.clone()).is_file { return cand }
+    }
+    if (targets.is_linux(platform) || targets.is_android(platform)) && ov.soname != "" &&
+        !manifest.is_loader_relative_path(ov.soname.clone()) {
+        cand := manifest.resolve_manifest_path(mdir.clone(), ov.soname.clone())
+        if sys.metadata(cand.clone()).is_file { return cand }
+    }
+    ""
+}
+
+fn override_probe_basename(ov: &manifest.NativeLibOverride, platform: i32) -> string {
+    if targets.is_darwin(platform) {
+        if ov.framework != "" { return "" }
+        if ov.path != "" { return file_basename(ov.path.clone()) }
+        return ""
+    }
+    if platform == targets.WINDOWS {
+        if ov.dll != "" { return file_basename(ov.dll.clone()) }
+        if ov.path != "" { return file_basename(ov.path.clone()) }
+        return ""
+    }
+    if ov.soname != "" { return file_basename(ov.soname.clone()) }
+    if ov.path != "" { return file_basename(ov.path.clone()) }
+    ""
+}
+
+fn has_any_fast_candidate(prog: &hb.HirProgram, options: &cli.Options, platform: i32,
+    active_ovs: &[]manifest.NativeLibOverride) -> bool {
+    if options.link_libs.len > 0 { return true }
+    has_dirs := options.lib_dirs.len > 0 || options.native_config.lib_dirs.len > 0
+    for i in 0..prog.fns.len {
+        f := &prog.fns[i]
+        if !f.is_extern { continue }
+        lib := f.extern_lib.clone()
+        if lib == "" || lib == "__missing_link" { continue }
+        ov_idx := find_manifest_override(&active_ovs, lib.clone())
+        if ov_idx >= 0 && override_has_local_candidate(&active_ovs[ov_idx], platform) { return true }
+        if !is_standard_system_lib(lib.clone(), platform) {
+            if has_dirs || looks_like_local_path(lib) { return true }
+        }
+    }
+    for i in 0..prog.extern_statics.len {
+        es := &prog.extern_statics[i]
+        lib := es.extern_lib.clone()
+        if lib == "" || lib == "__missing_link" { continue }
+        ov_idx := find_manifest_override(&active_ovs, lib.clone())
+        if ov_idx >= 0 && override_has_local_candidate(&active_ovs[ov_idx], platform) { return true }
+        if !is_standard_system_lib(lib.clone(), platform) {
+            if has_dirs || looks_like_local_path(lib) { return true }
+        }
+    }
+    false
+}
+
+// =========================================================================
+// Reachable Extern Collection (MIR2 for build, HIR for check)
+// =========================================================================
+
+fn record_reachable_extern(out: &mut []ReachableImport, seen: &mut Map<string, i32>,
+    raw_lib_in: string, sym_name: string, weak: bool, delay: bool, is_data: bool,
+    file_id: i32, span_start: i32, span_end: i32) {
+    if raw_lib_in == "__missing_link" || sym_name == "" { return }
+    raw_lib := if raw_lib_in != "" { raw_lib_in.clone() } else { "c" }
+    key := raw_lib + "\n" + sym_name
+    existing := seen.get_or(key, -1)
+    if existing >= 0 {
+        if !weak { out[existing].weak = false }
+        if !delay { out[existing].delay = false }
+        return
+    }
+    idx := out.len
+    seen.put(move key, idx)
+    out.push(ReachableImport {
+        raw_lib: move raw_lib,
+        sym_name: sym_name.clone(),
+        weak: weak,
+        delay: delay,
+        is_data: is_data,
+        file_id: file_id,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn record_extern_fn(prog: &hb.HirProgram, fid: i32, out: &mut []ReachableImport, seen: &mut Map<string, i32>) {
+    if fid < 0 || fid >= prog.fns.len { return }
+    hf := &prog.fns[fid]
+    if !hf.is_extern { return }
+    sym := if hf.extern_symbol != "" { hf.extern_symbol.clone() } else { hf.name.clone() }
+    record_reachable_extern(&mut out, &mut seen, hf.extern_lib.clone(), sym, hf.link_weak, hf.link_delay,
+        false, hf.owner_mod, hf.span_start, hf.span_end)
+}
+
+fn record_extern_static(prog: &hb.HirProgram, es_id: i32, out: &mut []ReachableImport, seen: &mut Map<string, i32>) {
+    if es_id < 0 || es_id >= prog.extern_statics.len { return }
+    es := &prog.extern_statics[es_id]
+    sym := if es.extern_symbol != "" { es.extern_symbol.clone() } else { es.name.clone() }
+    record_reachable_extern(&mut out, &mut seen, es.extern_lib.clone(), sym, es.link_weak, es.link_delay,
+        true, es.owner_mod, es.span_start, es.span_end)
+}
+
+fn mark_type_dispose_mir(types: &ht.SealedTypeTable, fn_id_to_bi: &[]i32, ty: i32,
+    visited: &mut []bool, queue: &mut []i32, seen_tys: &mut []bool) {
+    if ty < 0 || ty >= types.entries.len || seen_tys[ty] { return }
+    seen_tys[ty] = true
+    te := &types.entries[ty]
+    dfid := ht.dispose_fn(&types, ty)
+    if dfid >= 0 && dfid < fn_id_to_bi.len {
+        bi := fn_id_to_bi[dfid]
+        if bi >= 0 && !visited[bi] {
+            visited[bi] = true
+            queue.push(bi)
+        }
+    }
+    k := te.kind
+    if k == .Ref || k == .MutRef || k == .Array || k == .FixedArr {
+        mark_type_dispose_mir(&types, &fn_id_to_bi, te.inner_a, &mut visited, &mut queue, &mut seen_tys)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        mi := ht.find_map_inst(&types, ty)
+        mark_type_dispose_mir(&types, &fn_id_to_bi, types.map_insts[mi].key_ty, &mut visited, &mut queue, &mut seen_tys)
+        if !types.map_insts[mi].is_set {
+            mark_type_dispose_mir(&types, &fn_id_to_bi, types.map_insts[mi].val_ty, &mut visited, &mut queue, &mut seen_tys)
+        }
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            mark_type_dispose_mir(&types, &fn_id_to_bi, types.fields[te.inner_a + fi].ty, &mut visited, &mut queue, &mut seen_tys)
+        }
+    } else if k == .Enum {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for pi in 0..v.payload_count {
+                mark_type_dispose_mir(&types, &fn_id_to_bi, types.fields[v.payload_start + pi].ty, &mut visited, &mut queue, &mut seen_tys)
+            }
+        }
+    }
+}
+
+fn collect_reachable_externs_mir(prog: &hb.HirProgram, bodies: &[]mb.MirBody, platform: i32, is_lib: bool) -> []ReachableImport {
+    mut out: []ReachableImport = []
+    mut seen := Map<string, i32>::new()
+    n := bodies.len
+    if n == 0 { return out }
+    types := &prog.types
+    mut max_fid := prog.fns.len
+    for bi in 0..n {
+        if bodies[bi].fn_id + 1 > max_fid { max_fid = bodies[bi].fn_id + 1 }
+    }
+    mut fn_id_to_bi: []i32 = []
+    fn_id_to_bi.reserve(max_fid)
+    for _ in 0..max_fid { fn_id_to_bi.push(-1) }
+    for bi in 0..n {
+        fid := bodies[bi].fn_id
+        if fid >= 0 && fid < max_fid { fn_id_to_bi[fid] = bi }
+    }
+    mut visited: []bool = []
+    visited.reserve(n)
+    for _ in 0..n { visited.push(false) }
+    mut seen_tys: []bool = []
+    seen_tys.reserve(types.entries.len)
+    for _ in 0..types.entries.len { seen_tys.push(false) }
+    mut queue: []i32 = []
+    queue.reserve(n)
+
+    if !is_lib && prog.entry_fn >= 0 && prog.entry_fn < max_fid {
+        ebi := fn_id_to_bi[prog.entry_fn]
+        if ebi >= 0 && !visited[ebi] { visited[ebi] = true; queue.push(ebi) }
+    }
+    if is_lib || targets.is_android(platform) {
+        for fi in 0..prog.fns.len {
+            if prog.fns[fi].export_name != "" && fi < max_fid {
+                ebi := fn_id_to_bi[fi]
+                if ebi >= 0 && !visited[ebi] { visited[ebi] = true; queue.push(ebi) }
+            }
+        }
+    }
+    if queue.len == 0 {
+        for bi in 0..n { visited[bi] = true; queue.push(bi) }
+    } else {
+        for ff in 0..prog.fns.len {
+            hf := &prog.fns[ff]
+            if hf.is_extern || hf.is_generic_template || ff >= max_fid { continue }
+            bi := fn_id_to_bi[ff]
+            if bi < 0 || visited[bi] { continue }
+            nm := &hf.name
+            nlen := nm.len
+            mut tail_start := 0
+            mut k := nlen - 1
+            while k >= 0 {
+                if nm[k] == 58 || nm[k] == 46 { tail_start = k + 1; break }
+                k -= 1
+            }
+            tlen := nlen - tail_start
+            if tlen == 2 || tlen == 3 || tlen == 4 || nlen == 17 {
+                tail := nm[tail_start..nlen]
+                if tail == "eq" || tail == "cmp" || tail == "str" || tail == "hash" || nm[0..nlen] == "format_float_bits" {
+                    visited[bi] = true
+                    queue.push(bi)
+                }
+            }
+        }
+    }
+
+    mut qi := 0
+    while qi < queue.len {
+        b := &bodies[queue[qi]]
+        qi += 1
+        for ci in 0..b.consts.len {
+            c := &b.consts[ci]
+            if c.ext_static_mode == 1 || c.ext_static_mode == 2 {
+                record_extern_static(&prog, i32(c.int_val), &mut out, &mut seen)
+            } else if c.ty >= 0 && c.ty < types.entries.len {
+                ck := types.entries[c.ty].kind
+                if ck == .FnPtr || ck == .ExternFn {
+                    fid := i32(c.int_val)
+                    if fid >= 0 && fid < prog.fns.len {
+                        if prog.fns[fid].is_extern {
+                            record_extern_fn(&prog, fid, &mut out, &mut seen)
+                        } else if fid < max_fid {
+                            tbi := fn_id_to_bi[fid]
+                            if tbi >= 0 && !visited[tbi] { visited[tbi] = true; queue.push(tbi) }
+                        }
+                    }
+                }
+            }
+        }
+        for ri in 0..b.rvalues.len {
+            rv := &b.rvalues[ri]
+            if rv.kind == .Closure {
+                mut cfid := rv.a
+                if cfid < 0 && rv.ty >= 0 && rv.ty < types.entries.len { cfid = ht.closure_fn_id(&types, rv.ty) }
+                if cfid >= 0 && cfid < max_fid {
+                    tbi := fn_id_to_bi[cfid]
+                    if tbi >= 0 && !visited[tbi] { visited[tbi] = true; queue.push(tbi) }
+                }
+            }
+        }
+        for ti in 0..b.terms.len {
+            tm := &b.terms[ti]
+            if tm.kind == .Call {
+                if tm.call_kind == .Extern && tm.callee >= 0 {
+                    record_extern_fn(&prog, tm.callee, &mut out, &mut seen)
+                } else if tm.call_kind == .Direct && tm.callee >= 0 && tm.callee < prog.fns.len {
+                    if prog.fns[tm.callee].is_extern {
+                        record_extern_fn(&prog, tm.callee, &mut out, &mut seen)
+                    } else if tm.callee < max_fid {
+                        tbi := fn_id_to_bi[tm.callee]
+                        if tbi >= 0 && !visited[tbi] { visited[tbi] = true; queue.push(tbi) }
+                    }
+                } else if tm.call_kind == .Intrinsic {
+                    if tm.callee == hb.INTRINSIC_DROP && tm.arg_len > 0 {
+                        op := b.ops[b.call_args[tm.arg_start]]
+                        if op.kind != .Const && op.id >= 0 && op.id < b.places.len {
+                            mark_type_dispose_mir(&types, &fn_id_to_bi, b.places[op.id].ty, &mut visited, &mut queue, &mut seen_tys)
+                        }
+                    } else if tm.callee == hb.INTRINSIC_TASK_SPAWN && tm.arg_len >= 2 {
+                        op1 := b.ops[b.call_args[tm.arg_start + 1]]
+                        fty := if op1.kind == .Const { b.consts[op1.id].ty } else { b.places[op1.id].ty }
+                        if fty >= 0 && fty < types.entries.len && (types.entries[fty].kind == .FnPtr || types.entries[fty].kind == .ClosureEnv) {
+                            mark_type_dispose_mir(&types, &fn_id_to_bi, ht.callable_ret(&types, fty), &mut visited, &mut queue, &mut seen_tys)
+                        }
+                        if tm.place_or_op >= 0 && tm.place_or_op < b.places.len {
+                            tty := b.places[tm.place_or_op].ty
+                            if tty >= 0 && tty < types.entries.len && types.entries[tty].kind == .Task {
+                                mark_type_dispose_mir(&types, &fn_id_to_bi, types.entries[tty].inner_a, &mut visited, &mut queue, &mut seen_tys)
+                            }
+                        }
+                    }
+                }
+            } else if tm.kind == .TaskScopeEnter && tm.arg_len >= 2 {
+                aop := b.call_args[tm.arg_start + 1]
+                if aop >= 0 && aop < b.ops.len {
+                    op1 := b.ops[aop]
+                    wty := if op1.kind == .Const { b.consts[op1.id].ty } else { b.places[op1.id].ty }
+                    if wty >= 0 && wty < types.entries.len && (types.entries[wty].kind == .FnPtr || types.entries[wty].kind == .ClosureEnv) {
+                        mark_type_dispose_mir(&types, &fn_id_to_bi, ht.callable_ret(&types, wty), &mut visited, &mut queue, &mut seen_tys)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mark_type_dispose_hir(types: &ht.SealedTypeTable, ty: i32,
+    visited: &mut []bool, queue: &mut []i32, seen_tys: &mut []bool) {
+    if ty < 0 || ty >= types.entries.len || seen_tys[ty] { return }
+    seen_tys[ty] = true
+    te := &types.entries[ty]
+    dfid := ht.dispose_fn(&types, ty)
+    if dfid >= 0 && dfid < visited.len && !visited[dfid] {
+        visited[dfid] = true
+        queue.push(dfid)
+    }
+    k := te.kind
+    if k == .Ref || k == .MutRef || k == .Array || k == .FixedArr {
+        mark_type_dispose_hir(&types, te.inner_a, &mut visited, &mut queue, &mut seen_tys)
+    } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
+        mi := ht.find_map_inst(&types, ty)
+        mark_type_dispose_hir(&types, types.map_insts[mi].key_ty, &mut visited, &mut queue, &mut seen_tys)
+        if !types.map_insts[mi].is_set {
+            mark_type_dispose_hir(&types, types.map_insts[mi].val_ty, &mut visited, &mut queue, &mut seen_tys)
+        }
+    } else if k == .Struct || k == .Tuple {
+        for fi in 0..te.count {
+            mark_type_dispose_hir(&types, types.fields[te.inner_a + fi].ty, &mut visited, &mut queue, &mut seen_tys)
+        }
+    } else if k == .Enum {
+        for vi in 0..te.count {
+            v := &types.variants[te.inner_a + vi]
+            for pi in 0..v.payload_count {
+                mark_type_dispose_hir(&types, types.fields[v.payload_start + pi].ty, &mut visited, &mut queue, &mut seen_tys)
+            }
+        }
+    }
+}
+
+fn collect_reachable_externs_hir(prog: &hb.HirProgram, include_tests: bool) -> []ReachableImport {
+    mut out: []ReachableImport = []
+    mut seen := Map<string, i32>::new()
+    nfns := prog.fns.len
+    if nfns == 0 { return out }
+    types := &prog.types
+    mut visited: []bool = []
+    visited.reserve(nfns)
+    for _ in 0..nfns { visited.push(false) }
+    mut seen_tys: []bool = []
+    seen_tys.reserve(types.entries.len)
+    for _ in 0..types.entries.len { seen_tys.push(false) }
+    mut queue: []i32 = []
+
+    if prog.entry_fn >= 0 && prog.entry_fn < nfns {
+        visited[prog.entry_fn] = true
+        queue.push(prog.entry_fn)
+    }
+    for fi in 0..nfns {
+        hf := &prog.fns[fi]
+        if hf.is_generic_template || hf.is_extern { continue }
+        if hf.export_name != "" || (include_tests && hf.is_test) {
+            if !visited[fi] { visited[fi] = true; queue.push(fi) }
+        }
+    }
+    if queue.len == 0 {
+        for fi in 0..nfns {
+            hf := &prog.fns[fi]
+            if hf.owner_mod == 0 && !hf.is_generic_template && !hf.is_extern && hf.body_stmt >= 0 {
+                if !visited[fi] { visited[fi] = true; queue.push(fi) }
+            }
+        }
+    }
+
+    mut qi := 0
+    while qi < queue.len {
+        cf := queue[qi]
+        qi += 1
+        hf := &prog.fns[cf]
+        if hf.is_extern {
+            record_extern_fn(&prog, cf, &mut out, &mut seen)
+            continue
+        }
+        for li in 0..hf.local_len {
+            loc := hb.fn_local(&prog, cf, li)
+            mark_type_dispose_hir(&types, loc.ty, &mut visited, &mut queue, &mut seen_tys)
+        }
+        for si in 0..hf.stmt_len {
+            st := hb.fn_stmt(&prog, cf, si)
+            if st.kind == .ForIter && st.expr_b >= 0 && st.expr_b < nfns && !visited[st.expr_b] {
+                visited[st.expr_b] = true
+                queue.push(st.expr_b)
+            }
+        }
+        for ei in 0..hf.expr_len {
+            ex := hb.fn_expr(&prog, cf, ei)
+            if ex.kind == .Call {
+                if ex.c == 2 && ex.a >= 0 {
+                    record_extern_fn(&prog, ex.a, &mut out, &mut seen)
+                } else if ex.c == 0 && ex.a >= 0 && ex.a < nfns {
+                    if prog.fns[ex.a].is_extern {
+                        record_extern_fn(&prog, ex.a, &mut out, &mut seen)
+                    } else if !visited[ex.a] {
+                        visited[ex.a] = true
+                        queue.push(ex.a)
+                    }
+                }
+            } else if ex.kind == .MethodCall && ex.a >= 0 && ex.a < nfns {
+                if !visited[ex.a] { visited[ex.a] = true; queue.push(ex.a) }
+            } else if ex.kind == .FnRef && ex.a >= 0 && ex.a < nfns {
+                if prog.fns[ex.a].is_extern {
+                    record_extern_fn(&prog, ex.a, &mut out, &mut seen)
+                } else if !visited[ex.a] {
+                    visited[ex.a] = true
+                    queue.push(ex.a)
+                }
+            } else if ex.kind == .Closure && ex.a >= 0 && ex.a < nfns {
+                if !visited[ex.a] { visited[ex.a] = true; queue.push(ex.a) }
+            } else if ex.kind == .ConstRef && (ex.text == "__ext_static_addr" || ex.text == "__ext_static_val") {
+                record_extern_static(&prog, i32(ex.int_val), &mut out, &mut seen)
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// Zero-Copy Targeted Range Reads & Quick Build-ID Extraction
+// =========================================================================
+
+fn read_file_range(f: &mut fs.File, offset: i64, length: i32) -> Result<[]u8, string> {
+    if offset < 0 || length < 0 { return .Err("invalid metadata range") }
+    if length == 0 { return .Ok([]) }
+    if length > MAX_WINDOW_BYTES { return .Err("metadata window exceeds 32 MiB safety limit") }
+    match f.seek(io.SeekFrom.Start(offset)) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(e.message()) },
+    }
+    mut out: []u8 = []
+    out.reserve(length)
+    while out.len < length {
+        rem := length - out.len
+        chunk := if rem > COPY_CHUNK_BYTES { COPY_CHUNK_BYTES } else { rem }
+        match f.read(&mut out, chunk) {
+            .Ok(n) => {
+                if n <= 0 { break }
+            },
+            .Err(e) => { return .Err(e.message()) },
+        }
+    }
+    .Ok(move out)
+}
+
+fn read_quick_build_id(path: string, file_size: i64, platform: i32) -> string {
+    if file_size < 4 { return "" }
+    mut f := match fs.File::open_read(path) {
+        .Ok(file) => file,
+        .Err(_) => { return "" },
+    }
+    head_len := if file_size < i64(HEADER_READ_BYTES) { i32(file_size) } else { HEADER_READ_BYTES }
+    head := match read_file_range(&mut f, 0, head_len) {
+        .Ok(b) => b,
+        .Err(_) => { return "" },
+    }
+    mut wins: []link_inspect.SliceWindow = []
+    for _ in 0..4 {
+        (ok, bid, next_r) := if wins.len == 0 {
+            link_inspect.quick_build_id(&head, file_size, platform)
+        } else {
+            link_inspect.quick_build_id_windows(&head, &wins, file_size, platform)
+        }
+        if !ok { return "" }
+        if bid != "" { return bid }
+        if next_r.length <= 0 { return "" }
+        rdata := match read_file_range(&mut f, next_r.offset, next_r.length) {
+            .Ok(b) => b,
+            .Err(_) => { return "" },
+        }
+        wins.push(link_inspect.SliceWindow { base_off: next_r.offset, data: move rdata })
+    }
+    ""
+}
+
+// =========================================================================
+// Cached Library Inspection (1-shot <=64 KiB, Windowed O(1) >64 KiB)
+// =========================================================================
+
+fn inspect_cached(cache: &mut InspectCache, path: string, platform: i32,
+    build_inputs: &mut modules.BuildInputs, host_platform: i32) -> Result<i32, string> {
+    rp := fs.realpath(path.clone())
+    canon := if rp.ok && rp.value != "" { rp.value } else { paths.normalize(path.clone()) }
+    existing := cache.by_canon.get_or(canon, -1)
+    if existing >= 0 { return .Ok(existing) }
+
+    meta := sys.metadata(path.clone())
+    if !meta.ok || !meta.is_file {
+        return .Err("cannot find native library '" + path + "'")
+    }
+
+    // Fast 1-syscall path for small libraries (<= 64 KiB)
+    if meta.size <= SMALL_LIB_BYTES {
+        raw_res := sys.read_u8(path.clone())
+        if !raw_res.ok {
+            return .Err("cannot read native library '" + path + "': " + sys.error_message(raw_res.error))
+        }
+        raw := move raw_res.value
+        insp := link_inspect.inspect_bytes(&raw, platform)
+        mut digest := ""
+        if build_inputs.tracking {
+            digest = cache_io.host_hash(&raw, host_platform)
+            build_inputs.content(path.clone(), i64(raw.len), digest.clone())
+        }
+        idx := cache.entries.len
+        cache.by_canon.put(canon.clone(), idx)
+        cache.entries.push(CachedLib {
+            path: path.clone(),
+            canon_key: move canon,
+            head: move raw,
+            windows: [],
+            insp: move insp,
+            file_size: meta.size,
+            mtime: meta.mtime,
+            content_hash: move digest,
+            stamp: "",
+            is_small_full: true,
+            probe_error: "",
+            arch_checked: false,
+            arch_ok: false,
+        })
+        return .Ok(idx)
+    }
+
+    // O(1) zero-copy windowed path for large libraries (> 64 KiB):
+    // NEVER reads __TEXT / __DATA / __DWARF!
+    mut f := match fs.File::open_read(path.clone()) {
+        .Ok(file) => file,
+        .Err(e) => { return .Err("cannot open native library '" + path + "': " + e.message()) },
+    }
+    head := match read_file_range(&mut f, 0, HEADER_READ_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err("cannot read native library header '" + path + "': " + e) },
+    }
+    mut windows: []link_inspect.SliceWindow = []
+    mut probe := link_inspect.inspect_header_ranges(&head, meta.size, platform)
+    mut probe_err := ""
+
+    mut slice_hops := 0
+    while probe.ok && probe.needs_slice_header && slice_hops < 2 {
+        slice_hops += 1
+        sr := probe.slice_header_range
+        s_off := probe.slice_off
+        s_sz := probe.slice_size
+        sdata := match read_file_range(&mut f, sr.offset, sr.length) {
+            .Ok(b) => b,
+            .Err(e) => { probe_err = e; break },
+        }
+        widx := windows.len
+        windows.push(link_inspect.SliceWindow { base_off: sr.offset, data: move sdata })
+        probe = link_inspect.inspect_slice_header(&windows[widx].data, s_off, s_sz, platform)
+    }
+
+    if probe_err == "" && probe.ok && probe.needs_dynamic {
+        dr := probe.dynamic_range
+        match read_file_range(&mut f, dr.offset, dr.length) {
+            .Ok(ddata) => {
+                dyn_idx := windows.len
+                windows.push(link_inspect.SliceWindow { base_off: dr.offset, data: move ddata })
+                probe = link_inspect.elf_tables_from_dynamic(&head, &windows[dyn_idx], meta.size, platform)
+            },
+            .Err(e) => { probe_err = e },
+        }
+    }
+
+    if probe_err == "" && !probe.ok {
+        probe_err = probe.error.clone()
+    }
+
+    if probe_err == "" && probe.ok && probe.target_match {
+        for r in &probe.ranges {
+            match read_file_range(&mut f, r.offset, r.length) {
+                .Ok(rdata) => {
+                    windows.push(link_inspect.SliceWindow { base_off: r.offset, data: move rdata })
+                },
+                .Err(e) => { probe_err = e; break },
+            }
+        }
+    }
+    _ := f.close()
+
+    insp := link_inspect.inspect_from_windows(&head, &windows, meta.size, platform)
+    mut stamp := ""
+    if build_inputs.tracking {
+        stamp = build_receipt.compute_native_lib_stamp(path.clone(), meta.size, meta.mtime, platform, insp.build_id.clone(), &head, host_platform)
+        if stamp != "" {
+            build_inputs.native_lib(path.clone(), meta.size, stamp.clone())
+        }
+    }
+    idx := cache.entries.len
+    cache.by_canon.put(canon.clone(), idx)
+    cache.entries.push(CachedLib {
+        path: path.clone(),
+        canon_key: move canon,
+        head: move head,
+        windows: move windows,
+        insp: move insp,
+        file_size: meta.size,
+        mtime: meta.mtime,
+        content_hash: "",
+        stamp: move stamp,
+        is_small_full: false,
+        probe_error: move probe_err,
+        arch_checked: false,
+        arch_ok: false,
+    })
+    .Ok(idx)
+}
+
+fn format_did_you_mean(sugs: &[]string) -> string {
+    if sugs.len == 0 { return "" }
+    mut out := "did you mean "
+    for i in 0..sugs.len {
+        if i > 0 { out += ", " }
+        out += "'" + sugs[i] + "'"
+    }
+    out + "?"
+}
+
+fn push_link_error(plan: &mut LinkPlan, has_span: bool, file_id: i32, span_start: i32, span_end: i32, msg: string) {
+    plan.ok = false
+    if has_span && file_id >= 0 {
+        plan.diagnostics.push(diag.make_error(.E5003, file_id, span_start, span_end, msg.clone()))
+    } else if plan.error == "" {
+        plan.error = msg.clone()
+    }
+}
+
+fn verify_cached_lib_header(cache: &mut InspectCache, idx: i32, platform: i32,
+    plan: &mut LinkPlan, has_span: bool, file_id: i32, span_start: i32, span_end: i32) -> bool {
+    if cache.entries[idx].arch_checked {
+        return cache.entries[idx].arch_ok
+    }
+    cache.entries[idx].arch_checked = true
+    p := cache.entries[idx].path.clone()
+    if cache.entries[idx].probe_error != "" {
+        err_msg := "cannot inspect native library '" + p + "': " + cache.entries[idx].probe_error
+        push_link_error(&mut plan, has_span, file_id, span_start, span_end, err_msg)
+        cache.entries[idx].arch_ok = false
+        return false
+    }
+    if !cache.entries[idx].insp.ok {
+        err_msg := "cannot inspect native library '" + p + "': " + cache.entries[idx].insp.error
+        push_link_error(&mut plan, has_span, file_id, span_start, span_end, err_msg)
+        cache.entries[idx].arch_ok = false
+        return false
+    }
+    if !cache.entries[idx].insp.target_match {
+        actual := if cache.entries[idx].insp.actual_arch != "" {
+            cache.entries[idx].insp.actual_arch.clone()
+        } else {
+            "incompatible target"
+        }
+        err_msg := "native library '" + p + "' is built for " + actual + ", not " + targets.name(platform)
+        push_link_error(&mut plan, has_span, file_id, span_start, span_end, err_msg)
+        cache.entries[idx].arch_ok = false
+        return false
+    }
+    cache.entries[idx].arch_ok = true
+    true
+}
+
+fn build_search_dirs(options: &cli.Options, mdir: string) -> []string {
+    mut dirs: []string = []
+    for d in &options.lib_dirs {
+        if d != "" { dirs.push(d.clone()) }
+    }
+    for d in &options.native_config.lib_dirs {
+        if d != "" { dirs.push(manifest.resolve_manifest_path(mdir.clone(), d.clone())) }
+    }
+    dirs
+}
+
+fn probe_search_dirs(raw_lib: string, platform: i32, dirs: &[]string, ov_filename: string,
+    build_inputs: &mut modules.BuildInputs) -> string {
+    if raw_lib == "" || manifest.is_loader_relative_path(raw_lib) || paths.is_absolute(raw_lib) ||
+        text.starts_with(raw_lib, "framework:") {
+        return ""
+    }
+    mut names: []string = []
+    if has_dot(raw_lib) {
+        names.push(raw_lib.clone())
+    } else if targets.is_darwin(platform) {
+        names.push("lib" + raw_lib + ".dylib")
+        if raw_lib == "vulkan" { names.push("libvulkan.1.dylib") }
+    } else if platform == targets.WINDOWS {
+        names.push(raw_lib + ".dll")
+        if raw_lib == "vulkan" { names.push("vulkan-1.dll") }
+    } else {
+        names.push("lib" + raw_lib + ".so")
+        if raw_lib == "vulkan" { names.push("libvulkan.so.1") }
+    }
+    if ov_filename != "" && !has_slash(ov_filename) {
+        mut dup := false
+        for prev in &names {
+            if prev == ov_filename { dup = true; break }
+        }
+        if !dup { names.push(ov_filename.clone()) }
+    }
+    for dir in &dirs {
+        for nm in &names {
+            cand := paths.join(dir.clone(), nm.clone())
+            if sys.metadata(cand.clone()).is_file {
+                return cand
+            }
+            if build_inputs.tracking {
+                build_inputs.file(cand, false)
+            }
+        }
+    }
+    ""
+}
+
+fn valid_staged_filename(name: string) -> bool {
+    if name == "" || name == "." || name == ".." { return false }
+    for i in 0..name.len {
+        b := name[i]
+        if b < 32 || b == 127 || b == 47 || b == 92 { return false }
+    }
+    true
+}
+
+fn compute_staged_name(src_path: string, soname: string, platform: i32) -> string {
+    if targets.is_linux(platform) || targets.is_android(platform) {
+        if soname != "" {
+            b := file_basename(soname)
+            if valid_staged_filename(b.clone()) { return b }
+        }
+    }
+    file_basename(src_path)
+}
+
+fn auto_rpath_for(options: &cli.Options, platform: i32) -> string {
+    if targets.is_darwin(platform) {
+        if options.app {
+            if targets.is_ios(platform) { return "@executable_path/Frameworks" }
+            return "@executable_path/../Frameworks"
+        }
+        if options.output_kind == "dylib" { return "@loader_path" }
+        return "@executable_path"
+    }
+    if targets.is_linux(platform) || targets.is_android(platform) {
+        return "$ORIGIN"
+    }
+    ""
+}
+
+fn push_unique_rpath(rpaths: &mut []string, rp: string) {
+    if rp == "" { return }
+    for existing in &rpaths {
+        if existing == rp { return }
+    }
+    rpaths.push(rp.clone())
+}
+
+fn upsert_macho_override(overrides: &mut []imports.LibraryOverride, key: string, load_path: string, clear_fw: bool) {
+    for i in 0..overrides.len {
+        if overrides[i].key == key {
+            overrides[i].path = load_path.clone()
+            if clear_fw { overrides[i].framework = "" }
+            return
+        }
+    }
+    overrides.push(imports.LibraryOverride {
+        key: key.clone(),
+        path: load_path.clone(),
+        framework: "",
+        soname: "",
+        dll: "",
+        weak: false,
+        delay: false,
+    })
+}
+
+fn upsert_elf_override(overrides: &mut []imports.LibraryOverride, key: string, soname: string) {
+    for i in 0..overrides.len {
+        if overrides[i].key == key {
+            overrides[i].soname = soname.clone()
+            return
+        }
+    }
+    overrides.push(imports.LibraryOverride {
+        key: key.clone(),
+        path: "",
+        framework: "",
+        soname: soname.clone(),
+        dll: "",
+        weak: false,
+        delay: false,
+    })
+}
+
+fn upsert_pe_override(overrides: &mut []imports.LibraryOverride, key: string, dll_name: string) {
+    for i in 0..overrides.len {
+        if overrides[i].key == key {
+            overrides[i].dll = dll_name.clone()
+            return
+        }
+    }
+    overrides.push(imports.LibraryOverride {
+        key: key.clone(),
+        path: "",
+        framework: "",
+        soname: "",
+        dll: dll_name.clone(),
+        weak: false,
+        delay: false,
+    })
+}
+
+fn queue_staged_lib(plan: &mut LinkPlan, cache: &InspectCache, cache_idx: i32, staged_name: string) -> bool {
+    entry := &cache.entries[cache_idx]
+    for prev in &plan.staged {
+        if prev.staged_name == staged_name {
+            if prev.src_path == entry.path || sys.same_file(prev.src_path.clone(), entry.path.clone()) {
+                return true
+            }
+            plan.ok = false
+            if plan.error == "" {
+                plan.error = "conflicting native libraries both stage as '" + staged_name + "': '" + prev.src_path + "' and '" + entry.path + "'"
+            }
+            return false
+        }
+    }
+    // Never retain large library buffers across codegen/emission/staging!
+    small_copy: []u8 = if entry.is_small_full { entry.head.clone() } else { [] }
+    plan.staged.push(StagedLib {
+        src_path: entry.path.clone(),
+        staged_name: staged_name.clone(),
+        file_size: entry.file_size,
+        mtime: entry.mtime,
+        build_id: entry.insp.build_id.clone(),
+        content_hash: entry.content_hash.clone(),
+        stamp: entry.stamp.clone(),
+        small_raw: move small_copy,
+    })
+    true
+}
+
+// =========================================================================
+// Core Resolution & Verification Engine (Shared by `build` and `check`)
+// =========================================================================
+
+fn resolve_and_verify_core(
+    reachable: &[]ReachableImport,
+    options: &cli.Options,
+    platform: i32,
+    apply_overrides: bool,
+    macho_cfg: &mut macho.MachoConfig,
+    elf_cfg: &mut elf.ElfConfig,
+    pe_cfg: &mut pe.PeConfig,
+    build_inputs: &mut modules.BuildInputs,
+    host_platform: i32,
+) -> LinkPlan {
+    mut plan := empty_plan()
+    mdir := effective_manifest_dir(&options)
+    active_ovs := resolve_active_manifest_overrides(&options.native_libs, platform)
+    search_dirs := build_search_dirs(&options, mdir.clone())
+    can_stage := apply_overrides && !options.no_stage && options.output_kind != "staticlib"
+    default_stage := can_stage && options.native_config.stage
+
+    mut cache := new_inspect_cache()
+
+    // 1. Validate all explicit `--link <path>` inputs upfront (missing file or wrong arch fails immediately!)
+    mut explicit_idxs: []i32 = []
+    explicit_idxs.reserve(options.link_libs.len)
+    for lp in &options.link_libs {
+        match inspect_cached(&mut cache, lp.clone(), platform, &mut build_inputs, host_platform) {
+            .Ok(idx) => {
+                explicit_idxs.push(idx)
+            },
+            .Err(err) => {
+                push_link_error(&mut plan, false, -1, 0, 0, err)
+                explicit_idxs.push(-1)
+            },
+        }
+    }
+    if !plan.ok { return plan }
+
+    // Group reachable imports by unique raw_lib key
+    mut lib_keys: []string = []
+    mut lib_key_map := Map<string, i32>::new()
+    mut lib_sym_groups: [][]i32 = []
+    for ri in 0..reachable.len {
+        rk := reachable[ri].raw_lib.clone()
+        existing := lib_key_map.get_or(rk, -1)
+        if existing >= 0 {
+            lib_sym_groups[existing].push(ri)
+        } else {
+            gid := lib_keys.len
+            lib_key_map.put(rk.clone(), gid)
+            lib_keys.push(move rk)
+            lib_sym_groups.push([ri])
+        }
+    }
+
+    mut explicit_matched: []bool = []
+    for _ in 0..explicit_idxs.len { explicit_matched.push(false) }
+
+    mut any_staged := false
+
+    // 2. Resolve each unique reachable library in strict priority order:
+    //    (a) explicit --link  (b) [native.libs.<key>] local file  (c) direct @link path  (d) search dirs
+    for gi in 0..lib_keys.len {
+        raw_lib := lib_keys[gi].clone()
+        sym_idxs := &lib_sym_groups[gi]
+        first_sym := &reachable[sym_idxs[0]]
+        ov_idx := find_manifest_override(&active_ovs, raw_lib.clone())
+        mut ov_weak := false
+        mut ov_stage_set := false
+        mut ov_stage := true
+        mut ov_is_framework := false
+        mut ov_probe_name := ""
+        if ov_idx >= 0 {
+            ov := &active_ovs[ov_idx]
+            ov_weak = ov.weak
+            ov_stage_set = ov.stage_set
+            ov_stage = ov.stage
+            ov_is_framework = targets.is_darwin(platform) && ov.framework != ""
+            ov_probe_name = override_probe_basename(ov, platform)
+        }
+
+        mut resolved_cache_idx := -1
+        mut from_explicit_link := false
+
+        // (a) Explicit --link <path>
+        for ei in 0..explicit_idxs.len {
+            cidx := explicit_idxs[ei]
+            if cidx < 0 { continue }
+            e := &cache.entries[cidx]
+            if lib_matches_key(e.path.clone(), e.insp.soname.clone(), raw_lib.clone(), platform) {
+                resolved_cache_idx = cidx
+                explicit_matched[ei] = true
+                from_explicit_link = true
+                break
+            }
+        }
+
+        // (b) [native.libs.<key>] override pointing to an existing local file
+        if resolved_cache_idx < 0 && ov_idx >= 0 && !ov_is_framework {
+            cand := resolve_override_local_file(&active_ovs[ov_idx], mdir.clone(), platform)
+            if cand != "" {
+                match inspect_cached(&mut cache, cand, platform, &mut build_inputs, host_platform) {
+                    .Ok(idx) => { resolved_cache_idx = idx },
+                    .Err(err) => {
+                        push_link_error(&mut plan, true, first_sym.file_id, first_sym.span_start, first_sym.span_end, err)
+                    },
+                }
+            }
+        }
+
+        // (c) Direct path in @link("./libfoo.dylib") / @link("libs/foo.dll")
+        if resolved_cache_idx < 0 && !ov_is_framework && looks_like_local_path(raw_lib.clone()) {
+            mut found_direct := ""
+            if paths.is_absolute(raw_lib.clone()) {
+                if sys.metadata(raw_lib.clone()).is_file { found_direct = raw_lib.clone() }
+            } else {
+                if mdir != "" && mdir != "." {
+                    in_m := paths.join(mdir.clone(), raw_lib.clone())
+                    if sys.metadata(in_m.clone()).is_file { found_direct = in_m }
+                }
+                if found_direct == "" && sys.metadata(raw_lib.clone()).is_file {
+                    found_direct = raw_lib.clone()
+                }
+            }
+            if found_direct != "" {
+                match inspect_cached(&mut cache, found_direct, platform, &mut build_inputs, host_platform) {
+                    .Ok(idx) => { resolved_cache_idx = idx },
+                    .Err(err) => {
+                        push_link_error(&mut plan, true, first_sym.file_id, first_sym.span_start, first_sym.span_end, err)
+                    },
+                }
+            }
+        }
+
+        // (d) Search directories (CLI -L/--lib-dir, then manifest [native] lib_dirs)
+        if resolved_cache_idx < 0 && !ov_is_framework && search_dirs.len > 0 &&
+            !is_standard_system_lib(raw_lib.clone(), platform) {
+            probed := probe_search_dirs(raw_lib.clone(), platform, &search_dirs, ov_probe_name, &mut build_inputs)
+            if probed != "" {
+                match inspect_cached(&mut cache, probed, platform, &mut build_inputs, host_platform) {
+                    .Ok(idx) => { resolved_cache_idx = idx },
+                    .Err(err) => {
+                        push_link_error(&mut plan, true, first_sym.file_id, first_sym.span_start, first_sym.span_end, err)
+                    },
+                }
+            }
+        }
+
+        if resolved_cache_idx < 0 { continue }
+
+        // 3. Verify format + target arch + every reachable non-weak symbol!
+        if !verify_cached_lib_header(&mut cache, resolved_cache_idx, platform, &mut plan,
+            true, first_sym.file_id, first_sym.span_start, first_sym.span_end) {
+            continue
+        }
+
+        entry := &cache.entries[resolved_cache_idx]
+        if !entry.insp.has_reexports {
+            for si in 0..sym_idxs.len {
+                sym := &reachable[sym_idxs[si]]
+                if sym.weak || ov_weak { continue }
+                if !link_inspect.has_export_windowed(&entry.insp, &entry.head, &entry.windows, sym.sym_name.clone()) {
+                    sugs := link_inspect.suggest_exports_windowed(&entry.insp, &entry.head, &entry.windows, sym.sym_name.clone(), 3)
+                    help := format_did_you_mean(&sugs)
+                    msg := "symbol '" + sym.sym_name + "' is not exported by '" + entry.path + "'"
+                    plan.ok = false
+                    plan.diagnostics.push(diag.make_error_help(.E5003, sym.file_id, sym.span_start, sym.span_end, msg, help))
+                }
+            }
+        }
+
+        // 4. Emit automatic LibraryOverride + queue staging + auto-RPATH when staging is enabled
+        mut do_stage := can_stage && (if ov_stage_set { ov_stage } else { options.native_config.stage })
+        if is_system_dir_path(entry.path.clone()) { do_stage = false }
+
+        if do_stage && plan.ok {
+            staged_name := compute_staged_name(entry.path.clone(), entry.insp.soname.clone(), platform)
+            if targets.is_darwin(platform) {
+                load_path := "@rpath/" + staged_name
+                upsert_macho_override(&mut macho_cfg.overrides, raw_lib.clone(), load_path, from_explicit_link)
+            } else if platform == targets.WINDOWS {
+                upsert_pe_override(&mut pe_cfg.overrides, raw_lib.clone(), staged_name.clone())
+            } else {
+                upsert_elf_override(&mut elf_cfg.overrides, raw_lib.clone(), staged_name.clone())
+            }
+            if queue_staged_lib(&mut plan, &cache, resolved_cache_idx, staged_name) {
+                any_staged = true
+            }
+        }
+    }
+
+    // 5. Verify any remaining unmatched explicit `--link <path>` inputs (and stage them for transitive deps)
+    for ei in 0..explicit_idxs.len {
+        cidx := explicit_idxs[ei]
+        if cidx < 0 || explicit_matched[ei] { continue }
+        if !verify_cached_lib_header(&mut cache, cidx, platform, &mut plan, false, -1, 0, 0) {
+            continue
+        }
+        entry := &cache.entries[cidx]
+        if default_stage && plan.ok && !is_system_dir_path(entry.path.clone()) {
+            staged_name := compute_staged_name(entry.path.clone(), entry.insp.soname.clone(), platform)
+            if queue_staged_lib(&mut plan, &cache, cidx, staged_name) {
+                any_staged = true
+            }
+        }
+    }
+
+    // 6. Auto-append deduplicated RPATH once if any library is staged
+    if any_staged && plan.ok && apply_overrides {
+        auto_rp := auto_rpath_for(&options, platform)
+        plan.auto_rpath = auto_rp.clone()
+        if targets.is_darwin(platform) {
+            push_unique_rpath(&mut macho_cfg.rpaths, auto_rp)
+        } else if targets.is_linux(platform) || targets.is_android(platform) {
+            push_unique_rpath(&mut elf_cfg.rpaths, auto_rp)
+        }
+    }
+
+    // `cache` (all `head` + `SliceWindow`s) drops right here on return — zero memory retained across codegen!
+    plan
+}
+
+// =========================================================================
+// Public Entrypoints for `driver.ddr`
+// =========================================================================
+
+pub fn resolve_and_verify_build(
+    prog: &hb.HirProgram,
+    bodies: &[]mb.MirBody,
+    options: &cli.Options,
+    platform: i32,
+    is_lib: bool,
+    macho_cfg: &mut macho.MachoConfig,
+    elf_cfg: &mut elf.ElfConfig,
+    pe_cfg: &mut pe.PeConfig,
+    build_inputs: &mut modules.BuildInputs,
+    host_platform: i32,
+) -> LinkPlan {
+    if !targets.is_native(platform) { return empty_plan() }
+    active_ovs := resolve_active_manifest_overrides(&options.native_libs, platform)
+    if !has_any_fast_candidate(&prog, &options, platform, &active_ovs) {
+        return empty_plan()
+    }
+    reachable := collect_reachable_externs_mir(&prog, &bodies, platform, is_lib)
+    if reachable.len == 0 && options.link_libs.len == 0 {
+        return empty_plan()
+    }
+    resolve_and_verify_core(&reachable, &options, platform, true, &mut macho_cfg, &mut elf_cfg, &mut pe_cfg, &mut build_inputs, host_platform)
+}
+
+pub fn verify_check(
+    prog: &hb.HirProgram,
+    options: &cli.Options,
+    platform: i32,
+    build_inputs: &mut modules.BuildInputs,
+    host_platform: i32,
+) -> LinkPlan {
+    if !targets.is_native(platform) { return empty_plan() }
+    active_ovs := resolve_active_manifest_overrides(&options.native_libs, platform)
+    if !has_any_fast_candidate(&prog, &options, platform, &active_ovs) {
+        return empty_plan()
+    }
+    reachable := collect_reachable_externs_hir(&prog, options.tests)
+    if reachable.len == 0 && options.link_libs.len == 0 {
+        return empty_plan()
+    }
+    mut dummy_macho := macho.default_config()
+    mut dummy_elf := elf.default_config()
+    mut dummy_pe := pe.default_config()
+    resolve_and_verify_core(&reachable, &options, platform, false, &mut dummy_macho, &mut dummy_elf, &mut dummy_pe, &mut build_inputs, host_platform)
+}
+
+// =========================================================================
+// Kernel Zero-Copy CoW & Bounded-Memory Atomic Staging
+// =========================================================================
+
+fn to_c_path(path: string, out: &mut []u8) -> bool {
+    if path.len == 0 { return false }
+    out.clear()
+    out.reserve(path.len + 1)
+    for b in path.bytes() {
+        if b == 0 { return false }
+        out.push(u8(b))
+    }
+    out.push(u8(0))
+    true
+}
+
+fn read_chunk_exact(f: &mut fs.File, buf: &mut []u8, want: i32) -> Result<i32, string> {
+    buf.clear()
+    while buf.len < want {
+        rem := want - buf.len
+        match f.read(&mut buf, rem) {
+            .Ok(n) => {
+                if n <= 0 { break }
+            },
+            .Err(e) => { return .Err(e.message()) },
+        }
+    }
+    .Ok(buf.len)
+}
+
+fn files_equal_streaming(path_a: string, path_b: string, size: i64) -> bool {
+    mut fa := match fs.File::open_read(path_a) {
+        .Ok(f) => f,
+        .Err(_) => { return false },
+    }
+    mut fb := match fs.File::open_read(path_b) {
+        .Ok(f) => f,
+        .Err(_) => { return false },
+    }
+    mut ba: []u8 = []
+    mut bb: []u8 = []
+    ba.reserve(COPY_CHUNK_BYTES)
+    bb.reserve(COPY_CHUNK_BYTES)
+    mut done: i64 = 0
+    while done < size {
+        rem := size - done
+        want := if rem > i64(COPY_CHUNK_BYTES) { COPY_CHUNK_BYTES } else { i32(rem) }
+        na := match read_chunk_exact(&mut fa, &mut ba, want) {
+            .Ok(n) => n,
+            .Err(_) => { return false },
+        }
+        nb := match read_chunk_exact(&mut fb, &mut bb, want) {
+            .Ok(n) => n,
+            .Err(_) => { return false },
+        }
+        if na != want || nb != want || !bytes.equal(&ba, &bb) { return false }
+        done += i64(na)
+    }
+    true
+}
+
+fn copy_file_streaming_fds(src_f: &mut fs.File, dst_f: &mut fs.File) -> string {
+    mut buf: []u8 = []
+    buf.reserve(COPY_CHUNK_BYTES)
+    dst_fd := dst_f.fd()
+    while true {
+        buf.clear()
+        match src_f.read(&mut buf, COPY_CHUNK_BYTES) {
+            .Ok(n) => {
+                if n <= 0 { break }
+            },
+            .Err(e) => { return e.message() },
+        }
+        mut sent := 0
+        while sent < buf.len {
+            mut w: i64 = 0
+            unsafe { w = sys.fd_write(dst_fd, &buf, i64(sent), i64(buf.len - sent)) }
+            if w < 0 { return sys.error_message(i32(-w)) }
+            if w == 0 { return "short write" }
+            sent += i32(w)
+        }
+    }
+    ""
+}
+
+fn copy_file_streaming(src_path: string, temporary: string) -> string {
+    mut src_f := match fs.File::open_read(src_path.clone()) {
+        .Ok(f) => f,
+        .Err(e) => { return e.message() },
+    }
+    mut dst_f := match fs.File::create(temporary.clone()) {
+        .Ok(f) => f,
+        .Err(e) => { return e.message() },
+    }
+    err := copy_file_streaming_fds(&mut src_f, &mut dst_f)
+    _ := dst_f.close()
+    _ := src_f.close()
+    err
+}
+
+fn copy_file_cow_to_temp(src_path: string, temporary: string, src_size: i64) -> string {
+    if target_is("macos") {
+        mut c_src: []u8 = []
+        mut c_dst: []u8 = []
+        if to_c_path(src_path.clone(), &mut c_src) && to_c_path(temporary.clone(), &mut c_dst) {
+            mut rc: i32 = -1
+            unsafe { rc = macos_clonefile(addr(&c_src[0]), addr(&c_dst[0]), u32(0)) }
+            if rc == 0 { return "" }
+            _ := sys.remove_file(temporary.clone())
+        }
+        return copy_file_streaming(src_path, temporary)
+    }
+    if target_is("linux") {
+        mut src_f := match fs.File::open_read(src_path.clone()) {
+            .Ok(f) => f,
+            .Err(e) => { return e.message() },
+        }
+        mut dst_f := match fs.File::create(temporary.clone()) {
+            .Ok(f) => f,
+            .Err(e) => { return e.message() },
+        }
+        src_fd := src_f.fd()
+        dst_fd := dst_f.fd()
+        // 1. Kernel CoW reflink via FICLONE ioctl (ARM64 syscall 29, translated to x86_64 16)
+        mut rc: i64 = -1
+        unsafe { rc = sys.linux_syscall(LINUX_SYS_IOCTL, i64(dst_fd), LINUX_FICLONE, i64(src_fd), 0, 0, 0) }
+        if rc == 0 {
+            _ := dst_f.close()
+            _ := src_f.close()
+            return ""
+        }
+        // 2. Kernel-space copy_file_range on ARM64 Linux (syscall 285)
+        if target_is("arm64") && src_size > 0 {
+            mut cfr_ok := true
+            mut total: i64 = 0
+            while total < src_size {
+                mut chunk: i64 = src_size - total
+                if chunk > 1073741824 { chunk = 1073741824 }
+                mut n: i64 = -38
+                unsafe { n = sys.linux_syscall(LINUX_SYS_COPY_FILE_RANGE, i64(src_fd), 0, i64(dst_fd), 0, chunk, 0) }
+                if n > 0 {
+                    total += n
+                } else if n == 0 {
+                    break
+                } else if n == -4 {
+                    continue
+                } else {
+                    cfr_ok = false
+                    break
+                }
+            }
+            if cfr_ok && total == src_size {
+                _ := dst_f.close()
+                _ := src_f.close()
+                return ""
+            }
+            if total > 0 {
+                _ := dst_f.close()
+                _ := src_f.close()
+                _ := sys.remove_file(temporary.clone())
+                return copy_file_streaming(src_path, temporary)
+            }
+        }
+        // 3. 64 KiB constant-memory streaming fallback
+        err := copy_file_streaming_fds(&mut src_f, &mut dst_f)
+        _ := dst_f.close()
+        _ := src_f.close()
+        return err
+    }
+    copy_file_streaming(src_path, temporary)
+}
+
+pub fn stage_file_zero_copy(src_path: string, dst_path: string, platform: i32,
+    src_size_in: i64, src_build_id_in: string, small_raw: &[]u8) -> string {
+    if src_path == dst_path { return "" }
+    mut src_size := src_size_in
+    if src_size < 0 {
+        smeta := sys.metadata(src_path.clone())
+        if !smeta.ok || !smeta.is_file { return "missing staged native library: " + src_path }
+        src_size = smeta.size
+    }
+    dst_meta := sys.metadata(dst_path.clone())
+    if dst_meta.ok {
+        if sys.same_file(src_path.clone(), dst_path.clone()) { return "" }
+        if dst_meta.is_file && !fs.is_symlink(dst_path.clone()) && dst_meta.size == src_size {
+            if src_size <= SMALL_LIB_BYTES && small_raw.len == i32(src_size) {
+                existing := sys.read_u8_limit(dst_path.clone(), src_size)
+                if existing.ok && bytes.equal(&small_raw, &existing.value) {
+                    return ""
+                }
+            } else if src_build_id_in != "" {
+                dst_bid := read_quick_build_id(dst_path.clone(), dst_meta.size, platform)
+                if dst_bid == src_build_id_in {
+                    return ""
+                }
+            } else if src_size <= STREAM_EQ_LIMIT_BYTES {
+                if files_equal_streaming(src_path.clone(), dst_path.clone(), src_size) {
+                    return ""
+                }
+            }
+        }
+    }
+    if !cli.prepare_parent(dst_path.clone()) {
+        return "cannot create staging directory for " + dst_path
+    }
+    temporary := f"{dst_path}.dunder-{sys.pid()}.tmp"
+    if sys.metadata(temporary.clone()).ok { _ := sys.remove_file(temporary.clone()) }
+    if src_size <= SMALL_LIB_BYTES && small_raw.len == i32(src_size) {
+        written := sys.write_u8(temporary.clone(), &small_raw)
+        if !written.ok {
+            _ := sys.remove_file(temporary)
+            return "cannot stage native library '" + dst_path + "': " + sys.error_message(written.error)
+        }
+    } else {
+        copy_err := copy_file_cow_to_temp(src_path.clone(), temporary.clone(), src_size)
+        if copy_err != "" {
+            _ := sys.remove_file(temporary)
+            return "cannot stage native library '" + dst_path + "': " + copy_err
+        }
+    }
+    if !target_is("windows") {
+        executable := sys.make_executable(temporary.clone())
+        if !executable.ok {
+            _ := sys.remove_file(temporary)
+            return "cannot set permissions on staged native library '" + dst_path + "': " + sys.error_message(executable.error)
+        }
+    }
+    published := sys.rename(temporary.clone(), dst_path.clone())
+    if !published.ok {
+        _ := sys.remove_file(temporary)
+        return "cannot publish staged native library '" + dst_path + "': " + sys.error_message(published.error)
+    }
+    ""
+}
+
+pub fn stage_file_atomic(src_path: string, dst_path: string, src_size: i64, _src_mtime: i64, src_bytes: &[]u8) -> string {
+    stage_file_zero_copy(src_path, dst_path, targets.MACOS, src_size, "", &src_bytes)
+}
+
+pub fn stage_outputs(plan: &LinkPlan, output: string, platform: i32,
+    build_inputs: &mut modules.BuildInputs, host_platform: i32) -> string {
+    if plan.staged.len == 0 { return "" }
+    dst_dir := paths.parent(output)
+    for i in 0..plan.staged.len {
+        st := &plan.staged[i]
+        dst_path := paths.join(dst_dir.clone(), st.staged_name.clone())
+        err := stage_file_zero_copy(st.src_path.clone(), dst_path.clone(), platform, st.file_size, st.build_id.clone(), &st.small_raw)
+        if err != "" { return err }
+        if build_inputs.tracking {
+            if st.file_size <= SMALL_LIB_BYTES && st.small_raw.len == i32(st.file_size) {
+                digest := if st.content_hash != "" { st.content_hash.clone() } else { cache_io.host_hash(&st.small_raw, host_platform) }
+                build_inputs.content(dst_path, st.file_size, digest)
+            } else if st.build_id != "" && st.stamp != "" {
+                build_inputs.native_lib(dst_path, st.file_size, st.stamp.clone())
+            } else {
+                dmeta := sys.metadata(dst_path.clone())
+                if dmeta.ok && dmeta.is_file {
+                    empty_head: []u8 = []
+                    dst_stamp := build_receipt.compute_native_lib_stamp(dst_path.clone(), dmeta.size, dmeta.mtime, platform, "", &empty_head, host_platform)
+                    if dst_stamp != "" {
+                        build_inputs.native_lib(dst_path, dmeta.size, dst_stamp)
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+@test fn lib_key_matching_and_stem_normalization() {
+    assert(lib_matches_key("./libs/libmathlib.dylib", "@rpath/libmathlib.dylib", "mathlib", targets.MACOS))
+    assert(lib_matches_key("./libs/libmathlib.1.dylib", "", "mathlib", targets.MACOS))
+    assert(lib_matches_key("./libs/libmathlib.so", "", "mathlib", targets.ARM64_LINUX))
+    assert(lib_matches_key("./libs/libmathlib.so.1.2", "libmathlib.so.1", "mathlib", targets.X86_64_LINUX))
+    assert(lib_matches_key("./libs/libmathlib.so.1.2", "libmathlib.so.1", "libmathlib.so.1", targets.X86_64_LINUX))
+    assert(lib_matches_key("./libs/mathlib.dll", "mathlib.dll", "mathlib", targets.WINDOWS))
+    assert(lib_matches_key("./libs/MathLib.DLL", "", "mathlib", targets.WINDOWS))
+    assert(!lib_matches_key("./libs/libother.dylib", "", "mathlib", targets.MACOS))
+
+    assert(is_standard_system_lib("c", targets.MACOS))
+    assert(is_standard_system_lib("framework:Foundation", targets.MACOS))
+    assert(is_standard_system_lib("kernel32", targets.WINDOWS))
+    assert(!is_standard_system_lib("mathlib", targets.MACOS))
+    assert(!is_standard_system_lib("vulkan", targets.MACOS))
+    assert(!is_standard_system_lib("vulkan", targets.ARM64_LINUX))
+
+    assert(compute_staged_name("libs/libfoo.so.1.2", "libfoo.so.1", targets.X86_64_LINUX) == "libfoo.so.1")
+    assert(compute_staged_name("libs/libfoo.so", "..", targets.X86_64_LINUX) == "libfoo.so")
+    assert(compute_staged_name("libs/libfoo.so", ".", targets.X86_64_LINUX) == "libfoo.so")
+    assert(compute_staged_name("libs/libfoo.so", "a/..", targets.X86_64_LINUX) == "libfoo.so")
+    assert(compute_staged_name("libs/libfoo.so", "bad\nname", targets.X86_64_LINUX) == "libfoo.so")
+}
+
+@test fn stage_file_atomic_skips_identical_and_updates_same_size_changes() {
+    tmp := fs.temp_dir("dunder-stage-test-")
+    assert(tmp.ok)
+    defer { _ := fs.remove_all(tmp.value) }
+
+    src := paths.join(tmp.value.clone(), "libdemo.dylib")
+    dst := paths.join(tmp.value.clone(), "out/libdemo.dylib")
+    v1: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert(sys.write_u8(src.clone(), &v1).ok)
+    m1 := sys.metadata(src.clone())
+    assert(m1.ok)
+
+    assert(stage_file_atomic(src.clone(), dst.clone(), m1.size, m1.mtime, &v1) == "")
+    d1 := sys.metadata(dst.clone())
+    assert(d1.ok && d1.is_file && d1.size == 8)
+
+    // Identical bytes must skip rewriting (preserving inode)
+    assert(stage_file_atomic(src.clone(), dst.clone(), m1.size, m1.mtime, &v1) == "")
+    d2 := sys.metadata(dst.clone())
+    assert(d2.ok && d2.ino == d1.ino)
+
+    // Rebuilt library with identical size MUST be re-staged
+    v2: []u8 = [9, 8, 7, 6, 5, 4, 3, 2]
+    assert(sys.write_u8(src.clone(), &v2).ok)
+    m2 := sys.metadata(src.clone())
+    assert(m2.ok && m2.size == 8)
+    assert(stage_file_atomic(src.clone(), dst.clone(), m2.size, m2.mtime, &v2) == "")
+    read_back := sys.read_u8(dst)
+    assert(read_back.ok && bytes.equal(&read_back.value, &v2))
+}
+
+@test fn stage_file_zero_copy_handles_large_cow_and_streaming() {
+    tmp := fs.temp_dir("dunder-stage-cow-")
+    assert(tmp.ok)
+    defer { _ := fs.remove_all(tmp.value) }
+
+    src := paths.join(tmp.value.clone(), "libbig.bin")
+    dst := paths.join(tmp.value.clone(), "out/libbig.bin")
+    // 100 KiB payload (> SMALL_LIB_BYTES = 64 KiB) exercising CoW / streaming + streaming equality
+    mut big1: []u8 = []
+    big1.reserve(102400)
+    for i in 0..102400 { big1.push(u8((i * 7 + 13) % 251)) }
+    assert(sys.write_u8(src.clone(), &big1).ok)
+
+    empty: []u8 = []
+    assert(stage_file_zero_copy(src.clone(), dst.clone(), targets.MACOS, 102400, "", &empty) == "")
+    d1 := sys.metadata(dst.clone())
+    assert(d1.ok && d1.is_file && d1.size == 102400)
+    back1 := sys.read_u8(dst.clone())
+    assert(back1.ok && bytes.equal(&back1.value, &big1))
+
+    // Unchanged <=256 KiB without build_id preserves inode via streaming compare
+    assert(stage_file_zero_copy(src.clone(), dst.clone(), targets.MACOS, 102400, "", &empty) == "")
+    d2 := sys.metadata(dst.clone())
+    assert(d2.ok && d2.ino == d1.ino)
+
+    // Mutate single byte near end -> same size, must re-stage!
+    big1[102000] = big1[102000].bit_xor(u8(255))
+    assert(sys.write_u8(src.clone(), &big1).ok)
+    assert(stage_file_zero_copy(src.clone(), dst.clone(), targets.MACOS, 102400, "", &empty) == "")
+    back2 := sys.read_u8(dst)
+    assert(back2.ok && bytes.equal(&back2.value, &big1))
+}
