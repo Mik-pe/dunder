@@ -1153,7 +1153,8 @@ const RT_LINUX_ERRNO: i32    = 29
 const RT_LINUX_NEG_ERRNO: i32 = 30
 const RT_ALLOC_TRY: i32      = 31
 const RT_PROF_REPORT: i32    = 32
-const RT_COUNT: i32          = 33
+const RT_WIN_INIT_ARGS: i32  = 33
+const RT_COUNT: i32          = 34
 
 pub struct FnAbiMeta {
     sig_ty: i32,
@@ -1218,8 +1219,11 @@ struct EmitCtx {
     environ_imp_id: i32,
     win_exit_imp: i32,
     win_valloc_imp: i32,
+    win_vfree_imp: i32,
     win_stdhandle_imp: i32,
     win_writefile_imp: i32,
+    win_getcmdline_imp: i32,
+    win_wctomb_imp: i32,
     rodata_counter: i32,
 }
 
@@ -1435,15 +1439,12 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         // Windows x86_64 _start:
         //   RSP%16 == 8 on entry -> sub rsp, 40 aligns RSP%16==0 + 32B Win64 shadow space!
         x64.sub_ri(&mut sb, true, x64.RSP, 40)
+        x64.xor_rr(&mut sb, false, ARENA_REG, ARENA_REG)
         emit_x86_cpuid_probe(&mut sb, &mut s_globs, ctx.bss_cpu_caps_off)
-        // VirtualAlloc(NULL, 4MiB, MEM_COMMIT|MEM_RESERVE (0x3000), PAGE_READWRITE (4))
-        x64.mov_imm(&mut sb, true, x64.RCX, 0)
-        x64.mov_imm(&mut sb, true, x64.RDX, ARENA_INIT_BYTES)
-        x64.mov_imm(&mut sb, false, x64.R8, 0x3000)
-        x64.mov_imm(&mut sb, false, x64.R9, 4)
-        va_off := x64.call_rip_ind(&mut sb, -1)
-        s_imps.push(PendingImport { local_off: va_off, imp_id: ctx.win_valloc_imp })
-        x64.mov_rr(&mut sb, true, ARENA_REG, x64.RAX)
+        if ctx.rt_syms[RT_WIN_INIT_ARGS] >= 0 {
+            wa_call := x64.call_lbl(&mut sb, -1)
+            s_relocs.push(PendingReloc { local_off: wa_call, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_WIN_INIT_ARGS]), addend: 0 })
+        }
 
         if entry_fn_sym >= 0 {
             call_off := x64.call_lbl(&mut sb, -1)
@@ -1505,16 +1506,22 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         x64.syscall(&mut tmb)
         x64.ud2(&mut tmb)
     } else {
-        x64.sub_ri(&mut tmb, true, x64.RSP, 40)
+        x64.emit_prologue(&mut tmb, 16, true)
+        x64.mov_store(&mut tmb, x64.RBP, -8, x64.RCX, 8) // save exit code
+        x64.mov_imm(&mut tmb, true, x64.RCX, 2)          // fd = 2 (stderr); RDX=ptr, R8=len already in place
+        w_tm := x64.call_lbl(&mut tmb, -1)
+        tm_r.push(PendingReloc { local_off: w_tm, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_WRITE_FD]), addend: 0 })
+        x64.mov_load(&mut tmb, x64.RCX, x64.RBP, -8, 4, false)
         ex_off := x64.call_rip_ind(&mut tmb, -1)
         tm_i.push(PendingImport { local_off: ex_off, imp_id: ctx.win_exit_imp })
         x64.ud2(&mut tmb)
     }
     _ := commit_code_block(&mut ctx, ctx.rt_syms[RT_TRAP_MSG], &mut tmb, &tm_r, &tm_i, 16)
 
-    // 3. __dunder_alloc(nbytes: i64) -> ptr (lock-free per-thread ThreadArena 11-class free-list + bump + large mmap; 0 %r15 mem!)
+    // 3. __dunder_alloc(nbytes: i64) -> ptr (lock-free per-thread ThreadArena 11-class free-list + bump + large mmap/VirtualAlloc; 0 %r15 mem!)
     mut ab := x64.new()
     mut a_relocs: []PendingReloc = []
+    mut a_imps: []PendingImport = []
     mut a_globs: []PendingGlobal = []
     arg0 := gp_arg_reg(ctx.is_win64, 0)
     if !ctx.is_win64 && ctx.bss_args_off >= 0 {
@@ -1710,23 +1717,158 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         a_relocs.push(PendingReloc { local_off: oom_c, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_TRAP]), addend: 0 })
         x64.ud2(&mut ab)
     } else {
-        x64.add_ri(&mut ab, true, arg0, 15)
-        x64.and_ri(&mut ab, true, arg0, -16)
-        al_nz := x64.label(&mut ab)
-        x64.test_rr(&mut ab, true, arg0, arg0)
-        _ := x64.jcc_lbl(&mut ab, x64.CC_NE, al_nz)
-        x64.mov_imm(&mut ab, true, arg0, 16)
-        x64.mark(&mut ab, al_nz)
-        x64.mov_rr(&mut ab, true, x64.RAX, ARENA_REG)
-        x64.add_rr(&mut ab, true, ARENA_REG, arg0)
+        // Win64: full 11-class ThreadArena free-list + bump + VirtualAlloc slabs/large blocks (preserves RSI/RDI!)
+        x64.mov_rr(&mut ab, true, x64.RDX, x64.RCX)
+        x64.add_ri(&mut ab, true, x64.RDX, 16)
+        wal_min32 := x64.label(&mut ab)
+        x64.cmp_ri(&mut ab, true, x64.RDX, 32)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_AE, wal_min32)
+        x64.mov_imm(&mut ab, true, x64.RDX, 32)
+        x64.mark(&mut ab, wal_min32)
+
+        wal_large := x64.label(&mut ab)
+        wal_slow := x64.label(&mut ab)
+        wal_oom := x64.label(&mut ab)
+        x64.cmp_ri(&mut ab, true, x64.RDX, 32768)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_A, wal_large)
+
+        // Small class (0..10): R9 = class_idx = bsr(total - 1) - 4, R8 = cls_sz = 32 << R9
+        x64.lea_disp(&mut ab, x64.RCX, x64.RDX, -1)
+        x64.rex(&mut ab, true, x64.RCX, 0, x64.RCX, false)
+        x64.u8_emit(&mut ab, 0x0f)
+        x64.u8_emit(&mut ab, 0xbd)
+        x64.modrm(&mut ab, 3, x64.RCX, x64.RCX)
+        x64.sub_ri(&mut ab, true, x64.RCX, 4)
+        x64.mov_rr(&mut ab, true, x64.R9, x64.RCX)
+        x64.mov_imm(&mut ab, true, x64.R8, 32)
+        x64.shl_cl(&mut ab, true, x64.R8)
+
+        x64.mov_rr(&mut ab, true, x64.RDX, ARENA_REG)
+        x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_slow)
+
+        // Freelist pop [rdx + 16 + r9*8]
+        x64.mov_load_sib(&mut ab, x64.RAX, x64.RDX, x64.R9, 8, 16, 8, false)
+        wal_bump := x64.label(&mut ab)
+        x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_bump)
+        x64.mov_load(&mut ab, SCRATCH_B, x64.RAX, 0, 8, false)
+        x64.mov_store_sib(&mut ab, x64.RDX, x64.R9, 8, 16, SCRATCH_B, 8)
+        x64.mov_store(&mut ab, x64.RAX, -16, x64.R9, 8)
+        x64.mov_imm(&mut ab, true, SCRATCH_B, 0x534D414C)
+        x64.mov_store(&mut ab, x64.RAX, -8, SCRATCH_B, 8)
         x64.ret(&mut ab)
+
+        // Bump fast path
+        x64.mark(&mut ab, wal_bump)
+        x64.mov_load(&mut ab, x64.RAX, x64.RDX, 0, 8, false)
+        x64.mov_rr(&mut ab, true, SCRATCH_B, x64.RAX)
+        x64.add_rr(&mut ab, true, SCRATCH_B, x64.R8)
+        x64.mov_load(&mut ab, x64.RCX, x64.RDX, 8, 8, false)
+        x64.cmp_rr(&mut ab, true, SCRATCH_B, x64.RCX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_A, wal_slow)
+        x64.mov_store(&mut ab, x64.RDX, 0, SCRATCH_B, 8)
+        x64.mov_store(&mut ab, x64.RAX, 0, x64.R9, 8)
+        x64.mov_imm(&mut ab, true, SCRATCH_B, 0x534D414C)
+        x64.mov_store(&mut ab, x64.RAX, 8, SCRATCH_B, 8)
+        x64.add_ri(&mut ab, true, x64.RAX, 16)
+        x64.ret(&mut ab)
+
+        // Small slow path: VirtualAlloc 64 KiB first slab, 4 MiB refills with 64 KiB fallback
+        x64.mark(&mut ab, wal_slow)
+        x64.emit_prologue(&mut ab, 32, true)
+        x64.mov_store(&mut ab, x64.RBP, -8, x64.R8, 8)   // cls_sz
+        x64.mov_store(&mut ab, x64.RBP, -24, x64.R9, 8)  // class_idx
+        x64.mov_rr(&mut ab, true, SCRATCH_A, ARENA_REG)
+        wal_use_big := x64.label(&mut ab)
+        wal_do_va := x64.label(&mut ab)
+        x64.test_rr(&mut ab, true, SCRATCH_A, SCRATCH_A)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_use_big)
+        x64.mov_imm(&mut ab, true, x64.RDX, ARENA_FIRST_BYTES)
+        _ := x64.jmp_lbl(&mut ab, wal_do_va)
+        x64.mark(&mut ab, wal_use_big)
+        x64.mov_imm(&mut ab, true, x64.RDX, ARENA_INIT_BYTES)
+        x64.mark(&mut ab, wal_do_va)
+        x64.mov_store(&mut ab, x64.RBP, -16, x64.RDX, 8) // chunk size
+        x64.mov_imm(&mut ab, true, x64.RCX, 0)
+        x64.mov_imm(&mut ab, false, x64.R8, 0x3000)
+        x64.mov_imm(&mut ab, false, x64.R9, 4)
+        va_s1 := x64.call_rip_ind(&mut ab, -1)
+        a_imps.push(PendingImport { local_off: va_s1, imp_id: ctx.win_valloc_imp })
+        wal_va_ok := x64.label(&mut ab)
+        x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_va_ok)
+        x64.mov_load(&mut ab, x64.RDX, x64.RBP, -16, 8, false)
+        x64.cmp_ri(&mut ab, true, x64.RDX, ARENA_FIRST_BYTES)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_BE, wal_oom)
+        x64.mov_imm(&mut ab, true, x64.RDX, ARENA_FIRST_BYTES)
+        x64.mov_store(&mut ab, x64.RBP, -16, x64.RDX, 8)
+        x64.mov_imm(&mut ab, true, x64.RCX, 0)
+        x64.mov_imm(&mut ab, false, x64.R8, 0x3000)
+        x64.mov_imm(&mut ab, false, x64.R9, 4)
+        va_s2 := x64.call_rip_ind(&mut ab, -1)
+        a_imps.push(PendingImport { local_off: va_s2, imp_id: ctx.win_valloc_imp })
+        x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_va_ok)
+        _ := x64.jmp_lbl(&mut ab, wal_oom)
+
+        x64.mark(&mut ab, wal_va_ok)
+        x64.mov_load(&mut ab, SCRATCH_B, x64.RBP, -16, 8, false) // chunk
+        x64.mov_rr(&mut ab, true, x64.RCX, x64.RAX)
+        x64.add_rr(&mut ab, true, x64.RCX, SCRATCH_B)            // new_end = slab + chunk
+        x64.mov_rr(&mut ab, true, x64.RDX, ARENA_REG)
+        wal_have_arena := x64.label(&mut ab)
+        x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_have_arena)
+        x64.mov_rr(&mut ab, true, ARENA_REG, x64.RAX)
+        x64.mov_rr(&mut ab, true, x64.RDX, x64.RAX)
+        x64.add_ri(&mut ab, true, x64.RAX, 128)
+        x64.mark(&mut ab, wal_have_arena)
+        x64.mov_load(&mut ab, SCRATCH_A, x64.RBP, -8, 8, false)  // cls_sz
+        x64.add_rr(&mut ab, true, SCRATCH_A, x64.RAX)            // new_cur = block + cls_sz
+        x64.mov_store(&mut ab, x64.RDX, 0, SCRATCH_A, 8)         // arena->cur
+        x64.mov_store(&mut ab, x64.RDX, 8, x64.RCX, 8)           // arena->end
+        x64.mov_load(&mut ab, SCRATCH_A, x64.RBP, -24, 8, false) // class_idx
+        x64.mov_store(&mut ab, x64.RAX, 0, SCRATCH_A, 8)
+        x64.mov_imm(&mut ab, true, SCRATCH_B, 0x534D414C)
+        x64.mov_store(&mut ab, x64.RAX, 8, SCRATCH_B, 8)
+        x64.add_ri(&mut ab, true, x64.RAX, 16)
+        x64.emit_epilogue(&mut ab)
+
+        // Large allocation (> 32 KiB): dedicated VirtualAlloc with 16B header [mapped_size, 0x4C415247]
+        x64.mark(&mut ab, wal_large)
+        x64.emit_prologue(&mut ab, 16, true)
+        x64.add_ri(&mut ab, true, x64.RDX, 4095)
+        x64.and_ri(&mut ab, true, x64.RDX, -4096)
+        x64.mov_store(&mut ab, x64.RBP, -8, x64.RDX, 8) // mapped_size
+        x64.mov_imm(&mut ab, true, x64.RCX, 0)
+        x64.mov_imm(&mut ab, false, x64.R8, 0x3000)
+        x64.mov_imm(&mut ab, false, x64.R9, 4)
+        va_lg := x64.call_rip_ind(&mut ab, -1)
+        a_imps.push(PendingImport { local_off: va_lg, imp_id: ctx.win_valloc_imp })
+        x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_oom)
+        x64.mov_load(&mut ab, x64.RDX, x64.RBP, -8, 8, false)
+        x64.mov_store(&mut ab, x64.RAX, 0, x64.RDX, 8) // mapped_size
+        x64.mov_imm(&mut ab, true, SCRATCH_B, 0x4C415247)
+        x64.mov_store(&mut ab, x64.RAX, 8, SCRATCH_B, 8)
+        x64.add_ri(&mut ab, true, x64.RAX, 16)
+        x64.emit_epilogue(&mut ab)
+
+        // OOM -> trap 109 (reached from wal_slow / wal_large with active Win64 prologue)
+        x64.mark(&mut ab, wal_oom)
+        x64.mov_imm(&mut ab, false, x64.RCX, 109)
+        woom_c := x64.call_lbl(&mut ab, -1)
+        a_relocs.push(PendingReloc { local_off: woom_c, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_TRAP]), addend: 0 })
+        x64.ud2(&mut ab)
     }
     empty_r: []PendingReloc = []
     empty_i: []PendingImport = []
-    _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_ALLOC], &mut ab, &a_relocs, &empty_i, &a_globs, 16)
+    _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_ALLOC], &mut ab, &a_relocs, &a_imps, &a_globs, 16)
 
-    // 3b. __dunder_free(raw: ptr) — reclaims small blocks to freelist[0..10] and munmaps large blocks
+    // 3b. __dunder_free(raw: ptr) — reclaims small blocks to freelist[0..10] and munmaps/VirtualFrees large blocks
     mut fb := x64.new()
+    mut f_imps: []PendingImport = []
     mut f_globs: []PendingGlobal = []
     if !ctx.is_win64 && ctx.bss_args_off >= 0 {
         fr_done := x64.label(&mut fb)
@@ -1770,9 +1912,45 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
             x64.mov_load(&mut fb, SCRATCH_B, SCRATCH_A, 48, 8, false); x64.add_ri(&mut fb, true, SCRATCH_B, 1); x64.mov_store(&mut fb, SCRATCH_A, 48, SCRATCH_B, 8)
         }
         x64.mark(&mut fb, fr_done)
+        x64.ret(&mut fb)
+    } else {
+        wfr_done := x64.label(&mut fb)
+        wfr_large := x64.label(&mut fb)
+        x64.test_rr(&mut fb, true, x64.RCX, x64.RCX)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_done)
+        x64.mov_load(&mut fb, SCRATCH_A, x64.RCX, -8, 8, false)
+        x64.cmp_ri(&mut fb, true, SCRATCH_A, 0x4C415247)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_large)
+        x64.cmp_ri(&mut fb, true, SCRATCH_A, 0x534D414C)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_NE, wfr_done)
+        // Small block: push onto ThreadArena freelist[R9]
+        x64.mov_load(&mut fb, x64.R9, x64.RCX, -16, 8, false)
+        x64.cmp_ri(&mut fb, true, x64.R9, 10)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_A, wfr_done)
+        x64.mov_imm(&mut fb, true, SCRATCH_B, 0)
+        x64.mov_store(&mut fb, x64.RCX, -8, SCRATCH_B, 8)
+        x64.mov_rr(&mut fb, true, x64.RDX, ARENA_REG)
+        x64.test_rr(&mut fb, true, x64.RDX, x64.RDX)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_done)
+        x64.mov_load_sib(&mut fb, SCRATCH_B, x64.RDX, x64.R9, 8, 16, 8, false)
+        x64.mov_store(&mut fb, x64.RCX, 0, SCRATCH_B, 8)
+        x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 8, 16, x64.RCX, 8)
+        x64.ret(&mut fb)
+        // Large block: VirtualFree(raw - 16, 0, MEM_RELEASE=0x8000)
+        x64.mark(&mut fb, wfr_large)
+        x64.mov_imm(&mut fb, true, SCRATCH_B, 0)
+        x64.mov_store(&mut fb, x64.RCX, -8, SCRATCH_B, 8)
+        x64.emit_prologue(&mut fb, 0, true)
+        x64.sub_ri(&mut fb, true, x64.RCX, 16)
+        x64.mov_imm(&mut fb, true, x64.RDX, 0)
+        x64.mov_imm(&mut fb, false, x64.R8, 0x8000)
+        vf_lg := x64.call_rip_ind(&mut fb, -1)
+        f_imps.push(PendingImport { local_off: vf_lg, imp_id: ctx.win_vfree_imp })
+        x64.emit_epilogue(&mut fb)
+        x64.mark(&mut fb, wfr_done)
+        x64.ret(&mut fb)
     }
-    x64.ret(&mut fb)
-    _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_FREE], &mut fb, &empty_r, &empty_i, &f_globs, 16)
+    _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_FREE], &mut fb, &empty_r, &f_imps, &f_globs, 16)
 
     // 3c. __dunder_str_retain(s: ptr) -> ptr (atomically increments rc at [s-24] if > 0; traps 112 if rc <= -3 or len < 0)
     mut srb := x64.new()
@@ -2140,13 +2318,11 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     x64.imul_rr(&mut ag, true, a2, SCRATCH_B)
     mc_ag := x64.call_lbl(&mut ag, -1)
     ag_r.push(PendingReloc { local_off: mc_ag, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_COPY]), addend: 0 })
-    if !ctx.is_win64 {
-        // Reclaim old array buffer (small to freelist or large via munmap)
-        x64.mov_load(&mut ag, x64.RDI, x64.RBP, -8, 8, false)
-        x64.sub_ri(&mut ag, true, x64.RDI, 24)
-        cf_ag := x64.call_lbl(&mut ag, -1)
-        ag_r.push(PendingReloc { local_off: cf_ag, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_FREE]), addend: 0 })
-    }
+    // Reclaim old array buffer (small to freelist or large via munmap/VirtualFree)
+    x64.mov_load(&mut ag, a0, x64.RBP, -8, 8, false)
+    x64.sub_ri(&mut ag, true, a0, 24)
+    cf_ag := x64.call_lbl(&mut ag, -1)
+    ag_r.push(PendingReloc { local_off: cf_ag, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_FREE]), addend: 0 })
     x64.mov_load(&mut ag, x64.RAX, x64.RBP, -32, 8, false)
     x64.emit_epilogue(&mut ag)
     x64.mark(&mut ag, ag_keep)
@@ -2201,12 +2377,10 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     x64.imul_rr(&mut atg, true, a2, SCRATCH_B)
     mc_atg := x64.call_lbl(&mut atg, -1)
     atg_r.push(PendingReloc { local_off: mc_atg, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_COPY]), addend: 0 })
-    if !ctx.is_win64 {
-        x64.mov_load(&mut atg, x64.RDI, x64.RBP, -8, 8, false)
-        x64.sub_ri(&mut atg, true, x64.RDI, 24)
-        cf_atg := x64.call_lbl(&mut atg, -1)
-        atg_r.push(PendingReloc { local_off: cf_atg, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_FREE]), addend: 0 })
-    }
+    x64.mov_load(&mut atg, a0, x64.RBP, -8, 8, false)
+    x64.sub_ri(&mut atg, true, a0, 24)
+    cf_atg := x64.call_lbl(&mut atg, -1)
+    atg_r.push(PendingReloc { local_off: cf_atg, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_FREE]), addend: 0 })
     x64.mov_load(&mut atg, x64.RAX, x64.RBP, -32, 8, false)
     x64.emit_epilogue(&mut atg)
     x64.mark(&mut atg, atg_keep)
@@ -2947,36 +3121,38 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     mut sag := x64.new()
     mut sag_r: []PendingReloc = []
     mut sag_g: []PendingGlobal = []
-    if !ctx.is_win64 && ctx.bss_args_off >= 0 {
-        x64.emit_prologue(&mut sag, 32, false)
-        // Check 0 <= rdi < argc
+    if ctx.bss_args_off >= 0 {
+        x64.emit_prologue(&mut sag, 32, ctx.is_win64)
+        // Check 0 <= a0 < argc (uses only caller-saved regs on both SysV and Win64!)
         sag_oob := x64.label(&mut sag)
-        x64.test_rr(&mut sag, true, x64.RDI, x64.RDI)
+        x64.test_rr(&mut sag, true, a0, a0)
         _ := x64.jcc_lbl(&mut sag, x64.CC_L, sag_oob)
         g_ac := x64.mov_rip_load(&mut sag, true, SCRATCH_A, -1)
         sag_g.push(PendingGlobal { local_off: g_ac, bss_off: ctx.bss_args_off, is_local_bss: false })
-        x64.cmp_rr(&mut sag, true, x64.RDI, SCRATCH_A)
+        x64.cmp_rr(&mut sag, true, a0, SCRATCH_A)
         _ := x64.jcc_lbl(&mut sag, x64.CC_GE, sag_oob)
         g_av := x64.mov_rip_load(&mut sag, true, SCRATCH_A, -1)
         sag_g.push(PendingGlobal { local_off: g_av, bss_off: ctx.bss_args_off + 8, is_local_bss: false })
-        x64.mov_load_sib(&mut sag, x64.RSI, SCRATCH_A, x64.RDI, 8, 0, 8, false) // cstr
-        x64.test_rr(&mut sag, true, x64.RSI, x64.RSI)
+        x64.test_rr(&mut sag, true, SCRATCH_A, SCRATCH_A)
         _ := x64.jcc_lbl(&mut sag, x64.CC_E, sag_oob)
-        x64.mov_store(&mut sag, x64.RBP, -8, x64.RSI, 8) // cstr
-        // Compute strlen(cstr) -> rcx
-        x64.mov_imm(&mut sag, true, x64.RCX, 0)
+        x64.mov_load_sib(&mut sag, x64.R8, SCRATCH_A, a0, 8, 0, 8, false) // r8 = cstr
+        x64.test_rr(&mut sag, true, x64.R8, x64.R8)
+        _ := x64.jcc_lbl(&mut sag, x64.CC_E, sag_oob)
+        x64.mov_store(&mut sag, x64.RBP, -8, x64.R8, 8) // cstr
+        // Compute strlen(cstr) -> r9
+        x64.mov_imm(&mut sag, true, x64.R9, 0)
         sag_len := x64.label(&mut sag)
         sag_len_done := x64.label(&mut sag)
         x64.mark(&mut sag, sag_len)
-        x64.mov_load_sib(&mut sag, SCRATCH_B, x64.RSI, x64.RCX, 1, 0, 1, false)
+        x64.mov_load_sib(&mut sag, SCRATCH_B, x64.R8, x64.R9, 1, 0, 1, false)
         x64.test_rr(&mut sag, false, SCRATCH_B, SCRATCH_B)
         _ := x64.jcc_lbl(&mut sag, x64.CC_E, sag_len_done)
-        x64.add_ri(&mut sag, true, x64.RCX, 1)
+        x64.add_ri(&mut sag, true, x64.R9, 1)
         _ := x64.jmp_lbl(&mut sag, sag_len)
         x64.mark(&mut sag, sag_len_done)
-        x64.mov_store(&mut sag, x64.RBP, -16, x64.RCX, 8) // len
+        x64.mov_store(&mut sag, x64.RBP, -16, x64.R9, 8) // len
         // Alloc 24 + len + 1
-        x64.lea_disp(&mut sag, x64.RDI, x64.RCX, 25)
+        x64.lea_disp(&mut sag, a0, x64.R9, 25)
         c_sa := x64.call_lbl(&mut sag, -1)
         sag_r.push(PendingReloc { local_off: c_sa, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
         x64.mov_load(&mut sag, x64.RDX, x64.RBP, -16, 8, false) // len
@@ -2986,8 +3162,9 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         x64.mov_store(&mut sag, x64.RAX, 16, x64.RDX, 8)  // len
         x64.add_ri(&mut sag, true, x64.RAX, 24)
         x64.mov_store(&mut sag, x64.RBP, -24, x64.RAX, 8) // out_str
-        x64.mov_rr(&mut sag, true, x64.RDI, x64.RAX)
-        x64.mov_load(&mut sag, x64.RSI, x64.RBP, -8, 8, false)
+        x64.mov_rr(&mut sag, true, a0, x64.RAX)
+        x64.mov_load(&mut sag, a1, x64.RBP, -8, 8, false)
+        x64.mov_load(&mut sag, a2, x64.RBP, -16, 8, false)
         c_sc := x64.call_lbl(&mut sag, -1)
         sag_r.push(PendingReloc { local_off: c_sc, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_COPY]), addend: 0 })
         x64.mov_load(&mut sag, x64.RAX, x64.RBP, -24, 8, false)
@@ -2997,7 +3174,7 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         x64.emit_epilogue(&mut sag)
         // OOB: return empty allocated string
         x64.mark(&mut sag, sag_oob)
-        x64.mov_imm(&mut sag, true, x64.RDI, 32)
+        x64.mov_imm(&mut sag, true, a0, 32)
         c_se := x64.call_lbl(&mut sag, -1)
         sag_r.push(PendingReloc { local_off: c_se, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
         x64.mov_imm(&mut sag, true, SCRATCH_A, 0)
@@ -3016,7 +3193,7 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     // 27. __dunder_str_concat(a_str, b_str) -> String ptr (bytes ptr with [ptr-8]=len, [ptr-16]=cap, [ptr-24]=rc)
     mut sc := x64.new()
     mut sc_r: []PendingReloc = []
-    x64.emit_prologue(&mut sc, 48, false)
+    x64.emit_prologue(&mut sc, 48, ctx.is_win64)
     x64.mov_store(&mut sc, x64.RBP, -8, a0, 8)   // a
     x64.mov_store(&mut sc, x64.RBP, -16, a1, 8)  // b
     x64.mov_load(&mut sc, SCRATCH_A, a0, -8, 8, false) // len_a
@@ -3369,8 +3546,9 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     }
     _ := commit_code_block(&mut ctx, ctx.rt_syms[RT_LINUX_NEG_ERRNO], &mut lne, &lne_r, &empty_i, 16)
 
-    // 28. __dunder_rt_alloc_try(rdi = req_bytes) -> rax = ptr or 0 on OOM (never traps!)
+    // 28. __dunder_rt_alloc_try(req_bytes) -> rax = ptr or 0 on OOM (never traps!)
     mut at := x64.new()
+    mut at_imps: []PendingImport = []
     if !ctx.is_win64 {
         lbl_at_fail := x64.label(&mut at)
         x64.test_rr(&mut at, true, x64.RDI, x64.RDI)
@@ -3397,10 +3575,306 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         x64.mov_imm(&mut at, true, x64.RAX, 0)
         x64.ret(&mut at)
     } else {
+        lbl_wat_fail := x64.label(&mut at)
+        x64.test_rr(&mut at, true, x64.RCX, x64.RCX)
+        _ := x64.jcc_lbl(&mut at, x64.CC_LE, lbl_wat_fail)
+        x64.mov_rr(&mut at, true, x64.RDX, x64.RCX)
+        x64.add_ri(&mut at, true, x64.RDX, 4111)
+        _ := x64.jcc_lbl(&mut at, x64.CC_LE, lbl_wat_fail)
+        x64.and_ri(&mut at, true, x64.RDX, -4096)
+        x64.emit_prologue(&mut at, 16, true)
+        x64.mov_store(&mut at, x64.RBP, -8, x64.RDX, 8)
+        x64.mov_imm(&mut at, true, x64.RCX, 0)
+        x64.mov_imm(&mut at, false, x64.R8, 0x3000)
+        x64.mov_imm(&mut at, false, x64.R9, 4)
+        va_try := x64.call_rip_ind(&mut at, -1)
+        at_imps.push(PendingImport { local_off: va_try, imp_id: ctx.win_valloc_imp })
+        lbl_wat_null := x64.label(&mut at)
+        x64.test_rr(&mut at, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut at, x64.CC_E, lbl_wat_null)
+        x64.mov_load(&mut at, x64.RDX, x64.RBP, -8, 8, false)
+        x64.mov_store(&mut at, x64.RAX, 0, x64.RDX, 8)
+        x64.mov_imm(&mut at, true, SCRATCH_B, 0x4C415247)
+        x64.mov_store(&mut at, x64.RAX, 8, SCRATCH_B, 8)
+        x64.add_ri(&mut at, true, x64.RAX, 16)
+        x64.emit_epilogue(&mut at)
+        x64.mark(&mut at, lbl_wat_null)
+        x64.mov_imm(&mut at, true, x64.RAX, 0)
+        x64.emit_epilogue(&mut at)
+        x64.mark(&mut at, lbl_wat_fail)
         x64.mov_imm(&mut at, true, x64.RAX, 0)
         x64.ret(&mut at)
     }
-    _ := commit_code_block(&mut ctx, ctx.rt_syms[RT_ALLOC_TRY], &mut at, &empty_r, &empty_i, 16)
+    _ := commit_code_block(&mut ctx, ctx.rt_syms[RT_ALLOC_TRY], &mut at, &empty_r, &at_imps, 16)
+
+    // 33. __dunder_win_init_args() — Win64 startup: GetCommandLineW -> WideCharToMultiByte(UTF-8) -> MSVC argv split -> bss_args_off
+    if ctx.is_win64 && ctx.bss_args_off >= 0 && ctx.rt_syms[RT_WIN_INIT_ARGS] >= 0 {
+        mut wa := x64.new()
+        mut wa_r: []PendingReloc = []
+        mut wa_i: []PendingImport = []
+        mut wa_g: []PendingGlobal = []
+        // 128B locals + 32B shadow = 160B: [rsp+0..rsp+63] = 8-arg outgoing space for WideCharToMultiByte, [rbp-96..rbp-1] = locals
+        x64.emit_prologue(&mut wa, 128, true)
+        wa_done := x64.label(&mut wa)
+        wa_store := x64.label(&mut wa)
+
+        // 1. cmdW = GetCommandLineW()
+        gcl_off := x64.call_rip_ind(&mut wa, -1)
+        wa_i.push(PendingImport { local_off: gcl_off, imp_id: ctx.win_getcmdline_imp })
+        x64.test_rr(&mut wa, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_done)
+        x64.mov_store(&mut wa, x64.RBP, -8, x64.RAX, 8) // cmdW
+
+        // 2. utf8_len = WideCharToMultiByte(65001, 0, cmdW, -1, NULL, 0, NULL, NULL)
+        x64.mov_imm(&mut wa, false, x64.RCX, 65001)
+        x64.mov_imm(&mut wa, false, x64.RDX, 0)
+        x64.mov_rr(&mut wa, true, x64.R8, x64.RAX)
+        x64.mov_imm(&mut wa, false, x64.R9, -1)
+        x64.mov_imm(&mut wa, true, SCRATCH_A, 0)
+        x64.mov_store(&mut wa, x64.RSP, 32, SCRATCH_A, 8)
+        x64.mov_store(&mut wa, x64.RSP, 40, SCRATCH_A, 8)
+        x64.mov_store(&mut wa, x64.RSP, 48, SCRATCH_A, 8)
+        x64.mov_store(&mut wa, x64.RSP, 56, SCRATCH_A, 8)
+        wc1_off := x64.call_rip_ind(&mut wa, -1)
+        wa_i.push(PendingImport { local_off: wc1_off, imp_id: ctx.win_wctomb_imp })
+        x64.movsxd_rr(&mut wa, x64.RAX, x64.RAX)
+        x64.test_rr(&mut wa, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_LE, wa_done)
+        x64.mov_store(&mut wa, x64.RBP, -16, x64.RAX, 8) // utf8_len
+
+        // 3. buf = __dunder_alloc(utf8_len + 1)
+        x64.lea_disp(&mut wa, x64.RCX, x64.RAX, 1)
+        ca_buf := x64.call_lbl(&mut wa, -1)
+        wa_r.push(PendingReloc { local_off: ca_buf, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
+        x64.mov_store(&mut wa, x64.RBP, -24, x64.RAX, 8) // buf
+
+        // 4. WideCharToMultiByte(65001, 0, cmdW, -1, buf, utf8_len, NULL, NULL)
+        x64.mov_imm(&mut wa, false, x64.RCX, 65001)
+        x64.mov_imm(&mut wa, false, x64.RDX, 0)
+        x64.mov_load(&mut wa, x64.R8, x64.RBP, -8, 8, false)
+        x64.mov_imm(&mut wa, false, x64.R9, -1)
+        x64.mov_store(&mut wa, x64.RSP, 32, x64.RAX, 8) // buf
+        x64.mov_load(&mut wa, SCRATCH_A, x64.RBP, -16, 8, false)
+        x64.mov_store(&mut wa, x64.RSP, 40, SCRATCH_A, 8) // utf8_len
+        x64.mov_imm(&mut wa, true, SCRATCH_A, 0)
+        x64.mov_store(&mut wa, x64.RSP, 48, SCRATCH_A, 8)
+        x64.mov_store(&mut wa, x64.RSP, 56, SCRATCH_A, 8)
+        wc2_off := x64.call_rip_ind(&mut wa, -1)
+        wa_i.push(PendingImport { local_off: wc2_off, imp_id: ctx.win_wctomb_imp })
+        x64.movsxd_rr(&mut wa, x64.RAX, x64.RAX)
+        x64.test_rr(&mut wa, true, x64.RAX, x64.RAX)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_LE, wa_done)
+        // Ensure NUL at buf[utf8_len]
+        x64.mov_load(&mut wa, x64.RDX, x64.RBP, -24, 8, false)
+        x64.mov_load(&mut wa, SCRATCH_A, x64.RBP, -16, 8, false)
+        x64.mov_imm(&mut wa, false, SCRATCH_B, 0)
+        x64.mov_store_sib(&mut wa, x64.RDX, SCRATCH_A, 1, 0, SCRATCH_B, 1)
+
+        // 5. argv = __dunder_alloc((utf8_len + 2) * 8)
+        x64.add_ri(&mut wa, true, SCRATCH_A, 2)
+        x64.shl_imm(&mut wa, true, SCRATCH_A, 3)
+        x64.mov_rr(&mut wa, true, x64.RCX, SCRATCH_A)
+        ca_av := x64.call_lbl(&mut wa, -1)
+        wa_r.push(PendingReloc { local_off: ca_av, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
+        x64.mov_rr(&mut wa, true, x64.R8, x64.RAX)              // R8 = argv
+        x64.mov_load(&mut wa, x64.RAX, x64.RBP, -24, 8, false)  // RAX = read_ptr
+        x64.mov_rr(&mut wa, true, x64.RDX, x64.RAX)             // RDX = write_ptr
+        x64.mov_imm(&mut wa, true, x64.R9, 0)                   // R9 = argc
+
+        // 6a. Parse argv[0] (program name: no backslash escaping, only '"' toggles quote mode)
+        wa_skip0 := x64.label(&mut wa)
+        wa_a0_start := x64.label(&mut wa)
+        wa_a0_lp := x64.label(&mut wa)
+        wa_a0_copy := x64.label(&mut wa)
+        wa_next := x64.label(&mut wa)
+        x64.mark(&mut wa, wa_skip0)
+        x64.mov_load(&mut wa, x64.RCX, x64.RAX, 0, 1, false)
+        x64.test_rr(&mut wa, false, x64.RCX, x64.RCX)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_store)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 32)
+        wa_s0_adv := x64.label(&mut wa)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_s0_adv)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 9)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_a0_start)
+        x64.mark(&mut wa, wa_s0_adv)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_skip0)
+
+        x64.mark(&mut wa, wa_a0_start)
+        x64.mov_store_sib(&mut wa, x64.R8, x64.R9, 8, 0, x64.RDX, 8)
+        x64.add_ri(&mut wa, true, x64.R9, 1)
+        x64.mov_imm(&mut wa, true, SCRATCH_A, 0) // in_quotes = 0
+        x64.mark(&mut wa, wa_a0_lp)
+        x64.mov_load(&mut wa, x64.RCX, x64.RAX, 0, 1, false)
+        x64.test_rr(&mut wa, false, x64.RCX, x64.RCX)
+        wa_a0_end_all := x64.label(&mut wa)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_a0_end_all)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 34) // '"'
+        wa_a0_notq := x64.label(&mut wa)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_a0_notq)
+        x64.xor_ri(&mut wa, false, SCRATCH_A, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_a0_lp)
+        x64.mark(&mut wa, wa_a0_notq)
+        x64.test_rr(&mut wa, false, SCRATCH_A, SCRATCH_A)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_a0_copy)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 32)
+        wa_a0_end := x64.label(&mut wa)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_a0_end)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 9)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_a0_end)
+        x64.mark(&mut wa, wa_a0_copy)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_a0_lp)
+        x64.mark(&mut wa, wa_a0_end)
+        x64.mov_imm(&mut wa, false, x64.RCX, 0)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_next)
+        x64.mark(&mut wa, wa_a0_end_all)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_store)
+
+        // 6b. Parse argv[1..] (standard Windows/MSVC quoting & backslash rules)
+        x64.mark(&mut wa, wa_next)
+        x64.mov_load(&mut wa, x64.RCX, x64.RAX, 0, 1, false)
+        x64.test_rr(&mut wa, false, x64.RCX, x64.RCX)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_store)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 32)
+        wa_sn_adv := x64.label(&mut wa)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_sn_adv)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 9)
+        wa_an_start := x64.label(&mut wa)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_an_start)
+        x64.mark(&mut wa, wa_sn_adv)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_next)
+
+        x64.mark(&mut wa, wa_an_start)
+        x64.mov_store_sib(&mut wa, x64.R8, x64.R9, 8, 0, x64.RDX, 8)
+        x64.add_ri(&mut wa, true, x64.R9, 1)
+        x64.mov_imm(&mut wa, true, SCRATCH_A, 0) // in_quotes = 0
+
+        wa_ch := x64.label(&mut wa)
+        wa_quote := x64.label(&mut wa)
+        wa_copy := x64.label(&mut wa)
+        wa_arg_end := x64.label(&mut wa)
+        x64.mark(&mut wa, wa_ch)
+        x64.mov_load(&mut wa, x64.RCX, x64.RAX, 0, 1, false)
+        x64.test_rr(&mut wa, false, x64.RCX, x64.RCX)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_a0_end_all)
+        // Whitespace outside quotes ends this argument
+        wa_not_ws := x64.label(&mut wa)
+        x64.test_rr(&mut wa, false, SCRATCH_A, SCRATCH_A)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_not_ws)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 32)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_arg_end)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 9)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_arg_end)
+        x64.mark(&mut wa, wa_not_ws)
+        // Backslash run handling
+        x64.cmp_ri(&mut wa, false, x64.RCX, 92) // '\\'
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_quote)
+        x64.mov_imm(&mut wa, true, SCRATCH_B, 0) // bs_count = 0
+        wa_bs_cnt := x64.label(&mut wa)
+        wa_bs_done := x64.label(&mut wa)
+        x64.mark(&mut wa, wa_bs_cnt)
+        x64.mov_load(&mut wa, x64.RCX, x64.RAX, 0, 1, false)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 92)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_bs_done)
+        x64.add_ri(&mut wa, true, SCRATCH_B, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_bs_cnt)
+        x64.mark(&mut wa, wa_bs_done)
+        // Followed by '"'?
+        wa_bs_lit := x64.label(&mut wa)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 34)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_bs_lit)
+        // Emit (bs_count >> 1) backslashes
+        x64.mov_store(&mut wa, x64.RBP, -32, SCRATCH_B, 8) // save full bs_count
+        x64.shr_imm(&mut wa, true, SCRATCH_B, 1)
+        x64.mov_imm(&mut wa, false, x64.RCX, 92)
+        wa_bsh_lp := x64.label(&mut wa)
+        wa_bsh_dn := x64.label(&mut wa)
+        x64.mark(&mut wa, wa_bsh_lp)
+        x64.test_rr(&mut wa, true, SCRATCH_B, SCRATCH_B)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_bsh_dn)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.sub_ri(&mut wa, true, SCRATCH_B, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_bsh_lp)
+        x64.mark(&mut wa, wa_bsh_dn)
+        x64.mov_load(&mut wa, SCRATCH_B, x64.RBP, -32, 8, false)
+        x64.mov_imm(&mut wa, false, x64.RCX, 34)
+        x64.test_ri(&mut wa, false, SCRATCH_B, 1)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_quote)
+        // Odd backslashes + '"': emit literal '"' and consume it
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_ch)
+
+        // Backslashes not followed by '"': emit all bs_count literally
+        x64.mark(&mut wa, wa_bs_lit)
+        x64.mov_imm(&mut wa, false, x64.RCX, 92)
+        wa_bsl_lp := x64.label(&mut wa)
+        x64.mark(&mut wa, wa_bsl_lp)
+        x64.test_rr(&mut wa, true, SCRATCH_B, SCRATCH_B)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_ch)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.sub_ri(&mut wa, true, SCRATCH_B, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_bsl_lp)
+
+        // Quote handling (supports '""' inside quotes -> literal '"')
+        x64.mark(&mut wa, wa_quote)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 34)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_copy)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        wa_q_toggle := x64.label(&mut wa)
+        x64.test_rr(&mut wa, false, SCRATCH_A, SCRATCH_A)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_E, wa_q_toggle)
+        x64.mov_load(&mut wa, x64.RCX, x64.RAX, 0, 1, false)
+        x64.cmp_ri(&mut wa, false, x64.RCX, 34)
+        _ := x64.jcc_lbl(&mut wa, x64.CC_NE, wa_q_toggle)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_ch)
+        x64.mark(&mut wa, wa_q_toggle)
+        x64.xor_ri(&mut wa, false, SCRATCH_A, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_ch)
+
+        x64.mark(&mut wa, wa_copy)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_ch)
+
+        x64.mark(&mut wa, wa_arg_end)
+        x64.mov_imm(&mut wa, false, x64.RCX, 0)
+        x64.mov_store(&mut wa, x64.RDX, 0, x64.RCX, 1)
+        x64.add_ri(&mut wa, true, x64.RDX, 1)
+        x64.add_ri(&mut wa, true, x64.RAX, 1)
+        _ := x64.jmp_lbl(&mut wa, wa_next)
+
+        // Store argc & argv in bss_args_off
+        x64.mark(&mut wa, wa_store)
+        x64.mov_imm(&mut wa, true, x64.RCX, 0)
+        x64.mov_store_sib(&mut wa, x64.R8, x64.R9, 8, 0, x64.RCX, 8)
+        g_wac := x64.mov_rip_store(&mut wa, true, -1, x64.R9)
+        wa_g.push(PendingGlobal { local_off: g_wac, bss_off: ctx.bss_args_off, is_local_bss: false })
+        g_wav := x64.mov_rip_store(&mut wa, true, -1, x64.R8)
+        wa_g.push(PendingGlobal { local_off: g_wav, bss_off: ctx.bss_args_off + 8, is_local_bss: false })
+
+        x64.mark(&mut wa, wa_done)
+        x64.emit_epilogue(&mut wa)
+        _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_WIN_INIT_ARGS], &mut wa, &wa_r, &wa_i, &wa_g, 16)
+    }
 
     // 32. __dunder_rt_profile_report() — emit JSON runtime profile counters to stderr when enabled
     if !ctx.is_win64 && ctx.bss_prof_off >= 0 && ctx.rt_syms[RT_PROF_REPORT] >= 0 {
@@ -5121,10 +5595,13 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
             load_pair_halves(&mut b, &ra, ins.op_b, a1, a3)
             x64.mov_load(&mut b, a0, x64.RBP, ra.scratch_save_off, 8, false)
             x64.mov_load(&mut b, a2, x64.RBP, ra.scratch_save_off + 8, 8, false)
-            // a0=p1, a2=len1, a1=p2, a3=len2; SCRATCH_B=min_len, RAX=i, R8=b1, SCRATCH_A=b2
+            // a0=p1, a2=len1, a1=p2, a3=len2; SCRATCH_B=min_len, [scratch_save_off]=len1-len2
+            // Compute len1 - len2 BEFORE loop so a2 can serve as b1 without clobbering R8 on Win64!
             x64.mov_rr(&mut b, true, SCRATCH_B, a2)
             x64.cmp_rr(&mut b, true, a3, SCRATCH_B)
             x64.cmovcc(&mut b, true, x64.CC_L, SCRATCH_B, a3)
+            x64.sub_rr(&mut b, true, a2, a3)
+            x64.mov_store(&mut b, x64.RBP, ra.scratch_save_off, a2, 8)
             x64.mov_imm(&mut b, true, x64.RAX, 0)
             fsc_lp := x64.label(&mut b)
             fsc_diff := x64.label(&mut b)
@@ -5133,19 +5610,18 @@ fn emit_ssa_inst(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitCtx,
             x64.mark(&mut b, fsc_lp)
             x64.cmp_rr(&mut b, true, x64.RAX, SCRATCH_B)
             _ := x64.jcc_lbl(&mut b, x64.CC_GE, fsc_lens)
-            x64.mov_load_sib(&mut b, x64.R8, a0, x64.RAX, 1, 0, 1, false)
+            x64.mov_load_sib(&mut b, a2, a0, x64.RAX, 1, 0, 1, false)
             x64.mov_load_sib(&mut b, SCRATCH_A, a1, x64.RAX, 1, 0, 1, false)
-            x64.cmp_rr(&mut b, false, x64.R8, SCRATCH_A)
+            x64.cmp_rr(&mut b, false, a2, SCRATCH_A)
             _ := x64.jcc_lbl(&mut b, x64.CC_NE, fsc_diff)
             x64.add_ri(&mut b, true, x64.RAX, 1)
             _ := x64.jmp_lbl(&mut b, fsc_lp)
             x64.mark(&mut b, fsc_diff)
-            x64.sub_rr(&mut b, true, x64.R8, SCRATCH_A)
-            x64.mov_rr(&mut b, true, x64.RAX, x64.R8)
+            x64.sub_rr(&mut b, true, a2, SCRATCH_A)
+            x64.mov_rr(&mut b, true, x64.RAX, a2)
             _ := x64.jmp_lbl(&mut b, fsc_done)
             x64.mark(&mut b, fsc_lens)
-            x64.mov_rr(&mut b, true, x64.RAX, a2)
-            x64.sub_rr(&mut b, true, x64.RAX, a3)
+            x64.mov_load(&mut b, x64.RAX, x64.RBP, ra.scratch_save_off, 8, false)
             x64.mark(&mut b, fsc_done)
             x64.cmp_ri(&mut b, true, x64.RAX, 0)
             cc := if ins.aux == hb.BINOP_EQ { x64.CC_E } else if ins.aux == hb.BINOP_NE { x64.CC_NE }
@@ -8533,7 +9009,7 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
     }
 
     if id == hb.INTRINSIC_SYS_ARG_COUNT && tm.dest_val >= 0 {
-        if !ctx.is_win64 && ctx.bss_args_off >= 0 {
+        if ctx.bss_args_off >= 0 {
             g_ac := x64.mov_rip_load(&mut b, true, SCRATCH_A, -1)
             globals.push(PendingGlobal { local_off: g_ac, bss_off: ctx.bss_args_off, is_local_bss: false })
             store_gp_val_from(&mut b, &ra, tm.dest_val, SCRATCH_A)
@@ -8720,6 +9196,63 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             x64.add_ri(&mut b, true, x64.RSP, 48)
             x64.mov_imm(&mut b, true, x64.RAX, -22)
             x64.mark(&mut b, fw_done)
+            store_gp_val_from(&mut b, &ra, tm.dest_val, x64.RAX)
+        } else if id == hb.INTRINSIC_SYS_FD_WRITE {
+            // Win64: call msvcrt!_write(fd, data_ptr + offset, min(length, 0x7fffffff))
+            dv := f.val_args[tm.arg_start + 1]
+            dk := types.entries[f.vals[dv].ty].kind
+            x64.sub_ri(&mut b, true, x64.RSP, 48)
+            if dk == .FatSlice || dk == .RegionSlice || dk == .FatStr {
+                load_pair_halves(&mut b, &ra, dv, SCRATCH_A, SCRATCH_B)
+            } else {
+                _ := load_gp_val_into(&mut b, &ra, dv, SCRATCH_A)
+                if dk == .Ref || dk == .MutRef { x64.mov_load(&mut b, SCRATCH_A, SCRATCH_A, 0, 8, false) }
+                x64.mov_load(&mut b, SCRATCH_B, SCRATCH_A, -8, 8, false)
+            }
+            x64.mov_store(&mut b, x64.RSP, 0, SCRATCH_A, 8)
+            x64.mov_store(&mut b, x64.RSP, 8, SCRATCH_B, 8)
+            _ := load_gp_val_into(&mut b, &ra, f.val_args[tm.arg_start], SCRATCH_A)
+            x64.mov_store(&mut b, x64.RSP, 16, SCRATCH_A, 8)
+            _ := load_gp_val_into(&mut b, &ra, f.val_args[tm.arg_start + 2], SCRATCH_A)
+            if !is_wide_int(&types, f.vals[f.val_args[tm.arg_start + 2]].ty) { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
+            x64.mov_store(&mut b, x64.RSP, 24, SCRATCH_A, 8)
+            _ := load_gp_val_into(&mut b, &ra, f.val_args[tm.arg_start + 3], SCRATCH_A)
+            if !is_wide_int(&types, f.vals[f.val_args[tm.arg_start + 3]].ty) { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
+            x64.mov_store(&mut b, x64.RSP, 32, SCRATCH_A, 8)
+            wfw_bad := x64.label(&mut b)
+            wfw_zero := x64.label(&mut b)
+            wfw_done := x64.label(&mut b)
+            x64.mov_load(&mut b, SCRATCH_A, x64.RSP, 24, 8, false) // offset
+            x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 8, 8, false)  // data_len
+            x64.mov_load(&mut b, x64.R8, x64.RSP, 32, 8, false)    // length
+            x64.cmp_ri(&mut b, true, SCRATCH_A, 0); _ := x64.jcc_lbl(&mut b, x64.CC_L, wfw_bad)
+            x64.cmp_ri(&mut b, true, x64.R8, 0);    _ := x64.jcc_lbl(&mut b, x64.CC_L, wfw_bad)
+            x64.cmp_rr(&mut b, true, SCRATCH_A, SCRATCH_B); _ := x64.jcc_lbl(&mut b, x64.CC_G, wfw_bad)
+            x64.sub_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+            x64.cmp_rr(&mut b, true, x64.R8, SCRATCH_B); _ := x64.jcc_lbl(&mut b, x64.CC_G, wfw_bad)
+            x64.test_rr(&mut b, true, x64.R8, x64.R8); _ := x64.jcc_lbl(&mut b, x64.CC_E, wfw_zero)
+            wfw_len_ok := x64.label(&mut b)
+            x64.cmp_ri(&mut b, true, x64.R8, 2147483647)
+            _ := x64.jcc_lbl(&mut b, x64.CC_LE, wfw_len_ok)
+            x64.mov_imm(&mut b, true, x64.R8, 2147483647)
+            x64.mark(&mut b, wfw_len_ok)
+            x64.mov_load(&mut b, x64.RDX, x64.RSP, 0, 8, false)
+            x64.add_rr(&mut b, true, x64.RDX, SCRATCH_A)           // buf = data_ptr + offset
+            x64.mov_load(&mut b, x64.RCX, x64.RSP, 16, 4, false)   // fd
+            x64.add_ri(&mut b, true, x64.RSP, 48)                  // restore 16B-aligned RSP + 32B Win64 shadow space
+            imp_wr := chunk_add_import(&mut fc, &native_imports.symbol_spec("msvcrt", "_write"))
+            wr_off := x64.call_rip_ind(&mut b, -1)
+            imps.push(PendingImport { local_off: wr_off, imp_id: imp_wr })
+            x64.movsxd_rr(&mut b, x64.RAX, x64.RAX)
+            _ := x64.jmp_lbl(&mut b, wfw_done)
+            x64.mark(&mut b, wfw_zero)
+            x64.add_ri(&mut b, true, x64.RSP, 48)
+            x64.mov_imm(&mut b, true, x64.RAX, 0)
+            _ := x64.jmp_lbl(&mut b, wfw_done)
+            x64.mark(&mut b, wfw_bad)
+            x64.add_ri(&mut b, true, x64.RSP, 48)
+            x64.mov_imm(&mut b, true, x64.RAX, -22)
+            x64.mark(&mut b, wfw_done)
             store_gp_val_from(&mut b, &ra, tm.dest_val, x64.RAX)
         } else {
             x64.mov_imm(&mut b, true, SCRATCH_A, -78)
@@ -11336,7 +11869,21 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
         x64.push_r(&mut b, ra.saved_gp_regs[i])
     }
     if ra.frame_sub_bytes > 0 {
-        x64.sub_ri(&mut b, true, x64.RSP, i64(ra.frame_sub_bytes))
+        if ctx.is_win64 && ra.frame_sub_bytes >= 4096 {
+            // Win64 stack guard-page probing (__chkstk equivalent) preserving all arg regs (RCX/RDX/R8/R9/RAX)
+            x64.mov_imm(&mut b, true, SCRATCH_A, i64(ra.frame_sub_bytes))
+            chk_lp := x64.label(&mut b)
+            x64.mark(&mut b, chk_lp)
+            x64.sub_ri(&mut b, true, x64.RSP, 4096)
+            x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 0, 8, false)
+            x64.sub_ri(&mut b, true, SCRATCH_A, 4096)
+            x64.cmp_ri(&mut b, true, SCRATCH_A, 4096)
+            _ := x64.jcc_lbl(&mut b, x64.CC_AE, chk_lp)
+            x64.sub_rr(&mut b, true, x64.RSP, SCRATCH_A)
+            x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 0, 8, false)
+        } else {
+            x64.sub_ri(&mut b, true, x64.RSP, i64(ra.frame_sub_bytes))
+        }
     }
     // Save callee-saved XMMs on Win64
     for i in 0..ra.saved_fp_regs.len {
@@ -13042,17 +13589,23 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
     // Pre-register Windows kernel32 imports if targeting Win64
     mut win_exit := -1
     mut win_valloc := -1
+    mut win_vfree := -1
     mut win_stdhandle := -1
     mut win_writefile := -1
+    mut win_getcmdline := -1
+    mut win_wctomb := -1
     if is_win64 {
         win_exit = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "ExitProcess"))
         win_valloc = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "VirtualAlloc"))
+        win_vfree = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "VirtualFree"))
         win_stdhandle = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "GetStdHandle"))
         win_writefile = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "WriteFile"))
+        win_getcmdline = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "GetCommandLineW"))
+        win_wctomb = obj.add_import(&mut m, &native_imports.symbol_spec("kernel32", "WideCharToMultiByte"))
     }
 
     bss_cpu_caps_off := obj.reserve_bss(&mut m, 8, 8)
-    bss_args_off := if !is_win64 { obj.reserve_bss(&mut m, 24, 8) } else { -1 }
+    bss_args_off := obj.reserve_bss(&mut m, 24, 8)
     bss_prof_off := if !is_win64 && runtime_profile { obj.reserve_bss(&mut m, 128, 8) } else { -1 }
     prof_report_sym := if !is_win64 && runtime_profile {
         obj.add_symbol(&mut m, "__dunder_rt_profile_report", .Function, .Text, 0, 0, false)
@@ -13101,6 +13654,9 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
     rt_syms[RT_LINUX_NEG_ERRNO] = obj.add_symbol(&mut m, "__dunder_rt_linux_neg_errno", .Function, .Text, 0, 0, false)
     rt_syms[RT_ALLOC_TRY] = obj.add_symbol(&mut m, "__dunder_rt_alloc_try", .Function, .Text, 0, 0, false)
     rt_syms[RT_PROF_REPORT] = prof_report_sym
+    rt_syms[RT_WIN_INIT_ARGS] = if is_win64 {
+        obj.add_symbol(&mut m, "__dunder_win_init_args", .Function, .Text, 0, 0, false)
+    } else { -1 }
 
     // Pre-register every SsaFunc symbol (enables recursion, mutual recursion, ConstFn, ClosureMake)
     mut fn_syms: []i32 = []
@@ -13150,8 +13706,11 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
         environ_imp_id: environ_imp,
         win_exit_imp: win_exit,
         win_valloc_imp: win_valloc,
+        win_vfree_imp: win_vfree,
         win_stdhandle_imp: win_stdhandle,
         win_writefile_imp: win_writefile,
+        win_getcmdline_imp: win_getcmdline,
+        win_wctomb_imp: win_wctomb,
         rodata_counter: 0,
     }
 
