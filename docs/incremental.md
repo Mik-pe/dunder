@@ -25,14 +25,16 @@ and `end` are zero-based UTF-8 byte offsets in the specified file. The end
 position is exclusive. `--target wasm32` or `wasm32-wasi` selects Wasm's
 pointer width during type checking as well.
 
-## Rebuilding a project and reusing check/run
+## Rebuilding a project and reusing check/run/test
 
 Regular `dunder build` from a project, `dunder run` (regardless of arguments
-after `--`), and `dunder check` reuse previous results when the compiler
-identity, build arguments, resolved sources, embedded resources, and any
-resolved local shared libraries are identical. The compiler identity uses the
-Mach-O `LC_UUID` on macOS, the ELF `NT_GNU_BUILD_ID` note on Linux (avoiding
-hashing the multi-megabyte compiler binary), or a SHA-256 fallback. On lookup,
+after `--`), `dunder test` (regardless of `-f`/`--filter`, `--jobs`,
+`--timeout-ms`, or `--isolate`), and `dunder check` reuse previous results when
+the compiler identity, compile-affecting build arguments, resolved sources,
+embedded resources, and any resolved local shared libraries are identical. The
+compiler identity uses the Mach-O `LC_UUID` on macOS, the ELF `NT_GNU_BUILD_ID`
+note on Linux (avoiding hashing the multi-megabyte compiler binary), or a
+SHA-256 fallback. On lookup,
 [`build_receipt.ddr`](../selfhost/driver/build_receipt.ddr) checks the SHA-256
 of source inputs and embedded files, validates resolved local shared libraries
 (`-L`/`--link`/`[native].lib_dirs`, including staged copies) in O(1) via their
@@ -40,9 +42,14 @@ size and embedded build ID (`kind == 5` stamps: Mach-O `LC_UUID`, ELF
 `NT_GNU_BUILD_ID`, PE `TimeDateStamp` + `CheckSum`, falling back to full-file
 SHA-256 when absent), and verifies the published output binary. A modified or
 deleted binary or native library triggers a rebuild. Successful builds and runs
-save a receipt in the user's cache directory under `dunder/builds`, and
-successful `check` runs save a receipt under `dunder/checks`. On a cache hit,
-any warnings are printed again.
+save a receipt in the user's cache directory under `dunder/builds`, successful
+`check` runs save a receipt under `dunder/checks`, and `dunder test` caches its
+compiled `suite` binary and test group list under `dunder/tests` (skipping the
+receipt when `--affected` or an existing `.affected/` directory is active). On
+POSIX hosts, `dunder test` executes groups across a persistent worker pool
+(respawning workers on traps or timeouts); pass `--isolate` to force a separate
+OS process per `@test`. On a cache hit for `build` or `check`, any warnings are
+printed again.
 
 Builds with `--timings`, `--agent`, `--debug`, `--app`, `--runtime-profile`, or
 `--incremental` (as well as `build` with an explicit source file) run the full

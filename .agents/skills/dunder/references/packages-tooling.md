@@ -53,7 +53,7 @@ frameworks = ["vendor/Foo.framework"]
 
 - **Check**: `dunder check [file.ddr | --example name] [--tests] [--unused-functions] [--agent] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`).
-- **Test**: `dunder test [file.ddr] [-f|--filter <pat>] [--affected] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
+- **Test**: `dunder test [file.ddr] [-f|--filter <pat>] [--affected] [--isolate] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
 - **Build & run**:
   - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
   - `dunder run [file.ddr | --example name] [options] [-- program-args...]`
