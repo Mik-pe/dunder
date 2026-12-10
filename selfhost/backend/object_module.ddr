@@ -789,6 +789,223 @@ pub fn merge_fragment(dst: &mut ObjectModule, src: &ObjectModule) -> i32 {
     text_base
 }
 
+// --- Shared Runtime Trap Reason Table & Compact Runtime Symtab ---
+
+pub const TRAP_REASON_FIRST: i32 = 101
+pub const TRAP_REASON_COUNT: i32 = 12
+
+pub fn trap_reason_label(code: i32) -> string {
+    if code == 101 { return "integer overflow or conversion out of range" }
+    if code == 102 { return "division or remainder by zero" }
+    if code == 103 { return "index or slice out of bounds" }
+    if code == 104 { return "assertion failed" }
+    if code == 105 { return "panic or unwrap failed" }
+    if code == 106 { return "invalid UTF-8 boundary, rune, or unreachable code" }
+    if code == 107 { return "invalid float-to-integer conversion" }
+    if code == 108 { return "invalid enum discriminant" }
+    if code == 109 { return "out of memory or invalid allocation capacity" }
+    if code == 110 { return "use after free" }
+    if code == 111 { return "invalid foreign callback state" }
+    if code == 112 { return "runtime invariant violation" }
+    "runtime trap"
+}
+
+pub fn trap_reason_line(code: i32) -> string {
+    if code < TRAP_REASON_FIRST || code >= TRAP_REASON_FIRST + TRAP_REASON_COUNT { return "" }
+    "trap " + code.str() + ": " + trap_reason_label(code) + "\n"
+}
+
+// Relocation-free .rodata table for trap codes 101..112:
+//   [0..96)  12 entries x { off: u32, len: u32 } relative to table start
+//   [96..)   concatenated UTF-8 reason lines ("trap <code>: <reason>\n")
+pub fn build_trap_reason_table_blob() -> []u8 {
+    mut strs: []u8 = []
+    mut offs: []i32 = []
+    mut lens: []i32 = []
+    hdr_bytes := TRAP_REASON_COUNT * 8
+    for i in 0..TRAP_REASON_COUNT {
+        line := trap_reason_line(TRAP_REASON_FIRST + i)
+        offs.push(hdr_bytes + strs.len)
+        lens.push(line.len)
+        bytes.append_utf8(&mut strs, line)
+    }
+    mut blob: []u8 = []
+    blob.reserve(hdr_bytes + strs.len)
+    for i in 0..TRAP_REASON_COUNT {
+        push_le32(&mut blob, i64(offs[i]))
+        push_le32(&mut blob, i64(lens[i]))
+    }
+    bytes.extend(&mut blob, &strs)
+    blob
+}
+
+fn symtab_has_prefix(s: string, pfx: string) -> bool {
+    if s.len <= pfx.len { return false }
+    for i in 0..pfx.len {
+        if s[i] != pfx[i] { return false }
+    }
+    true
+}
+
+fn symtab_rest_is_digits(s: string, start: i32) -> bool {
+    if start >= s.len { return false }
+    for i in start..s.len {
+        b := s[i]
+        if b < u8(48) || b > u8(57) { return false }
+    }
+    true
+}
+
+// Strip session-local TypeId suffixes from compiler-synthesized helper names and
+// monomorphized generic instantiations (`foo<71=442>`) so the runtime backtrace
+// symbol table stays clean, compact, and deterministic across parallel builds.
+fn normalize_symtab_name(name: string) -> string {
+    if name.len >= 4 && name[name.len - 1] == u8(62) {
+        mut i := name.len - 2
+        mut saw_digit := false
+        mut ok_mono := true
+        while i > 0 && name[i] != u8(60) {
+            b := name[i]
+            if b >= u8(48) && b <= u8(57) {
+                saw_digit = true
+            } else if b != u8(61) && b != u8(44) && b != u8(45) {
+                ok_mono = false
+                break
+            }
+            i -= 1
+        }
+        if ok_mono && saw_digit && i > 0 && name[i] == u8(60) {
+            return name[0..i]
+        }
+    }
+    if name.len < 10 || name[0] != u8(95) || name[1] != u8(95) { return name.clone() }
+    prefixes := [
+        "__dunder_eq_",
+        "__dunder_cmp_",
+        "__dunder_tcmp_",
+        "__ssa_str_",
+        "__ssa_enum_str_",
+        "__dunder_drop_",
+        "__dunder_clone_",
+        "__dunder_iso_clone_",
+        "__dunder_shared_rc_freeze_",
+        "__dunder_exp_drop_",
+        "__dunder_exp_clone_",
+        "__dunder_ssa_hash_ty_",
+        "__dunder_ssa_eq_ty_",
+        "__dunder_rt_hash_ty_",
+        "__dunder_rt_eq_ty_",
+        "__dunder_rt_map_eq_",
+        "__dunder_rt_cl_drop_",
+        "__dunder_rt_cldrop_",
+    ]
+    labels := [
+        "__dunder_eq",
+        "__dunder_cmp",
+        "__dunder_tcmp",
+        "__ssa_str",
+        "__ssa_enum_str",
+        "__dunder_drop",
+        "__dunder_clone",
+        "__dunder_iso_clone",
+        "__dunder_shared_rc_freeze",
+        "__dunder_exp_drop",
+        "__dunder_exp_clone",
+        "__dunder_ssa_hash_ty",
+        "__dunder_ssa_eq_ty",
+        "__dunder_rt_hash_ty",
+        "__dunder_rt_eq_ty",
+        "__dunder_rt_map_eq",
+        "__dunder_rt_cl_drop",
+        "__dunder_rt_cldrop",
+    ]
+    for pi in 0..prefixes.len {
+        pfx := &prefixes[pi]
+        if symtab_has_prefix(name, pfx) && symtab_rest_is_digits(name, pfx.len) {
+            return labels[pi].clone()
+        }
+    }
+    name.clone()
+}
+
+// Compact sorted .rodata symbol table for zero-alloc trap backtraces:
+//   Header (8B): { count: u32, str_base: u32 }
+//   Entries (count * 12B): { start_off: u32, end_off: u32, name_off: u32 }
+//   String table at str_base: concatenated NUL-terminated UTF-8 function names
+fn append_runtime_symtab_blob(m: &ObjectModule, out: &mut []u8) {
+    text_len := m.text.len
+    mut idxs: []i32 = []
+    for i in 0..m.symbols.len {
+        s := &m.symbols[i]
+        if s.kind != .Function || s.section != .Text || s.name == "" { continue }
+        if s.size <= 0 || s.offset < 0 || s.offset + s.size > text_len { continue }
+        idxs.push(i)
+    }
+    // Sort by (offset asc, size desc, idx asc) deterministically for binary search.
+    n := idxs.len
+    mut gap := n / 2
+    while gap > 0 {
+        for i in gap..n {
+            tmp := idxs[i]
+            to := m.symbols[tmp].offset
+            ts := m.symbols[tmp].size
+            mut j := i
+            while j >= gap {
+                prev := idxs[j - gap]
+                po := m.symbols[prev].offset
+                ps := m.symbols[prev].size
+                if po > to || (po == to && (ps < ts || (ps == ts && prev > tmp))) {
+                    idxs[j] = prev
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            idxs[j] = tmp
+        }
+        gap = gap / 2
+    }
+    // Deduplicate identical start offsets to keep start_off strictly increasing.
+    mut uniq: []i32 = []
+    uniq.reserve(n)
+    mut last_off := -1
+    for k in 0..n {
+        off := m.symbols[idxs[k]].offset
+        if off == last_off { continue }
+        last_off = off
+        uniq.push(idxs[k])
+    }
+    cnt := uniq.len
+    mut str_tab: []u8 = []
+    mut str_map := Map<string, i32>::new()
+    mut name_offs: []i32 = []
+    name_offs.reserve(cnt)
+    for k in 0..cnt {
+        nm := normalize_symtab_name(m.symbols[uniq[k]].name)
+        existing := str_map.get_or(nm, -1)
+        if existing >= 0 {
+            name_offs.push(existing)
+        } else {
+            off := str_tab.len
+            str_map.put(nm.clone(), off)
+            name_offs.push(off)
+            bytes.append_utf8(&mut str_tab, nm)
+            str_tab.push(u8(0))
+        }
+    }
+    str_base := 8 + cnt * 12
+    out.reserve(out.len + str_base + str_tab.len)
+    push_le32(&mut out, i64(cnt))
+    push_le32(&mut out, i64(str_base))
+    for k in 0..cnt {
+        s := &m.symbols[uniq[k]]
+        push_le32(&mut out, i64(s.offset))
+        push_le32(&mut out, i64(s.offset + s.size))
+        push_le32(&mut out, i64(name_offs[k]))
+    }
+    bytes.extend(&mut out, &str_tab)
+}
+
 // --- Internal Relocation Resolution & Flat Native Image Adapters ---
 
 pub fn flatten_and_link(m: &ObjectModule, text_offset: i32, base_vaddr: i64) -> LinkedImageData {
@@ -803,6 +1020,13 @@ pub fn flatten_and_link_aligned(m: &ObjectModule, text_offset: i32, base_vaddr: 
     align_bytes(&mut out, rodata_align)
     rodata_base := out.len
     bytes.extend(&mut out, &m.rodata)
+    symtab_id := find_symbol(&m, "__dunder_rt_symtab")
+    mut symtab_out_off := -1
+    if symtab_id >= 0 {
+        align_bytes(&mut out, 8)
+        symtab_out_off = out.len
+        append_runtime_symtab_blob(&m, &mut out)
+    }
 
     for i in 0..m.relocs.len {
         r := m.relocs[i]
@@ -813,7 +1037,11 @@ pub fn flatten_and_link_aligned(m: &ObjectModule, text_offset: i32, base_vaddr: 
         if sym.section == .Data { continue }
         from_off := if r.section == .Text { r.offset } else if r.section == .Rodata { rodata_base + r.offset } else { -1 }
         if from_off < 0 { continue }
-        dest_off := (if sym.section == .Text { sym.offset } else { rodata_base + sym.offset }) + i32(r.addend)
+        dest_off := if symtab_out_off >= 0 && r.sym_id == symtab_id {
+            symtab_out_off + i32(r.addend)
+        } else {
+            (if sym.section == .Text { sym.offset } else { rodata_base + sym.offset }) + i32(r.addend)
+        }
 
         if r.kind == .Arm64Branch26 || r.kind == .Arm64Call26 {
             word_delta := i64((dest_off - from_off) / 4)

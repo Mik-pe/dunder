@@ -572,7 +572,9 @@ const RT_PROFILE_REPORT: i32 = 38
 const RT_RO_TRUE: i32        = 39
 const RT_RO_FALSE: i32       = 40
 const RT_RO_NL: i32          = 41
-const RT_COUNT: i32          = 42
+const RT_EXIT: i32           = 42
+const RT_TRAP_MSG: i32       = 43
+const RT_COUNT: i32          = 44
 
 pub struct FnAbiMeta {
     sig_ty: i32,
@@ -1175,20 +1177,304 @@ fn emit_process_allocators(m: &mut obj.ObjectModule, target: obj.TargetKind, sym
 }
 
 fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
-    bss_args_off: i32, bss_prof_off: i32, sym_prof_report: i32, is_lib: bool) -> []i32 {
+    bss_args_off: i32, bss_prof_off: i32, sym_prof_report: i32, is_lib: bool,
+    sym_text_start: i32, sym_symtab: i32) -> []i32 {
     ro_true := append_rodata_cstr(&mut m, "__rt_str_true", "true\n")
     ro_false := append_rodata_cstr(&mut m, "__rt_str_false", "false\n")
     ro_nl := append_rodata_cstr(&mut m, "__rt_str_nl", "\n")
     ro_ovf_msg := append_rodata_cstr(&mut m, "__rt_str_ovf", "integer overflow or conversion out of range")
+    trap_tbl_blob := obj.build_trap_reason_table_blob()
+    ro_trap_reasons := obj.intern_rodata(&mut m, "__dunder_rt_trap_reasons", &trap_tbl_blob, 8, 0)
+    ro_bt_hdr := if !is_lib { append_rodata_cstr(&mut m, "__rt_str_bt_hdr", "backtrace:\n") } else { -1 }
+    ro_bt_unk := if !is_lib { append_rodata_cstr(&mut m, "__rt_str_bt_unk", "<unknown>") } else { -1 }
 
     empty_imp: []PendingImport = []
 
-    // 1. __dunder_rt_trap(x0 = exit_code)
+    // 0. __dunder_rt_exit(x0 = exit_code) — silent process exit (used by sys.exit and post-trap exit)
+    mut b_exit := a64.new()
+    emit_syscall(&mut b_exit, target, 33554433, 94) // exit / exit_group
+    a64.brk(&mut b_exit, 1)
+    mut r_exit: []PendingReloc = []
+    sym_exit := flush_buf_to_module(&mut m, &mut b_exit, &r_exit, &empty_imp, "__dunder_rt_exit", false)
+
+    // 0b. __dunder_rt_write_buf(x0 = fd, x1 = ptr, x2 = len)
+    mut b_wr := a64.new()
+    mut r_wr: []PendingReloc = []
+    lbl_wr_done := a64.label(&mut b_wr)
+    a64.cbz(&mut b_wr, true, a64.X2, lbl_wr_done)
+    emit_syscall(&mut b_wr, target, 33554436, 64) // write
+    a64.mark(&mut b_wr, lbl_wr_done)
+    a64.ret(&mut b_wr)
+    sym_write_buf := flush_buf_to_module(&mut m, &mut b_wr, &r_wr, &empty_imp, "__dunder_rt_write_buf", false)
+
+    // 0c. __dunder_rt_print_backtrace(x0 = pc0, x1 = fp0) — zero-alloc symbolized FP backtrace to stderr
+    mut sym_print_bt := -1
+    if !is_lib && sym_text_start >= 0 && sym_symtab >= 0 {
+        mut b_bt := a64.new()
+        mut r_bt: []PendingReloc = []
+        a64.emit_prologue(&mut b_bt, 272) // [sp..sp+255] = 256B stack line buffer
+        a64.mov(&mut b_bt, a64.X22, a64.X0) // cur_pc
+        a64.mov(&mut b_bt, a64.X23, a64.X1) // cur_fp
+        // Validate initial fp0: fp0 > sp && (fp0 - sp) < 16 MiB && (fp0 & 7) == 0
+        lbl_fp0_ok := a64.label(&mut b_bt)
+        lbl_fp0_bad := a64.label(&mut b_bt)
+        a64.cbz(&mut b_bt, true, a64.X23, lbl_fp0_ok)
+        a64.imm(&mut b_bt, a64.X10, 7)
+        a64.and_reg(&mut b_bt, true, true, a64.X11, a64.X23, a64.X10)
+        a64.b_cond(&mut b_bt, a64.CC_NE, lbl_fp0_bad)
+        a64.add_imm(&mut b_bt, true, false, a64.X10, a64.SP, 0)
+        a64.cmp_reg(&mut b_bt, true, a64.X23, a64.X10)
+        a64.b_cond(&mut b_bt, a64.CC_LS, lbl_fp0_bad)
+        a64.sub_reg(&mut b_bt, true, false, a64.X11, a64.X23, a64.X10)
+        a64.imm(&mut b_bt, a64.X12, 16777216)
+        a64.cmp_reg(&mut b_bt, true, a64.X11, a64.X12)
+        a64.b_cond(&mut b_bt, a64.CC_LO, lbl_fp0_ok)
+        a64.mark(&mut b_bt, lbl_fp0_bad)
+        a64.imm(&mut b_bt, a64.X23, 0)
+        a64.mark(&mut b_bt, lbl_fp0_ok)
+
+        // Load ASLR-safe text_base and symtab header pointers into X25..X28
+        emit_adrp_sym(&mut b_bt, &mut r_bt, a64.X25, sym_text_start, 0)
+        emit_adrp_sym(&mut b_bt, &mut r_bt, a64.X10, sym_symtab, 0)
+        a64.ldr(&mut b_bt, a64.X27, a64.X10, 0, 4, false) // sym_count
+        a64.ldr(&mut b_bt, a64.X11, a64.X10, 4, 4, false) // str_base_off
+        a64.add_imm(&mut b_bt, true, false, a64.X26, a64.X10, 8) // entries
+        a64.add_reg(&mut b_bt, true, false, a64.X28, a64.X10, a64.X11) // str_base
+
+        // Write "backtrace:\n"
+        a64.imm(&mut b_bt, a64.X0, 2)
+        emit_adrp_sym(&mut b_bt, &mut r_bt, a64.X1, ro_bt_hdr, 0)
+        a64.imm(&mut b_bt, a64.X2, 11)
+        emit_call_sym(&mut b_bt, &mut r_bt, sym_write_buf)
+
+        a64.imm(&mut b_bt, a64.X24, 0) // frame_idx = 0
+        lbl_bt_loop := a64.label(&mut b_bt)
+        lbl_bt_done := a64.label(&mut b_bt)
+        a64.mark(&mut b_bt, lbl_bt_loop)
+        a64.cmp_imm(&mut b_bt, true, a64.X24, 32)
+        a64.b_cond(&mut b_bt, a64.CC_HS, lbl_bt_done)
+        a64.cbz(&mut b_bt, true, a64.X22, lbl_bt_done)
+
+        // X9 = write cursor into [sp..sp+255]
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.SP, 0)
+        a64.imm(&mut b_bt, a64.X10, 32) // ' '
+        a64.str(&mut b_bt, a64.X10, a64.X9, 0, 1)
+        a64.str(&mut b_bt, a64.X10, a64.X9, 1, 1)
+        a64.imm(&mut b_bt, a64.X10, 35) // '#'
+        a64.str(&mut b_bt, a64.X10, a64.X9, 2, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 3)
+
+        // Format decimal frame_idx (0..31)
+        lbl_fi_1d := a64.label(&mut b_bt)
+        lbl_fi_dn := a64.label(&mut b_bt)
+        a64.cmp_imm(&mut b_bt, true, a64.X24, 10)
+        a64.b_cond(&mut b_bt, a64.CC_LO, lbl_fi_1d)
+        a64.imm(&mut b_bt, a64.X10, 10)
+        a64.udiv(&mut b_bt, true, a64.X11, a64.X24, a64.X10)
+        a64.msub(&mut b_bt, true, a64.X12, a64.X11, a64.X10, a64.X24)
+        a64.add_imm(&mut b_bt, true, false, a64.X11, a64.X11, 48)
+        a64.str(&mut b_bt, a64.X11, a64.X9, 0, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X12, a64.X12, 48)
+        a64.str(&mut b_bt, a64.X12, a64.X9, 1, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 2)
+        a64.b(&mut b_bt, lbl_fi_dn)
+        a64.mark(&mut b_bt, lbl_fi_1d)
+        a64.add_imm(&mut b_bt, true, false, a64.X12, a64.X24, 48)
+        a64.str(&mut b_bt, a64.X12, a64.X9, 0, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 1)
+        a64.mark(&mut b_bt, lbl_fi_dn)
+
+        // " 0x"
+        a64.imm(&mut b_bt, a64.X10, 32)
+        a64.str(&mut b_bt, a64.X10, a64.X9, 0, 1)
+        a64.imm(&mut b_bt, a64.X10, 48)
+        a64.str(&mut b_bt, a64.X10, a64.X9, 1, 1)
+        a64.imm(&mut b_bt, a64.X10, 120)
+        a64.str(&mut b_bt, a64.X10, a64.X9, 2, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 3)
+
+        // Binary-search symtab for adj_pc = cur_pc - 4
+        // Output: X15 = name_ptr (0 if unknown), X14 = disp_pc (rel_pc if found else cur_pc)
+        a64.imm(&mut b_bt, a64.X15, 0)
+        a64.mov(&mut b_bt, a64.X14, a64.X22)
+        lbl_sym_done := a64.label(&mut b_bt)
+        a64.cmp_imm(&mut b_bt, true, a64.X22, 4)
+        a64.b_cond(&mut b_bt, a64.CC_LO, lbl_sym_done)
+        a64.sub_imm(&mut b_bt, true, false, a64.X10, a64.X22, 4)
+        a64.cmp_reg(&mut b_bt, true, a64.X10, a64.X25)
+        a64.b_cond(&mut b_bt, a64.CC_LO, lbl_sym_done)
+        a64.sub_reg(&mut b_bt, true, false, a64.X10, a64.X10, a64.X25) // rel_pc
+        a64.imm(&mut b_bt, a64.X11, 0) // lo
+        a64.mov(&mut b_bt, a64.X12, a64.X27) // hi = sym_count
+        lbl_bs_lp := a64.label(&mut b_bt)
+        lbl_bs_lo := a64.label(&mut b_bt)
+        lbl_bs_hi := a64.label(&mut b_bt)
+        a64.mark(&mut b_bt, lbl_bs_lp)
+        a64.cmp_reg(&mut b_bt, true, a64.X11, a64.X12)
+        a64.b_cond(&mut b_bt, a64.CC_HS, lbl_sym_done)
+        a64.add_reg(&mut b_bt, true, false, a64.X13, a64.X11, a64.X12)
+        a64.lsr_imm(&mut b_bt, true, a64.X13, a64.X13, 1) // mid
+        a64.imm(&mut b_bt, a64.X16, 12)
+        a64.mul(&mut b_bt, true, a64.X16, a64.X13, a64.X16)
+        a64.add_reg(&mut b_bt, true, false, a64.X16, a64.X26, a64.X16) // entry_ptr
+        a64.ldr(&mut b_bt, a64.X17, a64.X16, 0, 4, false) // start_off
+        a64.cmp_reg(&mut b_bt, true, a64.X10, a64.X17)
+        a64.b_cond(&mut b_bt, a64.CC_LO, lbl_bs_hi)
+        a64.ldr(&mut b_bt, a64.X17, a64.X16, 4, 4, false) // end_off
+        a64.cmp_reg(&mut b_bt, true, a64.X10, a64.X17)
+        a64.b_cond(&mut b_bt, a64.CC_HS, lbl_bs_lo)
+        // Found!
+        a64.ldr(&mut b_bt, a64.X17, a64.X16, 8, 4, false) // name_off
+        a64.add_reg(&mut b_bt, true, false, a64.X15, a64.X28, a64.X17)
+        a64.mov(&mut b_bt, a64.X14, a64.X10) // disp_pc = rel_pc
+        a64.b(&mut b_bt, lbl_sym_done)
+        a64.mark(&mut b_bt, lbl_bs_hi)
+        a64.mov(&mut b_bt, a64.X12, a64.X13)
+        a64.b(&mut b_bt, lbl_bs_lp)
+        a64.mark(&mut b_bt, lbl_bs_lo)
+        a64.add_imm(&mut b_bt, true, false, a64.X11, a64.X13, 1)
+        a64.b(&mut b_bt, lbl_bs_lp)
+        a64.mark(&mut b_bt, lbl_sym_done)
+
+        // Format X14 as lowercase hex (skip leading zeros, at least 1 digit)
+        a64.imm(&mut b_bt, a64.X10, 60) // shift
+        a64.imm(&mut b_bt, a64.X11, 0)  // started
+        a64.imm(&mut b_bt, a64.X13, 15) // nibble mask
+        lbl_hex_lp := a64.label(&mut b_bt)
+        lbl_hex_emit := a64.label(&mut b_bt)
+        lbl_hex_alpha := a64.label(&mut b_bt)
+        lbl_hex_st := a64.label(&mut b_bt)
+        lbl_hex_nx := a64.label(&mut b_bt)
+        lbl_hex_dn := a64.label(&mut b_bt)
+        a64.mark(&mut b_bt, lbl_hex_lp)
+        a64.lsr_reg(&mut b_bt, true, a64.X12, a64.X14, a64.X10)
+        a64.and_reg(&mut b_bt, true, false, a64.X12, a64.X12, a64.X13)
+        a64.cbnz(&mut b_bt, true, a64.X11, lbl_hex_emit)
+        a64.cbnz(&mut b_bt, true, a64.X12, lbl_hex_emit)
+        a64.cbz(&mut b_bt, true, a64.X10, lbl_hex_emit)
+        a64.b(&mut b_bt, lbl_hex_nx)
+        a64.mark(&mut b_bt, lbl_hex_emit)
+        a64.imm(&mut b_bt, a64.X11, 1)
+        a64.cmp_imm(&mut b_bt, true, a64.X12, 10)
+        a64.b_cond(&mut b_bt, a64.CC_HS, lbl_hex_alpha)
+        a64.add_imm(&mut b_bt, true, false, a64.X12, a64.X12, 48)
+        a64.b(&mut b_bt, lbl_hex_st)
+        a64.mark(&mut b_bt, lbl_hex_alpha)
+        a64.add_imm(&mut b_bt, true, false, a64.X12, a64.X12, 87)
+        a64.mark(&mut b_bt, lbl_hex_st)
+        a64.str(&mut b_bt, a64.X12, a64.X9, 0, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 1)
+        a64.mark(&mut b_bt, lbl_hex_nx)
+        a64.cbz(&mut b_bt, true, a64.X10, lbl_hex_dn)
+        a64.sub_imm(&mut b_bt, true, false, a64.X10, a64.X10, 4)
+        a64.b(&mut b_bt, lbl_hex_lp)
+        a64.mark(&mut b_bt, lbl_hex_dn)
+
+        // Emit ' ' + symbol name (or "<unknown>") + '\n'
+        a64.imm(&mut b_bt, a64.X10, 32)
+        a64.str(&mut b_bt, a64.X10, a64.X9, 0, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 1)
+        lbl_has_nm := a64.label(&mut b_bt)
+        a64.cbnz(&mut b_bt, true, a64.X15, lbl_has_nm)
+        emit_adrp_sym(&mut b_bt, &mut r_bt, a64.X15, ro_bt_unk, 0)
+        a64.mark(&mut b_bt, lbl_has_nm)
+        a64.imm(&mut b_bt, a64.X10, 0)
+        lbl_cp_lp := a64.label(&mut b_bt)
+        lbl_cp_dn := a64.label(&mut b_bt)
+        a64.mark(&mut b_bt, lbl_cp_lp)
+        a64.cmp_imm(&mut b_bt, true, a64.X10, 200)
+        a64.b_cond(&mut b_bt, a64.CC_HS, lbl_cp_dn)
+        a64.ldr_idx(&mut b_bt, a64.X11, a64.X15, a64.X10, 1, false)
+        a64.cbz(&mut b_bt, true, a64.X11, lbl_cp_dn)
+        a64.str(&mut b_bt, a64.X11, a64.X9, 0, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X10, a64.X10, 1)
+        a64.b(&mut b_bt, lbl_cp_lp)
+        a64.mark(&mut b_bt, lbl_cp_dn)
+        a64.imm(&mut b_bt, a64.X10, 10)
+        a64.str(&mut b_bt, a64.X10, a64.X9, 0, 1)
+        a64.add_imm(&mut b_bt, true, false, a64.X9, a64.X9, 1)
+
+        // Write formatted line [sp..X9) to stderr fd 2
+        a64.imm(&mut b_bt, a64.X0, 2)
+        a64.add_imm(&mut b_bt, true, false, a64.X1, a64.SP, 0)
+        a64.sub_reg(&mut b_bt, true, false, a64.X2, a64.X9, a64.X1)
+        emit_call_sym(&mut b_bt, &mut r_bt, sym_write_buf)
+
+        // Advance to caller frame safely
+        a64.cbz(&mut b_bt, true, a64.X23, lbl_bt_done)
+        a64.ldr(&mut b_bt, a64.X10, a64.X23, 0, 8, false) // next_fp
+        a64.ldr(&mut b_bt, a64.X11, a64.X23, 8, 8, false) // next_pc
+        a64.cbz(&mut b_bt, true, a64.X11, lbl_bt_done)
+        lbl_nfp_ok := a64.label(&mut b_bt)
+        lbl_nfp_bad := a64.label(&mut b_bt)
+        a64.cbz(&mut b_bt, true, a64.X10, lbl_nfp_ok)
+        a64.imm(&mut b_bt, a64.X12, 7)
+        a64.and_reg(&mut b_bt, true, true, a64.X13, a64.X10, a64.X12)
+        a64.b_cond(&mut b_bt, a64.CC_NE, lbl_nfp_bad)
+        a64.cmp_reg(&mut b_bt, true, a64.X10, a64.X23)
+        a64.b_cond(&mut b_bt, a64.CC_LS, lbl_nfp_bad)
+        a64.sub_reg(&mut b_bt, true, false, a64.X13, a64.X10, a64.X23)
+        a64.imm(&mut b_bt, a64.X12, 16777216)
+        a64.cmp_reg(&mut b_bt, true, a64.X13, a64.X12)
+        a64.b_cond(&mut b_bt, a64.CC_LO, lbl_nfp_ok)
+        a64.mark(&mut b_bt, lbl_nfp_bad)
+        a64.imm(&mut b_bt, a64.X10, 0)
+        a64.mark(&mut b_bt, lbl_nfp_ok)
+        a64.mov(&mut b_bt, a64.X22, a64.X11)
+        a64.mov(&mut b_bt, a64.X23, a64.X10)
+        a64.add_imm(&mut b_bt, true, false, a64.X24, a64.X24, 1)
+        a64.b(&mut b_bt, lbl_bt_loop)
+
+        a64.mark(&mut b_bt, lbl_bt_done)
+        a64.emit_epilogue(&mut b_bt)
+        sym_print_bt = flush_buf_to_module(&mut m, &mut b_bt, &r_bt, &empty_imp, "__dunder_rt_print_backtrace", false)
+    }
+
+    // 1. __dunder_rt_trap(x0 = trap_code) — prints reason for 101..112 + symbolized backtrace, then exits
     mut b_trap := a64.new()
-    emit_syscall(&mut b_trap, target, 33554433, 94) // exit / exit_group
-    a64.brk(&mut b_trap, 1)
     mut r_trap: []PendingReloc = []
+    a64.emit_prologue(&mut b_trap, 16)
+    a64.str(&mut b_trap, a64.X0, a64.SP, 0, 8) // save trap_code
+    lbl_tr_nomsg := a64.label(&mut b_trap)
+    a64.sub_imm(&mut b_trap, true, false, a64.X10, a64.X0, i64(obj.TRAP_REASON_FIRST))
+    a64.cmp_imm(&mut b_trap, true, a64.X10, i64(obj.TRAP_REASON_COUNT))
+    a64.b_cond(&mut b_trap, a64.CC_HS, lbl_tr_nomsg)
+    emit_adrp_sym(&mut b_trap, &mut r_trap, a64.X11, ro_trap_reasons, 0)
+    a64.lsl_imm(&mut b_trap, true, a64.X10, a64.X10, 3)
+    a64.add_reg(&mut b_trap, true, false, a64.X12, a64.X11, a64.X10)
+    a64.ldr(&mut b_trap, a64.X13, a64.X12, 0, 4, false) // str_off
+    a64.ldr(&mut b_trap, a64.X2, a64.X12, 4, 4, false)  // str_len
+    a64.add_reg(&mut b_trap, true, false, a64.X1, a64.X11, a64.X13)
+    a64.imm(&mut b_trap, a64.X0, 2)
+    emit_call_sym(&mut b_trap, &mut r_trap, sym_write_buf)
+    a64.mark(&mut b_trap, lbl_tr_nomsg)
+    if sym_print_bt >= 0 {
+        a64.ldr(&mut b_trap, a64.X0, a64.FP, 8, 8, false) // pc0 = caller LR
+        a64.ldr(&mut b_trap, a64.X1, a64.FP, 0, 8, false) // fp0 = caller FP
+        emit_call_sym(&mut b_trap, &mut r_trap, sym_print_bt)
+    }
+    a64.ldr(&mut b_trap, a64.X0, a64.SP, 0, 8, false)
+    emit_call_sym(&mut b_trap, &mut r_trap, sym_exit)
+    a64.brk(&mut b_trap, 1)
     sym_trap := flush_buf_to_module(&mut m, &mut b_trap, &r_trap, &empty_imp, "__dunder_rt_trap", false)
+
+    // 1a. __dunder_rt_trap_msg(x0 = trap_code, x1 = ptr, x2 = len) — prints custom/debug line + backtrace, then exits
+    mut b_tmsg := a64.new()
+    mut r_tmsg: []PendingReloc = []
+    a64.emit_prologue(&mut b_tmsg, 16)
+    a64.str(&mut b_tmsg, a64.X0, a64.SP, 0, 8) // save trap_code
+    a64.imm(&mut b_tmsg, a64.X0, 2)            // fd = 2 (stderr); X1=ptr, X2=len in place
+    emit_call_sym(&mut b_tmsg, &mut r_tmsg, sym_write_buf)
+    if sym_print_bt >= 0 {
+        a64.ldr(&mut b_tmsg, a64.X0, a64.FP, 8, 8, false) // pc0 = caller LR
+        a64.ldr(&mut b_tmsg, a64.X1, a64.FP, 0, 8, false) // fp0 = caller FP
+        emit_call_sym(&mut b_tmsg, &mut r_tmsg, sym_print_bt)
+    }
+    a64.ldr(&mut b_tmsg, a64.X0, a64.SP, 0, 8, false)
+    emit_call_sym(&mut b_tmsg, &mut r_tmsg, sym_exit)
+    a64.brk(&mut b_tmsg, 1)
+    sym_trap_msg := flush_buf_to_module(&mut m, &mut b_tmsg, &r_tmsg, &empty_imp, "__dunder_rt_trap_msg", false)
 
     // 1b. Linux raw errno -> portable (Darwin/BSD) errno translation stubs
     mut sym_linux_errno := -1
@@ -1262,9 +1548,13 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.mark(&mut b_sret, lbl_sr_done)
     a64.ret(&mut b_sret)
     a64.mark(&mut b_sret, lbl_sr_uaf)
+    a64.stp_pre(&mut b_sret, a64.FP, a64.LR, a64.SP, -16)
+    a64.mov(&mut b_sret, a64.FP, a64.SP)
     a64.imm(&mut b_sret, a64.X0, 110)
     emit_call_sym(&mut b_sret, &mut r_sret, sym_trap)
     a64.mark(&mut b_sret, lbl_sr_trap)
+    a64.stp_pre(&mut b_sret, a64.FP, a64.LR, a64.SP, -16)
+    a64.mov(&mut b_sret, a64.FP, a64.SP)
     a64.imm(&mut b_sret, a64.X0, 112)
     emit_call_sym(&mut b_sret, &mut r_sret, sym_trap)
     sym_str_retain := flush_buf_to_module_g(&mut m, &mut b_sret, &r_sret, &empty_imp, &g_sret, "__dunder_rt_str_retain", false)
@@ -1453,16 +1743,6 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.mark(&mut b_zero, lbl_zdone)
     a64.ret(&mut b_zero)
     sym_memzero := flush_buf_to_module(&mut m, &mut b_zero, &r_zero, &empty_imp, "__dunder_rt_memzero", false)
-
-    // 5. __dunder_rt_write_buf(x0 = fd, x1 = ptr, x2 = len)
-    mut b_wr := a64.new()
-    mut r_wr: []PendingReloc = []
-    lbl_wr_done := a64.label(&mut b_wr)
-    a64.cbz(&mut b_wr, true, a64.X2, lbl_wr_done)
-    emit_syscall(&mut b_wr, target, 33554436, 64) // write
-    a64.mark(&mut b_wr, lbl_wr_done)
-    a64.ret(&mut b_wr)
-    sym_write_buf := flush_buf_to_module(&mut m, &mut b_wr, &r_wr, &empty_imp, "__dunder_rt_write_buf", false)
 
     // 6. __dunder_rt_print_str(x0 = fd, x1 = ptr, x2 = len) -> prints bytes + '\n'
     mut b_pstr := a64.new()
@@ -1960,7 +2240,9 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     a64.ldr_fp(&mut b_pt, true, 1, a64.X22, 168)
     a64.ldr_fp(&mut b_pt, true, 2, a64.X22, 176)
     a64.ldr_fp(&mut b_pt, true, 3, a64.X22, 184)
+    a64.imm(&mut b_pt, a64.FP, 0) // terminate worker thread backtraces cleanly at trampoline
     a64.blr(&mut b_pt, a64.X16)
+    a64.add_imm(&mut b_pt, true, false, a64.FP, a64.SP, 48)
     a64.str(&mut b_pt, a64.X0, a64.X22, 88, 8)
     a64.str(&mut b_pt, a64.X1, a64.X22, 96, 8)
     a64.str_fp(&mut b_pt, true, 0, a64.X22, 120)
@@ -3091,6 +3373,8 @@ fn emit_runtime_stubs(m: &mut obj.ObjectModule, target: obj.TargetKind,
     rt_syms[RT_RO_TRUE] = ro_true
     rt_syms[RT_RO_FALSE] = ro_false
     rt_syms[RT_RO_NL] = ro_nl
+    rt_syms[RT_EXIT] = sym_exit
+    rt_syms[RT_TRAP_MSG] = sym_trap_msg
     rt_syms
 }
 
@@ -3128,6 +3412,7 @@ struct FnCodegen {
     trap_105: i32,
     trap_106: i32,
     trap_107: i32,
+    trap_108: i32,
     debug_traps_lbl: []i32,
     debug_traps_code: []i32,
     debug_traps_msg: []string,
@@ -3175,10 +3460,11 @@ fn alloc_debug_trap(fc: &mut FnCodegen, f: &ssa.SsaFunc, sstore: &sources.Source
     }
     lc := sources.line_col_ro(&sstore, f.owner_mod, pos)
     fpath := if f.path != "" { f.path.clone() } else { "main.ddr" }
+    fn_tag := if f.name != "" { " in " + f.name } else { "" }
     lbl := a64.label(&mut fc.buf)
     fc.debug_traps_lbl.push(lbl)
     fc.debug_traps_code.push(code)
-    fc.debug_traps_msg.push(fpath + ":" + lc.line.str() + ":" + lc.column.str() + ": " + kind_label)
+    fc.debug_traps_msg.push(fpath + ":" + lc.line.str() + ":" + lc.column.str() + fn_tag + ": " + kind_label + "\n")
     lbl
 }
 
@@ -3792,7 +4078,7 @@ fn emit_const_udiv_umod(buf: &mut a64.ArmBuf, dst: i32, ra: i32, d_u: u64, d_i64
     }
 }
 
-fn emit_overflow_check(fc: &mut FnCodegen, types: &ht.SealedTypeTable, ins: &ssa.SsaInst, ovf_lbl: i32) {
+fn emit_overflow_check(fc: &mut FnCodegen, types: &ht.SealedTypeTable, ins: &ssa.SsaInst, ovf_lbl: i32, div0_lbl: i32) {
     ty := ssa.inst_aux_ty(&ins)
     sz := type_size(&types, ty)
     is_unsigned := ssa.is_unsigned_int_ty(&types, ty)
@@ -3818,7 +4104,7 @@ fn emit_overflow_check(fc: &mut FnCodegen, types: &ht.SealedTypeTable, ins: &ssa
         ra := load_gp_val(&mut fc, ins.op_a, a64.X0)
         rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
         // Check rhs == 0 -> trap 102
-        a64.cbz(&mut fc.buf, true, rb, fc.trap_102)
+        a64.cbz(&mut fc.buf, true, rb, div0_lbl)
         // Signed MIN / -1 -> trap 101
         if !is_unsigned {
             min_v: i64 = if sz == 1 { -128 }
@@ -4423,9 +4709,11 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
         if (sk == .F32 || sk == .F64) {
             va := load_fp_val(&mut fc, ins.op_a, 16)
             is64 := sk == .F64
+            f2i_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), 0, 107,
+                "invalid float-to-integer conversion", fc.trap_107)
             // 1. Reject NaN
             a64.fcmp(&mut fc.buf, is64, va, va)
-            a64.b_cond(&mut fc.buf, a64.CC_VS, fc.trap_107)
+            a64.b_cond(&mut fc.buf, a64.CC_VS, f2i_lbl)
             // 2. Reject Inf (exponent all 1s)
             a64.fmov_from_fp(&mut fc.buf, is64, a64.X16, va)
             if is64 {
@@ -4433,13 +4721,13 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
                 a64.imm(&mut fc.buf, a64.X17, 0x7ff)
                 a64.and_reg(&mut fc.buf, true, false, a64.X16, a64.X16, a64.X17)
                 a64.cmp_reg(&mut fc.buf, true, a64.X16, a64.X17)
-                a64.b_cond(&mut fc.buf, a64.CC_EQ, fc.trap_107)
+                a64.b_cond(&mut fc.buf, a64.CC_EQ, f2i_lbl)
             } else {
                 a64.lsr_imm(&mut fc.buf, false, a64.X16, a64.X16, 23)
                 a64.imm(&mut fc.buf, a64.X17, 0xff)
                 a64.and_reg(&mut fc.buf, false, false, a64.X16, a64.X16, a64.X17)
                 a64.cmp_reg(&mut fc.buf, false, a64.X16, a64.X17)
-                a64.b_cond(&mut fc.buf, a64.CC_EQ, fc.trap_107)
+                a64.b_cond(&mut fc.buf, a64.CC_EQ, f2i_lbl)
             }
             // 3. Convert and check range
             dst := dst_gp_reg(&fc, ins.res, a64.X0)
@@ -4449,14 +4737,14 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
                 a64.imm(&mut fc.buf, a64.X16, -1)
                 a64.scvtf(&mut fc.buf, true, is64, 17, a64.X16)
                 a64.fcmp(&mut fc.buf, is64, va, 17)
-                a64.b_cond(&mut fc.buf, a64.CC_LE, fc.trap_107)
+                a64.b_cond(&mut fc.buf, a64.CC_LE, f2i_lbl)
                 a64.fcvtzu(&mut fc.buf, true, is64, dst, va)
             } else {
                 a64.fcvtzs(&mut fc.buf, true, is64, dst, va)
             }
             emit_normalize_int(&mut fc.buf, &types, dst_ty, a64.X16, dst)
             a64.cmp_reg(&mut fc.buf, true, a64.X16, dst)
-            a64.b_cond(&mut fc.buf, a64.CC_NE, fc.trap_107)
+            a64.b_cond(&mut fc.buf, a64.CC_NE, f2i_lbl)
             commit_gp_dst(&mut fc, ins.res, dst)
             return
         }
@@ -4471,15 +4759,17 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             } else if dk == .Rune {
                 // Validate Unicode scalar value: 0 <= cp <= 0x10FFFF and not in 0xD800..0xDFFF
                 if ins.aux != 1 {
+                    rune_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), 0, hb.TRAP_UNREACHABLE,
+                        "invalid rune", fc.trap_106)
                     if !ssa.is_unsigned_int_ty(&types, src_ty) {
                         a64.cmp_imm(&mut fc.buf, true, ra, 0)
-                        a64.b_cond(&mut fc.buf, a64.CC_LT, fc.trap_106)
+                        a64.b_cond(&mut fc.buf, a64.CC_LT, rune_lbl)
                     }
                     emit_cmp_imm_any(&mut fc.buf, true, ra, 0x10ffff)
-                    a64.b_cond(&mut fc.buf, a64.CC_HI, fc.trap_106)
+                    a64.b_cond(&mut fc.buf, a64.CC_HI, rune_lbl)
                     emit_sub_imm_any(&mut fc.buf, a64.X16, ra, 0xd800)
                     emit_cmp_imm_any(&mut fc.buf, true, a64.X16, 0x7ff)
-                    a64.b_cond(&mut fc.buf, a64.CC_LS, fc.trap_106)
+                    a64.b_cond(&mut fc.buf, a64.CC_LS, rune_lbl)
                     emit_normalize_int(&mut fc.buf, &types, dst_ty, dst, ra)
                 } else if sk == .U8 || sk == .U16 || sk == .U32 || sk == .Rune {
                     // Unsigned <=32-bit source is already zero-extended in all 64 bits.
@@ -4490,14 +4780,15 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             } else if dk == .Enum {
                 te_to := &types.entries[dst_ty]
                 if te_to.flags.bit_and(ht.TF_OPEN_ENUM) == 0 && te_to.count > 0 {
+                    enum_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), 0, 108,
+                        "invalid enum discriminant", fc.trap_108)
                     lbl_eok := a64.label(&mut fc.buf)
                     for vi in 0..te_to.count {
                         tv := types.variants[te_to.inner_a + vi].tag_value
                         emit_cmp_imm_any(&mut fc.buf, true, ra, tv)
                         a64.b_cond(&mut fc.buf, a64.CC_EQ, lbl_eok)
                     }
-                    a64.imm(&mut fc.buf, a64.X0, 108)
-                    emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.rt_syms[RT_TRAP])
+                    a64.b(&mut fc.buf, enum_lbl)
                     a64.mark(&mut fc.buf, lbl_eok)
                 }
                 emit_normalize_int(&mut fc.buf, &types, dst_ty, dst, ra)
@@ -4874,7 +5165,11 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             else if ins.aux == hb.BINOP_MUL { 42 } else if ins.aux == hb.BINOP_DIV { 47 } else { 37 }
         ovf_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), op_b, hb.TRAP_OVERFLOW,
             "integer overflow (" + op_s + ")", fc.trap_101)
-        emit_overflow_check(&mut fc, &types, &ins, ovf_lbl)
+        div0_lbl := if ins.aux == hb.BINOP_DIV || ins.aux == hb.BINOP_MOD {
+            alloc_debug_trap(&mut fc, &f, &shared.sources, ssa.inst_span_start(&f, iid), ssa.inst_span_end(&f, iid), op_b, hb.TRAP_DIV_ZERO,
+                "division by zero", fc.trap_102)
+        } else { fc.trap_102 }
+        emit_overflow_check(&mut fc, &types, &ins, ovf_lbl, div0_lbl)
         return
     }
 
@@ -6635,10 +6930,12 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
 
     // 2. assert / panic / unreachable / sys.exit
     if id == hb.INTRINSIC_ASSERT {
+        assert_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, tm.span_start, tm.span_end, 0, hb.TRAP_ASSERT,
+            "assertion failed", fc.trap_104)
         if a_len == 1 {
             av := f.val_args[a_start]
             rc := load_gp_val(&mut fc, av, a64.X0)
-            a64.cbz(&mut fc.buf, true, rc, fc.trap_104)
+            a64.cbz(&mut fc.buf, true, rc, assert_lbl)
         } else if a_len == 2 {
             av := f.val_args[a_start]
             rc := load_gp_val(&mut fc, av, a64.X0)
@@ -6657,7 +6954,7 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 a64.imm(&mut fc.buf, a64.X0, 2)
                 emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_PRINT_STR])
             }
-            a64.b(&mut fc.buf, fc.trap_104)
+            a64.b(&mut fc.buf, assert_lbl)
             a64.mark(&mut fc.buf, ok_lbl)
         } else if a_len >= 3 {
             av := f.val_args[a_start]
@@ -6706,7 +7003,7 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 }
             }
             fc.allow_sp_frame = saved_sp_a
-            a64.b(&mut fc.buf, fc.trap_104)
+            a64.b(&mut fc.buf, assert_lbl)
             a64.mark(&mut fc.buf, ok_lbl)
         }
         return
@@ -6727,17 +7024,21 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_PRINT_STR])
             }
         }
-        a64.b(&mut fc.buf, fc.trap_105)
+        panic_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, tm.span_start, tm.span_end, 0, hb.TRAP_PANIC,
+            "panic", fc.trap_105)
+        a64.b(&mut fc.buf, panic_lbl)
         return
     }
     if id == hb.INTRINSIC_UNREACHABLE {
-        a64.b(&mut fc.buf, fc.trap_106)
+        unr_lbl := alloc_debug_trap(&mut fc, &f, &shared.sources, tm.span_start, tm.span_end, 0, hb.TRAP_UNREACHABLE,
+            "unreachable code", fc.trap_106)
+        a64.b(&mut fc.buf, unr_lbl)
         return
     }
     if id == hb.INTRINSIC_SYS_EXIT {
         if a_len > 0 { load_gp_into(&mut fc, f.val_args[a_start], a64.X0) }
         else { a64.imm(&mut fc.buf, a64.X0, 0) }
-        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
+        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_EXIT])
         return
     }
 
@@ -7204,12 +7505,22 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             } else {
                 "called Option::unwrap() on None"
             }
-            msym := chunk_rodata_cstr(&mut fc, msg)
-            a64.imm(&mut fc.buf, a64.X0, 2)
-            emit_adrp_target(&mut fc.buf, &mut fc.relocs, a64.X1, msym, 0)
-            a64.imm(&mut fc.buf, a64.X2, i64(msg.len))
-            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_PRINT_STR])
-            a64.b(&mut fc.buf, fc.trap_105)
+            unw_dbg := alloc_debug_trap(&mut fc, &f, &shared.sources, tm.span_start, tm.span_end, 0, hb.TRAP_PANIC,
+                msg.clone(), -1)
+            if unw_dbg >= 0 {
+                a64.b(&mut fc.buf, unw_dbg)
+            } else {
+                full_msg := "trap 105: " + msg + "\n"
+                msym := chunk_rodata_cstr(&mut fc, full_msg.clone())
+                if fc.is_frameless {
+                    a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+                    a64.mov(&mut fc.buf, a64.FP, a64.SP)
+                }
+                a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_PANIC))
+                emit_adrp_target(&mut fc.buf, &mut fc.relocs, a64.X1, msym, 0)
+                a64.imm(&mut fc.buf, a64.X2, i64(full_msg.len))
+                emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP_MSG])
+            }
             a64.mark(&mut fc.buf, lbl_unw_ok)
             if tm.dest_val >= 0 {
                 d_ty := f.vals[tm.dest_val].ty
@@ -9868,6 +10179,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
     trap_105 := a64.label(&mut buf)
     trap_106 := a64.label(&mut buf)
     trap_107 := a64.label(&mut buf)
+    trap_108 := a64.label(&mut buf)
 
     fn_name := if f.name != "" { f.name.clone() } else { "fn_" + f.fn_id.str() }
     is_exp := f.fn_id == shared.entry_fn
@@ -9901,6 +10213,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
         trap_105: trap_105,
         trap_106: trap_106,
         trap_107: trap_107,
+        trap_108: trap_108,
         debug_traps_lbl: [],
         debug_traps_code: [],
         debug_traps_msg: [],
@@ -11413,8 +11726,18 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
             }
         } else if tm.kind == .Trap {
             code := if tm.callee > 0 { tm.callee } else { hb.TRAP_UNREACHABLE }
-            a64.imm(&mut fc.buf, a64.X0, i64(code))
-            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
+            t_dbg := alloc_debug_trap(&mut fc, &f, &shared.sources, tm.span_start, tm.span_end, 0, code,
+                obj.trap_reason_label(code), -1)
+            if t_dbg >= 0 {
+                a64.b(&mut fc.buf, t_dbg)
+            } else {
+                if fc.is_frameless {
+                    a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+                    a64.mov(&mut fc.buf, a64.FP, a64.SP)
+                }
+                a64.imm(&mut fc.buf, a64.X0, i64(code))
+                emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
+            }
         }
     }
 
@@ -11439,6 +11762,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
     mut u105 := false
     mut u106 := false
     mut u107 := false
+    mut u108 := false
     for ri in 0..fc.buf.reloc_target.len {
         tgt := fc.buf.reloc_target[ri]
         if tgt == fc.trap_101 { u101 = true }
@@ -11448,57 +11772,93 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
         else if tgt == fc.trap_105 { u105 = true }
         else if tgt == fc.trap_106 { u106 = true }
         else if tgt == fc.trap_107 { u107 = true }
+        else if tgt == fc.trap_108 { u108 = true }
     }
     if u101 {
         a64.mark(&mut fc.buf, fc.trap_101)
-        a64.imm(&mut fc.buf, a64.X0, 2)
-        emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X1, rt_syms[RT_RO_OVF_MSG], 0)
-        a64.imm(&mut fc.buf, a64.X2, 43)
-        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_PRINT_STR])
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_OVERFLOW))
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
     if u102 {
         a64.mark(&mut fc.buf, fc.trap_102)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_DIV_ZERO))
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
     if u103 {
         a64.mark(&mut fc.buf, fc.trap_103)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_BOUNDS))
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
     if u104 {
         a64.mark(&mut fc.buf, fc.trap_104)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_ASSERT))
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
     if u105 {
         a64.mark(&mut fc.buf, fc.trap_105)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_PANIC))
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
     if u106 {
         a64.mark(&mut fc.buf, fc.trap_106)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, i64(hb.TRAP_UNREACHABLE))
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
     if u107 {
         a64.mark(&mut fc.buf, fc.trap_107)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         a64.imm(&mut fc.buf, a64.X0, 107)
+        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
+    }
+    if u108 {
+        a64.mark(&mut fc.buf, fc.trap_108)
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
+        a64.imm(&mut fc.buf, a64.X0, 108)
         emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
     }
 
     for di in 0..fc.debug_traps_lbl.len {
         a64.mark(&mut fc.buf, fc.debug_traps_lbl[di])
+        if fc.is_frameless {
+            a64.stp_pre(&mut fc.buf, a64.FP, a64.LR, a64.SP, -16)
+            a64.mov(&mut fc.buf, a64.FP, a64.SP)
+        }
         dmsg := fc.debug_traps_msg[di].clone()
         msym := chunk_rodata_cstr(&mut fc, dmsg.clone())
-        a64.imm(&mut fc.buf, a64.X0, 2)
+        a64.imm(&mut fc.buf, a64.X0, i64(fc.debug_traps_code[di]))
         emit_adrp_target(&mut fc.buf, &mut fc.relocs, a64.X1, msym, 0)
         a64.imm(&mut fc.buf, a64.X2, i64(dmsg.len))
-        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_PRINT_STR])
-        a64.imm(&mut fc.buf, a64.X0, i64(fc.debug_traps_code[di]))
-        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP])
+        emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_TRAP_MSG])
     }
 
     // 7. Epilogue
@@ -12137,12 +12497,19 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
         obj.add_symbol(&mut m, "__dunder_rt_profile_report", .Function, .Text, 0, 0, false)
     } else { -1 }
 
+    mut sym_text_start := -1
+    mut sym_symtab := -1
     if !lib_mode {
+        sym_text_start = obj.add_symbol(&mut m, "__dunder_rt_text_start", .Function, .Text, 0, 0, false)
+        sym_symtab = obj.add_symbol(&mut m, "__dunder_rt_symtab", .RodataBlob, .Rodata, 0, 0, false)
         // 1. Emit `_start` at byte offset 0 of .text (required entry point for Mach-O LC_MAIN and ELF e_entry)
         mut b_start := a64.new()
         mut r_start: []PendingReloc = []
         mut g_start: []PendingGlobal = []
         empty_imp: []PendingImport = []
+        // Zero FP/LR at entry so frame-pointer backtraces terminate cleanly at _start
+        a64.imm(&mut b_start, a64.FP, 0)
+        a64.imm(&mut b_start, a64.LR, 0)
         if bss_args_off >= 0 {
             if obj.is_darwin(target) {
                 // LC_MAIN passes argc in x0, argv in x1, envp in x2
@@ -12191,7 +12558,7 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     }
 
     // 2. Emit self-contained native runtime stubs (reclaiming allocator, print, strings, arrays, maps, format, sys, traps)
-    rt_syms := emit_runtime_stubs(&mut m, target, bss_args_off, bss_prof_off, sym_prof_report, lib_mode)
+    rt_syms := emit_runtime_stubs(&mut m, target, bss_args_off, bss_prof_off, sym_prof_report, lib_mode, sym_text_start, sym_symtab)
     mut static_bss_offs: []i32 = []
     if hir.statics.len > 0 {
         static_bss_offs.reserve(hir.statics.len)
