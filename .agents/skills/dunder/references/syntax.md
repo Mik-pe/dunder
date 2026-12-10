@@ -19,6 +19,7 @@ const ZEROS: [u8; LIMIT] = [0; LIMIT]
 // Module-level statics (.bss; MUST be zero-initialized, POD only — no string/[]T/@resource)
 static GLOBAL_ONCE: sync.StaticOnce = sync.StaticOnce::new() // immutable static requires T: Sync
 pub static mut COUNTER: i64 = 0 // reads & writes require `unsafe { ... }` (E5001)
+static mut HOOK: Option<extern "C" fn(i32)> = .None // `.None` zero-init allowed on null-optimized `Option<extern fn>`
 
 // Type aliases
 pub type Step = state.Phase
@@ -47,8 +48,8 @@ pub opaque struct Counter { value: i32 } // exported type; construction & field 
 - **Borrowed slices `&[]T`**: 2-word `Copy` `(ptr, len)` view created with `&arr` or `&arr[a..b]`. Bare `arr[a..b]` without `&` is rejected (use `(&arr[a..b]).clone()` for an owned copy).
 - **Ranges**: `a..b` (half-open), `a..=b` (inclusive) over `i32`.
 - **Numeric rules**:
-  - No implicit conversions: write `i64(x)`, `f64(n)`, `u8(v)`. Narrowing checks range and traps (`101`); float-to-int traps (`107`) on NaN/Inf/out-of-range.
-  - Arithmetic is overflow-checked by default (trap `101`; div/rem by zero `102`; OOB index `103`). Explicit wrapping/saturating: `.wrapping_add/sub/mul`, `.saturating_add/sub/mul`.
+  - No implicit conversions: write `i64(x)`, `f64(n)`, `u8(v)`. Untyped numeric literals unify bidirectionally across `if`/`match` branches (e.g. `if x > 10.0 { 10.0 } else { x }` for `x: f32`). Narrowing checks range and traps (`101`); float-to-int traps (`107`) on NaN/Inf/out-of-range.
+  - Arithmetic is overflow-checked by default (trap `101`; div/rem by zero `102`; OOB index `103`). Explicit wrapping/saturating: `.wrapping_add/sub/mul`, `.saturating_add/sub/mul`. Primitive numeric helpers: `.min(other)`, `.max(other)`, `.clamp(lo, hi)` on integers and floats.
   - No infix bitwise operators: use `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`, `.rotate_left`, `.rotate_right`, `.swap_bytes`, `.reverse_bits`, `.leading_zeros`, `.trailing_zeros`, `.count_ones`, `.count_zeros`.
 
 ## Strings, literals & compile-time embedding
@@ -131,8 +132,8 @@ borrow_cl := fn[&v, &mut out]() { out.push(v.len) }      // borrowing closure (c
 
 ## Control flow
 
-- **`if` / `else if` / `else`**: condition must be `bool`. In expression position, trailing `else` is required. Wrap direct struct literals in conditions in parens: `if (Point { x: 1, y: 2 }) == p { ... }`.
-- **`match`**: exhaustive (up to pattern depth 6), comma-separated arms:
+- **`if` / `else if` / `else`**: condition must be `bool`, or a pattern binding `if <pat> := <expr> { ... } [else ...]` (e.g. `if .Some(v) := opt { ... }`). In expression position, trailing `else` is required. Wrap direct struct literals in conditions in parens: `if (Point { x: 1, y: 2 }) == p { ... }`. Struct literals support `move` field shorthand: `Holder { move items, count }`.
+- **`match`**: exhaustive (up to pattern depth 6), comma-separated arms, including nested patterns through `&T`/`&mut T` (e.g. `.Some(.Text(v))` on `Option<&Val>`):
   ```dunder
   res := match value {
       .Ok(s) if s.len > 0 => s.clone(),             // guard borrows subject (cannot move/mutate in guard)
@@ -152,7 +153,7 @@ borrow_cl := fn[&v, &mut out]() { out.push(v.len) }      // borrowing closure (c
   - `for x in move values` (consumes collection and yields owned elements)
   - `for (i, x) in values.enumerate()`, `for (k, v) in &map`, `for v in &set`
   - Any type implementing `Iterator` (`fn next(&mut self) -> Option<Item>`).
-- **`while`**: `while cond { ... }` (`while true { ... }` for infinite loops; there is no `loop` keyword). `break` / `continue` target the innermost loop.
+- **`while`**: `while cond { ... }` or pattern binding `while <pat> := <expr> { ... }` (e.g. `while .Some(x) := iter.next() { ... }`; `while true { ... }` for infinite loops; there is no `loop` keyword). `break` / `continue` target the innermost loop.
 - **`defer`**: `defer expr` or `defer { ... }` runs LIFO on every normal/early exit (`return`, `?`, `break`, `continue`, block exit). `return`/`break`/`continue`/`?` are forbidden inside `defer` (`E1005`/`E4001`). Does not run on trap/panic.
 - **`?`**: works on `Result<T, E>` (requires identical `E` in return type — no implicit conversion) and `Option<T>`.
 - **`return`**: explicit `return expr` or final expression without `;`. Put a fallback return after loops that exit only via `return` (`E3002`).

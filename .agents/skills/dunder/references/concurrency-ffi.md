@@ -124,8 +124,9 @@ fn demo() {
 - **Typed raw pointers**: `*const T`, `*mut T`.
   - Safe methods: `.is_null()`, `.addr()`, `.cast<U>()`, `.cast_const()`, `.cast_mut()`.
   - Unsafe methods: `.add(n)`, `.sub(n)`, `.offset(n)`, `.byte_add(n)`, `.read()`, `.write(v)`, `.read_unaligned()`, `.write_unaligned(v)`, `.as_ref(&owner)`, `.as_mut(&mut owner)`.
-- **Layout intrinsics**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`.
-- **C strings**: `c"literal"` (`&ffi.CStr`, `.as_ptr()`, `.len()`), `w"literal"` (`&ffi.WStr`), owned `ffi.CString` / `ffi.WString`, `ffi.from_cstr*` / `ffi.from_wstr*`.
+- **Layout & memory helpers**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`, `ffi.copy_bytes(dst, src, count)` (overlap-safe), `ffi.zero_bytes(dst, count)`.
+- **Function pointers & `ffi_fn`**: `extern "C" fn` supports `.addr() -> usize` and `.as_ptr() -> *const ffi.c_void`; `Option<extern "C" fn(...)>` is null-optimized and supports `= .None` in `static mut`. Convert a dynamic symbol pointer to a typed function inside `unsafe` with `ffi_fn<FnType>(sym)` (or via an explicitly typed binding `f: FnType = ffi_fn(sym)`); calling raw `ptr` directly is rejected (`E3001`).
+- **C strings**: `c"literal"` (`&ffi.CStr`, `.as_ptr()`, `.len()`), `w"literal"` (`&ffi.WStr`), owned `ffi.CString` / `ffi.WString` (accept `&str`), `ffi.from_cstr*` / `ffi.from_wstr*`, `ffi.cstr_to_string(p)`.
 - **Layout attributes**: `@repr(C)`, `@repr(C, packed)`, `@repr(C, packed(N))`, `@repr(C, align(N))`, `@repr(<int>)` for open C enums (`from_raw`/`try_from_raw`/`to_raw`).
 - **`extern` block attributes**: `@link(...)` (`weak = true`, `delay = true`), member attrs `pub`, `@link_name("sym")`, `@weak`, `@delay`, `@thread_safe`, `@requires(...)`. Functions inside `extern` blocks are implicitly unsafe (omit `unsafe` before `fn`); call them inside `unsafe { ... }`.
 - **Dynamic loading**: `std.dl` (`@resource(dispose) Library::open`, `.symbol`, `load_required_symbols`, `load_optional_symbols`).

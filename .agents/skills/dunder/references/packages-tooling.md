@@ -42,20 +42,20 @@ frameworks = ["vendor/Foo.framework"]
 
 | Package | `dunder.toml` grants | Key APIs |
 | --- | --- | --- |
-| **`http`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["c"]` | **2.0 `opaque struct Request`** (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Multiplexed server: `Handler` trait (`fn handle(&self, req: &Request) -> Response`), `ServerConfig::default()`, `serve(&listener, &cfg, &cancel, &handler)`. Helpers: `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`, streaming `BodyReader`. |
-| **`http_client`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"]` | `@resource(dispose) Client` (`Client::new()`, `.request(&Request)`, `.request_monitored(...)`, `.get(url)`, `.post(url, &[]u8)`, `.close()`). `Request` builder (`.get()`, `.post()`, `.header()`, `.with_body(move bytes)`, `.timeout()`, `.ca_bundle_path()`). One-shot `get`, `post`, `request`, `request_monitored_with_ca`. Uses system libcurl, verifies TLS, no auto-redirects. |
-| **`sqlite`** | `capabilities = ["filesystem", "unsafe"]`, `native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"]` | `@resource(dispose)` `Database` (`open(path, read_only)`, `exec`, `query`, `query_one`, **2.0 `query_set`/`execute_set -> Result<ResultSet, SqliteError>`**, `prepare(sql) -> Result<Statement, SqliteError>`, **2.0 `begin(&mut self)`/`begin_immediate(&mut self) -> Result<Transaction, SqliteError> from self`**). `Transaction` (`commit`, `rollback`; auto-rollback on drop). `ResultSet` + borrowing `RowView` (`as_i64`, `as_f64`, `as_str -> Option<&str>`, `as_bytes -> Option<&[]u8>`, `field_str`, `value`). `Statement` (`bind_null/i64/f64/str/bytes/value/all`, `step`, `reset`, `col_i64/f64/value`, `exec`, `query_set`). `SqlValue` (`.Null`, `.Int`, `.Real`, `.Text`, `.Blob`). |
+| **`http`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["c"]` | **2.0 `opaque struct Request`** (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Servers: `Handler` + `serve(&listener, &cfg, &cancel, &handler)` and head-first streaming `StreamHandler` + `serve_stream(...)` (with `BodyReader::set_max_bytes`, early rejection before body / `100 Continue`). `&str` helpers: `header`, `target_path`, `target_query`, `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`. |
+| **`http_client`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"]` | `@resource(dispose) Client` (`Client::new()`, `.request(&Request)`, `.request_monitored(...)`, `.send_ref(&RequestRef)`, `.send_ref_monitored(...)`, `.request_bytes(...)`, `.get(&str)`, `.post(&str, &[]u8)`, `.close()`). `Request` (owned) and `RequestRef` (borrowing `&[]u8` body). One-shot `get`, `post`, `request`, `request_monitored_with_ca`. Uses system libcurl, verifies TLS, no auto-redirects. |
+| **`sqlite`** | `capabilities = ["filesystem", "unsafe"]`, `native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"]` | `@resource(dispose)` `Database` (`open(path, read_only)`, `exec`, `query`, `query_one`, `query_set`/`execute_set -> Result<ResultSet, SqliteError>`, `prepare(&str) -> Result<Statement, SqliteError>`, `begin(&mut self)`/`begin_immediate(&mut self) -> Result<Transaction, SqliteError> from self`, plus zero-copy `*_params(&str, &[]SqlParam)`). `Transaction` (`commit`, `rollback`; auto-rollback on drop). `ResultSet` + borrowing `RowView` (`as_i64`, `as_f64`, `as_str -> Option<&str>`, `as_bytes -> Option<&[]u8>`, `get_text`/`get_blob`, `field_str`/`field_text`/`field_blob`, `value`). `Statement` (`bind_null/i64/f64/str/bytes/value/all/param/params`, `step`, `reset`, `col_i64/f64/text/blob/value`, `exec`, `query_set`). `SqlValue` (owned) and `SqlParam` (borrowed `.Text(&str)` / `.Blob(&[]u8)`). |
 | **`cli`** | none | `App::new(name, version, about)`, `Command::new(name, about)` (fluent `flag`/`count_flag`/`option`/`arg`/`subcommand` taking `&str`), `parse(&app, &args)` / `parse_argv(&app) -> Result<Matches, ParseError>`, `render_help(&app)`. `Matches`: `has_flag`, `flag_count`, `get`, `get_or`, `get_i64`, `positionals()`, `subcommand_name()`, **2.0 `subcommand(&self) -> Option<&Matches> from self`**. |
 | **`log`** | none | `Level` (`.Debug`, `.Info`, `.Warn`, `.Error`), `Format` (`.Text`, `.Json`), `Field` (`str_field`, `int_field`, `float_field`, `bool_field`), `Logger::new(min_level, format)` (`.with_target`, `.with_timestamps`, `.with_field`, `.child`, `.debug/info/warn/error` to any `io.Write`), `BufferWriter`. |
-| **`zlib`** | none | `zlib.decompress(src: &[]u8, max_bytes: i32) -> Result<[]u8, string>`. |
+| **`zlib`** | none | `zlib.decompress(src: &[]u8, max_bytes: i32) -> Result<[]u8, string>`, `zlib.compress(&[]u8) -> []u8`, `zlib.compress_stored(&[]u8) -> []u8`, `zlib.crc32(&[]u8) -> u32`, `zlib.adler32(&[]u8) -> u32`. |
 
 ## CLI commands & flags
 
-- **Check**: `dunder check [file.ddr | --example name] [--tests] [--unused-functions] [--agent] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
-  - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`).
-- **Test**: `dunder test [file.ddr] [-f|--filter <pat>] [--affected] [--isolate] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
+- **Check**: `dunder check [file.ddr | --example name] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
+  - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`), omitting `<stdlib/*>` bindings by default (`--include-stdlib` opts in; `--diagnostics-only` emits only diagnostics and status).
+- **Test**: `dunder test [file.ddr | --all [dir]] [-f|--filter <pat>] [--affected] [--isolate] [--verify-ssa] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
 - **Build & run**:
-  - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
+  - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--timings[=json]] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
   - `dunder run [file.ddr | --example name] [options] [-- program-args...]`
   - `dunder install [file.ddr | --example name] [--dir D | --prefix D] [-L|--lib-dir D] [--link P] [--no-stage]`
 - **Project & tools**:
@@ -66,6 +66,7 @@ frameworks = ["vendor/Foo.framework"]
   - `dunder upgrade [--check] [--version tag] [--force]`
   - `dunder lsp [--stdio]`
   - `dunder shim zsh`
+  - `dunder fuzz <list|run|repro|shrink>` (extension `dunder-fuzz`, built from `tools/fuzz/main.ddr`)
 - **Discovery & help**:
   - `dunder --version`
   - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, `esp32`)
@@ -77,12 +78,13 @@ frameworks = ["vendor/Foo.framework"]
 
 | Range | Area | Notable codes |
 | --- | --- | --- |
-| `E1xxx` | Lexer & syntax | `E1001` literal/f-string, `E1002` syntax (`let`/`var`/`func`), `E1003` depth > 128, `E1004` `capability`/attr/`pub impl`, `E1005` `break`/jump in `defer` |
+| `E1xxx` | Lexer & syntax | `E1001` literal/f-string, `E1002` syntax (`let`/`var`/`func`), `E1003` depth > 128, `E1004` `capability`/attr/`pub impl`, `E1005` `break`/jump in `defer`, `E1099` invalid embedded UTF-8 |
 | `E2xxx` | Modules & names | `E2001` import/cycle/`.ddr`, `E2002` unknown ident, `E2003` unknown type/member, `E2004` private item, `E2005` duplicate, `E2006` missing `main`/`opaque struct`/`__` |
 | `E3xxx` | Types & patterns | `E3001` type mismatch/operator/`&mut` field, `E3002` missing return/field, `E3003` arity/index/range, `E3004` trait/`@derive`, `E3005` generics, `E3006` `match`, `E3007` const/cast, `E3099` `@resource` in `Fn` |
 | `E4xxx` | Ownership & borrows | `E4001` use after move/`?` in `defer`, `E4002` mutate immutable/shared, `E4003` borrow conflict/return borrow, `E4004` `@resource`/`Copy`/`Sync` static, `E4005` region/ptr escape |
 | `E5xxx` | Safety & effects | `E5001` missing `unsafe`, `E5002` missing `capability`/manifest grant, `E5003` FFI/`@repr(C)`/`native_libs`/missing native exports, `E5004` `task scope`/`Sendable`/`Sync`, `E5005` allocation in `@no_alloc` |
-| `W1xxx` | Warnings | `W1001` unused local, `W1002` unused import, `W1003` unused private fn (`--unused-functions`) |
+| `E9xxx` | Internal IR | `E9001` `mir_verify` ICE, `E9100` `ssa_lower` ICE, `E9101` `ssa_verify` ICE |
+| `W1xxx` | Warnings | `W1001` unused local, `W1002` unused import (exempt for `@test` imports in test mode), `W1003` unused private fn (`--unused-functions`) |
 
 ## Runtime trap exit codes (abort-only)
 

@@ -9,11 +9,12 @@ Dunder is a statically typed, compiled systems and application language with the
 
 ## Agent workflow
 
-1. **Check fast with structured output**: `dunder check --agent` (or `dunder check path/to/file.ddr --tests --agent`) emits NDJSON diagnostics with `code`, `path`, `start`, `end`, `message`, `note`, and `help`.
+1. **Check fast with structured output**: `dunder check --agent` (or `dunder check --agent --diagnostics-only` / `dunder check path/to/file.ddr --tests --agent`) emits NDJSON diagnostics with `code`, `path`, `start`, `end`, `message`, `note`, and `help` (`<stdlib/*>` bindings are omitted by default; pass `--include-stdlib` to include them).
 2. **Look up unfamiliar error codes**: run `dunder explain <CODE>` (e.g. `dunder explain E4003`) or `dunder explain --list`.
-3. **Run targeted tests**: `dunder test` (uses `test_root` in `dunder.toml`), `dunder test path/to/file.ddr`, or `dunder test -f <pattern>`. In offline/locked checkouts, add `--offline --locked`.
+3. **Run targeted tests**: `dunder test` (uses `test_root` in `dunder.toml`), `dunder test --all [dir]` (discovers `@test` files recursively), `dunder test path/to/file.ddr`, or `dunder test -f <pattern>`. In offline/locked checkouts, add `--offline --locked`.
 4. **Format before finishing**: `dunder fmt` (or `dunder fmt --check`).
-5. **Read deeper references when needed**: run `dunder --skill <topic>` (or `dunder --skill --list` / `dunder --skill --all`).
+5. **Fuzz & verify IR**: `dunder build --verify-ssa` runs pre/post-opt SSA verification; `dunder fuzz` (when `dunder-fuzz` is built from `tools/fuzz/main.ddr`) runs process-isolated fuzzing and ddmin shrinking.
+6. **Read deeper references when needed**: run `dunder --skill <topic>` (or `dunder --skill --list` / `dunder --skill --all`).
 
 ## Core guidelines (preventing the most common mistakes)
 
@@ -21,16 +22,16 @@ Dunder is a statically typed, compiled systems and application language with the
 - **Types**: Use `i32` (default int), `i64`, `u8`, `u64`, `usize`, `f64` (default float), `bool`, `string`, `&str`, `rune`, `[]T` (dynamic array), `[T; N]` (fixed stack array), `Option<T>`, `Result<T, E>`, `Map<K, V>`, `Set<K>`. Do not write `int`, `String`, `Vec<T>`, or `boolean`.
 - **Literals**: `"text"` and `'text'` are BOTH `string`. Use backticks `` `å` `` for `rune`, `b'A'` for `u8`, `r#"..."#` for raw strings, `"""..."""` for dedented multiline strings, and `f"hello {name}"` for interpolation (escape braces as `{{` / `}}`).
 - **Explicit conversions & checked math**: Numeric types never convert implicitly — cast explicitly with `i64(x)`, `f64(n)`, `u8(v)`. Arithmetic is overflow-checked (traps with exit `101`); widen before overflow or use `.wrapping_add` / `.saturating_add`. Bitwise operations are methods (`.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`), not infix `|`/`&`/`<<`.
-- **Ownership & parameters**: Plain parameters (`fn f(s: string)`, `fn f(xs: []i32)`) **borrow for reading** without moving the caller's value. Taking ownership requires `move` in **both** the parameter and call site (`fn keep(move xs: []i32)` / `keep(move items)`), except for fresh temporaries/literals. Use `&mut` for exclusive borrows (existing `&mut` bindings auto-reborrow on calls) and `.clone()` for explicit copies.
+- **Ownership & parameters**: Plain parameters (`fn f(s: string)`, `fn f(xs: []i32)`) **borrow for reading** without moving the caller's value. Taking ownership requires `move` in **both** the parameter and call site (`fn keep(move xs: []i32)` / `keep(move items)`), except for fresh temporaries/literals. Struct literals support `move` field shorthand (`Holder { move items, count }`). Use `&mut` for exclusive borrows (existing `&mut` bindings auto-reborrow on calls) and `.clone()` for explicit copies.
 - **Arrays, strings, and slices**:
   - Built-ins (`string`, `&str`, `[]T`, `[T; N]`) have an `i32` `.len` field (`.len()` also works). Library/opaque types (`Map`, `Set`, `ResultSet`, `StringBuilder`) use `.len()`.
   - Slicing an array requires `&`: `&arr[a..b]` yields `&[]T`; bare `arr[a..b]` is rejected. For `string`, `s[a..b]` allocates a new `string` while `&s[a..b]` and `s.as_str()` yield a zero-copy `&str`.
   - For a `&[]T` parameter, bind an array literal with an explicit type (`items: []i32 = [1, 2]`) and pass `&items`, or pass `&[1, 2]` directly.
   - Do not `for` directly over `string`/`&str`; iterate `s.bytes()`, `s.runes()`, `text.lines(s.as_str())`, or `text.graphemes(s.as_str())`.
-- **Enums, associated functions & `?`**: Enum variants use a dot (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`, or bare `.Ok`/`.Err` when payload is `()`). Associated functions use `::` (`Map<string, i32>::new()`). A function's final expression without `;` is its return value. `?` propagates `Option` or `Result` with the **exact same error type `E`** (use `.map_err(...)` to convert).
+- **Enums, pattern binding, associated functions & `?`**: Enum variants use a dot (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`, or bare `.Ok`/`.Err` when payload is `()`). Pattern matching supports nested `&T`/`&mut T` payloads (e.g. `.Some(.Text(v))` on `Option<&Val>`) as well as `if .Some(v) := opt { ... }` and `while .Some(item) := next() { ... }`. Associated functions use `::` (`Map<string, i32>::new()`). A function's final expression without `;` is its return value. `?` propagates `Option` or `Result` with the **exact same error type `E`** (use `.map_err(...)` to convert).
 - **Closures**: Non-capturing function values have type `fn(A) -> B`. Capturing closures **require an explicit capture list**: `fn[base](x: i32) -> i32 { x + base }` (`Fn`), `fn[mut acc](x: i32) { acc += x }` (`FnMut`), `move fn[h]() { ... }` (`FnOnce`).
 - **Capabilities & modules**: `capability filesystem, network, process, stdio, unsafe` must appear at the very top of any file using those effects (capabilities are never inherited through imports). Imports omit `.ddr` and quotes: `import .sibling`, `import ..shared.util`, `import std.fs as fs`.
-- **RAII `@resource(dispose)`**: `fs.File*`, `io.BufWriter`, `net.Tcp*`, `process.Child`, `process.ChildSet`, `sync.MutexGuard`, `sqlite.Database`/`Transaction`/`Statement`, and `http_client.Client` are `@resource(dispose)` (non-`Clone`, auto-disposed on scope exit). Call explicit `.close()`/`.flush()`/`.commit()` when you need to handle cleanup errors.
+- **RAII `@resource(dispose)`**: `fs.File*`, `fs.FileLock`, `io.BufWriter`, `net.Tcp*`, `process.Child` (use `.detach()` to transfer to OS), `process.ChildSet`, `sync.MutexGuard`, `sqlite.Database`/`Transaction`/`Statement`, and `http_client.Client` are `@resource(dispose)` (non-`Clone`, auto-disposed on scope exit). Call explicit `.close()`/`.flush()`/`.commit()`/`.unlock()` when you need to handle cleanup errors.
 
 ## Idiomatic Dunder 2.0 example
 
