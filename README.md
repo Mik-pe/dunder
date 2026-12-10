@@ -1,52 +1,55 @@
-# Dunder ⚡
-
 <p align="center">
-  <img src="docs/dunder.jpg" width="320" alt="Dunder's logo with a stone troll and a golden lightning bolt">
+  <img src="docs/banner.jpg" alt="Dunder — storm troll mascot with golden lightning crest and DUNDER wordmark" width="100%">
 </p>
 
-Dunder is a statically typed language with the `.ddr` file extension. The compiler is
-written in Dunder and builds programs for ARM64/macOS, ARM64/Linux, x86-64/Linux,
-Windows x86-64, WebAssembly, WASI, iOS on device and simulator,
-Android on ARM64, and ESP32 with Xtensa LX6.
-The compiler emits native executables, static libraries (`.a` / `.lib`), and
-dynamic libraries (`.dylib` / `.so` / `.dll`), and ad hoc-signs macOS and iOS
-binaries without an external toolchain. On macOS and Linux, builds can embed
-DWARF debug information with `-g`. The toolchain also includes a formatter
-(`dunder fmt`) and a language server (`dunder lsp`).
+<p align="center">
+  <a href="#install--quickstart">Install</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href=".agents/skills/dunder/SKILL.md">Skill for AI Agents</a> ·
+  <a href="docs/releases.md">Releases</a> ·
+  <a href="docs/fuzzing.md">Fuzzing</a>
+</p>
 
-Dunder **2.3.0** is available for ARM64/macOS, ARM64/Linux, x86-64/Linux, and
-x86-64/Windows. `2.3` adds zero-toolchain **fast local native shared-library
-linking** (`-L` / `--lib-dir`, `--link`, `--no-stage`, and `[native]` `lib_dirs`
-/ `stage` in `dunder.toml`) with sans-I/O O(1) windowed binary inspection across
-Mach-O (thin & Universal/Fat), stripped ELF64, and PE32+ DLLs, compile-time
-architecture and symbol verification (`E5003` with `"did you mean"` suggestions
-on both `build` and `check`), automatic `rpath` injection, O(1) build-ID receipt
-validation, and kernel Copy-on-Write staging (`clonefile` on macOS, `FICLONE` /
-`copy_file_range` on Linux, and `Contents/Frameworks/` staging for `--app`),
-building on `2.2`'s zero-toolchain `--staticlib`/`--dylib` export and `2.1`'s
-DOD/vectorization architecture (~365k LOC/s parallel self-host builds on
-ARM64/macOS).
-[Installation, compatibility, and release notes](docs/releases.md)
+Dunder (`.ddr`) is a statically typed, memory-safe, data-oriented systems and application language with a self-hosted native compiler and zero-toolchain linking across 10 targets. It has no garbage collector and no OOP vtables by design — favoring flat data layout, tagged enums, explicit ownership, and direct native codegen.
 
 ```dunder
-@test {
-    ("Ada") -> "Hello, Ada!"
+import std.alloc.{ Id, Pool }
+
+struct Transform { x: i32, y: i32 }
+struct Body { using pos: Transform, vx: i32, vy: i32 }
+@derive(Eq) enum Step { Moved(i32), Idle }
+
+fn tick(pool: &mut Pool<Body>, id: Id<Body>) -> Step {
+    if .Some(b) := pool.get_mut(id) {
+        b.x += b.vx; b.y += b.vy
+        return .Moved(b.x + b.y)
+    }
+    .Idle
 }
-fn greet(name: string) -> string {
-    f"Hello, {name}!"
+
+@test fn advances_body() {
+    mut pool := Pool<Body>::new()
+    id := pool.insert(Body { pos: Transform { x: 1, y: 2 }, vx: 3, vy: 4 })
+    assert(tick(&mut pool, id) == .Moved(10))
 }
 
 fn main() {
-    print(greet("world"))
+    mut pool := Pool<Body>::new()
+    id := pool.insert(Body { pos: Transform { x: 1, y: 2 }, vx: 3, vy: 4 })
+    if .Moved(sum) := tick(&mut pool, id) { print(f"moved -> {sum}") }
 }
 ```
 
-## Install and run
+## Highlights
 
-Agents writing Dunder can read the built-in language skill directly from any installed compiler with `dunder --skill` (or `dunder --skill <topic>` / `dunder --skill --list` / `dunder --skill --all`). Run `dunder --skill --write` in another project to materialize `.agents/skills/dunder/` with the syntax, ownership, standard library, concurrency/FFI, and tooling references. [Dunder skill](.agents/skills/dunder/SKILL.md)
+- **Fast self-hosted native compiler**: 3-stage byte-identical self-bootstrap in ~2.3s, incremental fragment caching, DWARF debug info (`-g`), and zero-toolchain emission of native executables, static/dynamic libraries (`.a`/`.lib`, `.dylib`/`.so`/`.dll`), and signed macOS/iOS `.app` bundles — including fast local shared-library linking (`-L`, `--link`, `[native]`) across Mach-O, ELF64, and PE32+.
+- **Memory safety without GC or vtables**: ownership and NLL borrow checking, `@resource(dispose)` RAII, `Box<T>`, borrowing structs (`&mut` fields), explicit `unsafe` blocks, overflow-checked integer arithmetic, and symbolized zero-allocation trap backtraces.
+- **Data-oriented by design**: `using` flat struct composition, SoA `alloc.Pool<T>`/`Id<T>`, `std.sparse` (`SparseSet`/`BitSet`), `Arena`, lexical `region` scratch buffers, `@no_alloc`, `std.simd`, tagged `enum`s with `.discriminant()`, `if`/`while` pattern bindings, `?` with `From<T>`, `@cfg(...)`, and `pub import` re-exports.
+- **Built-in tooling & agent workflow**: bundled skill (`dunder --skill`), structured `dunder check --agent` diagnostics, `dunder explain <CODE>`, `dunder test --all`, `[workspace]` manifests, `dunder fmt`, `dunder lsp`, coverage-guided `dunder fuzz` (`--fuzz-cov` 64 KiB SSA edge coverage & `diff-wasm`), `--verify-ssa`, `--profile-compiler`, and reachability-scoped `capability` & `native_libs` grants.
 
-Install the latest stable compiler on ARM64/macOS, ARM64/Linux, or
-x86-64/Linux. The standard library is bundled in the binary.
+## Install & Quickstart
+
+Install the latest release on ARM64/macOS, ARM64/Linux, or x86-64/Linux (the standard library and AI agent skill are bundled in the binary):
 
 ```sh
 curl -fsSLo install-dunder.sh https://raw.githubusercontent.com/Mik-pe/dunder/main/tools/install.sh && sh install-dunder.sh --release
@@ -56,25 +59,47 @@ dunder test
 dunder run
 ```
 
-`dunder init demo` creates the program `src/main.ddr` and a separate
-test root in `tests/suite.ddr`. To try the greeting above, save it in
-`src/main.ddr`. Run `dunder test src/main.ddr` to test `greet` and
-`dunder run` to print `Hello, world!`.
+`dunder init demo` creates `src/main.ddr` and `tests/suite.ddr`. Run `dunder run file.ddr` to build and execute a single file, `dunder build file.ddr -o app` to produce a standalone binary, `dunder install` to install a binary or example, `dunder clean` to clear build outputs, and `dunder upgrade` to update the compiler.
 
-`dunder run program.ddr` builds and runs a source file. With `dunder build program.ddr -o program`
-you get an executable binary for distribution. `dunder install` installs a project or
-example, `dunder clean` removes build artifacts, and `dunder upgrade` updates the compiler.
-[Installation requirements and release selection](docs/releases.md#installing-a-compiler) · [Build, install, and clean commands](docs/dependencies.md#running-installing-and-testing)
+- **AI agents**: run `dunder --skill` (or `dunder --skill <topic>` / `--list` / `--all`) to read the language guide directly from the compiler, or `dunder --skill --write` inside a project to materialize [`.agents/skills/dunder/`](.agents/skills/dunder/SKILL.md).
+- **Windows x86-64**: a cross-built `.exe` and SHA-256 checksum are published with each release, and `install.sh --release` works in Git Bash. [Windows x86-64 installation](docs/releases.md#windows-x86-64) · [All release notes](docs/releases.md#installing-a-compiler)
 
-For Windows x86-64, a separate `.exe` with a checksum is available. The release
-is cross-built on macOS. Verification of the full compiler on Windows remains to be done.
-[Download the Windows compiler](docs/releases.md#windows-x86-64)
+## Targets
 
-## Build from source
+Every installed compiler can cross-compile to all 10 targets via `--target <name>` with no external linker or SDK required:
 
-The project's release is built from the seed on ARM64/macOS. The Mac compiler also
-builds the Linux binaries, which run in Kiri. For offline builds, seeds are included
-for ARM64/macOS, ARM64/Linux, and x86-64/Linux. Run from the repository root.
+| Target | Output format | Runtime environment |
+| --- | --- | --- |
+| `arm64-macos` | Mach-O (ad hoc signed) | macOS on Apple Silicon |
+| `arm64-linux` | ELF64 (AArch64) | Linux on ARM64 |
+| `x86_64-linux` | ELF64 (x86-64, SSE2) | Linux on x86-64 |
+| `x86_64-windows` | PE32+ (Win64) | Windows on x86-64 |
+| `arm64-ios` | Mach-O (iOS platform) | iPhone & iPad (iOS 17+) |
+| `arm64-ios-simulator` | Mach-O (simulator) | iOS Simulator on Apple Silicon |
+| `arm64-android` | ELF64 (AArch64 `.so`/`.a`) | Android `arm64-v8a` (Bionic) |
+| `wasm32` | WebAssembly module | Browser or standalone Wasm host |
+| `wasm32-wasi` | WebAssembly (WASIp1) | WASI host (`wasi_snapshot_preview1`) |
+| `esp32` | ESP32 ROM image (`.bin`) | Bare-metal Xtensa LX6 (`call0` ABI) |
+
+See [Target platforms and runtimes](docs/targets.md) and [App bundles for macOS and iOS](docs/app-bundles.md) for `--staticlib`, `--dylib`, and `--app` packaging.
+
+## CLI & Tooling
+
+```sh
+dunder check src/main.ddr --agent          # fast type & borrow checking with JSON diagnostics
+dunder explain E4003                       # error explanation and minimal fix example
+dunder test --all                          # discover and run all @test files recursively
+dunder test --workspace                    # run tests across every workspace member
+dunder build src/main.ddr --target x86_64-linux -o build/app-linux
+dunder fmt src/                            # canonical code formatter
+dunder lsp                                 # built-in Language Server Protocol server
+```
+
+For zsh Tab completion (including runnable examples via `dunder run --example`), add `eval "$(dunder shim zsh)"` to `~/.zshrc`. See [Diagnostics](docs/diagnostics.md), [Dependencies & workspaces](docs/dependencies.md), and [Fuzzing](docs/fuzzing.md) (`--fuzz-cov`, `diff`, `diff-wasm`).
+
+## Build from Source
+
+Offline bootstrap seeds are included for ARM64/macOS, ARM64/Linux, and x86-64/Linux. From the repository root:
 
 ```sh
 dunder_bin="$(./tools/bootstrap.sh)"
@@ -83,41 +108,13 @@ dunder_bin="$(./tools/bootstrap.sh)"
 "$dunder_bin" test
 ```
 
-`examples/hello.ddr` prints `42` and `true` on separate lines. Without file arguments,
-`build` and `test` use the nearest `dunder.toml`. In this project, the
-manifest specifies that program and `tests/suite.ddr` as the test root.
-[Project manifest and dependencies](docs/dependencies.md)
+- `./tools/dev.sh` runs an incremental rebuild and core tests.
+- `./tools/verify-selfhost.sh` bootstraps from the seed and runs the full Dunder-written verification suite.
+- `./tools/install.sh` installs the self-built compiler into `${DUNDER_HOME:-$HOME/.dunder}/bin`.
 
-`dunder run --example` lists the project's example names. To get Tab completion
-suggestions in zsh, add `eval "$(dunder shim zsh)"` to `~/.zshrc`.
-[Runnable examples and Tab completion](docs/dependencies.md#runnable-examples)
+## Documentation
 
-```sh
-"$dunder_bin" check examples/modules/math.ddr
-"$dunder_bin" build examples/hello.ddr --target x86_64-linux -o build/hello-linux
-```
-
-`check` performs fast type checking with multiple errors, warnings, and `--agent` diagnostics.
-Run `dunder explain <CODE>` (e.g., `dunder explain E4003`) to get an explanation and code example for an error code. [Diagnostics guidelines and error codes](docs/diagnostics.md)
-The same compiler can cross-compile for all targets. [Target platforms and runtimes](docs/targets.md)
-`build --app` packages a program for macOS or iOS as a `.app`.
-[App bundles for macOS and iOS](docs/app-bundles.md)
-
-Run `./tools/install.sh` to install the self-built version in
-`$DUNDER_HOME/bin` (default `~/.dunder/bin`).
-
-## Language and libraries
-
-- [Syntax](docs/syntax.md) describes functions, modules, traits, raw/multiline strings, `@embed_file`, `&str`, and tests. [Small runnable examples](examples/)
-- [Memory model](docs/memory.md) describes ownership, moves, dynamic slabs, and bounded borrows (`&[]T`, `&str`).
-- [Standard library](docs/standard.md) contains collections, streams, math, serialization, and OS access. [API levels](docs/standard.md#choosing-an-api-level) · [System library](docs/sys.md) · [TOML](docs/toml.md) · [Cryptography](docs/crypto.md)
-- [Packages](packages/) provide [SQLite](docs/sqlite.md), [HTTP server and HTTP client](docs/http.md), [command-line parser](packages/cli/), [structured logging](packages/log/), and [zlib decoding](packages/zlib/) for applications.
-- [C FFI](docs/ffi.md) describes external calls and data layout. [Parallel tasks and synchronization](docs/tasks.md)
-
-## Compiler development
-
-`./tools/dev.sh` runs an incremental build and executes the core tests. Run
-`./tools/verify-selfhost.sh` for a build from the seed and the compiler's standard
-verification. The test tools are written in Dunder. [Test levels and system tools](selfhost/README.md#verification)
-
-[Guide to the compiler code](selfhost/README.md) · [Architecture overview](docs/architecture.md) · [Bootstrapping from seed](bootstrap/README.md) · [Incremental compilation](docs/incremental.md) · [Development areas](docs/next-steps.md)
+- **Language & memory**: [Syntax](docs/syntax.md) · [Memory model](docs/memory.md) · [Enums](docs/enums.md) · [Generics](docs/generics-design.md) · [Floating point](docs/floating.md) · [C FFI](docs/ffi.md) · [Tasks & sync](docs/tasks.md) · [Examples](examples/)
+- **Standard library & packages**: [Standard library](docs/standard.md) ([API levels](docs/standard.md#choosing-an-api-level)) · [System (`std.sys`)](docs/sys.md) · [TOML](docs/toml.md) · [Crypto](docs/crypto.md) · [Packages](packages/) ([SQLite](docs/sqlite.md), [HTTP](docs/http.md), [CLI](packages/cli/), [Log](packages/log/), [Zlib](packages/zlib/))
+- **Workflow & builds**: [Manifests & workspaces](docs/dependencies.md) ([running & installing](docs/dependencies.md#running-installing-and-testing), [examples](docs/dependencies.md#runnable-examples)) · [Releases](docs/releases.md) · [Diagnostics](docs/diagnostics.md) · [Targets](docs/targets.md) · [App bundles](docs/app-bundles.md) · [Fuzzing](docs/fuzzing.md)
+- **Compiler internals**: [Compiler guide](selfhost/README.md) ([verification](selfhost/README.md#verification)) · [Architecture](docs/architecture.md) · [Incremental builds](docs/incremental.md) · [Optimization](docs/optimization.md) · [Performance](docs/performance.md) · [Bootstrap seed](bootstrap/README.md) · [Next steps](docs/next-steps.md)
