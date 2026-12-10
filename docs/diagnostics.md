@@ -21,10 +21,11 @@ with any related cause via `note:`), and **how** to fix the problem (`help:` and
    - Provide type-specific suggestions on type errors (`.str()`, `.as_str()`, `&...`, `&mut ...`, `.clone()`, `.Some(...)`/`.Ok(...)`, explicit conversion `i64(x)`).
    - Use edit distance (`diag.closest_match`) for misspelled commands, locals, types, methods, fields, variants, and capabilities (`did you mean '...'?`).
 4. **Consistent error codes and no spurious cascading errors**:
-   - Classify every diagnostic consistently (`E1xxx` syntax/lexer, `E2xxx` modules/names/visibility, `E3xxx` types/traits/generics/patterns, `E4xxx` ownership/borrows/resources/regions, `E5xxx` `unsafe`/capabilities/FFI/tasks, `W1xxx` warnings).
+   - Classify every diagnostic consistently (`E1xxx` syntax/lexer/encoding, `E2xxx` modules/names/visibility, `E3xxx` types/traits/generics/patterns, `E4xxx` ownership/borrows/resources/regions, `E5xxx` `unsafe`/capabilities/FFI/tasks, `E9xxx` internal IR verification, `W1xxx` warnings).
    - Avoid `E1000` and minimize follow-on errors after parsing or type lowering (for example, recover `let x = 1` as a local binding after reporting `E1002`).
 5. **Machine-readable parity (`--agent` and `dunder lsp`)**:
    - `dunder check --agent` and `dunder build --agent` emit NDJSON records with `code`, `path`, `start`, `end`, `message`, plus optional `note_path`, `note_start`, `note_end`, `note`, and `help`.
+   - `dunder check --agent` excludes `<stdlib/*>` binding records by default to keep output concise; pass `--include-stdlib` to include standard-library bindings, or `--diagnostics-only` to omit all `"kind":"binding"` records and emit only diagnostics and the final status record.
    - `dunder lsp` shares the same analysis pipeline as `dunder check`, includes `note:` and `help:` in diagnostic text, emits LSP `relatedInformation` with a clickable source location for secondary `note:` spans, and uses exact `immutable_binding_note` to offer an automatic `mut` code action only on local bindings where `mut` is valid.
 
 ## Built-in compiler help
@@ -52,6 +53,7 @@ The compiler provides built-in help at three levels:
 | `E1003` | Limits | Expression or type parsing exceeds maximum nesting depth (128). |
 | `E1004` | Declaration placement | Misplaced `capability` declaration, invalid attributes, or `pub impl`. |
 | `E1005` | Control flow | `break`/`continue` outside a loop or jump (`return`/`?`/`break`) inside `defer`. |
+| `E1099` | Embedded text & encoding | Embedded text asset (e.g. `@embed_file(...)`) is not valid UTF-8. |
 | `E2001` | Modules & imports | Missing module, file extension in `import`, import cycle, or invalid import path. |
 | `E2002` | Unknown name | Unknown local variable, function, constant, or borrow source. |
 | `E2003` | Unknown type or member | Unknown type, method, struct field, enum variant, or trait. |
@@ -76,7 +78,9 @@ The compiler provides built-in help at three levels:
 | `E5003` | FFI & target platform | Invalid C ABI type, `@repr(C)` error, missing `@link` binding, target-dependent restriction, or local shared-library mismatch / missing exported symbol. |
 | `E5004` | Tasks & concurrency | Violation of `Sendable`, `Sync`, `Storable`, or task isolation in `spawn` / `Published<T>`. |
 | `E5005` | `@no_alloc` | Heap allocation or call to a non-`@no_alloc` function inside a `@no_alloc` function or `impl` block. |
-| `E9xxx` | Internal verification | Internal invariant failures in MIR2 (`E9001`) or SSA (`E9100`, `E9101`) that should never occur for user programs. |
+| `E9001` | Internal MIR2 verification | Internal invariant failure in `mir_verify` (compiler bug, not a user error). |
+| `E9100` | Internal SSA lowering | Internal pipeline precondition failure in `ssa_lower` (compiler bug). |
+| `E9101` | Internal SSA verification | Internal SSA IR invariant failure in `ssa_verify` (e.g. with `--verify-ssa`; compiler bug). |
 | `W1001` | Warning | Unused local variable. |
-| `W1002` | Warning | Unused import name. |
+| `W1002` | Warning | Unused import name (exempt for `@test`-contributing imports in test mode). |
 | `W1003` | Warning | Unused private top-level function (with `dunder check --unused-functions`). |

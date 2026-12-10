@@ -1,0 +1,484 @@
+capability process, filesystem, stdio
+
+import .harness as harness
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.process as process
+import std.text as text
+import sys
+
+fn check_verify_ssa(compiler: string, work: string) -> bool {
+    mut out := harness.empty_output()
+    for sub in ["build", "run", "test"] {
+        if !harness.run_checked_timeout(compiler, [sub.clone(), "--help"], work, 0, false, 30000, &mut out) { return false }
+        if !text.contains(out.stdout_text(), "--verify-ssa") {
+            return harness.fail("dunder " + sub + " --help missing --verify-ssa:\n" + out.stdout_text())
+        }
+    }
+
+    prog_path := work + "/verify_ssa_prog.ddr"
+    prog_src := "fn sum_to(n: i32) -> i32 {\n" +
+        "    mut total := 0\n" +
+        "    for i in 1..=n { total += i }\n" +
+        "    total\n" +
+        "}\n" +
+        "@test fn verify_sum() { assert(sum_to(10) == 55) }\n" +
+        "fn main() { print(sum_to(10)) }\n"
+    if !sys.write_text(prog_path, prog_src).ok { return harness.fail("cannot write verify_ssa_prog.ddr") }
+
+    bin_path := work + "/verify_ssa_bin"
+    if !harness.run_checked_timeout(compiler, ["build", prog_path.clone(), "--verify-ssa", "-o", bin_path.clone()], work, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(bin_path, [], work, 0, false, 10000, &mut out) || out.stdout_text() != "55\n" {
+        return harness.fail("unexpected output from --verify-ssa build: " + out.stdout_text())
+    }
+    if !harness.run_checked_timeout(compiler, ["run", prog_path.clone(), "--verify-ssa", "-o", work + "/verify_ssa_run"], work, 0, false, 60000, &mut out) || out.stdout_text() != "55\n" {
+        return harness.fail("unexpected output from dunder run --verify-ssa: " + out.stdout_text())
+    }
+    if !harness.run_checked_timeout(compiler, ["test", prog_path.clone(), "--verify-ssa", "-o", work + "/verify_ssa_tests"], work, 0, false, 60000, &mut out) ||
+        !text.contains(out.stdout_text(), "1 passed, 0 failed") {
+        return harness.fail("unexpected output from dunder test --verify-ssa: " + out.stdout_text())
+    }
+    bad := harness.exec_cmd(compiler, ["check", prog_path, "--verify-ssa"], work, false, 30000)
+    if bad.code != 2 {
+        return harness.fail("expected dunder check --verify-ssa to fail with exit 2, got " + bad.code.str())
+    }
+    true
+}
+
+fn validate_timings_json(stderr_text: string, want_op: string, reused_out: &mut i64, emitted_out: &mut i64, inc_out: &mut bool) -> bool {
+    lines := harness.lines(stderr_text)
+    if lines.len != 1 {
+        return harness.fail("expected single-line JSON timings on stderr, got:\n" + stderr_text)
+    }
+    doc := json.Doc::parse_text(lines[0])
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return harness.fail("invalid timings JSON: " + lines[0])
+    }
+    if doc.get_str(doc.root, "kind") != .Some("timings") ||
+        doc.get_i64(doc.root, "version") != .Some(1) ||
+        doc.get_str(doc.root, "operation") != .Some(want_op.clone()) ||
+        doc.get_str(doc.root, "clock") != .Some("monotonic") ||
+        doc.get_bool(doc.root, "clock_ok") != .Some(true) ||
+        doc.get_str(doc.root, "unit") != .Some("ns") {
+        return harness.fail("timings JSON header mismatch: " + lines[0])
+    }
+    phases := doc.field(doc.root, "phases")
+    p_load := doc.get_i64(phases, "module_load_lex_resolve").unwrap_or(-1)
+    p_setup := doc.get_i64(phases, "build_setup").unwrap_or(-1)
+    p_comp := doc.get_i64(phases, "compiler").unwrap_or(-1)
+    p_img := doc.get_i64(phases, "image_format_sign").unwrap_or(-1)
+    p_pub := doc.get_i64(phases, "publication").unwrap_or(-1)
+    total := doc.get_i64(doc.root, "total").unwrap_or(-1)
+    if p_load < 0 || p_setup < 0 || p_comp <= 0 || p_img < 0 || p_pub < 0 ||
+        total != p_load + p_setup + p_comp + p_img + p_pub {
+        return harness.fail("timings JSON phase sum mismatch: " + lines[0])
+    }
+    if want_op == "check" && (p_img != 0 || p_pub != 0) {
+        return harness.fail("check timings must have 0 image/publication durations: " + lines[0])
+    }
+    funcs := doc.field(doc.root, "functions")
+    reused := doc.get_i64(funcs, "reused").unwrap_or(-1)
+    emitted := doc.get_i64(funcs, "emitted").unwrap_or(-1)
+    if reused < 0 || emitted < 0 {
+        return harness.fail("invalid function counts in timings JSON: " + lines[0])
+    }
+    pipe := doc.field(doc.root, "pipeline")
+    inc := doc.get_bool(pipe, "incremental").unwrap_or(false)
+    reused_out = reused
+    emitted_out = emitted
+    inc_out = inc
+    true
+}
+
+fn check_timings_json(compiler: string, work: string) -> bool {
+    src_path := work + "/timed.ddr"
+    src := "fn dbl(x: i32) -> i32 { x + x }\n" +
+        "@test fn dbl_ok() { assert(dbl(21) == 42) }\n" +
+        "fn main() { print(dbl(21)) }\n"
+    if !sys.write_text(src_path, src).ok { return harness.fail("cannot write timed.ddr") }
+
+    mut out := harness.empty_output()
+    mut reused: i64 = 0
+    mut emitted: i64 = 0
+    mut inc := false
+
+    // 1. build --timings=json
+    bin_path := work + "/timed_bin"
+    if !harness.run_checked_timeout(compiler, ["build", src_path.clone(), "--timings=json", "-o", bin_path.clone()], work, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if emitted <= 0 || out.stdout_text() != "built " + bin_path + "\n" {
+        return harness.fail("unexpected build --timings=json stdout/counts: " + out.stdout_text())
+    }
+
+    // 2. check --timings=json and check --agent --timings=json
+    mut base := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["check", src_path.clone(), "--agent"], work, 0, false, 60000, &mut base) { return false }
+    if !harness.run_checked_timeout(compiler, ["check", src_path.clone(), "--agent", "--timings=json"], work, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "check", &mut reused, &mut emitted, &mut inc) { return false }
+    if reused != 0 || emitted != 0 || out.stdout_text() != base.stdout_text() {
+        return harness.fail("check --agent --timings=json altered stdout or counts")
+    }
+
+    // 3. run --timings=json
+    if !harness.run_checked_timeout(compiler, ["run", src_path.clone(), "--timings=json", "-o", work + "/timed_run"], work, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if out.stdout_text() != "42\n" {
+        return harness.fail("run --timings=json stdout mismatch: " + out.stdout_text())
+    }
+
+    // 4. test --timings=json
+    if !harness.run_checked_timeout(compiler, ["test", src_path.clone(), "--timings=json", "-o", work + "/timed_tests"], work, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if !text.contains(out.stdout_text(), "1 passed, 0 failed") {
+        return harness.fail("test --timings=json stdout mismatch: " + out.stdout_text())
+    }
+    true
+}
+
+fn check_fmt_fixes(compiler: string, work: string) -> bool {
+    // 1. Generic function values, comparisons, raw pointers, and multiline continuations
+    path := work + "/fmt_cases.ddr"
+    dirty := "struct Hooks { cb: fn(i32) -> i32, cmp: fn(i32, i32) -> bool }\n" +
+        "fn invoke<S>(x: S) -> S { x }\n" +
+        "fn pair_eq<A, B>(a: A, b: B) -> bool { _ := a; _ := b; true }\n" +
+        "fn ptr_sig(p: * const u8, q: Option<* mut i32>) -> * const u8 { _ := q; p }\n" +
+        "fn main() {\n" +
+        "f := invoke < i32 >\n" +
+        "h := Hooks { cb: invoke < i32 >, cmp: pair_eq < i32, i32 > }\n" +
+        "if f(3)<5&&\n" +
+        "h.cb(4)>2||\n" +
+        "h.cmp(1,2) {\n" +
+        "msg := \"ok:\" +\n" +
+        "f(7).str()\n" +
+        "print(msg)\n" +
+        "}\n" +
+        "}\n"
+    expected := "struct Hooks { cb: fn(i32) -> i32, cmp: fn(i32, i32) -> bool }\n" +
+        "fn invoke<S>(x: S) -> S { x }\n" +
+        "fn pair_eq<A, B>(a: A, b: B) -> bool { _ := a; _ := b; true }\n" +
+        "fn ptr_sig(p: *const u8, q: Option<*mut i32>) -> *const u8 { _ := q; p }\n" +
+        "fn main() {\n" +
+        "    f := invoke<i32>\n" +
+        "    h := Hooks { cb: invoke<i32>, cmp: pair_eq<i32, i32> }\n" +
+        "    if f(3) < 5 &&\n" +
+        "        h.cb(4) > 2 ||\n" +
+        "        h.cmp(1, 2) {\n" +
+        "        msg := \"ok:\" +\n" +
+        "            f(7).str()\n" +
+        "        print(msg)\n" +
+        "    }\n" +
+        "}\n"
+    if !sys.write_text(path, dirty).ok { return harness.fail("cannot write fmt_cases.ddr") }
+
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["fmt", "--stdout", path.clone()], work, 0, false, 30000, &mut out) { return false }
+    if out.stdout_text() != expected {
+        return harness.fail("dunder fmt output mismatch:\n--- actual ---\n" + out.stdout_text() + "\n--- expected ---\n" + expected)
+    }
+    if !harness.run_checked_timeout(compiler, ["fmt", path.clone()], work, 0, false, 30000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["fmt", "--check", path.clone()], work, 0, false, 30000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["run", path.clone(), "-o", work + "/fmt_cases_run"], work, 0, false, 60000, &mut out) ||
+        out.stdout_text() != "ok:7\n" {
+        return harness.fail("formatted generic value program failed to run: " + out.stdout_text())
+    }
+
+    // 2. Fuzz regression (#12 item #6): generic value at end of block must be idempotent
+    fuzz_path := work + "/fuzz_generic_end.ddr"
+    if !sys.write_text(fuzz_path, "fn ce() -> i32 {ag {}\nOp<i32>}\nfn main() {}\n").ok { return false }
+    if !harness.run_checked_timeout(compiler, ["fmt", fuzz_path.clone()], work, 0, false, 30000, &mut out) { return false }
+    pass1 := sys.read_text(fuzz_path)
+    if !pass1.ok || !text.contains(pass1.value, "Op<i32>") {
+        return harness.fail("fmt mangled Op<i32> in fuzz regression:\n" + pass1.value)
+    }
+    if !harness.run_checked_timeout(compiler, ["fmt", "--check", fuzz_path], work, 0, false, 30000, &mut out) {
+        return harness.fail("fmt was not idempotent on fuzz_generic_end.ddr")
+    }
+    true
+}
+
+fn check_agent_output_modes(compiler: string, work: string) -> bool {
+    src_path := work + "/agent_filter.ddr"
+    src := "import std.text as text\n" +
+        "fn main() {\n" +
+        "    sample := text.trim(\"  hi  \")\n" +
+        "    unused_local := 123\n" +
+        "    print(sample)\n" +
+        "}\n"
+    if !sys.write_text(src_path, src).ok { return harness.fail("cannot write agent_filter.ddr") }
+
+    mut out_def := harness.empty_output()
+    mut out_std := harness.empty_output()
+    mut out_diag := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["check", src_path.clone(), "--agent"], work, 0, false, 60000, &mut out_def) { return false }
+    if !harness.run_checked_timeout(compiler, ["check", src_path.clone(), "--agent", "--include-stdlib"], work, 0, false, 60000, &mut out_std) { return false }
+    if !harness.run_checked_timeout(compiler, ["check", src_path.clone(), "--agent", "--diagnostics-only"], work, 0, false, 60000, &mut out_diag) { return false }
+
+    def_txt := out_def.stdout_text()
+    std_txt := out_std.stdout_text()
+    diag_txt := out_diag.stdout_text()
+
+    // Default --agent: has user bindings and warning, ZERO <stdlib/*> bindings
+    if !text.contains(def_txt, "\"kind\":\"binding\"") || !text.contains(def_txt, "\"name\":\"sample\"") ||
+        !text.contains(def_txt, "\"code\":\"W1001\"") || !text.contains(def_txt, "\"kind\":\"ok\"") {
+        return harness.fail("default --agent missing expected user bindings/warning/ok:\n" + def_txt)
+    }
+    if text.contains(def_txt, "<stdlib/") {
+        return harness.fail("default --agent leaked <stdlib/*> bindings:\n" + def_txt)
+    }
+
+    // --include-stdlib: includes <stdlib/*> bindings
+    if !text.contains(std_txt, "<stdlib/") || !text.contains(std_txt, "\"name\":\"sample\"") ||
+        std_txt.len <= def_txt.len {
+        return harness.fail("--include-stdlib did not include stdlib bindings")
+    }
+
+    // --diagnostics-only: ZERO binding lines, preserves warning and terminal ok record
+    if text.contains(diag_txt, "\"kind\":\"binding\"") {
+        return harness.fail("--diagnostics-only emitted binding lines:\n" + diag_txt)
+    }
+    if !text.contains(diag_txt, "\"code\":\"W1001\"") || !text.contains(diag_txt, "\"kind\":\"ok\"") {
+        return harness.fail("--diagnostics-only missing warning or ok footer:\n" + diag_txt)
+    }
+
+    // Error file with --diagnostics-only
+    err_path := work + "/agent_err.ddr"
+    if !sys.write_text(err_path, "import std.text as text\nfn main() { x: i32 = text.trim(\"a\"); _ := x }\n").ok { return false }
+    if !harness.run_checked_timeout(compiler, ["check", err_path.clone(), "--agent", "--diagnostics-only"], work, 1, false, 60000, &mut out_diag) { return false }
+    err_txt := out_diag.stdout_text()
+    if text.contains(err_txt, "\"kind\":\"binding\"") || !text.contains(err_txt, "\"code\":\"E3001\"") || !text.contains(err_txt, "\"kind\":\"failed\"") {
+        return harness.fail("error --diagnostics-only output unexpected:\n" + err_txt)
+    }
+
+    // Invalid flag combinations exit 2
+    bad1 := harness.exec_cmd(compiler, ["check", src_path.clone(), "--include-stdlib"], work, false, 30000)
+    bad2 := harness.exec_cmd(compiler, ["check", src_path.clone(), "--diagnostics-only"], work, false, 30000)
+    bad3 := harness.exec_cmd(compiler, ["check", src_path, "--agent", "--include-stdlib", "--diagnostics-only"], work, false, 30000)
+    if bad1.code != 2 || bad2.code != 2 || bad3.code != 2 {
+        return harness.fail("expected invalid --agent modifier combinations to exit 2")
+    }
+    true
+}
+
+fn check_w1002_and_test_all(compiler: string, work: string) -> bool {
+    barrel_dir := work + "/barrel_proj"
+    if !fs.mkdir_all(barrel_dir).ok { return harness.fail("mkdir failed for barrel_proj") }
+    if !sys.write_text(barrel_dir + "/unit_a.ddr", "@test fn test_alpha() { assert(1 + 1 == 2) }\n").ok ||
+        !sys.write_text(barrel_dir + "/unit_b.ddr", "@test fn test_beta() { assert(2 + 2 == 4) }\n").ok ||
+        !sys.write_text(barrel_dir + "/nested.ddr", "import .unit_b\n").ok ||
+        !sys.write_text(barrel_dir + "/unused_helper.ddr", "pub fn noop() -> i32 { 0 }\n").ok ||
+        !sys.write_text(barrel_dir + "/clean_suite.ddr", "import .unit_a\nimport .nested\n").ok ||
+        !sys.write_text(barrel_dir + "/mixed_suite.ddr", "import .unit_a\nimport .nested\nimport .unused_helper\n").ok {
+        return harness.fail("failed writing barrel_proj files")
+    }
+
+    mut out := harness.empty_output()
+    // 1. In --tests mode, test-contributing direct and transitive imports do NOT trigger W1002
+    if !harness.run_checked_timeout(compiler, ["check", barrel_dir + "/clean_suite.ddr", "--tests", "--agent", "--diagnostics-only"], barrel_dir, 0, false, 60000, &mut out) { return false }
+    if text.contains(out.stdout_text(), "W1002") {
+        return harness.fail("unexpected W1002 on test-aggregator barrel with --tests:\n" + out.stdout_text())
+    }
+    if !harness.run_checked_timeout(compiler, ["test", barrel_dir + "/clean_suite.ddr", "-o", barrel_dir + "/suite_out"], barrel_dir, 0, false, 60000, &mut out) { return false }
+    if !text.contains(out.stdout_text(), "2 passed, 0 failed") || text.contains(out.stderr_text(), "W1002") {
+        return harness.fail("unexpected test barrel output/stderr:\n" + out.stdout_text() + "\n" + out.stderr_text())
+    }
+
+    // 2. An unused non-test helper STILL emits W1002 even with --tests
+    if !harness.run_checked_timeout(compiler, ["check", barrel_dir + "/mixed_suite.ddr", "--tests", "--agent", "--diagnostics-only"], barrel_dir, 0, false, 60000, &mut out) { return false }
+    m_txt := out.stdout_text()
+    if !text.contains(m_txt, "unused import 'unused_helper'") ||
+        text.contains(m_txt, "unused import 'unit_a'") ||
+        text.contains(m_txt, "unused import 'nested'") {
+        return harness.fail("unexpected W1002 filtering on mixed_suite.ddr:\n" + m_txt)
+    }
+
+    // 3. Without --tests, W1002 still warns normally
+    if !harness.run_checked_timeout(compiler, ["check", barrel_dir + "/clean_suite.ddr", "--agent", "--diagnostics-only"], barrel_dir, 0, false, 60000, &mut out) { return false }
+    if !text.contains(out.stdout_text(), "W1002") {
+        return harness.fail("expected W1002 in non-test check mode:\n" + out.stdout_text())
+    }
+
+    // 4. dunder test --all package-wide recursive discovery (skipping comment-only files & nested subpackages)
+    pkg := work + "/discover_pkg"
+    if !fs.mkdir_all(pkg + "/src").ok || !fs.mkdir_all(pkg + "/tests/nested").ok || !fs.mkdir_all(pkg + "/examples/subpkg").ok {
+        return harness.fail("mkdir failed for discover_pkg")
+    }
+    if !sys.write_text(pkg + "/dunder.toml", "name = 'discover_pkg'\nroot = 'src/main.ddr'\ntest_root = 'tests/entry.ddr'\n").ok ||
+        !sys.write_text(pkg + "/src/main.ddr", "fn main() {}\n@test fn src_unit() { assert(true) }\n").ok ||
+        !sys.write_text(pkg + "/tests/entry.ddr", "@test fn root_only_test() { assert(1 == 1) }\n").ok ||
+        !sys.write_text(pkg + "/tests/nested/extra_test.ddr", "@test fn nested_discovered_test() { assert(3 * 3 == 9) }\n").ok ||
+        !sys.write_text(pkg + "/tests/comment_only.ddr", "// @test fn not_a_real_test() { assert(false) }\npub fn helper() -> i32 { 1 }\n").ok ||
+        !sys.write_text(pkg + "/examples/subpkg/dunder.toml", "name = 'subpkg'\nroot = 'main.ddr'\n").ok ||
+        !sys.write_text(pkg + "/examples/subpkg/main.ddr", "fn main() {}\n@test fn subpkg_should_be_skipped() { assert(false) }\n").ok {
+        return harness.fail("failed writing discover_pkg files")
+    }
+
+    // Default `dunder test` runs only test_root (1 test)
+    if !harness.run_checked_timeout(compiler, ["test", "-o", pkg + "/out_default"], pkg, 0, false, 60000, &mut out) { return false }
+    if !text.contains(out.stdout_text(), "1 passed, 0 failed") {
+        return harness.fail("default dunder test should only run test_root:\n" + out.stdout_text())
+    }
+
+    // `dunder test --all` discovers src/main.ddr, tests/entry.ddr, and tests/nested/extra_test.ddr (3 tests)
+    if !harness.run_checked_timeout(compiler, ["test", "--all", "-o", pkg + "/out_all"], pkg, 0, false, 60000, &mut out) { return false }
+    all_out := out.stdout_text()
+    if !text.contains(all_out, "src_unit") || !text.contains(all_out, "root_only_test") ||
+        !text.contains(all_out, "nested_discovered_test") ||
+        text.contains(all_out, "subpkg_should_be_skipped") ||
+        !text.contains(all_out, "3 passed, 0 failed") {
+        return harness.fail("unexpected dunder test --all output:\n" + all_out)
+    }
+
+    // `dunder test --all -f nested_discovered` works with --filter
+    if !harness.run_checked_timeout(compiler, ["test", "--all", "-f", "nested_discovered", "-o", pkg + "/out_filt"], pkg, 0, false, 60000, &mut out) { return false }
+    if !text.contains(out.stdout_text(), "1 passed, 0 failed (1 matched, 2 filtered out of 3)") {
+        return harness.fail("unexpected dunder test --all -f output:\n" + out.stdout_text())
+    }
+
+    // `dunder test --all <dir>` works on explicit directory and rejects single .ddr file
+    if !harness.run_checked_timeout(compiler, ["test", "--all", pkg + "/tests", "-o", pkg + "/out_sub"], work, 0, false, 60000, &mut out) { return false }
+    if !text.contains(out.stdout_text(), "2 passed, 0 failed") {
+        return harness.fail("unexpected dunder test --all <dir> output:\n" + out.stdout_text())
+    }
+    bad_file := harness.exec_cmd(compiler, ["test", "--all", pkg + "/tests/entry.ddr"], work, false, 30000)
+    if bad_file.code != 2 {
+        return harness.fail("expected dunder test --all <file.ddr> to fail with exit 2")
+    }
+    true
+}
+
+fn check_explain_and_utf8_import(compiler: string, work: string) -> bool {
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["explain", "--list"], work, 0, false, 30000, &mut out) { return false }
+    list_txt := out.stdout_text()
+    for code in ["E1099", "E9001", "E9100", "E9101"] {
+        if !text.contains(list_txt, code) {
+            return harness.fail("dunder explain --list missing " + code + ":\n" + list_txt)
+        }
+        if !harness.run_checked_timeout(compiler, ["explain", code.clone()], work, 0, false, 30000, &mut out) ||
+            !text.contains(out.stdout_text(), code + ":") {
+            return harness.fail("dunder explain " + code + " failed:\n" + out.stdout_text())
+        }
+    }
+    // Lowercase normalization on newly added code
+    if !harness.run_checked_timeout(compiler, ["explain", "e9101"], work, 0, false, 30000, &mut out) ||
+        !text.contains(out.stdout_text(), "E9101:") {
+        return harness.fail("dunder explain e9101 failed:\n" + out.stdout_text())
+    }
+
+    // Fuzz regression (#12 item #2): non-ASCII import spec must emit E2001, never Trap 106
+    utf8_imp := work + "/utf8_import.ddr"
+    if !sys.write_text(utf8_imp, "import s😀\nfn main() {}\n").ok { return false }
+    res := harness.exec_cmd(compiler, ["check", utf8_imp], work, false, 30000)
+    if res.code != 1 || !text.contains(res.stderr_text(), "E2001") {
+        return harness.fail("expected clean E2001 (exit 1) on UTF-8 import spec, got exit " + res.code.str() + ":\n" + res.stderr_text())
+    }
+    true
+}
+
+fn check_incremental_and_fallbacks(compiler: string, work: string) -> bool {
+    proj := work + "/inc_proj"
+    if !fs.mkdir_all(proj).ok { return harness.fail("mkdir failed for inc_proj") }
+    salt := sys.pid()
+    salt_s := salt.str()
+    if !sys.write_text(proj + "/mod_a.ddr", "pub fn heavy_a(x: i64) -> i64 { mut s := x + " + salt_s + "; for i in 1..20 { s += i64(i) * 3 }; s }\n").ok ||
+        !sys.write_text(proj + "/mod_b.ddr", "import .mod_a as a\npub fn heavy_b(x: i64) -> i64 { a.heavy_a(x) + 100 }\n").ok ||
+        !sys.write_text(proj + "/data.bin", "v1-" + salt_s).ok ||
+        !sys.write_text(proj + "/main.ddr",
+            "import .mod_b as b\n" +
+            "fn leaf() -> i64 { 10 + " + salt_s + " }\n" +
+            "fn tag_byte() -> i64 { raw := @embed_bytes(\"data.bin\"); i64(raw[1]) }\n" +
+            "fn main() { print(b.heavy_b(5) + leaf() + tag_byte() - " + salt_s + " - " + salt_s + ") }\n").ok {
+        return harness.fail("failed writing inc_proj files")
+    }
+
+    mut out := harness.empty_output()
+    mut reused: i64 = 0
+    mut emitted: i64 = 0
+    mut inc := false
+
+    // 1. Cold incremental build -> warm incremental build -> leaf edit -> embed edit
+    b1 := proj + "/b1"
+    b2 := proj + "/b2"
+    b3 := proj + "/b3"
+    b4 := proj + "/b4"
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "--incremental", "--timings=json", "-o", b1.clone()], proj, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if !inc || emitted <= 0 {
+        return harness.fail("expected incremental cold build to activate fragment cache:\n" + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(b1.clone(), [], proj, 0, false, 10000, &mut out) || out.stdout_text() != "734\n" {
+        return harness.fail("unexpected cold incremental output: " + out.stdout_text())
+    }
+
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "--incremental", "--timings=json", "-o", b2.clone()], proj, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if !inc || reused <= 0 || emitted != 0 {
+        return harness.fail("expected 100% warm fragment cache reuse:\n" + out.stderr_text())
+    }
+    raw1 := sys.read_u8(b1)
+    raw2 := sys.read_u8(b2)
+    if !raw1.ok || !raw2.ok || !bytes.equal(&raw1.value, &raw2.value) {
+        return harness.fail("cold and warm --incremental binaries differed")
+    }
+
+    // Edit only leaf() -> output changes and unchanged modules stay cached
+    if !sys.write_text(proj + "/main.ddr",
+        "import .mod_b as b\n" +
+        "fn leaf() -> i64 { 20 + " + salt_s + " }\n" +
+        "fn tag_byte() -> i64 { raw := @embed_bytes(\"data.bin\"); i64(raw[1]) }\n" +
+        "fn main() { print(b.heavy_b(5) + leaf() + tag_byte() - " + salt_s + " - " + salt_s + ") }\n").ok { return false }
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "--incremental", "--timings=json", "-o", b3.clone()], proj, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if !inc || reused <= 0 || emitted != 1 {
+        return harness.fail("expected leaf edit to recompile exactly 1 function:\n" + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(b3, [], proj, 0, false, 10000, &mut out) || out.stdout_text() != "744\n" {
+        return harness.fail("unexpected post-edit incremental output: " + out.stdout_text())
+    }
+
+    // Edit embedded data.bin -> must invalidate tag_byte() fragment
+    if !sys.write_text(proj + "/data.bin", "v2-" + salt_s).ok { return false }
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "--incremental", "--timings=json", "-o", b4.clone()], proj, 0, false, 60000, &mut out) { return false }
+    if !validate_timings_json(out.stderr_text(), "build", &mut reused, &mut emitted, &mut inc) { return false }
+    if !inc || reused <= 0 || emitted != 1 {
+        return harness.fail("expected @embed_bytes edit to recompile exactly 1 function:\n" + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(b4, [], proj, 0, false, 10000, &mut out) || out.stdout_text() != "745\n" {
+        return harness.fail("@embed_bytes edit did not invalidate incremental fragment cache: " + out.stdout_text())
+    }
+
+    // 2. Unsupported modes with --incremental must fall back cleanly
+    lib_src := proj + "/lib.ddr"
+    if !sys.write_text(lib_src, "capability unsafe\n@export(\"add_two\") pub extern \"C\" fn add_two(a: i32, b: i32) -> i32 { a + b }\n").ok { return false }
+    if !harness.run_checked_timeout(compiler, ["build", lib_src.clone(), "--staticlib", "--incremental", "-o", proj + "/libdemo.a"], proj, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build", lib_src, "--dylib", "--incremental", "-o", proj + "/libdemo.dylib"], proj, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "--verify-ssa", "--incremental", "-o", proj + "/b_vssa"], proj, 0, false, 60000, &mut out) { return false }
+    if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "--target", "wasm32", "--incremental", "-o", proj + "/b.wasm"], proj, 0, false, 60000, &mut out) { return false }
+    if process.host_target() != "x86_64-windows" {
+        if !harness.run_checked_timeout(compiler, ["build", proj + "/main.ddr", "-g", "--incremental", "-o", proj + "/b_dbg"], proj, 0, false, 60000, &mut out) { return false }
+    }
+    true
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    if cli.extra_args.len > 0 { _ := sys.eprint("unexpected argument: " + cli.extra_args[0]); return 2 }
+
+    tmp := fs.temp_dir("dunder-tooling-ergonomics-")
+    if !tmp.ok { _ := sys.eprint("temp_dir failed"); return 1 }
+    work := tmp.value
+    defer { _ := fs.remove_all(work) }
+
+    if !check_verify_ssa(cli.compiler, work) { return 1 }
+    if !check_timings_json(cli.compiler, work) { return 1 }
+    if !check_fmt_fixes(cli.compiler, work) { return 1 }
+    if !check_agent_output_modes(cli.compiler, work) { return 1 }
+    if !check_w1002_and_test_all(cli.compiler, work) { return 1 }
+    if !check_explain_and_utf8_import(cli.compiler, work) { return 1 }
+    if !check_incremental_and_fallbacks(cli.compiler, work) { return 1 }
+
+    print("PASS tooling ergonomics")
+    0
+}

@@ -1,6 +1,7 @@
 capability filesystem
 import budget
 import bundle
+import bundle_fs
 import build_receipt
 import cache_io
 import stderr
@@ -12,6 +13,7 @@ import fmt
 import ..target as targets
 import ..frontend.diagnostics as diag
 import ..frontend.explain as explain
+import ..frontend.lexer as lexer
 import ..frontend.sources as sources
 import ..hir.hir_types as ht
 import ..hir.hir_body as hir_body
@@ -19,9 +21,11 @@ import ..hir.hir_lower as hir_lower
 import ..hir.hir_mono as hir_mono
 import ..mir2.mir_check as mir_check
 import ..backend.ssa_driver as ssa_driver
+import ..backend.ssa_fragments as ssa_frag
 import modules
 import process
 import ...stdlib.time as time
+import timings
 import project_tools
 import receipts
 import shim
@@ -38,6 +42,7 @@ import lsp
 import std.fs as fs
 import std.path as stdpath
 import std.array as array
+import std.text as text
 import upgrade
 import sys
 
@@ -245,8 +250,9 @@ fn finish_exit(code: i32, allow_fast_exit: bool) -> i32 {
     code
 }
 
-fn run_check_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platform: i32, compile_jobs: i32, load_ns: i64, receipt: &build_receipt.Receipt, default_target: i32, fast_exit: bool) -> i32 {
+fn run_check_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platform: i32, compile_jobs: i32, t_load_start: i64, t_load_end: i64, receipt: &build_receipt.Receipt, default_target: i32, fast_exit: bool) -> i32 {
     allow_fast_exit := fast_exit && !options.runtime_profile && !options.profile_compiler
+    load_ns := t_load_end - t_load_start
     t1 := if options.timings { time.monotonic_ns() } else { 0 }
     // M3C HIR integration point: lower ParsedWorkspace directly in check mode
     mut prog := hir_lower.lower_workspace_check_parallel(&mut ws, platform, compile_jobs)
@@ -289,32 +295,43 @@ fn run_check_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
             }
         }
     }
-    if options.timings && !options.timings_json && !options.run && !options.run_tests {
-        load_ms := load_ns / 1000000
-        l_ms := (t2 - t1) / 1000000
-        m_ms := (t3 - t2) / 1000000
-        c_ms := (t4 - t3) / 1000000
-        tot_ms := (load_ns + (t4 - t1)) / 1000000
-        print(f"check-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms total={tot_ms}ms (types={prog.types.entries.len} fns={prog.fns.len})")
+    nmods := ws.modules.len
+    if options.timings && !options.run && !options.run_tests {
+        if options.timings_json {
+            if ok {
+                timings.report_v2_json(true, platform, nmods, 0, 0, t_load_start, t_load_end, t1, t2, t3, t4, t4, t4, prog.types.entries.len, prog.fns.len, 0, false)
+            }
+        } else {
+            load_ms := load_ns / 1000000
+            l_ms := (t2 - t1) / 1000000
+            m_ms := (t3 - t2) / 1000000
+            c_ms := (t4 - t3) / 1000000
+            tot_ms := (load_ns + (t4 - t1)) / 1000000
+            print(f"check-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms total={tot_ms}ms (types={prog.types.entries.len} fns={prog.fns.len})")
+        }
     }
 
-    nmods := ws.modules.len
     if options.agent {
         mut b_mods: []i32 = []
         mut b_starts: []i32 = []
         mut b_names: []string = []
         mut b_types: []string = []
-        for fi in 0..prog.fns.len {
-            f := &prog.fns[fi]
-            if f.is_generic_template || f.owner_mod < 0 || f.owner_mod >= nmods { continue }
-            for li in 0..f.local_len {
-                loc := hir_body.fn_local(&prog, fi, li)
-                if loc.name == "" || loc.name[0] == b'_' || loc.span_start < 0 { continue }
-                tname := if loc.ty >= 0 && loc.ty < prog.types.entries.len { ht.type_name(&prog.types, loc.ty) } else { "" }
-                b_mods.push(f.owner_mod)
-                b_starts.push(loc.span_start)
-                b_names.push(loc.name.clone())
-                b_types.push(move tname)
+        if !options.diagnostics_only {
+            for fi in 0..prog.fns.len {
+                f := &prog.fns[fi]
+                if f.is_generic_template || f.owner_mod < 0 || f.owner_mod >= nmods { continue }
+                is_std := (f.owner_mod < ws.standard.len && ws.standard[f.owner_mod] != "") ||
+                    text.starts_with(sources.file_path(&ws.sources, f.owner_mod), "<stdlib/")
+                if !options.include_stdlib && is_std { continue }
+                for li in 0..f.local_len {
+                    loc := hir_body.fn_local(&prog, fi, li)
+                    if loc.name == "" || loc.name[0] == b'_' || loc.span_start < 0 { continue }
+                    tname := if loc.ty >= 0 && loc.ty < prog.types.entries.len { ht.type_name(&prog.types, loc.ty) } else { "" }
+                    b_mods.push(f.owner_mod)
+                    b_starts.push(loc.span_start)
+                    b_names.push(loc.name.clone())
+                    b_types.push(move tname)
+                }
             }
         }
         agent.report_v2_result(ws, &b_mods, &b_starts, &b_names, &b_types, &items, ok)
@@ -341,10 +358,29 @@ fn archive_member_name(output: string, platform: i32) -> string {
     if platform == targets.WINDOWS { stem + ".obj" } else { stem + ".o" }
 }
 
+fn can_use_incremental_fragments(options: &cli.Options, platform: i32, prog: &hir_body.HirProgram,
+    ssa_opts: &ssa_driver.BuildOptions, link_plan: &native_link.LinkPlan) -> bool {
+    if !options.incremental { return false }
+    if options.output_kind != "bin" { return false }
+    if !targets.is_native(platform) || platform == targets.ESP32 || targets.is_android(platform) { return false }
+    if options.debug_info || options.symbols || options.verify_ssa || options.runtime_profile || options.app { return false }
+    if prog.extern_statics.len > 0 || link_plan.staged.len > 0 { return false }
+    if ssa_opts.macho_cfg.overrides.len > 0 || ssa_opts.macho_cfg.rpaths.len > 0 ||
+        ssa_opts.macho_cfg.entitlements != "" ||
+        (ssa_opts.macho_cfg.identifier != "" && ssa_opts.macho_cfg.identifier != "dunder") { return false }
+    if ssa_opts.elf_cfg.overrides.len > 0 || ssa_opts.elf_cfg.rpaths.len > 0 ||
+        ssa_opts.elf_cfg.libc != .Glibc || ssa_opts.elf_cfg.soname != "" { return false }
+    if ssa_opts.pe_cfg.overrides.len > 0 || ssa_opts.pe_cfg.subsystem != pe.subsystem_console() ||
+        ssa_opts.pe_cfg.dpi_aware || ssa_opts.pe_cfg.utf8_codepage || ssa_opts.pe_cfg.dll_name != "" { return false }
+    true
+}
+
 fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platform: i32,
-    default_target: i32, output_in: string, compile_jobs: i32, load_ns: i64,
+    default_target: i32, output_in: string, compile_jobs: i32, t_load_start: i64, t_load_end: i64,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8, receipt: &build_receipt.Receipt, fast_exit: bool) -> i32 {
     allow_fast_exit := fast_exit && !options.runtime_profile && !options.profile_compiler
+    load_ns := t_load_end - t_load_start
+    nmods := ws.modules.len
     mut output := output_in.clone()
     is_wasm := platform == 3 || platform == 4
     is_bare_metal := platform == 6
@@ -512,6 +548,7 @@ fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
     }
     ssa_opts.archive_member = archive_member_name(output, platform)
     ssa_opts.run_opt = options.mir_opt
+    ssa_opts.verify_ssa = options.verify_ssa
     ssa_opts.symbols = options.symbols
     ssa_opts.runtime_profile = options.runtime_profile
     ssa_opts.macho_cfg = emitter.macho
@@ -527,9 +564,34 @@ fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
 
     // M3C SSA/Backend integration point: pass &mut ws.sources (&mut sources.SourceStore) directly, ZERO sources clone
     body_count := chk.bodies.len
-    mut image := match ssa_driver.compile_hir_bodies_native_with_signer_mut(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer) {
-        .Ok(img) => img,
-        .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
+    mut inc_used := false
+    mut inc_reused := 0
+    mut inc_emitted := body_count
+    mut image: []u8 = []
+    if can_use_incremental_fragments(&options, platform, &prog, &ssa_opts, &link_plan) {
+        (frag_dir, comp_id) := build_receipt.fragment_cache_info(&options, default_target)
+        if frag_dir != "" && comp_id != "" {
+            mut fcache := ssa_frag.new_cache_with_id(frag_dir, comp_id)
+            fres := ssa_frag.compile_program_cached_with_bodies(&mut fcache, &prog, &chk.bodies, ssa_opts.target, ssa_opts.run_opt, false, &ws.sources)
+            if fres.ok {
+                image = if obj.is_darwin(fres.module.target) {
+                    obj.emit_macho(&fres.module, &ssa_opts.macho_cfg, &signer, false, "", "", "")
+                } else if obj.is_elf(fres.module.target) {
+                    obj.emit_elf(&fres.module, &ssa_opts.elf_cfg, false, "", "", "")
+                } else {
+                    obj.emit_pe(&fres.module, &ssa_opts.pe_cfg)
+                }
+                inc_used = true
+                inc_reused = fres.cache_hits
+                inc_emitted = fres.cache_misses
+            }
+        }
+    }
+    if !inc_used {
+        image = match ssa_driver.compile_hir_bodies_native_with_signer_mut(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer) {
+            .Ok(img) => img,
+            .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
+        }
     }
     t5 := if options.timings { time.monotonic_ns() } else { 0 }
 
@@ -566,16 +628,24 @@ fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
         }
     }
 
-    if options.timings && !options.timings_json && !options.run && !options.run_tests {
+    if options.timings {
         t6 := time.monotonic_ns()
-        load_ms := load_ns / 1000000
-        l_ms := (t2 - t1) / 1000000
-        m_ms := (t3 - t2) / 1000000
-        c_ms := (t4 - t3) / 1000000
-        e_ms := (t5 - t4) / 1000000
-        i_ms := (t6 - t5) / 1000000
-        ms := (load_ns + (t6 - t1)) / 1000000
-        print(f"build-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={body_count}; ssa)")
+        if options.timings_json {
+            timings.report_v2_json(false, platform, nmods, inc_reused, inc_emitted, t_load_start, t_load_end, t1, t2, t3, t4, t5, t6, prog.types.entries.len, prog.fns.len, body_count, inc_used)
+        } else if !options.run && !options.run_tests {
+            load_ms := load_ns / 1000000
+            l_ms := (t2 - t1) / 1000000
+            m_ms := (t3 - t2) / 1000000
+            c_ms := (t4 - t3) / 1000000
+            e_ms := (t5 - t4) / 1000000
+            i_ms := (t6 - t5) / 1000000
+            ms := (load_ns + (t6 - t1)) / 1000000
+            if inc_used {
+                print(f"build-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={body_count} reused={inc_reused} emitted={inc_emitted}; ssa-inc)")
+            } else {
+                print(f"build-v2 timings: load={load_ms}ms lower={l_ms}ms mono={m_ms}ms mir2={c_ms}ms emit={e_ms}ms image={i_ms}ms total={ms}ms (types={prog.types.entries.len} fns={prog.fns.len} bodies={body_count}; ssa)")
+            }
+        }
     }
     if options.run {
         if options.app { output = bundle.executable_path(output, platform) }
@@ -714,6 +784,7 @@ fn print_command_help(cmd: string) -> bool {
         print("  --link <path>         Link, verify, and stage a local native shared library")
         print("  --no-stage            Do not copy local shared libraries next to output")
         print("  --incremental         Reuse cached function codegen where valid")
+        print("  --verify-ssa          Verify SSA IR before and after optimization")
         print("  --agent               Emit NDJSON diagnostics on stdout")
         print("  --offline             Use cached Git dependencies only")
         print("  --locked              Require an unchanged dunder.lock")
@@ -739,6 +810,7 @@ fn print_command_help(cmd: string) -> bool {
         print("  --link <path>         Link, verify, and stage a local native shared library")
         print("  --no-stage            Do not copy local shared libraries next to output")
         print("  --incremental         Reuse cached function codegen where valid")
+        print("  --verify-ssa          Verify SSA IR before and after optimization")
         print("  --offline             Use cached Git dependencies only")
         print("  --locked              Require an unchanged dunder.lock")
         print("  --jobs N              Number of parallel compiler workers")
@@ -754,7 +826,9 @@ fn print_command_help(cmd: string) -> bool {
         print("  --example <name>      Check a named example")
         print("  --tests               Include @test functions in the check")
         print("  --unused-functions    Warn (W1003) on unreferenced private top-level functions")
-        print("  --agent               Emit NDJSON bindings and diagnostics on stdout")
+        print("  --agent               Emit NDJSON user bindings and diagnostics on stdout")
+        print("  --include-stdlib      Include <stdlib/*> bindings in --agent output")
+        print("  --diagnostics-only    Emit only diagnostic and status NDJSON lines with --agent")
         print("  --target <target>     Target triple or alias")
         print("  -L, --lib-dir <dir>   Add a native shared library search directory")
         print("  --link <path>         Link, verify, and stage a local native shared library")
@@ -767,15 +841,17 @@ fn print_command_help(cmd: string) -> bool {
         print("Compile and execute @test functions.")
         print("")
         print("Usage:")
-        print("  dunder test [input.ddr] [options]")
+        print("  dunder test [input.ddr | --all [dir]] [options]")
         print("")
         print("Options:")
+        print("  --all                 Discover and run all @test files in package or directory")
         print("  -o <dir>              Directory for cached test suite binary")
         print("  -f, --filter <pat>    Run only tests whose name contains <pat>")
         print("  --affected            Skip tests unaffected since the previous run")
         print("  --isolate             Run each @test in a separate OS process")
         print("  --timeout-ms <N>      Per-test timeout in milliseconds (default 5000)")
         print("  --incremental         Reuse cached function codegen where valid")
+        print("  --verify-ssa          Verify SSA IR before and after optimization")
         print("  --offline / --locked  Dependency resolution mode")
         print("  --jobs N              Number of parallel compiler workers")
         return true
@@ -950,6 +1026,62 @@ fn run_help(default_target: i32, default_workers: i32, supports_workers: bool) -
     0
 }
 
+fn has_test_attr(src: &str) -> bool {
+    if !text.contains(src.str(), "@test") { return false }
+    toks := lexer.scan(src)
+    for i in 0..(toks.tokens.len - 1) {
+        if toks.tokens[i].kind == .At && lexer.is_ident(toks.tokens[i + 1].kind) {
+            ns := toks.tokens[i + 1].start
+            ne := toks.tokens[i + 1].end
+            if ns >= 0 && ne <= src.len && ne - ns == 4 && src[ns..ne] == "test" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn collect_test_files_walk(dir: string, out: &mut []string, err: &mut string) -> bool {
+    listing := bundle_fs.entries(dir)
+    if listing.error != "" {
+        err = listing.error
+        return false
+    }
+    mut children := listing.paths
+    array.sort(&mut children)
+    for name in &children {
+        if name.len == 0 || name[0] == 46 || name == "build" { continue }
+        child := if dir == "." { name.clone() } else if dir == "/" { "/" + name } else { dir + "/" + name }
+        entry := fs.lstat(child)
+        if entry.is_err() { continue }
+        cmeta := entry.unwrap()
+        if cmeta.is_symlink { continue }
+        if cmeta.is_dir {
+            // Skip nested sub-packages that declare their own dunder.toml
+            if sys.metadata(child + "/dunder.toml").is_file { continue }
+            if !collect_test_files_walk(child, &mut out, &mut err) { return false }
+        } else if cmeta.is_file && text.ends_with(name, ".ddr") {
+            read := sys.read_text(child)
+            if !read.ok { continue }
+            if has_test_attr(read.value.as_str()) {
+                out.push(move child)
+            }
+        }
+    }
+    true
+}
+
+fn discover_test_files(root_dir: string, out: &mut []string, err: &mut string) -> bool {
+    meta := sys.metadata(root_dir)
+    if !meta.ok || !meta.is_dir {
+        err = "test discovery directory not found: " + root_dir
+        return false
+    }
+    if !collect_test_files_walk(root_dir, &mut out, &mut err) { return false }
+    array.sort(&mut out)
+    true
+}
+
 pub fn build_configured(default_target: i32, default_workers: i32, supports_workers: bool,
     digest_pages: fn(&[]u8, i32, i32, i32) -> []u8,
     lex: fn(&mut modules.ModuleDiscovery, i32, i32, i32)) -> i32 {
@@ -1062,7 +1194,7 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
             },
             .None => {},
         }
-    } else if options.run_tests && !options.incremental && !options.timings && !options.agent &&
+    } else if options.run_tests && !options.test_all && !options.incremental && !options.verify_ssa && !options.timings && !options.agent &&
         !options.debug_info && !options.app && !options.runtime_profile &&
         !options.affected && !sys.metadata(options.output + "/.affected").is_dir {
         receipt = build_receipt.prepare_test(&options, output, default_target)
@@ -1074,7 +1206,7 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
             },
             .None => {},
         }
-    } else if (options.project_build || options.run) && !options.incremental && !options.timings && !options.agent &&
+    } else if (options.project_build || options.run) && !options.incremental && !options.verify_ssa && !options.timings && !options.agent &&
         !options.debug_info && !options.app && !options.runtime_profile {
         receipt = build_receipt.prepare(&options, default_target)
         match build_receipt.lookup(&receipt, &options, output, executable_output(platform, options.output_kind), default_target) {
@@ -1102,9 +1234,24 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
         record_references: false,
     }
     empty_ov := modules.empty_overlay()
+    mut test_all_files: []string = []
+    if options.test_all {
+        mut disc_err := ""
+        if !discover_test_files(options.input, &mut test_all_files, &mut disc_err) {
+            return failure(disc_err)
+        }
+        if test_all_files.len == 0 {
+            print("0 passed, 0 failed")
+            return 0
+        }
+    }
     t_load_start := if options.timings { time.monotonic_ns() } else { 0 }
-    mut ws := modules.load_workspace_with(options.input.as_str(), &mut options.deps, &empty_ov, &load_opts, lex)
-    load_ns := if options.timings { time.monotonic_ns() - t_load_start } else { 0 }
+    mut ws := if options.test_all {
+        modules.load_workspace_multi_with(&test_all_files, &mut options.deps, &empty_ov, &load_opts, lex)
+    } else {
+        modules.load_workspace_with(options.input.as_str(), &mut options.deps, &empty_ov, &load_opts, lex)
+    }
+    t_load_end := if options.timings { time.monotonic_ns() } else { 0 }
     if !ws.ok {
         items := agent.resolve_loader_diagnostics(&ws)
         if options.agent {
@@ -1122,7 +1269,7 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
     if options.debug_info && (is_wasm || is_bare_metal || platform == 5) { return failure("-g/--debug is not supported for wasm32, esp32 or windows targets") }
     if options.symbols && (is_wasm || is_bare_metal || platform == 5) { return failure("--symbols is not supported for wasm32, esp32 or windows targets") }
     if options.checking {
-        return run_check_v2(&mut ws, &options, platform, compile_jobs, load_ns, &receipt, default_target, fast_exit)
+        return run_check_v2(&mut ws, &options, platform, compile_jobs, t_load_start, t_load_end, &receipt, default_target, fast_exit)
     }
     out_exists := sys.metadata(output).ok
     for i in 0..sources.file_count(&ws.sources) {
@@ -1131,5 +1278,5 @@ fn build_configured_impl(default_target: i32, default_workers: i32, supports_wor
             if path == output || (out_exists && sys.same_file(path, output)) { return failure("output must not overwrite source") }
         }
     }
-    run_build_v2(&mut ws, &options, platform, default_target, output, compile_jobs, load_ns, digest_pages, &receipt, fast_exit)
+    run_build_v2(&mut ws, &options, platform, default_target, output, compile_jobs, t_load_start, t_load_end, digest_pages, &receipt, fast_exit)
 }

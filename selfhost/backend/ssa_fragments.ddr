@@ -23,6 +23,7 @@ import ..frontend.diagnostics as diag
 import ..frontend.sources as sources
 import ..hir.hir_types as ht
 import ..hir.hir_body as hb
+import ..mir2.mir_body as mb
 import ..mir2.mir_build as mir_build
 import ..mir2.mir_verify as mir_verify
 import ..mir2.mir_init as mir_init
@@ -34,6 +35,7 @@ import ..ssa.ssa_opt as ssa_opt
 import ..ssa.ssa_verify as ssa_verify
 import ..ssa.ssa_expand as ssa_expand
 import ..ssa.ssa_runtime as rt
+import ..target as targets
 import object_module as obj
 import arm64_isel
 import x86_isel
@@ -52,6 +54,7 @@ pub const FRAGMENT_VERSION: i32 = 2
 
 pub struct FragmentCache {
     cache_dir: string,
+    compiler_id: string,
     disk_enabled: bool,
     mem_index: Map<string, i32>,
     mem_chunks: []obj.ChunkOutput,
@@ -81,8 +84,13 @@ pub struct CachedBuildResult {
 }
 
 pub fn new_cache(cache_dir: string) -> FragmentCache {
+    new_cache_with_id(cache_dir, "")
+}
+
+pub fn new_cache_with_id(cache_dir: string, compiler_id: string) -> FragmentCache {
     FragmentCache {
         cache_dir: cache_dir.clone(),
+        compiler_id: compiler_id.clone(),
         disk_enabled: cache_dir.len > 0,
         mem_index: Map<string, i32>::new(),
         mem_chunks: [],
@@ -339,19 +347,34 @@ fn hash_type_memo(out: &mut []u8, tc: &mut TypeHashCache, types: &ht.SealedTypeT
 }
 
 fn hash_fn_fragment_cached(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind,
-    run_opt: bool, emit_debug: bool, tc: &mut TypeHashCache) -> string {
+    run_opt: bool, emit_debug: bool, compiler_id: string, tc: &mut TypeHashCache) -> string {
     assert(fn_id >= 0 && fn_id < hir.fns.len)
     hf := &hir.fns[fn_id]
     mut buf: []u8 = []
     buf.reserve(512)
 
-    // Domain separation: version, target, opt level, debug mode, entry status
+    // Domain separation: version, compiler identity, target, opt level, debug mode, entry status
     put_str(&mut buf, "dunder-ssa-frag-v2")
     put_i32(&mut buf, FRAGMENT_VERSION)
+    if compiler_id.len > 0 {
+        put_u8(&mut buf, 0xfe)
+        put_str(&mut buf, compiler_id.clone())
+    }
     put_i32(&mut buf, obj.target_to_platform(target))
     put_bool(&mut buf, run_opt)
     put_bool(&mut buf, emit_debug)
     put_bool(&mut buf, fn_id == hir.entry_fn)
+    if hir.statics.len > 0 {
+        put_u8(&mut buf, 0xfc)
+        put_i32(&mut buf, hir.statics.len)
+        for si in 0..hir.statics.len {
+            st := &hir.statics[si]
+            put_str(&mut buf, st.name.clone())
+            put_i32(&mut buf, st.size)
+            put_i32(&mut buf, st.align)
+            hash_type_memo(&mut buf, &mut tc, &hir.types, st.ty)
+        }
+    }
 
     // Canonical function header (deliberately excludes source span_start/span_end)
     put_str(&mut buf, hf.name.clone())
@@ -447,6 +470,19 @@ fn hash_fn_fragment_cached(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKi
                 hash_type_memo(&mut buf, &mut tc, &hir.types, hc.ty)
             }
         }
+        if ex.kind == .Call && ex.a == hb.INTRINSIC_EMBED_BYTES {
+            bid := ex.b
+            if bid >= 0 && bid < hir.embed_starts.len && bid < hir.embed_counts.len {
+                es := hir.embed_starts[bid]
+                ec := hir.embed_counts[bid]
+                if es >= 0 && ec >= 0 && es + ec <= hir.embed_blobs.len {
+                    edig := sha256.digest_range(&hir.embed_blobs, es, ec)
+                    put_u8(&mut buf, 0xc3)
+                    put_i32(&mut buf, ec)
+                    put_blob(&mut buf, &edig)
+                }
+            }
+        }
     }
 
     // Patterns
@@ -476,7 +512,7 @@ fn hash_fn_fragment_cached(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKi
 
 pub fn hash_fn_fragment(hir: &hb.HirProgram, fn_id: i32, target: obj.TargetKind, run_opt: bool) -> string {
     mut tc := new_type_hash_cache(&hir.types)
-    hash_fn_fragment_cached(&hir, fn_id, target, run_opt, false, &mut tc)
+    hash_fn_fragment_cached(&hir, fn_id, target, run_opt, false, "", &mut tc)
 }
 
 // =========================================================================
@@ -1066,6 +1102,13 @@ fn make_stub_ssa_func(hir: &hb.HirProgram, fn_id: i32) -> ssa.SsaFunc {
 }
 
 fn seed_hir_synth_stubs(hir: &hb.HirProgram, prog: &mut ssa.SsaProgram) {
+    mut all_live: []bool = []
+    all_live.reserve(hir.fns.len)
+    for _ in 0..hir.fns.len { all_live.push(true) }
+    seed_hir_synth_stubs_masked(&hir, &mut prog, &all_live)
+}
+
+fn seed_hir_synth_stubs_masked(hir: &hb.HirProgram, prog: &mut ssa.SsaProgram, live_fn: &[]bool) {
     types := &hir.types
     nt := types.entries.len
     mut seen_fn: []i32 = []
@@ -1090,6 +1133,7 @@ fn seed_hir_synth_stubs(hir: &hb.HirProgram, prog: &mut ssa.SsaProgram) {
     }
 
     for fi in 0..hir.fns.len {
+        if fi < live_fn.len && !live_fn[fi] { continue }
         hf := &hir.fns[fi]
         if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 { continue }
         fidx := if hf.id >= 0 && hf.id < prog.fn_id_to_idx.len { prog.fn_id_to_idx[hf.id] } else { fi }
@@ -1454,7 +1498,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
                 continue
             }
             total_fns += 1
-            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, &mut tc)
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, cache.compiler_id.clone(), &mut tc)
             fn_hashes.push(key.clone())
             widx := cache.wasm_index.get_or(key, -1)
             if widx >= 0 && widx < cache.wasm_funcs.len {
@@ -1511,7 +1555,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
                 continue
             }
             total_fns += 1
-            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, &mut tc)
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, cache.compiler_id.clone(), &mut tc)
             fn_hashes.push(key.clone())
             (hit, cached_ch) := load_chunk_cache(&mut cache, key, target)
             mut ch := move cached_ch
@@ -1571,7 +1615,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
                 continue
             }
             total_fns += 1
-            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, &mut tc)
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, cache.compiler_id.clone(), &mut tc)
             fn_hashes.push(key.clone())
             (hit, cached_ch) := load_chunk_cache(&mut cache, key, target)
             mut ch := move cached_ch
@@ -1630,4 +1674,541 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
         recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
         diagnostics: move diags,
     }
+}
+
+fn trace_const_str_frag(f: &ssa.SsaFunc, val_id: i32) -> (bool, string) {
+    mut v := val_id
+    mut steps := 0
+    while v >= 0 && v < f.vals.len && steps < 12 {
+        steps += 1
+        di := f.vals[v].def_inst
+        if di < 0 || di >= f.insts.len { return (false, "") }
+        ins := f.insts[di]
+        sidx := ssa.inst_str_idx(&ins)
+        if (ins.kind == .ConstStr || ins.kind == .ConstCStr) && sidx >= 0 && sidx < f.const_strs.len {
+            return (true, f.const_strs[sidx].clone())
+        }
+        if ins.kind == .Copy {
+            v = ins.op_a
+            continue
+        }
+        if ins.kind == .Load && ins.aux >= 0 {
+            slot := ins.aux
+            bb := f.vals[v].def_bb
+            if bb >= 0 && bb < f.blocks.len {
+                s0 := f.blocks[bb].inst_start
+                n0 := f.blocks[bb].inst_len
+                mut found := -1
+                for k in 0..n0 {
+                    iid := f.block_insts[s0 + k]
+                    if iid == di { break }
+                    si := f.insts[iid]
+                    if si.kind == .Store && si.aux == slot { found = si.op_b }
+                }
+                if found >= 0 { v = found; continue }
+            }
+        }
+        return (false, "")
+    }
+    (false, "")
+}
+
+fn fold_target_is_func_frag(f: &mut ssa.SsaFunc, platform: i32) {
+    mut folded_any := false
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 { continue }
+        tm := f.terms[tid]
+        if tm.kind != .IntrinsicCall || tm.callee != hb.INTRINSIC_TARGET_IS || tm.dest_val < 0 || tm.target_a < 0 {
+            continue
+        }
+        mut matched := false
+        mut known := false
+        if tm.arg_len > 0 {
+            (ok_s, txt) := trace_const_str_frag(&f, f.val_args[tm.arg_start])
+            if ok_s {
+                known = true
+                matched = targets.matches(platform, txt)
+            }
+        }
+        if !known { continue }
+        folded_any = true
+        mut ci := ssa.make_inst(.ConstInt, ht.TY_BOOL, -1, -1, -1, 0, -1,
+            if matched { 1 } else { 0 }, -1, 0, 0)
+        ci.res = tm.dest_val
+        iid := f.insts.len
+        f.insts.push(ci)
+        f.vals[tm.dest_val].def_bb = bb
+        f.vals[tm.dest_val].def_inst = iid
+        old_s := f.blocks[bb].inst_start
+        old_n := f.blocks[bb].inst_len
+        new_s := f.block_insts.len
+        for k in 0..old_n { f.block_insts.push(f.block_insts[old_s + k]) }
+        f.block_insts.push(iid)
+        f.blocks[bb].inst_start = new_s
+        f.blocks[bb].inst_len = old_n + 1
+        f.terms[tid].kind = .Goto
+        f.terms[tid].callee = -1
+        f.terms[tid].arg_start = 0
+        f.terms[tid].arg_len = 0
+        f.terms[tid].dest_val = -1
+    }
+    mut cfg_changed := false
+    if folded_any {
+        for bb in 0..f.blocks.len {
+            tid := f.blocks[bb].term_id
+            if tid < 0 { continue }
+            tm := f.terms[tid]
+            if tm.kind == .Branch && tm.cond_val >= 0 && tm.cond_val < f.vals.len {
+                mut cv := tm.cond_val
+                mut is_const := false
+                mut cval: i64 = 0
+                mut invert := false
+                mut csteps := 0
+                while cv >= 0 && cv < f.vals.len && csteps < 12 {
+                    csteps += 1
+                    di := f.vals[cv].def_inst
+                    if di < 0 || di >= f.insts.len { break }
+                    ins := f.insts[di]
+                    if ins.kind == .ConstInt { is_const = true; cval = ssa.inst_imm(&ins); break }
+                    if ins.kind == .Copy { cv = ins.op_a; continue }
+                    if ins.kind == .Unary && ins.aux == hb.UNOP_NOT { invert = !invert; cv = ins.op_a; continue }
+                    if ins.kind == .Load && ins.aux >= 0 {
+                        slot := ins.aux
+                        lbb := f.vals[cv].def_bb
+                        if lbb >= 0 && lbb < f.blocks.len {
+                            s0 := f.blocks[lbb].inst_start
+                            n0 := f.blocks[lbb].inst_len
+                            mut fv := -1
+                            for k in 0..n0 {
+                                iid := f.block_insts[s0 + k]
+                                if iid == di { break }
+                                si := f.insts[iid]
+                                if si.kind == .Store && si.aux == slot { fv = si.op_b }
+                            }
+                            if fv >= 0 { cv = fv; continue }
+                        }
+                    }
+                    break
+                }
+                if is_const {
+                    take_a := if invert { cval == 0 } else { cval != 0 }
+                    f.terms[tid].kind = .Goto
+                    f.terms[tid].cond_val = -1
+                    if take_a {
+                        f.terms[tid].target_b = -1
+                        f.terms[tid].arg2_start = 0
+                        f.terms[tid].arg2_len = 0
+                    } else {
+                        f.terms[tid].target_a = tm.target_b
+                        f.terms[tid].arg_start = tm.arg2_start
+                        f.terms[tid].arg_len = tm.arg2_len
+                        f.terms[tid].target_b = -1
+                        f.terms[tid].arg2_start = 0
+                        f.terms[tid].arg2_len = 0
+                    }
+                    cfg_changed = true
+                }
+            }
+        }
+    }
+    if cfg_changed { ssa.compute_preds(&mut f) }
+}
+
+fn mark_dispose_fns_frag(types: &ht.SealedTypeTable, fn_id_to_bi: &[]i32, ty: i32,
+    visited: &mut []bool, queue: &mut []i32, seen_tys: &mut []bool) {
+    if ty < 0 || ty >= types.entries.len || seen_tys[ty] { return }
+    seen_tys[ty] = true
+    dfid := ht.dispose_fn(&types, ty)
+    if dfid >= 0 && dfid < fn_id_to_bi.len {
+        bi := fn_id_to_bi[dfid]
+        if bi >= 0 && !visited[bi] { visited[bi] = true; queue.push(bi) }
+    }
+    e := &types.entries[ty]
+    k := e.kind
+    if k == .Array || k == .FixedArr || k == .Ref || k == .MutRef || k == .FatSlice || k == .RegionSlice || k == .Task {
+        mark_dispose_fns_frag(&types, &fn_id_to_bi, e.inner_a, &mut visited, &mut queue, &mut seen_tys)
+    } else if k == .Struct || k == .Tuple || k == .ClosureEnv {
+        for fi in 0..e.count {
+            mark_dispose_fns_frag(&types, &fn_id_to_bi, types.fields[e.inner_a + fi].ty, &mut visited, &mut queue, &mut seen_tys)
+        }
+    } else if k == .Enum {
+        for vi in 0..e.count {
+            v := &types.variants[e.inner_a + vi]
+            for pi in 0..v.payload_count {
+                mark_dispose_fns_frag(&types, &fn_id_to_bi, types.fields[v.payload_start + pi].ty, &mut visited, &mut queue, &mut seen_tys)
+            }
+        }
+    }
+}
+
+fn collect_live_fns_from_bodies(hir: &hb.HirProgram, bodies: &[]mb.MirBody) -> ([]bool, []i32) {
+    n_fns := hir.fns.len
+    n := bodies.len
+    mut fn_id_to_bi: []i32 = []
+    fn_id_to_bi.reserve(n_fns)
+    for _ in 0..n_fns { fn_id_to_bi.push(-1) }
+    for bi in 0..n {
+        fid := bodies[bi].fn_id
+        if fid >= 0 && fid < n_fns { fn_id_to_bi[fid] = bi }
+    }
+    mut live_fn: []bool = []
+    live_fn.reserve(n_fns)
+    for _ in 0..n_fns { live_fn.push(false) }
+    if hir.entry_fn < 0 || n == 0 {
+        for bi in 0..n {
+            fid := bodies[bi].fn_id
+            if fid >= 0 && fid < n_fns { live_fn[fid] = true }
+        }
+        return (move live_fn, move fn_id_to_bi)
+    }
+    types := &hir.types
+    mut visited: []bool = []
+    visited.reserve(n)
+    for _ in 0..n { visited.push(false) }
+    mut seen_tys: []bool = []
+    seen_tys.reserve(types.entries.len)
+    for _ in 0..types.entries.len { seen_tys.push(false) }
+    mut queue: []i32 = []
+    queue.reserve(n)
+
+    if hir.entry_fn >= 0 && hir.entry_fn < n_fns {
+        ebi := fn_id_to_bi[hir.entry_fn]
+        if ebi >= 0 && !visited[ebi] { visited[ebi] = true; queue.push(ebi) }
+    }
+    for ff in 0..n_fns {
+        hf := &hir.fns[ff]
+        if hf.is_extern || hf.is_generic_template { continue }
+        bi := fn_id_to_bi[ff]
+        if bi < 0 || visited[bi] { continue }
+        if hf.export_name != "" {
+            visited[bi] = true; queue.push(bi); continue
+        }
+        nm := &hf.name
+        nlen := nm.len
+        mut tail_start := 0
+        mut k := nlen - 1
+        while k >= 0 {
+            if nm[k] == 58 || nm[k] == 46 { tail_start = k + 1; break }
+            k -= 1
+        }
+        tlen := nlen - tail_start
+        if tlen == 2 || tlen == 3 || tlen == 4 || nlen == 17 {
+            tail := nm[tail_start..nlen]
+            if tail == "eq" || tail == "cmp" || tail == "str" || tail == "hash" || nm[0..nlen] == "format_float_bits" {
+                visited[bi] = true; queue.push(bi)
+            }
+        }
+    }
+
+    mut qi := 0
+    while qi < queue.len {
+        b := &bodies[queue[qi]]
+        qi += 1
+        for ci in 0..b.consts.len {
+            c := &b.consts[ci]
+            if c.ty >= 0 && c.ty < types.entries.len {
+                ck := types.entries[c.ty].kind
+                if ck == .FnPtr || ck == .ExternFn {
+                    fid := i32(c.int_val)
+                    if fid >= 0 && fid < n_fns {
+                        tbi := fn_id_to_bi[fid]
+                        if tbi >= 0 && !visited[tbi] { visited[tbi] = true; queue.push(tbi) }
+                    }
+                }
+            }
+        }
+        for ri in 0..b.rvalues.len {
+            rv := &b.rvalues[ri]
+            if rv.kind == .Closure {
+                mut cfid := rv.a
+                if cfid < 0 && rv.ty >= 0 && rv.ty < types.entries.len { cfid = ht.closure_fn_id(&types, rv.ty) }
+                if cfid >= 0 && cfid < n_fns {
+                    tbi := fn_id_to_bi[cfid]
+                    if tbi >= 0 && !visited[tbi] { visited[tbi] = true; queue.push(tbi) }
+                }
+            }
+        }
+        for ti in 0..b.terms.len {
+            tm := &b.terms[ti]
+            if tm.kind == .Call {
+                if tm.call_kind == .Direct && tm.callee >= 0 && tm.callee < n_fns {
+                    tbi := fn_id_to_bi[tm.callee]
+                    if tbi >= 0 && !visited[tbi] { visited[tbi] = true; queue.push(tbi) }
+                } else if tm.call_kind == .Intrinsic {
+                    if tm.callee == hb.INTRINSIC_DROP && tm.arg_len > 0 {
+                        op := b.ops[b.call_args[tm.arg_start]]
+                        if op.kind != .Const && op.id >= 0 && op.id < b.places.len {
+                            mark_dispose_fns_frag(&types, &fn_id_to_bi, b.places[op.id].ty, &mut visited, &mut queue, &mut seen_tys)
+                        }
+                    } else if tm.callee == hb.INTRINSIC_TASK_SPAWN && tm.arg_len >= 2 {
+                        op1 := b.ops[b.call_args[tm.arg_start + 1]]
+                        fty := if op1.kind == .Const { b.consts[op1.id].ty } else { b.places[op1.id].ty }
+                        if fty >= 0 && fty < types.entries.len && (types.entries[fty].kind == .FnPtr || types.entries[fty].kind == .ClosureEnv) {
+                            mark_dispose_fns_frag(&types, &fn_id_to_bi, ht.callable_ret(&types, fty), &mut visited, &mut queue, &mut seen_tys)
+                        }
+                        if tm.place_or_op >= 0 && tm.place_or_op < b.places.len {
+                            tty := b.places[tm.place_or_op].ty
+                            if tty >= 0 && tty < types.entries.len && types.entries[tty].kind == .Task {
+                                mark_dispose_fns_frag(&types, &fn_id_to_bi, types.entries[tty].inner_a, &mut visited, &mut queue, &mut seen_tys)
+                            }
+                        }
+                    }
+                }
+            } else if tm.kind == .TaskScopeEnter && tm.arg_len >= 2 {
+                aop := b.call_args[tm.arg_start + 1]
+                if aop >= 0 && aop < b.ops.len {
+                    op1 := b.ops[aop]
+                    wty := if op1.kind == .Const { b.consts[op1.id].ty } else { b.places[op1.id].ty }
+                    if wty >= 0 && wty < types.entries.len && (types.entries[wty].kind == .FnPtr || types.entries[wty].kind == .ClosureEnv) {
+                        mark_dispose_fns_frag(&types, &fn_id_to_bi, ht.callable_ret(&types, wty), &mut visited, &mut queue, &mut seen_tys)
+                    }
+                }
+            }
+        }
+    }
+    for bi in 0..n {
+        if visited[bi] {
+            fid := bodies[bi].fn_id
+            if fid >= 0 && fid < n_fns { live_fn[fid] = true }
+        }
+    }
+    (move live_fn, move fn_id_to_bi)
+}
+
+fn compile_single_fn_from_body(hir: &hb.HirProgram, body: &mb.MirBody, fn_id: i32,
+    platform: i32, run_opt: bool, synth_name_to_fid: &Map<string, i32>,
+    diags: &mut []diag.Diagnostic) -> (bool, string, ssa.SsaFunc) {
+    mut sf := ssa_lower.lower_body(&hir, &body, &mut diags)
+    fold_target_is_func_frag(&mut sf, platform)
+
+    mut sp1 := ssa.new_program(hir.fns.len, -1)
+    mut mask1: []bool = []
+    mask1.reserve(hir.fns.len)
+    for fi in 0..hir.fns.len {
+        _ := ssa.add_program_func(&mut sp1, make_stub_ssa_func(&hir, fi))
+        mask1.push(fi == fn_id)
+    }
+    fidx := if fn_id >= 0 && fn_id < sp1.fn_id_to_idx.len { sp1.fn_id_to_idx[fn_id] } else { fn_id }
+    sp1.funcs[fidx] = move sf
+    ssa_lower.lower_structural_eq_and_ord_masked(&hir, &mut sp1, &mask1)
+    _ := ssa_expand.expand_program(&hir.types, &mut sp1, sp1.funcs.len)
+
+    mut out_sf := replace(&mut sp1.funcs[fidx], ssa.empty_func())
+    remap_err := remap_helper_fids_in_func(&mut out_sf, &sp1, hir.fns.len, &synth_name_to_fid)
+    if remap_err != "" {
+        return (false, "remap(" + remap_err + ")", move out_sf)
+    }
+    if run_opt {
+        _ := ssa_opt.optimize_func(&hir.types, &mut out_sf, true, &mut diags)
+    }
+    (true, "", move out_sf)
+}
+
+// Compile an already MIR2-checked HirProgram using pre-checked MirBodies and the per-function
+// content-hashed ChunkOutput cache. Prunes unreachable functions, folds target_is, and returns
+// the assembled ObjectModule without redundant binary emission (caller emits with its config/signer).
+pub fn compile_program_cached_with_bodies(cache: &mut FragmentCache, hir: &hb.HirProgram,
+    bodies: &[]mb.MirBody, target: obj.TargetKind, run_opt: bool, emit_debug: bool,
+    srcs: &sources.SourceStore) -> CachedBuildResult {
+    mut diags: []diag.Diagnostic = []
+    mut recompiled: []i32 = []
+    mut fn_hashes: []string = []
+    mut total_fns := 0
+    mut hits := 0
+    mut misses := 0
+
+    is_x86 := target == .X86_64Linux || target == .X86_64Windows
+    if !hir.ok || (!obj.is_arm64(target) && !is_x86) {
+        return CachedBuildResult {
+            ok: false, error: "unsupported incremental fragment target", module: obj.new(target),
+            executable: [], total_fns: 0, cache_hits: 0, cache_misses: 0,
+            recompiled_fn_ids: [], fn_hashes: [], diagnostics: move diags,
+        }
+    }
+
+    (live_fn, fn_id_to_bi) := collect_live_fns_from_bodies(&hir, &bodies)
+    mut tc := new_type_hash_cache(&hir.types)
+    platform := obj.target_to_platform(target)
+
+    mut synth_prog := ssa.new_program(hir.fns.len, hir.entry_fn)
+    for fi in 0..hir.fns.len {
+        _ := ssa.add_program_func(&mut synth_prog, make_stub_ssa_func(&hir, fi))
+    }
+    seed_hir_synth_stubs_masked(&hir, &mut synth_prog, &live_fn)
+    ssa_lower.lower_structural_eq_and_ord_masked(&hir, &mut synth_prog, &live_fn)
+    synth_prog.entry_fn = -1
+    _ := ssa_expand.expand_program(&hir.types, &mut synth_prog, synth_prog.funcs.len)
+    synth_prog.entry_fn = hir.entry_fn
+
+    mut synth_name_to_fid := Map<string, i32>::new()
+    for si in hir.fns.len..synth_prog.funcs.len {
+        if run_opt {
+            _ := ssa_opt.optimize_func(&hir.types, &mut synth_prog.funcs[si], true, &mut diags)
+        }
+        synth_name_to_fid.put(synth_prog.funcs[si].name.clone(), synth_prog.funcs[si].fn_id)
+    }
+    arm_hints := if obj.is_arm64(target) {
+        arm64_isel.collect_preamble_hints(&hir.types, &synth_prog)
+    } else {
+        arm64_isel.empty_preamble_hints()
+    }
+    strip_seed_keep_closures(&hir, &mut synth_prog)
+
+    mut final_mod := obj.new(target)
+    if obj.is_arm64(target) {
+        bctx := arm64_isel.emit_base_module_ctx(&synth_prog, &hir, target, &srcs, false, &arm_hints)
+        final_mod = move bctx.m
+        register_canonical_helper_aliases(&hir.types, &mut tc, &mut final_mod)
+        sh := move bctx.shared
+        for fi in 0..hir.fns.len {
+            hf := &hir.fns[fi]
+            if !live_fn[fi] || hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
+                fn_hashes.push("")
+                continue
+            }
+            bi := fn_id_to_bi[fi]
+            if bi < 0 || bi >= bodies.len {
+                fn_hashes.push("")
+                continue
+            }
+            total_fns += 1
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, cache.compiler_id.clone(), &mut tc)
+            fn_hashes.push(key.clone())
+            (hit, cached_ch) := load_chunk_cache(&mut cache, key, target)
+            mut ch := move cached_ch
+            if hit {
+                hits += 1
+            } else {
+                misses += 1
+                recompiled.push(fi)
+                (ssa_ok, fail_stage, sf) := compile_single_fn_from_body(&hir, &bodies[bi], fi, platform, run_opt, &synth_name_to_fid, &mut diags)
+                if !ssa_ok {
+                    return CachedBuildResult {
+                        ok: false, error: "incremental fragment failed for " + hf.name + ": " + fail_stage,
+                        module: move final_mod, executable: [], total_fns: total_fns,
+                        cache_hits: hits, cache_misses: misses,
+                        recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                        diagnostics: move diags,
+                    }
+                }
+                ch = arm64_isel.emit_single_func(&sh, &sf, emit_debug)
+                canonicalize_chunk_for_cache(&hir.types, &mut tc, &final_mod, &mut ch)
+                store_chunk_cache(&mut cache, key, target, &ch)
+            }
+            fn_sym := if hf.id >= 0 && hf.id < sh.fn_syms.len { sh.fn_syms[hf.id] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &ch, fn_sym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging cached chunk for " + hf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
+        }
+        for si in hir.fns.len..synth_prog.funcs.len {
+            hsf := &synth_prog.funcs[si]
+            hch := arm64_isel.emit_single_func(&sh, &hsf, false)
+            hsym := if hsf.fn_id >= 0 && hsf.fn_id < sh.fn_syms.len { sh.fn_syms[hsf.fn_id] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &hch, hsym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging helper " + hsf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
+        }
+    } else {
+        bctx := x86_isel.emit_base_module_ctx(&synth_prog, &hir, target, &srcs, false)
+        final_mod = move bctx.m
+        register_canonical_helper_aliases(&hir.types, &mut tc, &mut final_mod)
+        sh := move bctx.shared
+        for fi in 0..hir.fns.len {
+            hf := &hir.fns[fi]
+            if !live_fn[fi] || hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
+                fn_hashes.push("")
+                continue
+            }
+            bi := fn_id_to_bi[fi]
+            if bi < 0 || bi >= bodies.len {
+                fn_hashes.push("")
+                continue
+            }
+            total_fns += 1
+            key := hash_fn_fragment_cached(&hir, fi, target, run_opt, emit_debug, cache.compiler_id.clone(), &mut tc)
+            fn_hashes.push(key.clone())
+            (hit, cached_ch) := load_chunk_cache(&mut cache, key, target)
+            mut ch := move cached_ch
+            if hit {
+                hits += 1
+            } else {
+                misses += 1
+                recompiled.push(fi)
+                (ssa_ok, fail_stage, sf) := compile_single_fn_from_body(&hir, &bodies[bi], fi, platform, run_opt, &synth_name_to_fid, &mut diags)
+                if !ssa_ok {
+                    return CachedBuildResult {
+                        ok: false, error: "incremental fragment failed for " + hf.name + ": " + fail_stage,
+                        module: move final_mod, executable: [], total_fns: total_fns,
+                        cache_hits: hits, cache_misses: misses,
+                        recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                        diagnostics: move diags,
+                    }
+                }
+                ch = x86_isel.emit_single_func(&sh, &sf, emit_debug)
+                canonicalize_chunk_for_cache(&hir.types, &mut tc, &final_mod, &mut ch)
+                store_chunk_cache(&mut cache, key, target, &ch)
+            }
+            fidx := if hf.id >= 0 && hf.id < sh.fn_id_to_idx.len { sh.fn_id_to_idx[hf.id] } else { -1 }
+            fn_sym := if fidx >= 0 && fidx < sh.fn_syms.len { sh.fn_syms[fidx] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &ch, fn_sym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging cached chunk for " + hf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
+        }
+        for si in hir.fns.len..synth_prog.funcs.len {
+            hsf := &synth_prog.funcs[si]
+            hch := x86_isel.emit_single_func(&sh, &hsf, false)
+            fidx := if hsf.fn_id >= 0 && hsf.fn_id < sh.fn_id_to_idx.len { sh.fn_id_to_idx[hsf.fn_id] } else { -1 }
+            hsym := if fidx >= 0 && fidx < sh.fn_syms.len { sh.fn_syms[fidx] } else { -1 }
+            if !obj.merge_chunk_output(&mut final_mod, &hch, hsym) {
+                return CachedBuildResult {
+                    ok: false, error: "unresolved symbol merging helper " + hsf.name,
+                    module: move final_mod, executable: [], total_fns: total_fns,
+                    cache_hits: hits, cache_misses: misses,
+                    recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+                    diagnostics: move diags,
+                }
+            }
+        }
+    }
+
+    CachedBuildResult {
+        ok: true, error: "", module: move final_mod, executable: [],
+        total_fns: total_fns, cache_hits: hits, cache_misses: misses,
+        recompiled_fn_ids: move recompiled, fn_hashes: move fn_hashes,
+        diagnostics: move diags,
+    }
+}
+
+@test fn fragment_hash_separates_compiler_identities() {
+    mut prog := hb.new_program(0)
+    mut fn0 := hb.new_fn(0, "demo", 0, ht.TY_UNIT, ht.TY_UNIT, 0)
+    fn0.body_stmt = 0
+    _ := hb.add_fn(&mut prog, move fn0)
+    mut tc := new_type_hash_cache(&prog.types)
+    k_none := hash_fn_fragment_cached(&prog, 0, .Arm64Macos, true, false, "", &mut tc)
+    k_v1 := hash_fn_fragment_cached(&prog, 0, .Arm64Macos, true, false, "compiler-build-1", &mut tc)
+    k_v2 := hash_fn_fragment_cached(&prog, 0, .Arm64Macos, true, false, "compiler-build-2", &mut tc)
+    k_v1_again := hash_fn_fragment_cached(&prog, 0, .Arm64Macos, true, false, "compiler-build-1", &mut tc)
+    assert(k_none != k_v1)
+    assert(k_v1 != k_v2)
+    assert(k_v1 == k_v1_again)
 }
