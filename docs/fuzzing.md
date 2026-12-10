@@ -4,12 +4,14 @@ Dunder includes a native, 100% `.ddr` fuzzing suite in `tools/fuzz/` that builds
 
 ## Building and Quick Start
 
-Build the compiler and the `dunder-fuzz` extension binary side by side:
+Build the compiler and the coverage-instrumented `dunder-fuzz` extension binary side by side:
 
 ```sh
 ./tools/bootstrap.sh
-build/selfhost/arm64-macos/dunder build tools/fuzz/main.ddr -o build/selfhost/arm64-macos/dunder-fuzz
+build/selfhost/arm64-macos/dunder build tools/fuzz/main.ddr --fuzz-cov -o build/selfhost/arm64-macos/dunder-fuzz
 ```
+
+Pass `--fuzz-cov` (supported on `build`, `run`, `test`, `build-tests` for native ARM64 and x86-64 targets) to enable 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`). Building `dunder-fuzz` without `--fuzz-cov` still works and falls back automatically to structural feature feedback (`cov=struct`).
 
 Because `dunder` searches its own directory, `$DUNDER_HOME/bin`, and `$PATH` for `dunder-<name>` binaries, `dunder fuzz` is immediately available:
 
@@ -35,10 +37,15 @@ To achieve high throughput while surviving traps, signals, and exponential hangs
 
 ### Generation, Mutation, Coverage Feedback, and Shrinking
 
+- **64 KiB Edge-Coverage Instrumentation (`--fuzz-cov`)**:
+  - Post-optimization SSA pass (`selfhost/ssa/ssa_fuzz_cov.ddr`) prepends a zero-allocation `SsaInstKind.FuzzCovEdge(cur_loc)` instruction at every reachable basic block entry (skipping `<ssa_runtime>` and `fuzz_cov_*` helpers) so optimizer decisions are unperturbed.
+  - Native ARM64 and x86-64 backends reserve a 65,544-byte `.bss` region (`[+0..7]` = `prev_loc: u32`, `[+8..65543]` = `cov: [u8; 65536]`) and emit a 2-instruction per-block call into a leaf helper `__dunder_rt_fuzz_cov_edge(cur_loc)` updating `cov[(prev ^ cur) & 0xFFFF] += 1; prev = cur >> 1` without touching allocated registers.
+  - Programs inspect and reset coverage via `sys.fuzz_cov_ptr() -> ptr`, `sys.fuzz_cov_len() -> i32`, and `sys.fuzz_cov_reset()` (lowering to `(ptr(0), 0)` / no-op when built without `--fuzz-cov`).
+  - Inside `tools/fuzz/worker.ddr`, each iteration resets the bitmap before `eval_target`, scans the 64 KiB map in 8,192 `u64` words afterward (~5 µs), buckets AFL hit counts (`0..7`) against a worker-local 64 KiB `virgin_bits` table, and reports novel `(edge_idx << 3) | bucket` features alongside structural features. `runner.ddr` reports `cov=edge64k edges=<N>` vs `cov=struct`.
 - **Deterministic PRNG (`prng.ddr`)**: SplitMix64 seeding + Xoshiro256++ generator (`--seed N` reproduces campaigns deterministically; omitting `--seed` draws OS entropy via `std.random`).
-- **Auto-seed Corpus & Structural Feedback (`corpus.ddr`)**: loads built-in synthetic seeds plus `--corpus DIR` (or repo fixtures under `examples/` and `tests/fixtures/`). Each worker returns structural feature hashes (token kind masks, AST/diagnostic code sets, compiler stages reached, parser success classes); inputs discovering unseen features are retained in the dynamic corpus.
+- **Auto-seed Corpus & Coverage Retention (`corpus.ddr`)**: loads built-in synthetic seeds plus `--corpus DIR` (or repo fixtures under `examples/` and `tests/fixtures/`). Inputs discovering unseen edge-coverage buckets or structural features are retained in the dynamic corpus.
 - **Mutators (`mutate.ddr`)**: bit/byte flips, arithmetic deltas, slice delete/duplicate/swap, byte & line-level splicing, nested delimiter bursts, boundary integers/UTF-8 edge cases, and Dunder/stdlib token dictionaries.
-- **Typed Grammar Generator (`gen.ddr`)**: generates valid, self-contained, overflow-safe, deterministic Dunder programs (wrapping & saturating arithmetic across `i8`/`u8`/`i32`/`u32`/`i64`/`u64`, shifts/rotates/unsigned & signed div/rem, sign/zero-extension casts, `f32`/`f64` arithmetic/comparisons/`.min`/`.max`/`.clamp`/`-0.0`/float-to-int conversions, nested structs, large `sret` (>16B) return values, multi-variant enums with payloads, `match`, slices, loops with `break`/`continue`, recursion, generics, traits, closures, `Map`/`Set`, UTF-8 string operations, `Result`/`?`) to reach deep MIR2/SSA/ISel passes and cross-backend differential execution.
+- **Typed Grammar Generator (`gen.ddr`)**: generates valid, self-contained, overflow-safe, deterministic Dunder programs (wrapping & saturating arithmetic across `i8`/`u8`/`i32`/`u32`/`i64`/`u64`, shifts/rotates/unsigned & signed div/rem, sign/zero-extension casts, `f32`/`f64` arithmetic/comparisons/`.min`/`.max`/`.clamp`/`-0.0`/float-to-int conversions, nested structs, large `sret` (>16B) return values, multi-variant enums with payloads, `match`, slices, loops with `break`/`continue`, recursion, generics, traits, closures, `Map`/`Set`, UTF-8 string operations, `Result`/`?` with `From` conversion, `Box<T>`, `std.mem.forget`, `@cfg(...)`, `pub import`, `std.alloc.Pool<T>`, `std.sparse.SparseSet<T>`, and `std.sparse.BitSet`) to reach deep MIR2/SSA/ISel passes and cross-backend differential execution.
 - **ddmin Shrinker (`shrink.ddr`)**: minimizes failing inputs using the same process-isolated worker oracle in three stages:
   1. Line-based ddmin
   2. Balanced `{...}`, `(...)`, `[...]` block deletion and hollowing
