@@ -1,10 +1,10 @@
 # Next Steps for Dunder
 
-This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.3.0`. Shipped milestones and release notes live in [Releases](releases.md).
+This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.4.0`. Shipped milestones and release notes live in [Releases](releases.md).
 
 ## Incremental compilation expansion
 
-CLI `--incremental` is wired to the content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, and sound fallbacks), `--timings=json` emits structured v1 JSON phase timings, `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports, and `--fuzz-cov` provides 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`) for `dunder-fuzz`. Remaining work:
+CLI `--incremental` is wired to the packed content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, parallel blob merging, and sound fallbacks — currently ~109 ms warm and ~126 ms on a single-function leaf edit across the ~169k-LOC self-host compiler), `--timings=json` emits structured v1 JSON phase timings, `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports, and `--fuzz-cov` provides 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`) for `dunder-fuzz`. Remaining work:
 
 1. Extend incremental fragment reuse to cover additional build configurations (custom link configs, parallel fragment emission, and library outputs) and benchmark a private leaf edit on a 100k-line corpus against the interactive latency target of **p95 ≤ 100 ms** end-to-end (including relinking and signing). [Incremental compilation](incremental.md) · [Measurement protocol](performance.md)
 

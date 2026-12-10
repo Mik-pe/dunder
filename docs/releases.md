@@ -1,5 +1,68 @@
 # Distributing Dunder
 
+## Dunder 2.4
+
+### 2.4.0
+
+`2.4.0` expands Dunder's pure Data-Oriented Design (DOD) language and standard
+library, adds multi-package `[workspace]` support, native coverage-guided
+fuzzing (`dunder fuzz` with `--fuzz-cov` and `diff-wasm`), symbolized zero-allocation
+runtime trap backtraces, broad language/stdlib/CLI ergonomics, and a major
+two-wave compiler and incremental build speedup (~643k LOC/s full native
+self-host builds, ~1.26M LOC/s `dunder check`, and ~109 ms warm `--incremental`
+on 169k LOC with zero codegen regression):
+
+- **Pure Data-Oriented Design (DOD) language & stdlib (`hir_*.ddr`, `mir_*.ddr`, `stdlib/alloc.ddr`, `stdlib/sparse.ddr`, `packages/http/`)**:
+  - Added first-class `Box<T>` (owned heap pointer for recursive types with
+    auto-deref, `into_inner`, `into_raw`/`from_raw`, ZST & over-aligned support)
+    and `std.mem.forget`.
+  - Added flat struct composition (`using field: Base` with field/method
+    promotion and `&Child -> &Base` / `&mut Child -> &mut Base` coercion, zero
+    vtables), stack-scoped borrowing structs (`&T`/`&mut T`/`&Fn`/`&mut FnMut`
+    fields with multi-origin borrow checking and `&T -> &mut FnMut` coercion
+    rejection), `unsafe` raw-pointer dereference & field access (`*p`,
+    `p.field`), and enum `.discriminant() -> i32`.
+  - Added SoA `std.alloc.Pool<T>` / `Id<T>`, `std.sparse` (`SparseSet<T>`,
+    `BitSet`), and plain-function HTTP servers (`http.serve_fn*`).
+- **Language, modules & project tooling (`selfhost/frontend/`, `selfhost/hir/`, `selfhost/driver/`)**:
+  - Added `@cfg(...)` conditional compilation (`os`, `target`, `arch`, `test`,
+    `not`, `any`, `all`), `pub import` re-exports, `?` error conversion via
+    `From<T>`, `if`/`while <pat> :=` pattern bindings, nested `&T`/`&mut T` enum
+    patterns, `move` struct-literal shorthand (`Foo { move x }`), `ffi_fn<T>`,
+    bidirectional numeric literal unification, primitive `.min`/`.max`/`.clamp`,
+    and `Map`/`Set::retain`.
+  - Added multi-package `[workspace]` manifests in `dunder.toml` (`--workspace`,
+    `-p <pkg>`), reachability-scoped dependency `capabilities` & `native_libs`
+    grants, `dunder test --all` with parallel worker pool and build receipts,
+    `--verify-ssa`, `--profile-compiler`, `--timings=json`, and
+    `--diagnostics-only`.
+- **Native coverage-guided fuzzing (`tools/fuzz/`, `selfhost/ssa/`, `docs/fuzzing.md`)**:
+  - Added `dunder-fuzz` (`dunder fuzz`) with process-isolated fuzzing,
+    `--fuzz-cov` 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`) and
+    AFL feedback, cross-backend differential targets (`diff`, `diff-wasm`),
+    stdlib oracles, and `ddmin` shrinking.
+- **Runtime diagnostics & cross-target parity (`selfhost/backend/`, `selfhost/driver/`)**:
+  - Added symbolized zero-allocation runtime trap diagnostics and frame-pointer
+    backtraces across trap codes `101`–`112`.
+  - Added Windows x86-64 multithreaded `task scope` PE32+ code generation
+    (`CreateThread`, `WaitForSingleObject`, `CloseHandle`, `GetCurrentThreadId`)
+    and fixed fuzzing-discovered compiler, LSP, formatter, and SSA verifier
+    (`E9101`) edge cases.
+- **Standard library & bundled packages (`stdlib/`, `packages/`)**:
+  - Added `&str` APIs across `std.fs`, `std.text`, `std.process`, and `std.net`,
+    streaming `std.sha256.Hasher` (~32% faster SHA-256), `fs.FileLock`,
+    `process.Child::detach` / `set_env`, head-first streaming
+    `http.serve_stream`, `sqlite.SqlParam` / `col_text` / `col_blob`, and
+    `zlib.compress` / `crc32`.
+- **Compiler & incremental build throughput (`selfhost/`)**:
+  - Reached ~643k LOC/s parallel self-host native builds (~263 ms on 169k LOC),
+    ~1.26M LOC/s `dunder check` (~135 ms), and ~109 ms warm / ~126 ms
+    single-function leaf-edit `--incremental` builds via unified 1-wave frontend
+    parsing, flat-cached `StringInterner`, parallel HIR arena scatter, fast
+    `hir_mono`, fused `mir2 + ssa_lower + mem2reg`, bitset SSA/regalloc
+    liveness, sound zero-copy `task scope (shared ...)` snapshot analysis,
+    parallel Mach-O signing, and packed incremental fragment caching.
+
 ## Dunder 2.3
 
 ### 2.3.0
@@ -542,7 +605,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.3.0`. The script verifies the
+for example, `sh install-dunder.sh --release v2.4.0`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -587,10 +650,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.3.0/`.
+the built files land in `build/release/v2.4.0/`.
 
 ```sh
-./tools/release.sh v2.3.0
+./tools/release.sh v2.4.0
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -622,31 +685,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.3.0 --publish
+./tools/release.sh v2.4.0 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.3.0 "$(sed -n 's/^commit=//p' build/release/v2.3.0/release.txt)"
+git tag v2.4.0 "$(sed -n 's/^commit=//p' build/release/v2.4.0/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.3.0-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.4.0-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.3.0/notes.md` and updated separately:
+placed in `build/release/v2.4.0/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.3.0 --repo Mik-pe/dunder --notes-file build/release/v2.3.0/notes.md
+gh release edit v2.4.0 --repo Mik-pe/dunder --notes-file build/release/v2.4.0/notes.md
 ```
 
 ## Files read by the upgrader
@@ -664,7 +727,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.3.0` selects the named release. `--check` checks
+`dunder upgrade --version v2.4.0` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 

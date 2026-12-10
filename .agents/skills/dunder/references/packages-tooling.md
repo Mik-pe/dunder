@@ -1,4 +1,4 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.3.0)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.4.0)
 
 ## Project manifest (`dunder.toml`)
 
@@ -11,7 +11,7 @@ test_root = "tests/suite.ddr"
 
 [dependencies]
 utils = { path = "../utils", capabilities = ["filesystem"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.3.0", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.4.0", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
 
 [examples]
 demo = "examples/demo.ddr"      # `dunder run --example demo -- arg1 arg2`
