@@ -332,6 +332,37 @@ fn archive_member_name(output: string, platform: i32) -> string {
     if platform == targets.WINDOWS { stem + ".obj" } else { stem + ".o" }
 }
 
+fn has_local_extern_lib_path(prog: &hir_body.HirProgram) -> bool {
+    for i in 0..prog.fns.len {
+        f := &prog.fns[i]
+        if !f.is_extern || f.extern_lib.len == 0 || f.extern_lib == "__missing_link" { continue }
+        for k in 0..f.extern_lib.len {
+            b := f.extern_lib[k]
+            if b == u8(47) || b == u8(92) || b == u8(46) { return true } // '/', '\\', '.'
+        }
+    }
+    false
+}
+
+fn can_use_incremental_fragments_pre_mir(options: &cli.Options, platform: i32, prog: &hir_body.HirProgram,
+    emitter: &EmitterConfig) -> bool {
+    if !options.incremental || options.tests { return false }
+    if options.output_kind != "bin" { return false }
+    if !targets.is_native(platform) || platform == targets.ESP32 || targets.is_android(platform) { return false }
+    if options.debug_info || options.symbols || options.verify_ssa || options.fuzz_cov || options.runtime_profile || options.app { return false }
+    if prog.extern_statics.len > 0 { return false }
+    if options.link_libs.len > 0 || options.native_libs.len > 0 || options.lib_dirs.len > 0 || options.native_config.lib_dirs.len > 0 { return false }
+    if has_local_extern_lib_path(&prog) { return false }
+    if emitter.macho.overrides.len > 0 || emitter.macho.rpaths.len > 0 ||
+        emitter.macho.entitlements != "" ||
+        (emitter.macho.identifier != "" && emitter.macho.identifier != "dunder") { return false }
+    if emitter.elf.overrides.len > 0 || emitter.elf.rpaths.len > 0 ||
+        emitter.elf.libc != .Glibc || emitter.elf.soname != "" { return false }
+    if emitter.pe.overrides.len > 0 || emitter.pe.subsystem != pe.subsystem_console() ||
+        emitter.pe.dpi_aware || emitter.pe.utf8_codepage || emitter.pe.dll_name != "" { return false }
+    true
+}
+
 fn can_use_incremental_fragments(options: &cli.Options, platform: i32, prog: &hir_body.HirProgram,
     ssa_opts: &ssa_driver.BuildOptions, link_plan: &native_link.LinkPlan) -> bool {
     if !options.incremental { return false }
@@ -503,147 +534,207 @@ fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
             return finish_exit(failure("isolated tasks require a native target without runtime profiling"), allow_fast_exit)
         }
     }
-    t3 := if options.timings { time.monotonic_ns() } else { 0 }
-    mut chk := if options.tests {
-        mir_check.check_program_tests_parallel(&prog, compile_jobs)
-    } else {
-        mir_check.check_program_parallel(&prog, compile_jobs)
-    }
-    t4 := if options.timings { time.monotonic_ns() } else { 0 }
-    for i in 0..chk.diagnostics.len { items.push(clone_diag(&chk.diagnostics[i])) }
-    if !chk.ok {
-        if options.agent {
-            empty_records := agent.empty_bindings()
-            agent.report_result(ws, &empty_records, &items, false)
-        } else {
-            _ := emit_human_diagnostics(&mut ws, &items, false)
-        }
-        return finish_exit(1, allow_fast_exit)
-    }
-
+    t3 := if options.timings || options.profile_compiler { time.monotonic_ns() } else { 0 }
     signer := macho.Signer { workers: compile_jobs, digest: digest_pages }
     mut emitter_err := ""
     mut emitter := if is_wasm || is_bare_metal { default_emitter_config() } else { build_emitter_config(&options, platform, output, &mut emitter_err) }
     if emitter_err != "" { return finish_exit(failure(emitter_err), allow_fast_exit) }
 
-    link_plan := if is_wasm || is_bare_metal {
-        native_link.empty_plan()
-    } else {
-        native_link.resolve_and_verify_build(
-            &prog, &chk.bodies, &options, platform, is_lib,
-            &mut emitter.macho, &mut emitter.elf, &mut emitter.pe,
-            &mut ws.build_inputs, default_target,
-        )
-    }
-    if !link_plan.ok {
-        for i in 0..link_plan.diagnostics.len { items.push(clone_diag(&link_plan.diagnostics[i])) }
-        if link_plan.error != "" {
-            if options.agent {
-                items.push(diag.make_error(.E5003, 0, 0, 0, link_plan.error.clone()))
-            } else if link_plan.diagnostics.len == 0 {
-                return finish_exit(failure(link_plan.error), allow_fast_exit)
-            } else {
-                _ := stderr.eprint(link_plan.error)
-            }
-        }
-        if options.agent {
-            empty_records := agent.empty_bindings()
-            agent.report_result(ws, &empty_records, &items, false)
-        } else {
-            _ := emit_human_diagnostics(&mut ws, &items, false)
-        }
-        return finish_exit(1, allow_fast_exit)
-    }
-    if options.app && link_plan.staged.len > 0 {
-        for i in 0..link_plan.staged.len {
-            emitter.bundle.staged_srcs.push(link_plan.staged[i].src_path.clone())
-            emitter.bundle.staged_names.push(link_plan.staged[i].staged_name.clone())
-            emitter.bundle.staged_build_ids.push(link_plan.staged[i].build_id.clone())
-            emitter.bundle.staged_sizes.push(link_plan.staged[i].file_size)
-        }
-    }
-
-    mut ssa_opts := match ssa_driver.native_options(platform, options.debug_info, compile_jobs, "") {
-        .Ok(o) => o,
-        .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
-    }
-    ssa_opts.output_kind = if options.output_kind == "staticlib" {
-        obj.OutputKind.StaticLib
-    } else if options.output_kind == "dylib" {
-        obj.OutputKind.Dylib
-    } else {
-        obj.OutputKind.Bin
-    }
-    ssa_opts.archive_member = archive_member_name(output, platform)
-    ssa_opts.run_opt = options.mir_opt
-    ssa_opts.verify_ssa = options.verify_ssa
-    ssa_opts.fuzz_cov = options.fuzz_cov
-    ssa_opts.symbols = options.symbols
-    ssa_opts.runtime_profile = options.runtime_profile
-    ssa_opts.profile_compiler = options.profile_compiler
-    ssa_opts.macho_cfg = emitter.macho
-    ssa_opts.elf_cfg = emitter.elf
-    ssa_opts.pe_cfg = emitter.pe
-    if options.debug_info {
-        ssa_opts.producer = "dunder " + cli.compiler_version()
-        wd := fs.cwd()
-        ssa_opts.comp_dir = if wd.ok && wd.value != "" { wd.value } else { "." }
-        main_rp := fs.realpath(options.input)
-        ssa_opts.main_file = if main_rp.ok { main_rp.value } else { options.input.clone() }
-    }
-
-    // M3C SSA/Backend integration point: pass &mut ws.sources (&mut sources.SourceStore) directly, ZERO sources clone
-    body_count := chk.bodies.len
     mut inc_used := false
     mut inc_reused := 0
-    mut inc_emitted := body_count
+    mut inc_emitted := 0
+    mut body_count := 0
     mut image: []u8 = []
     mut ssa_prof := ssa_driver.empty_ssa_profile()
+    mut t4: i64 = t3
     mut t_frag0: i64 = 0
     mut t_frag1: i64 = 0
+    mut t_frag_dur: i64 = 0
+    mut t_mir_dur: i64 = 0
+    mut used_pre_mir_inc := false
     mut t_img0: i64 = 0
     mut t_img1: i64 = 0
     mut frag_total := 0
     mut inc_code_bytes: i64 = 0
-    if can_use_incremental_fragments(&options, platform, &prog, &ssa_opts, &link_plan) {
+    mut link_plan := native_link.empty_plan()
+
+    if can_use_incremental_fragments_pre_mir(&options, platform, &prog, &emitter) {
         (frag_dir, comp_id) := build_receipt.fragment_cache_info(&options, default_target)
         if frag_dir != "" && comp_id != "" {
             mut fcache := ssa_frag.new_cache_with_id(frag_dir, comp_id)
-            if options.profile_compiler { t_frag0 = compiler_profile.clock() }
-            fres := ssa_frag.compile_program_cached_with_bodies(&mut fcache, &prog, &chk.bodies, ssa_opts.target, ssa_opts.run_opt, false, &ws.sources)
-            if options.profile_compiler { t_frag1 = compiler_profile.clock() }
+            tgt := obj.target_from_platform(platform)
+            t_pf0 := if options.timings || options.profile_compiler { time.monotonic_ns() } else { 0 }
+            fres := ssa_frag.compile_program_cached_from_hir_jobs_mut(&mut fcache, &mut prog, tgt, options.mir_opt, false, &ws.sources, compile_jobs)
+            t_pf1 := if options.timings || options.profile_compiler { time.monotonic_ns() } else { 0 }
+            if fres.mir_failed {
+                for i in 0..fres.diagnostics.len { items.push(clone_diag(&fres.diagnostics[i])) }
+                if options.agent {
+                    empty_records := agent.empty_bindings()
+                    agent.report_result(ws, &empty_records, &items, false)
+                } else {
+                    _ := emit_human_diagnostics(&mut ws, &items, false)
+                }
+                return finish_exit(1, allow_fast_exit)
+            }
             if fres.ok {
                 if options.profile_compiler { t_img0 = compiler_profile.clock() }
                 image = if obj.is_darwin(fres.module.target) {
-                    obj.emit_macho(&fres.module, &ssa_opts.macho_cfg, &signer, false, "", "", "")
+                    obj.emit_macho(&fres.module, &emitter.macho, &signer, false, "", "", "")
                 } else if obj.is_elf(fres.module.target) {
-                    obj.emit_elf(&fres.module, &ssa_opts.elf_cfg, false, "", "", "")
+                    obj.emit_elf(&fres.module, &emitter.elf, false, "", "", "")
                 } else {
-                    obj.emit_pe(&fres.module, &ssa_opts.pe_cfg)
+                    obj.emit_pe(&fres.module, &emitter.pe)
                 }
                 if options.profile_compiler { t_img1 = compiler_profile.clock() }
                 inc_used = true
+                used_pre_mir_inc = true
                 inc_reused = fres.cache_hits
                 inc_emitted = fres.cache_misses
                 frag_total = fres.total_fns
+                body_count = fres.total_fns
                 inc_code_bytes = i64(fres.module.text.len)
+                if options.timings || options.profile_compiler {
+                    total_f := t_pf1 - t_pf0
+                    mut m_ns := fres.mir_ns
+                    if m_ns < 0 { m_ns = 0 }
+                    if m_ns > total_f { m_ns = total_f }
+                    t_mir_dur = m_ns
+                    t_frag_dur = total_f - m_ns
+                    if t_frag_dur <= 0 { t_frag_dur = 1 }
+                    t4 = t3 + m_ns
+                }
             }
         }
     }
+
+    mut chk := mir_check.CheckResult { ok: true, bodies: [], diagnostics: [] }
     if !inc_used {
-        image = if options.profile_compiler {
-            match ssa_driver.compile_hir_bodies_native_with_signer_mut_profiled(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer, &mut ssa_prof) {
-                .Ok(img) => img,
-                .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
-            }
+        chk = if options.tests {
+            mir_check.check_program_tests_parallel(&prog, compile_jobs)
         } else {
-            match ssa_driver.compile_hir_bodies_native_with_signer_mut(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer) {
-                .Ok(img) => img,
-                .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
+            mir_check.check_program_parallel(&prog, compile_jobs)
+        }
+        t4 = if options.timings || options.profile_compiler { time.monotonic_ns() } else { 0 }
+        for i in 0..chk.diagnostics.len { items.push(clone_diag(&chk.diagnostics[i])) }
+        if !chk.ok {
+            if options.agent {
+                empty_records := agent.empty_bindings()
+                agent.report_result(ws, &empty_records, &items, false)
+            } else {
+                _ := emit_human_diagnostics(&mut ws, &items, false)
+            }
+            return finish_exit(1, allow_fast_exit)
+        }
+
+        link_plan = if is_wasm || is_bare_metal {
+            native_link.empty_plan()
+        } else {
+            native_link.resolve_and_verify_build(
+                &prog, &chk.bodies, &options, platform, is_lib,
+                &mut emitter.macho, &mut emitter.elf, &mut emitter.pe,
+                &mut ws.build_inputs, default_target,
+            )
+        }
+        if !link_plan.ok {
+            for i in 0..link_plan.diagnostics.len { items.push(clone_diag(&link_plan.diagnostics[i])) }
+            if link_plan.error != "" {
+                if options.agent {
+                    items.push(diag.make_error(.E5003, 0, 0, 0, link_plan.error.clone()))
+                } else if link_plan.diagnostics.len == 0 {
+                    return finish_exit(failure(link_plan.error), allow_fast_exit)
+                } else {
+                    _ := stderr.eprint(link_plan.error)
+                }
+            }
+            if options.agent {
+                empty_records := agent.empty_bindings()
+                agent.report_result(ws, &empty_records, &items, false)
+            } else {
+                _ := emit_human_diagnostics(&mut ws, &items, false)
+            }
+            return finish_exit(1, allow_fast_exit)
+        }
+        if options.app && link_plan.staged.len > 0 {
+            for i in 0..link_plan.staged.len {
+                emitter.bundle.staged_srcs.push(link_plan.staged[i].src_path.clone())
+                emitter.bundle.staged_names.push(link_plan.staged[i].staged_name.clone())
+                emitter.bundle.staged_build_ids.push(link_plan.staged[i].build_id.clone())
+                emitter.bundle.staged_sizes.push(link_plan.staged[i].file_size)
+            }
+        }
+
+        mut ssa_opts := match ssa_driver.native_options(platform, options.debug_info, compile_jobs, "") {
+            .Ok(o) => o,
+            .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
+        }
+        ssa_opts.output_kind = if options.output_kind == "staticlib" {
+            obj.OutputKind.StaticLib
+        } else if options.output_kind == "dylib" {
+            obj.OutputKind.Dylib
+        } else {
+            obj.OutputKind.Bin
+        }
+        ssa_opts.archive_member = archive_member_name(output, platform)
+        ssa_opts.run_opt = options.mir_opt
+        ssa_opts.verify_ssa = options.verify_ssa
+        ssa_opts.fuzz_cov = options.fuzz_cov
+        ssa_opts.symbols = options.symbols
+        ssa_opts.runtime_profile = options.runtime_profile
+        ssa_opts.profile_compiler = options.profile_compiler
+        ssa_opts.macho_cfg = emitter.macho
+        ssa_opts.elf_cfg = emitter.elf
+        ssa_opts.pe_cfg = emitter.pe
+        if options.debug_info {
+            ssa_opts.producer = "dunder " + cli.compiler_version()
+            wd := fs.cwd()
+            ssa_opts.comp_dir = if wd.ok && wd.value != "" { wd.value } else { "." }
+            main_rp := fs.realpath(options.input)
+            ssa_opts.main_file = if main_rp.ok { main_rp.value } else { options.input.clone() }
+        }
+
+        // M3C SSA/Backend integration point: pass &mut ws.sources (&mut sources.SourceStore) directly, ZERO sources clone
+        body_count = chk.bodies.len
+        inc_emitted = body_count
+        if can_use_incremental_fragments(&options, platform, &prog, &ssa_opts, &link_plan) {
+            (frag_dir, comp_id) := build_receipt.fragment_cache_info(&options, default_target)
+            if frag_dir != "" && comp_id != "" {
+                mut fcache := ssa_frag.new_cache_with_id(frag_dir, comp_id)
+                if options.profile_compiler { t_frag0 = compiler_profile.clock() }
+                fres := ssa_frag.compile_program_cached_with_bodies_jobs_mut(&mut fcache, &mut prog, &chk.bodies, ssa_opts.target, ssa_opts.run_opt, false, &ws.sources, compile_jobs)
+                if options.profile_compiler { t_frag1 = compiler_profile.clock() }
+                if fres.ok {
+                    if options.profile_compiler { t_img0 = compiler_profile.clock() }
+                    image = if obj.is_darwin(fres.module.target) {
+                        obj.emit_macho(&fres.module, &ssa_opts.macho_cfg, &signer, false, "", "", "")
+                    } else if obj.is_elf(fres.module.target) {
+                        obj.emit_elf(&fres.module, &ssa_opts.elf_cfg, false, "", "", "")
+                    } else {
+                        obj.emit_pe(&fres.module, &ssa_opts.pe_cfg)
+                    }
+                    if options.profile_compiler { t_img1 = compiler_profile.clock() }
+                    inc_used = true
+                    inc_reused = fres.cache_hits
+                    inc_emitted = fres.cache_misses
+                    frag_total = fres.total_fns
+                    inc_code_bytes = i64(fres.module.text.len)
+                }
+            }
+        }
+        if !inc_used {
+            image = if options.profile_compiler {
+                match ssa_driver.compile_hir_bodies_native_with_signer_mut_profiled(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer, &mut ssa_prof) {
+                    .Ok(img) => img,
+                    .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
+                }
+            } else {
+                match ssa_driver.compile_hir_bodies_native_with_signer_mut(&mut prog, &mut chk.bodies, &ssa_opts, &mut ws.sources, &signer) {
+                    .Ok(img) => img,
+                    .Err(e) => { return finish_exit(failure("build-v2 emit failed: " + e), allow_fast_exit) },
+                }
             }
         }
     }
-    t5 := if options.timings { time.monotonic_ns() } else { 0 }
+    t5 := if options.timings || options.profile_compiler { time.monotonic_ns() } else { 0 }
 
     mut warnings := ""
     if !options.agent && !options.timings_json && !options.run && !options.run_tests {
@@ -685,11 +776,16 @@ fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
             compiler_profile.record(&mut cprof, compiler_profile.PHASE_LOAD, t_load_start, t_load_end, i64(nmods))
             compiler_profile.record(&mut cprof, compiler_profile.PHASE_HIR_LOWER, t1, t2, i64(prog.fns.len))
             compiler_profile.record(&mut cprof, compiler_profile.PHASE_HIR_MONO, t2, t3, i64(prog.fns.len))
-            compiler_profile.record(&mut cprof, compiler_profile.PHASE_MIR2_CHECK, t3, t4, i64(body_count))
-            if inc_used {
-                compiler_profile.record(&mut cprof, compiler_profile.PHASE_FRAGMENT_CACHE, t_frag0, t_frag1, i64(frag_total))
+            if used_pre_mir_inc {
+                compiler_profile.record_duration(&mut cprof, compiler_profile.PHASE_MIR2_CHECK, t_mir_dur, i64(inc_emitted))
+                compiler_profile.record_duration(&mut cprof, compiler_profile.PHASE_FRAGMENT_CACHE, t_frag_dur, i64(frag_total))
                 compiler_profile.record(&mut cprof, compiler_profile.PHASE_IMAGE_EMIT, t_img0, t_img1, i64(image.len))
-            } else if ssa_prof.enabled {
+            } else {
+                compiler_profile.record(&mut cprof, compiler_profile.PHASE_MIR2_CHECK, t3, t4, i64(body_count))
+                if inc_used {
+                    compiler_profile.record(&mut cprof, compiler_profile.PHASE_FRAGMENT_CACHE, t_frag0, t_frag1, i64(frag_total))
+                    compiler_profile.record(&mut cprof, compiler_profile.PHASE_IMAGE_EMIT, t_img0, t_img1, i64(image.len))
+                } else if ssa_prof.enabled {
                 compiler_profile.record_duration(&mut cprof, compiler_profile.PHASE_SSA_LOWER, ssa_prof.ssa_lower_ns, i64(ssa_prof.lowered_fns))
                 compiler_profile.record_duration(&mut cprof, compiler_profile.PHASE_SSA_EXPAND, ssa_prof.ssa_expand_ns, i64(ssa_prof.expanded_fns))
                 if ssa_prof.optimized_fns > 0 || ssa_prof.ssa_opt_ns > 0 {
@@ -715,6 +811,7 @@ fn run_build_v2(ws: &mut modules.ParsedWorkspace, options: &cli.Options, platfor
                         code_bytes: s.code_bytes,
                     })
                 }
+            }
             }
             compiler_profile.record(&mut cprof, compiler_profile.PHASE_PUBLISH, t5, t6, i64(image.len))
             reported_code := if inc_used { inc_code_bytes } else { ssa_prof.code_bytes }
