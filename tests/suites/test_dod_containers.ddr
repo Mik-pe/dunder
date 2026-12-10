@@ -1,0 +1,528 @@
+capability network
+
+import ...packages.http.http as http
+import std.alloc as alloc
+import std.bytes as bytes
+import std.mem as mem
+import std.net as net
+import std.simd as simd
+import std.sparse as sparse
+import std.sync as sync
+import std.text as text
+import sys
+
+@derive(Eq)
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+struct EmptyTag {}
+
+@resource(dispose)
+struct TrackedRes {
+    tag: i32,
+    drops: sync.AtomicI64,
+}
+
+impl TrackedRes {
+    fn new(tag: i32, drops: &sync.AtomicI64) -> Self {
+        Self { tag: tag, drops: drops.clone_handle() }
+    }
+
+    fn dispose(&mut self) {
+        _ := self.drops.fetch_add(1)
+    }
+}
+
+@test fn pool_soa_values_accessors_and_stale_generations() {
+    mut pool := alloc.Pool<Vec2>::with_capacity(8)
+    assert(pool.is_empty() && pool.len() == 0 && pool.capacity() >= 8)
+    pool.reserve(24)
+    assert(pool.capacity() >= 24)
+    pool.reserve(0)
+
+    a := pool.insert(Vec2 { x: 1, y: 10 })
+    b := pool.insert(Vec2 { x: 2, y: 20 })
+    c := pool.insert(Vec2 { x: 3, y: 30 })
+    d := pool.insert(Vec2 { x: 4, y: 40 })
+    assert(pool.len() == 4 && !pool.is_empty())
+
+    // Contiguous SoA values() scan
+    {
+        vals := pool.values()
+        assert(vals.len == 4)
+        mut sx := 0
+        mut sy := 0
+        for i in 0..vals.len {
+            sx += vals[i].x
+            sy += vals[i].y
+        }
+        assert(sx == 10 && sy == 100)
+    }
+
+    // at_mut and get / get_mut on live handles
+    pool.at_mut(b).x = 22
+    assert(pool.at(b) == Vec2 { x: 22, y: 20 })
+    match pool.get(c) {
+        .Some(v) => assert(v == Vec2 { x: 3, y: 30 }),
+        .None => assert(false),
+    }
+    match pool.get_mut(d) {
+        .Some(v) => { v.y = 44 },
+        .None => assert(false),
+    }
+    assert(pool.at(d) == Vec2 { x: 4, y: 44 })
+
+    // Swap-remove middle element and verify dense packing
+    removed_b := pool.remove(b)
+    assert(removed_b == .Ok(Vec2 { x: 22, y: 20 }))
+    assert(pool.len() == 3 && pool.values().len == 3)
+    assert(!pool.contains(b) && pool.get(b).is_none() && pool.get_mut(b).is_none())
+    assert(!pool.set(b, Vec2 { x: 0, y: 0 }) && pool.remove(b).is_err())
+    assert(pool.at(a) == Vec2 { x: 1, y: 10 })
+    assert(pool.at(c) == Vec2 { x: 3, y: 30 })
+    assert(pool.at(d) == Vec2 { x: 4, y: 44 })
+
+    // Reusing freed slot bumps generation and keeps stale handle rejected
+    e := pool.insert(Vec2 { x: 5, y: 50 })
+    assert(e.index() == b.index() && e.generation() != b.generation())
+    assert(!pool.contains(b) && pool.get(b).is_none() && pool.get_mut(b).is_none())
+    assert(pool.contains(e) && pool.at(e) == Vec2 { x: 5, y: 50 })
+
+    // Out-of-bounds handle against a smaller pool fails cleanly
+    mut small := alloc.Pool<Vec2>::new()
+    assert(!small.contains(d) && small.get(d).is_none() && small.get_mut(d).is_none())
+    assert(small.remove(d).is_err())
+
+    pool.clear()
+    assert(pool.is_empty() && pool.len() == 0 && pool.values().len == 0)
+    assert(!pool.contains(a) && !pool.contains(c) && !pool.contains(d) && !pool.contains(e))
+}
+
+@test fn pool_with_pair_mut_and_iteration() {
+    mut pool := alloc.Pool<Vec2>::new()
+    a: alloc.Id<Vec2> = pool.insert(Vec2 { x: 10, y: 1 })
+    b := pool.insert(Vec2 { x: 20, y: 2 })
+    c := pool.insert(Vec2 { x: 30, y: 3 })
+
+    // Same handle rejected without invoking callback
+    mut called := 0
+    assert(!pool.with_pair_mut(a, a, fn[&mut called](_x: &mut Vec2, _y: &mut Vec2) { called += 1 }))
+    assert(called == 0)
+
+    // Distinct live handles allow simultaneous mutation
+    assert(pool.with_pair_mut(a, c, fn(x: &mut Vec2, y: &mut Vec2) {
+        x.x += y.x
+        y.y += x.y
+    }))
+    assert(pool.at(a) == Vec2 { x: 40, y: 1 })
+    assert(pool.at(c) == Vec2 { x: 30, y: 4 })
+
+    // Stale handle rejected in either position
+    assert(pool.remove(b).is_ok())
+    assert(!pool.with_pair_mut(a, b, fn[&mut called](_x: &mut Vec2, _y: &mut Vec2) { called += 1 }))
+    assert(!pool.with_pair_mut(b, c, fn[&mut called](_x: &mut Vec2, _y: &mut Vec2) { called += 1 }))
+    assert(called == 0)
+
+    // for_each & for_each_mut visit live generational handles
+    mut id_sum: u32 = 0
+    mut x_sum := 0
+    pool.for_each(fn[&mut id_sum, &mut x_sum](id: alloc.Id<Vec2>, v: &Vec2) {
+        assert(id.generation() >= u32(1))
+        id_sum += id.index()
+        x_sum += v.x
+    })
+    assert(id_sum == a.index() + c.index() && x_sum == 70)
+
+    pool.for_each_mut(fn(_id: alloc.Id<Vec2>, v: &mut Vec2) {
+        v.x *= 2
+        v.y += 10
+    })
+    assert(pool.at(a) == Vec2 { x: 80, y: 11 })
+    assert(pool.at(c) == Vec2 { x: 60, y: 14 })
+
+    // Managed non-Copy swap via with_pair_mut
+    mut names := alloc.Pool<string>::new()
+    s1 := names.insert("alpha".clone())
+    s2 := names.insert("beta-longer".clone())
+    assert(names.with_pair_mut(s1, s2, fn(x: &mut string, y: &mut string) {
+        mem.swap<string>(x, y)
+    }))
+    assert(names.at(s1) == "beta-longer" && names.at(s2) == "alpha")
+
+    // Zero-sized element type works with with_pair_mut
+    mut zpool := alloc.Pool<EmptyTag>::new()
+    z1 := zpool.insert(EmptyTag {})
+    z2 := zpool.insert(EmptyTag {})
+    mut zhits := 0
+    assert(zpool.with_pair_mut(z1, z2, fn[&mut zhits](_x: &mut EmptyTag, _y: &mut EmptyTag) { zhits += 1 }))
+    assert(zhits == 1)
+}
+
+@test fn pool_resource_dispose_and_simd_column_scan() {
+    drops := sync.AtomicI64::new(0)
+    {
+        mut pool := alloc.Pool<TrackedRes>::new()
+        r1 := pool.insert(TrackedRes::new(1, &drops))
+        r2 := pool.insert(TrackedRes::new(2, &drops))
+        r3 := pool.insert(TrackedRes::new(3, &drops))
+        r4 := pool.insert(TrackedRes::new(4, &drops))
+        assert(drops.load() == 0)
+
+        // Removing moves resource out without dropping until caller drops it
+        {
+            out := pool.remove(r2).unwrap()
+            assert(out.tag == 2 && drops.load() == 0)
+        }
+        assert(drops.load() == 1)
+
+        // Replacing via set drops the previous resource
+        assert(pool.set(r3, TrackedRes::new(30, &drops)))
+        assert(drops.load() == 2 && pool.at(r3).tag == 30)
+
+        // Mutating in place does not drop
+        pool.at_mut(r1).tag = 10
+        assert(pool.at(r1).tag == 10 && drops.load() == 2)
+
+        // clear() disposes all 3 live elements
+        pool.clear()
+        assert(drops.load() == 5 && pool.is_empty())
+
+        _ := pool.insert(TrackedRes::new(5, &drops))
+        _ := pool.insert(TrackedRes::new(6, &drops))
+        assert(drops.load() == 5 && pool.len() == 2)
+        _ := r4
+    }
+    // Dropping pool disposes remaining 2 elements
+    assert(drops.load() == 7)
+
+    // SIMD scan directly over Pool<f32>::values() contiguous column
+    mut fpool := alloc.Pool<f32>::with_capacity(8)
+    for i in 1..9 {
+        _ := fpool.insert(f32(i))
+    }
+    vals := fpool.values()
+    v0 := simd.F32x4::new(vals[0], vals[1], vals[2], vals[3])
+    v1 := simd.F32x4::new(vals[4], vals[5], vals[6], vals[7])
+    sum4 := v0.add(v1)
+    total := sum4.get(usize(0)) + sum4.get(usize(1)) + sum4.get(usize(2)) + sum4.get(usize(3))
+    assert(total == f32(36.0))
+}
+
+@test fn sparse_set_packing_large_ids_and_iteration() {
+    mut s := sparse.SparseSet<i32>::with_capacity(4)
+    assert(s.is_empty() && s.len() == 0 && s.capacity() >= 4)
+    s.reserve(12)
+    assert(s.capacity() >= 12)
+    s.reserve(0)
+
+    // Insert scattered IDs including large sparse IDs
+    assert(s.insert(u32(0), 10).is_none())
+    assert(s.insert(u32(5), 50).is_none())
+    assert(s.insert(u32(10000), 1000).is_none())
+    assert(s.insert(u32(3), 30).is_none())
+    assert(s.len() == 4 && !s.is_empty())
+
+    // Replace existing value returns previous
+    assert(s.insert(u32(5), 55) == .Some(50))
+    assert(s.len() == 4 && s.at(u32(5)) == 55)
+
+    // Out-of-bounds and huge u32 (> i32::MAX) lookups fail safely
+    assert(!s.contains(u32(4)) && s.get(u32(4)).is_none() && s.get_mut(u32(4)).is_none())
+    assert(!s.contains(u32(99999)) && s.get(u32(99999)).is_none())
+    assert(!s.contains(u32(3000000000)) && s.get(u32(3000000000)).is_none() && s.remove(u32(3000000000)).is_none())
+
+    // at_mut and get_mut
+    s.at_mut(u32(3)) = 33
+    match s.get_mut(u32(10000)) {
+        .Some(v) => { v = 1001 },
+        .None => assert(false),
+    }
+    assert(s.at(u32(3)) == 33 && s.at(u32(10000)) == 1001)
+
+    // Swap-remove preserves dense packing and updates moved ID index
+    assert(s.remove(u32(5)) == .Some(55))
+    assert(!s.contains(u32(5)) && s.remove(u32(5)).is_none())
+    assert(s.len() == 3)
+    {
+        ids := s.ids()
+        vals := s.values()
+        assert(ids.len == 3 && vals.len == 3)
+        for i in 0..ids.len {
+            assert(s.at(ids[i]) == vals[i])
+        }
+    }
+
+    // Re-insert removed ID cleanly
+    assert(s.insert(u32(5), 500).is_none())
+    assert(s.contains(u32(5)) && s.at(u32(5)) == 500 && s.len() == 4)
+
+    // for_each & for_each_mut
+    mut total := 0
+    s.for_each(fn[&mut total](_id: u32, v: &i32) { total += v })
+    assert(total == 10 + 33 + 1001 + 500)
+
+    s.for_each_mut(fn(_id: u32, v: &mut i32) { v += 1 })
+    assert(s.at(u32(0)) == 11 && s.at(u32(3)) == 34 && s.at(u32(10000)) == 1002 && s.at(u32(5)) == 501)
+
+    // O(len) clear resets all active entries while preserving reusability
+    s.clear()
+    assert(s.is_empty() && s.len() == 0 && s.ids().len == 0 && s.values().len == 0)
+    assert(!s.contains(u32(0)) && !s.contains(u32(10000)))
+    assert(s.insert(u32(10000), 42).is_none())
+    assert(s.len() == 1 && s.at(u32(10000)) == 42)
+}
+
+@test fn sparse_set_resource_dispose_elements() {
+    drops := sync.AtomicI64::new(0)
+    {
+        mut s := sparse.SparseSet<TrackedRes>::new()
+        assert(s.insert(u32(10), TrackedRes::new(10, &drops)).is_none())
+        assert(s.insert(u32(20), TrackedRes::new(20, &drops)).is_none())
+        assert(s.insert(u32(30), TrackedRes::new(30, &drops)).is_none())
+        assert(drops.load() == 0)
+
+        // Replacement returns old resource; dropping it runs dispose once
+        {
+            prev := s.insert(u32(20), TrackedRes::new(200, &drops)).unwrap()
+            assert(prev.tag == 20 && drops.load() == 0)
+        }
+        assert(drops.load() == 1 && s.at(u32(20)).tag == 200)
+
+        // Removal returns removed resource; dropping it runs dispose once
+        {
+            rem := s.remove(u32(10)).unwrap()
+            assert(rem.tag == 10 && drops.load() == 1)
+        }
+        assert(drops.load() == 2 && s.len() == 2)
+
+        // clear() disposes remaining 2 elements
+        s.clear()
+        assert(drops.load() == 4 && s.is_empty())
+
+        assert(s.insert(u32(99), TrackedRes::new(99, &drops)).is_none())
+        assert(drops.load() == 4)
+    }
+    // Scope exit disposes last remaining element
+    assert(drops.load() == 5)
+}
+
+@test fn bitset_boundaries_word_skipping_and_algebra() {
+    mut bs := sparse.BitSet::with_capacity(512)
+    assert(bs.is_empty() && bs.len() == 0 && bs.count_ones() == 0 && bs.next_set(0) == -1)
+
+    boundaries: []i32 = [0, 63, 64, 127, 128, 255, 511]
+    for idx in &boundaries {
+        bs.set(idx)
+    }
+    assert(!bs.is_empty() && bs.len() == 512 && bs.count_ones() == 7)
+    for idx in &boundaries {
+        assert(bs.test(idx))
+    }
+    assert(!bs.test(-1) && !bs.test(1) && !bs.test(62) && !bs.test(65) && !bs.test(126) && !bs.test(254) && !bs.test(512))
+
+    // next_set full traversal + boundary starts + word skipping
+    mut collected: []i32 = []
+    mut cur := bs.next_set(-10)
+    while cur >= 0 {
+        collected.push(cur)
+        cur = bs.next_set(cur + 1)
+    }
+    assert(collected == boundaries)
+    assert(bs.next_set(63) == 63 && bs.next_set(64) == 64)
+    assert(bs.next_set(129) == 255 && bs.next_set(256) == 511 && bs.next_set(512) == -1)
+    assert(bs.next_set(1000000) == -1)
+
+    // toggle & clear_bit
+    assert(!bs.toggle(128) && !bs.test(128) && bs.count_ones() == 6)
+    assert(bs.toggle(128) && bs.test(128) && bs.count_ones() == 7)
+    bs.clear_bit(9999)
+    bs.clear_bit(511)
+    assert(!bs.test(511) && bs.count_ones() == 6)
+
+    // Set algebra across differing word lengths
+    mut a := sparse.BitSet::new()
+    a.set(0)
+    a.set(63)
+    a.set(130)
+
+    mut b := sparse.BitSet::new()
+    b.set(63)
+    b.set(64)
+    b.set(255)
+
+    mut u := a.clone()
+    u.union_with(&b)
+    assert(u.count_ones() == 5 && u.len() == 256)
+    assert(u.test(0) && u.test(63) && u.test(64) && u.test(130) && u.test(255))
+
+    mut inter := a.clone()
+    inter.intersect_with(&b)
+    assert(inter.count_ones() == 1 && inter.next_set(0) == 63 && inter.next_set(64) == -1)
+
+    mut diff := b.clone()
+    diff.difference_with(&a)
+    assert(diff.count_ones() == 2 && !diff.test(63) && diff.test(64) && diff.test(255))
+
+    // Disjoint intersection becomes empty and equals default BitSet
+    mut c := sparse.BitSet::new()
+    c.set(200)
+    mut d := sparse.BitSet::new()
+    d.set(5)
+    c.intersect_with(&d)
+    assert(c.is_empty() && c.count_ones() == 0 && c == sparse.BitSet::default())
+
+    // Clearing all bits individually makes is_empty() true
+    a.clear_bit(0)
+    a.clear_bit(63)
+    a.clear_bit(130)
+    assert(a.is_empty() && a.count_ones() == 0 && a == sparse.BitSet::new())
+}
+
+struct DodTransfer {
+    pool: alloc.Pool<i32>,
+    id: alloc.Id<i32>,
+    sparse_set: sparse.SparseSet<i32>,
+    bits: sparse.BitSet,
+}
+
+fn sum_dod_transfer(move data: DodTransfer) -> i32 {
+    data.pool.at(data.id) + data.sparse_set.at(u32(77)) + data.bits.count_ones()
+}
+
+@test fn dod_containers_transfer_across_task_scope() {
+    mut pool := alloc.Pool<i32>::new()
+    id := pool.insert(100)
+    mut ss := sparse.SparseSet<i32>::new()
+    _ := ss.insert(u32(77), 23)
+    mut bs := sparse.BitSet::new()
+    bs.set(1)
+    bs.set(65)
+    bs.set(130)
+    payload := DodTransfer { pool: pool, id: id, sparse_set: ss, bits: bs }
+    task scope workers(1) {
+        t := workers.spawn(sum_dod_transfer, move payload)
+        assert(t.join() == 126)
+    }
+}
+
+fn dod_http_handler(req: &http.Request) -> http.Response {
+    path := http.target_path(req.target_str())
+    if path == "/ping" {
+        return http.Response::text(200, "pong").with_header("X-Mode", "serve-fn")
+    }
+    if path == "/echo" {
+        body := bytes.decode(req.body()).unwrap_or_default()
+        return http.Response::text(200, req.method() + ":" + body)
+    }
+    http.Response::text(404, "missing")
+}
+
+struct LoopbackClientArgs {
+    port: i32,
+    cancel: sync.CancelToken,
+}
+
+fn read_http_resp(stream: &net.TcpStream) -> string {
+    mut buf: []u8 = []
+    mut tmp: []u8 = []
+    for _ in 0..64 {
+        tmp.clear()
+        match stream.read_append(&mut tmp, 4096) {
+            .Ok(n) => {
+                if n <= 0 { break }
+                bytes.extend(&mut buf, &tmp)
+            },
+            .Err(_) => break,
+        }
+    }
+    bytes.decode(&buf).unwrap_or_default()
+}
+
+fn run_loopback_client(move args: LoopbackClientArgs) -> bool {
+    defer { args.cancel.cancel() }
+
+    // 1. GET /ping over live loopback TCP
+    {
+        s := net.TcpStream::connect(net.loopback(), args.port).unwrap()
+        _ := s.set_read_timeout(5000)
+        req := bytes.from_text("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        assert(s.write_all(&req).ok)
+        resp := read_http_resp(&s)
+        assert(text.starts_with(resp.as_str(), "HTTP/1.1 200 OK"))
+        assert(text.contains(resp.as_str(), "X-Mode: serve-fn"))
+        assert(text.ends_with(resp.as_str(), "\r\n\r\npong"))
+    }
+
+    // 2. POST /echo with body
+    {
+        s := net.TcpStream::connect(net.loopback(), args.port).unwrap()
+        _ := s.set_read_timeout(5000)
+        req := bytes.from_text("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+        assert(s.write_all(&req).ok)
+        resp := read_http_resp(&s)
+        assert(text.starts_with(resp.as_str(), "HTTP/1.1 200 OK"))
+        assert(text.ends_with(resp.as_str(), "\r\n\r\nPOST:hello"))
+    }
+
+    // 3. Unknown route returns 404
+    {
+        s := net.TcpStream::connect(net.loopback(), args.port).unwrap()
+        _ := s.set_read_timeout(5000)
+        req := bytes.from_text("GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        assert(s.write_all(&req).ok)
+        resp := read_http_resp(&s)
+        assert(text.starts_with(resp.as_str(), "HTTP/1.1 404"))
+        assert(text.ends_with(resp.as_str(), "\r\n\r\nmissing"))
+    }
+
+    true
+}
+
+fn run_closure_client(move args: LoopbackClientArgs) -> bool {
+    defer { args.cancel.cancel() }
+    s := net.TcpStream::connect(net.loopback(), args.port).unwrap()
+    _ := s.set_read_timeout(5000)
+    req := bytes.from_text("GET /inline HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(s.write_all(&req).ok)
+    resp := read_http_resp(&s)
+    assert(text.starts_with(resp.as_str(), "HTTP/1.1 200 OK"))
+    assert(text.ends_with(resp.as_str(), "\r\n\r\ninline:/inline"))
+    true
+}
+
+@test fn http_serve_fn_live_loopback_without_handler_struct() {
+    // Type-check plain serve_fn signature without blocking forever
+    serve_default: fn(&net.TcpListener, fn(&http.Request) -> http.Response) -> Result<(), sys.IoError> = http.serve_fn
+    _ := serve_default
+
+    // 1. Live loopback server using serve_fn_with_cancel + named plain function
+    {
+        listener := net.TcpListener::listen(net.loopback(), 0, 16).unwrap()
+        port := listener.local_port()
+        cancel := sync.CancelToken::new()
+        task scope client_pool(1) with(network) {
+            client := client_pool.spawn(run_loopback_client, LoopbackClientArgs { port: port, cancel: cancel.clone_handle() })
+            assert(http.serve_fn_with_cancel(&listener, &cancel, dod_http_handler).is_ok())
+            assert(client.join())
+        }
+    }
+
+    // 2. Live loopback server using serve_fn_with_config + non-capturing closure literal
+    {
+        listener := net.TcpListener::listen(net.loopback(), 0, 16).unwrap()
+        port := listener.local_port()
+        cancel := sync.CancelToken::new()
+        mut cfg := http.ServerConfig::default()
+        cfg.workers = 2
+        task scope client_pool(1) with(network) {
+            client := client_pool.spawn(run_closure_client, LoopbackClientArgs { port: port, cancel: cancel.clone_handle() })
+            res := http.serve_fn_with_config(&listener, &cfg, &cancel, fn(req: &http.Request) -> http.Response {
+                http.Response::text(200, "inline:" + req.target())
+            })
+            assert(res.is_ok())
+            assert(client.join())
+        }
+    }
+}

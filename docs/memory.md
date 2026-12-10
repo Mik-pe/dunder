@@ -453,7 +453,34 @@ or insufficient space for an array gives `109`. Wasm aborts the current
 execution with a trap. For explicit block allocation without hidden traps,
 [`std.alloc`](standard.md#general-purpose-allocation) provides `RawAllocator` (`Global`,
 `System`, `Capped<A>`, `Tracking<A>`, `Bump<A>`), `OwnedBuf<A>`,
-`Arena<A>`/`FrozenArena<A>`, and generation-safe `Pool<T>`/`Id<T>`.
+`Arena<A>`/`FrozenArena<A>`, and SoA-backed generational `Pool<T>`/`Id<T>`,
+while [`std.sparse`](standard.md#data-oriented-containers) provides dense
+`SparseSet<T>` and `BitSet`.
+
+## Data-oriented layout and handles
+
+Dunder's ownership model is built around **data-oriented design**: there are no
+vtables, no `dyn Trait` fat-pointer objects, and no OOP inheritance hierarchies.
+Instead of cyclic reference graphs or heap-boxed base-class pointers, programs
+model relationships with flat contiguous arrays and typed handles:
+
+- **Unboxed POD storage**: `Copy` structs, tuples, data enums, and `[T; N]`
+  store inline in `[]T`, `Map`, `Set`, `std.alloc.Pool<T>`, and
+  `std.sparse.SparseSet<T>` with zero per-element heap allocation.
+- **Generational and sparse handles**: `std.alloc.Pool<T>` stores live values in
+  a contiguous `[]T` column indexed through generation-checked `Id<T>` handles
+  (preventing ABA reuse bugs while keeping `values()` contiguous for linear and
+  `std.simd` scans), and supports disjoint mutable access to two live elements
+  via `with_pair_mut`. `std.sparse.SparseSet<T>` maps integer entity IDs to
+  densely packed `ids()` / `values()` arrays with O(1) swap-remove, and
+  `std.sparse.BitSet` packs dense boolean masks into `[]u64` words with hardware
+  `count_ones` and `trailing_zeros` scans.
+- **Arena and scratch lifetimes**: `Arena<A>` / `FrozenArena<A>` return stable
+  value `Span` handles backed by chunked buffers, and lexical `region` blocks
+  provide O(1) rewindable scratch storage for per-frame or per-pass work.
+- **Explicit dispatch**: combine tagged `enum`s, statically monomorphized
+  generics, borrowing structs, and plain `fn(...)` function values to keep
+  layouts flat and borrow-checkable without hidden indirection.
 
 ## Verification
 

@@ -13,6 +13,7 @@ relative path, for example `import .std.map as local`.
 | --- | --- |
 | Own values and express absence or errors | The language's arrays, strings, and borrows, along with the prelude's `Option<T>`, `Result<T, E>`, and traits. These are available without an import. |
 | Process data in memory | `std.text`, `std.bytes`, `std.math`, and the collections. JSON and TOML are also included. The compiler uses both formats for projects and tools. |
+| Store dense entity/component data or bitmasks (DOD) | `[]T`, `std.alloc.Pool<T>` / `Id<T>`, `std.sparse.SparseSet<T>` / `BitSet`, `Arena`, lexical `region` scratch buffers, and `std.simd`. |
 | Read or write a stream | `std.io.Read`, `Write`, and `BufRead`. The same function can accept a file, stdin, or a `Cursor` in a test. `std.fs`, `std.net`, and `std.process` open resources with their respective capabilities. |
 | Work with file descriptors, system status codes, or FFI | `sys`, `std.ffi`, and `std.dl`. These provide C types, string helpers, and the primitives used by the typed standard modules. |
 | Use a database, speak HTTP, decode zlib, or build a CLI program | Choose `sqlite`, `http`, `http_client`, `zlib`, `cli`, or `log` in the project's `[dependencies]`. Packages can have their own system dependencies and are upgraded via the manifest. |
@@ -291,6 +292,7 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | `std.sync` | Thread-safe coordination primitives backed by lock-free `SyncSlab` + OS futexes: bounded channels (`channel<T>`, `Sender<T>`, `Receiver<T>`, `TryRecv<T>`, `SendResult<T>`, `Select2<A, B>`, `select2`, `select2_cancel`, `select_ready`, `select_ready_cancel`), `Mutex<T>` / `@resource(dispose) MutexGuard<T>`, `Condvar`, updatable frozen snapshots (`Published<T>`, `ReadGuard<T>`), `Semaphore`/`SemaphorePermit`, `CancelToken` (connected to `std.signal`), `AtomicI64`, `AtomicU32`, `AtomicBool`, and one-time initialization (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, plus zero-allocation `StaticOnce`, `StaticOnceU64`, `StaticOncePtr`). |
 | `std.thread` | OS thread creation and control (`spawn_raw`, `@resource(dispose) ThreadHandle` with `join`/`detach`, `yield_now`, `sleep_ms`, `sleep_us`, `current_id`, `available_parallelism`). |
 | `std.simd` | 16-byte-aligned 128-bit SIMD vector types (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) lowering to ARM64 NEON / x86-64 SSE with scalar fallbacks on Wasm and Xtensa. |
+| `std.sparse` | Data-oriented sparse containers: `SparseSet<T: Storable>` (O(1) insert/replace/swap-remove with contiguous `ids()`/`values()`, `at`/`at_mut`, `get`/`get_mut`, `for_each`/`for_each_mut`, `reserve`, `clear`) and `BitSet` (packed `[]u64` words with `set`/`clear_bit`/`test`/`toggle`, `count_ones`, `next_set` word-skipping scans, `union_with`/`intersect_with`/`difference_with`, `Default`, `Eq`, `Sendable`, `Sync`). |
 | `std.vm` | Virtual memory allocation, page protection (`Prot`), and JIT W^X helpers (`alloc_rw`, `alloc_jit`, `protect`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`, `jit_write_enable`, `icache_invalidate`, `page_size`). |
 | `std.base64` | RFC 4648 Base64 and URL-safe Base64 (`encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`, `DecodeResult`) with strict checks for padding and trailing bits. |
 | `std.bytes` | Packed byte buffers (`[]u8`), `StringBuilder`, `from_text`, `from_i32`, `to_i32`, `append_utf8`, `append_str`, `extend`, bulk `copy_range`/`copy_within`/`fill_range`/`fill`/`truncate`, `pad`, `zeroed`, `unsafe uninit`, little-/big-endian encoding (`append_le`, `append_be`, `set_be`, `u16_le`, `u16_be`, `i16_be`, `u32_le`, `u32_be`, `i32_le`, `i32_be`, `i64_le`, `i64_be`, `u64_le`, `u64_be`, `read_u16_le`/`read_u32_le`/`read_u64_le`/`read_u16_be`/`read_u32_be`/`read_u64_be`), `hex`, `hex_u8`, and checked UTF-8 decoding (`decode`, `decode_range`). |
@@ -303,7 +305,7 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | `std.parse` | `FromStr` and `parse.value<T: FromStr + Storable>` (implemented for `bool`, `string`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`), plus `Integer::parse`/`Integer::hex`/`Integer::range`, `Unsigned::range`/`Unsigned::hex_range`, `Float32::parse`/`Float32::range`, and `Float64::parse`/`Float64::range`. `Integer::parse`, `Float32::parse`, `Float64::parse`, and `FromStr` for signed integers and floats accept underscores between digits (unlike `hex`, `range`, and unsigned `FromStr`). |
 | `std.math` | `PI`, `exp`, `log`, `pow`, `atan2`, `clamp`, `min`, `max`, `sin`, `cos`, `tan`, `Trigonometry`, `total_cmp_f64`/`total_cmp_f32`, and trap-free `checked_*` integer arithmetic; see [Math](#math). |
 | `std.io` | Stream traits (`Read`, `Write`, `BufRead: Read`, `Seek`), `SeekFrom`, `Line`, capability-gated `Stdin`/`Stdout`/`Stderr` (`capability stdio`), `read_stdin`/`read_stdin_bytes`/`read_stdin_limit`, low-level helpers `fd_read_chunk`/`fd_write_chunk`, and owned wrappers (`BufReader<R>`, `BufWriter<W>` with `FlushError<W>`, `Limited<R>`, `Cursor`, `Empty`, `Sink`) and generic algorithms (`copy`, `copy_limit`, `write_all`, `write_str`, `read_exact`, `read_to_end`, `read_to_end_limit`, `read_to_string`, `is_would_block`). |
-| `std.alloc` | General-purpose allocation API: `AllocError`, `Layout`, `layout_of<T>`, `layout_array<T>`, `Block`, the `RawAllocator` trait (`unsafe fn alloc`/`dealloc`/`alloc_zeroed`/`realloc`), `Global`, `System`, `Capped<A>`, `Stats`, `Tracking<A>`, `Bump<A>`, `OwnedBuf<A>` (`as_bytes`, `io.Write`), `Span`, `Arena<A>`/`FrozenArena<A>` (`freeze_arena`, `read_into_arena`), and generation-safe `Pool<T: Storable>`/`Id<T>`. |
+| `std.alloc` | General-purpose allocation API: `AllocError`, `Layout`, `layout_of<T>`, `layout_array<T>`, `Block`, the `RawAllocator` trait (`unsafe fn alloc`/`dealloc`/`alloc_zeroed`/`realloc`), `Global`, `System`, `Capped<A>`, `Stats`, `Tracking<A>`, `Bump<A>`, `OwnedBuf<A>` (`as_bytes`, `io.Write`), `Span`, `Arena<A>`/`FrozenArena<A>` (`freeze_arena`, `read_into_arena`), and SoA-backed generation-safe `Pool<T: Storable>`/`Id<T>` (`with_capacity`, `reserve`, `capacity`, `at`/`at_mut`, `get`/`get_mut`, `with_pair_mut`, `values`, `for_each`/`for_each_mut`). |
 | `std.net` | Capability-gated TCP and UDP for IPv4/IPv6 (`TcpStream` implements `io.Read` and `io.Write`; `TcpListener`, `TcpStream`, and `UdpSocket` implement `Sendable`), `IpAddr`, `SocketAddr`, `PollSet`, `Waker` (`Sendable`), `StreamSet`, and `resolve`. |
 | `sys` / `std.sys` | Native OS files (macOS, iOS, Linux, Android, Windows), arguments, byte output, UTF-8 decoding, clock, `sleep_ms`, process ID, `Metadata` (including `is_symlink`, `mode`, `uid`, `gid`, `nlink`, `dev`, `ino`, `mtime`), `IoError` (`Display`/`Eq`/`Hash`, including `Interrupted`, `NoSpace`, `UnexpectedEof`, `WriteZero`, `would_block`, `is_would_block`), `FileKind`, `Status`, low-level FD (`fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_poll_ptr`/`fd_set_nonblocking`), and the `unsafe` primitives `memory_copy`, `memory_equal`, `memory_zero`, `pool_alloc_try`, `pool_free`, `atomic_*_i64`, `atomic_*_u32`, `atomic_fence`, `icache_invalidate`, `fp_get_*`/`fp_set_*` (`FpRounding`), `envp`, and `linux_syscall`; see [sys](sys.md). |
 | `std.random` | Random bytes from the operating system. `bytes(count)` creates a buffer and `fill(&mut buffer)` fills an existing one. Both return a `Result` with `sys.IoError`. |
@@ -313,7 +315,7 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | `std.dl` | Resource-safe dynamic loading of system libraries (`Library`, `LoadMode`) and unified symbol and proc lookup (`ProcResolver`, `ProcChain`, `load_required_symbols`, `load_optional_symbols`); see [FFI](ffi.md). |
 | `std.fs` | Delegated read/write/directory handles with `impl` (`ReadFile::grant`/`.read`/`.open`, `WriteFile::grant`/`.write`/`.create`/`.open_append`, `ReadDir::grant`/`.resolve_read`/`.list`), streaming `@resource(dispose)` handles (`OpenOptions` with `set_nofollow`, `FileReader`, `FileWriter`, `File` with `io.Read`/`io.Write`/`io.Seek`, `Sendable`), and filesystem helpers (`cwd`, `realpath`, `mkdir_all`, `temp_dir`, `temp_file`, `list_dir`, `remove_all`, `symlink`, `hard_link`, `is_symlink`, `metadata`, `lstat`, `chmod`, `sync_dir`, `write_private_atomic`, `write_private_text_atomic`). See [filesystem capabilities](ffi.md). |
 | `std.process` | Capability-gated process execution (`capability process`): `Command::new` / `.exec` / `.spawn` / `.add_arg`, `Output::succeeded` / `.stdout_text`, `Executable::grant` / `.exec` / `.run` / `.spawn`, `Child` (`.wait`, `.try_wait`, `.read_stdout`, `.write_stdin`, `.take_stdin`, `.take_stdout`, `.take_stderr`, `.terminate`, `.kill`), the stream handles `ChildStdin`/`ChildStdout`/`ChildStderr`, `ChildSet::new`, and module functions and environment/host queries (`env`, `host_os`, `host_arch`, `host_target`, `host_cpus`). On Linux it runs via direct syscalls (`sys.linux_syscall`) and startup `envp` (`sys.envp`) completely without `libc` or `libdl` (static ELF). |
-| `packages/http`, `packages/http_client`, `packages/sqlite`, `packages/cli`, `packages/log`, `packages/zlib` | Standalone ecosystem packages in the repo's `packages/`: HTTP/1.1 keep-alive server & web primitives, TLS HTTP client, SQLite bindings, capability-free CLI parser (`cli.App`/`Command`/`parse`/`parse_argv`/`render_help`), structured logging to any `io.Write` (`log.Logger`, `Text`/`Json`, `Field`), and capability-free zlib decompression (`zlib.decompress`). |
+| `packages/http`, `packages/http_client`, `packages/sqlite`, `packages/cli`, `packages/log`, `packages/zlib` | Standalone ecosystem packages in the repo's `packages/`: HTTP/1.1 keep-alive server (`serve`, `serve_fn`, `serve_fn_with_cancel`, `serve_fn_with_config`, `Handler`, `StreamHandler`) & web primitives, TLS HTTP client, SQLite bindings, capability-free CLI parser (`cli.App`/`Command`/`parse`/`parse_argv`/`render_help`), structured logging to any `io.Write` (`log.Logger`, `Text`/`Json`, `Field`), and capability-free zlib decompression (`zlib.decompress`). |
 
 In `std.bytes`, `u16_le` and `u16_be` return an `i32` that holds the full
 unsigned 16-bit value. The corresponding `u32` readers return `i64`.
@@ -597,7 +599,39 @@ fn main() {
 
 `std.alloc` provides an explicit allocation layer on top of `Layout`, `layout_of<T>()`, `layout_array<T>(count)`, `Block`, `AllocError` (`InvalidLayout`, `OutOfMemory`, `LimitExceeded`, `Unsupported`), and the `RawAllocator` trait with the `unsafe fn` methods `alloc` and `dealloc`, plus the default methods `alloc_zeroed` and `realloc`. Built-in allocators include `Global` (on top of `sys.pool_alloc_try` / `sys.pool_free` without traps), `System` (OS pages via `mmap`/`munmap` on macOS and Linux, `.Unsupported` on Windows, and `Global` as fallback in Wasm), `Capped<A>`, `Tracking<A>` (which collects `Stats`), and `Bump<A>` (`@resource(dispose)` bump allocator with LIFO reclamation, `.reset()`, `.release()`, and automatic `dispose(&mut self)`).
 
-For typed and borrow-checked memory, there are also three `@resource(dispose)` structures: `OwnedBuf<A>` (growing byte buffer with `.as_bytes()`, `io.Write`, and `into_allocator`/`buf_into_allocator`), `Arena<A>` and `FrozenArena<A>` with stable `Span` indices (`push_bytes`, `push_str`, `alloc_zeroed`, `read_into_arena`, `freeze_arena`), and the opaque struct `Pool<T: Storable>` / `Id<T>` (`Default`, and `Sendable` when `T: Sendable`).
+For typed and borrow-checked memory, there are also three structures: `OwnedBuf<A>` (`@resource(dispose)` growing byte buffer with `.as_bytes()`, `io.Write`, and `into_allocator`/`buf_into_allocator`), `Arena<A>` and `FrozenArena<A>` (`@resource(dispose)` chunked byte arenas with stable `Span` indices, `push_bytes`, `push_str`, `alloc_zeroed`, `read_into_arena`, `freeze_arena`), and the opaque SoA-backed generational pool `Pool<T: Storable>` / `Id<T>` (`Default`, conditional `Sendable` and `Sync`).
+
+`Pool<T>` stores live values in a contiguous `[]T` column separate from its slot-mapping and generation arrays, providing O(1) `insert`, `remove` (swap-remove), `contains`, `at`/`at_mut`, fallible `get`/`get_mut`, disjoint two-element mutation via `with_pair_mut(a, b, f)` (returning `false` if `a == b` or either handle is stale), direct contiguous slice access via `values() -> &[]T from self`, `with_capacity`/`reserve`/`capacity`, `clear`, and `for_each`/`for_each_mut`.
+
+## Data-oriented containers
+
+Consistent with Dunder's data-oriented design (no vtables, no `dyn Trait`, no OOP inheritance hierarchies — favoring flat contiguous arrays, tagged `enum`s, explicit function values, and static generic dispatch), `std.sparse` provides two dense-storage primitives alongside `std.alloc.Pool<T>`:
+
+- **`SparseSet<T>` (`where T: Storable`)**: pairs contiguous `dense_ids: []u32` and `dense_vals: []T` columns with an O(1) sparse index table (`[]i32`). Supports `new`, `with_capacity(cap)`, `len`, `is_empty`, `capacity`, `reserve(additional)`, `clear` (O(`len`), touching only active sparse slots), `contains(id)`, `insert(id, move value) -> Option<T>` (replacing existing entries and returning the previous value), O(1) swap-remove `remove(id) -> Option<T>`, `at`/`at_mut`, `get`/`get_mut`, contiguous read views `ids() -> &[]u32 from self` and `values() -> &[]T from self`, and `for_each`/`for_each_mut`. Implements `Default`, conditional `Sendable`, and conditional `Sync`, and supports `@resource(dispose)` elements.
+- **`BitSet`**: packs boolean flags in contiguous 64-bit words (`[]u64`). Supports `new`, `with_capacity(bits)`, `len` (logical bit span), `is_empty` (true when no bits are set), `clear`, `set(idx)`, `clear_bit(idx)`, `test(idx)`, `toggle(idx) -> bool`, hardware-accelerated `count_ones()`, word-skipping `next_set(from) -> i32` (`-1` when none remain), in-place set algebra (`union_with`, `intersect_with`, `difference_with`), and read-only `words() -> &[]u64 from self`. Implements `Default`, `Eq`, `Sendable`, and `Sync`.
+
+```dunder
+import std.sparse as sparse
+
+fn main() {
+    mut positions := sparse.SparseSet<i32>::with_capacity(8)
+    _ := positions.insert(u32(10), 100)
+    _ := positions.insert(u32(42), 250)
+    _ := positions.remove(u32(10))
+    assert(positions.ids().len == 1 && positions.values()[0] == 250)
+
+    mut active := sparse.BitSet::with_capacity(128)
+    active.set(4)
+    active.set(70)
+    mut idx := active.next_set(0)
+    mut count := 0
+    while idx >= 0 {
+        count += 1
+        idx = active.next_set(idx + 1)
+    }
+    assert(count == active.count_ones() && count == 2)
+}
+```
 
 ## Storage and verification
 

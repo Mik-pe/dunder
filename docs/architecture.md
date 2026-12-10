@@ -52,6 +52,30 @@ A value has a statically known type and layout. The language includes fixed-widt
 
 Ordinary integer arithmetic checks for overflow. Methods such as `wrapping_add` provide explicit wrapping arithmetic for hashing and the like. Out-of-bounds indices and division by zero must have defined behavior. The same program has the same safety rules in all build profiles. If the compiler proves an index is within bounds, it may remove the check.
 
+### Data-oriented design (no vtables, no OOP hierarchies)
+
+Dunder is intentionally **data-oriented**: the language omits `dyn Trait`
+runtime trait objects, hidden vtable pointers, and object-oriented class or
+inheritance hierarchies. Polymorphism and extensibility are expressed with
+statically known layouts and visible dispatch cost:
+
+- **Flat contiguous storage**: `[]T`, `[T; N]`, SoA-backed generational
+  `std.alloc.Pool<T>` / `Id<T>` (exposing a contiguous `values()` slice),
+  `std.sparse.SparseSet<T>` (contiguous `ids()` and `values()` columns with O(1)
+  sparse lookup and swap-remove), `std.sparse.BitSet`, `Arena<A>` /
+  `FrozenArena<A>`, lexical `region` scratch arenas, and `std.simd` 128-bit
+  vectors keep hot data packed in cache-friendly arrays rather than scattered
+  behind per-object heap pointers.
+- **Closed polymorphism with tagged `enum`s**: variant data lives inline on the
+  stack or in contiguous arrays and dispatches through exhaustive `match`
+  without heap allocation or indirect virtual calls.
+- **Static dispatch with generics and traits**: generic functions and types
+  (`where T: Trait`) monomorphize directly to concrete machine code.
+- **Explicit function values and borrowing structs**: when runtime selection is
+  wanted, pass a plain function pointer (`fn(...)`, which is `Copy + Sendable`,
+  as in `http.serve_fn`), a scoped closure (`&Fn` / `&mut FnMut`), or a
+  borrowing struct so every indirect call remains explicit in the signature.
+
 ## Memory without GC
 
 The implemented model combines **unique array buffers, value copies, lexical
