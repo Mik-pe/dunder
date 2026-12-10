@@ -1,0 +1,265 @@
+capability filesystem, process, stdio
+
+// Fuzz campaign controller: persistent parallel worker pool, coverage retention,
+// crash deduplication, optional auto-shrinking, and summary reporting.
+
+import sys
+import .artifacts as artifacts
+import .corpus as corpus
+import .gen as gen
+import .mutate as mutate
+import .prng as prng
+import .shrink as shrink
+import .targets as targets
+import .worker as worker
+
+pub struct RunConfig {
+    self_exe: string,
+    dunder_bin: string,
+    target: string,
+    iters: i64,
+    time_secs: i64,
+    seed: u64,
+    jobs: i32,
+    corpus_dir: string,
+    out_dir: string,
+    timeout_ms: i64,
+    auto_shrink: bool,
+    quiet: bool,
+}
+
+pub struct CampaignStats {
+    target: string,
+    execs: i64,
+    elapsed_ms: i64,
+    corpus_size: i32,
+    features: i32,
+    total_crashes: i32,
+    unique_crashes: i32,
+}
+
+fn generate_input(target: string, corp: &corpus.Corpus, rng: &mut prng.Rng, iter: i64) -> []u8 {
+    // First pass: replay initial corpus seeds verbatim so seed regressions surface immediately
+    if iter < i64(corp.len()) && target != "diff" {
+        return corp.entries[i32(iter)].clone()
+    }
+    if target == "diff" {
+        // Grammar-generated valid programs (80%) + mutations of generated/corpus programs (20%)
+        if rng.chance(4, 5) || corp.len() == 0 {
+            return corpus.str_to_bytes(gen.gen_diff_program(&mut rng))
+        }
+        base := corp.pick(&mut rng)
+        return mutate.mutate(&base, &corp, true, &mut rng)
+    }
+    if target == "ssa" {
+        // Mix grammar-generated valid programs (55%) with mutated corpus inputs (45%)
+        if rng.chance(11, 20) {
+            return corpus.str_to_bytes(gen.gen_compiler_program(&mut rng))
+        }
+        base := corp.pick(&mut rng)
+        return mutate.mutate(&base, &corp, true, &mut rng)
+    }
+    if target == "frontend" || target == "fmt" {
+        // Mix grammar-generated programs (25%) with mutated corpus inputs (75%)
+        if rng.chance(1, 4) {
+            return corpus.str_to_bytes(gen.gen_compiler_program(&mut rng))
+        }
+        base := corp.pick(&mut rng)
+        return mutate.mutate(&base, &corp, true, &mut rng)
+    }
+    is_ddr := targets.target_is_ddr(target)
+    if is_ddr && rng.chance(1, 8) {
+        return corpus.str_to_bytes(gen.gen_compiler_program(&mut rng))
+    }
+    base := corp.pick(&mut rng)
+    mutate.mutate(&base, &corp, is_ddr, &mut rng)
+}
+
+fn handle_exec_result(
+    cfg: &RunConfig,
+    corp: &mut corpus.Corpus,
+    store: &mut artifacts.ArtifactStore,
+    input: &[]u8,
+    iter: i64,
+    res: &worker.ExecResult,
+    total_crashes: &mut i32,
+) {
+    if res.status == .Ok {
+        _ := corp.observe_features(&input, &res.features)
+        return
+    }
+    if res.status == .WorkerError {
+        if !cfg.quiet {
+            eprint(f"[fuzz:{cfg.target}] worker error at iter {iter}: {res.detail}")
+        }
+        return
+    }
+    total_crashes += 1
+    sig := if res.signature != "" { res.signature.clone() } else { cfg.target + ":" + worker.exec_status_name(res.status) }
+    if store.is_duplicate(cfg.target.clone(), sig.clone()) {
+        return
+    }
+    mut saved := input.clone()
+    mut shrunk := false
+    mut final_res := worker.ExecResult {
+        status: res.status,
+        exit_code: res.exit_code,
+        signal: res.signal,
+        signature: res.signature.clone(),
+        detail: res.detail.clone(),
+        stderr_text: res.stderr_text.clone(),
+        features: [],
+    }
+    if cfg.auto_shrink && input.len > 1 {
+        mut sw := worker.WorkerSlot::new(
+            cfg.self_exe.clone(), cfg.target.clone(), cfg.dunder_bin.clone(), cfg.timeout_ms,
+        )
+        sr := shrink.shrink_input(&mut sw, &input, targets.target_is_ddr(cfg.target.clone()), 250)
+        sw.stop()
+        if sr.reproduced && sr.minimized.len <= saved.len {
+            saved = move sr.minimized
+            final_res = move sr.final_exec
+            shrunk = true
+        }
+    }
+    match store.record(cfg.target.clone(), &final_res, &saved, input.len, cfg.seed, iter, shrunk) {
+        .Some(cs) => {
+            if !cfg.quiet {
+                shrink_note := if shrunk { f" (shrunk {cs.raw_len}B -> {cs.saved_len}B)" } else { f" ({cs.saved_len}B)" }
+                print(f"[CRASH] target={cs.target} status={cs.status} sig={cs.signature}{shrink_note} -> {cs.artifact_path}")
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn run_campaign(cfg: &RunConfig, store: &mut artifacts.ArtifactStore) -> CampaignStats {
+    mut corp := corpus.load_for_target(cfg.target.clone(), cfg.corpus_dir.clone())
+    mut rng := prng.Rng::from_seed(cfg.seed)
+    n_jobs := if cfg.jobs < 1 { 1 } else if cfg.jobs > 32 { 32 } else { cfg.jobs }
+
+    mut max_iters := cfg.iters
+    if max_iters <= 0 && cfg.time_secs <= 0 {
+        // Default iteration count if neither --iters nor --time specified
+        max_iters = if cfg.target == "diff" { 50 } else if cfg.target == "ssa" { 400 } else { 2000 }
+    }
+
+    t_start := sys.now_ms()
+    deadline_ms := if cfg.time_secs > 0 { t_start + cfg.time_secs * 1000 } else { 0 }
+
+    mut dispatched: i64 = 0
+    mut completed: i64 = 0
+    mut total_crashes := 0
+    mut last_report := t_start
+
+    // Single-worker fast path (zero poll overhead)
+    if n_jobs == 1 {
+        mut w := worker.WorkerSlot::new(
+            cfg.self_exe.clone(), cfg.target.clone(), cfg.dunder_bin.clone(), cfg.timeout_ms,
+        )
+        while true {
+            if max_iters > 0 && completed >= max_iters { break }
+            if deadline_ms > 0 && sys.now_ms() >= deadline_ms { break }
+            inp := generate_input(cfg.target.clone(), &corp, &mut rng, dispatched)
+            cur_iter := dispatched
+            dispatched += 1
+            res := w.exec_sync(&inp, cur_iter, cfg.seed)
+            completed += 1
+            handle_exec_result(&cfg, &mut corp, &mut store, &inp, cur_iter, &res, &mut total_crashes)
+
+            now := sys.now_ms()
+            if !cfg.quiet && now - last_report >= 5000 {
+                el := now - t_start
+                eps := if el > 0 { (completed * 1000) / el } else { completed }
+                print(f"[fuzz:{cfg.target}] iters={completed} exec/s={eps} corpus={corp.len()} feats={corp.feature_count()} crashes={store.unique_count()}")
+                last_report = now
+            }
+        }
+        w.stop()
+    } else {
+        // Multi-worker parallel pool managed via non-blocking poll loop
+        mut pool: []worker.WorkerSlot = []
+        for _ in 0..n_jobs {
+            pool.push(worker.WorkerSlot::new(
+                cfg.self_exe.clone(), cfg.target.clone(), cfg.dunder_bin.clone(), cfg.timeout_ms,
+                ))
+        }
+        while true {
+            time_up := deadline_ms > 0 && sys.now_ms() >= deadline_ms
+            can_dispatch := !time_up && (max_iters <= 0 || dispatched < max_iters)
+
+            mut busy_count := 0
+            for wi in 0..pool.len {
+                if !pool[wi].is_busy() && can_dispatch && (max_iters <= 0 || dispatched < max_iters) {
+                    inp := generate_input(cfg.target.clone(), &corp, &mut rng, dispatched)
+                    cur_iter := dispatched
+                    dispatched += 1
+                    match pool[wi].send(&inp, cur_iter, cfg.seed) {
+                        .Ok => { busy_count += 1 },
+                        .Err(msg) => {
+                            if !cfg.quiet { eprint(f"[fuzz:{cfg.target}] worker #{wi} send failed: {msg}") }
+                        },
+                    }
+                } else if pool[wi].is_busy() {
+                    busy_count += 1
+                }
+            }
+
+            if busy_count == 0 { break }
+
+            mut any_done := false
+            for wi in 0..pool.len {
+                if !pool[wi].is_busy() { continue }
+                match pool[wi].poll(0) {
+                    .Some(res) => {
+                        any_done = true
+                        completed += 1
+                        inp_copy := pool[wi].cur_input.clone()
+                        it := pool[wi].cur_iter
+                        handle_exec_result(&cfg, &mut corp, &mut store, &inp_copy, it, &res, &mut total_crashes)
+                    },
+                    .None => {},
+                }
+            }
+            if !any_done {
+                // Block briefly on the first busy worker's stdout via OS poll() so we wake
+                // immediately on pipe readiness without wasting 1ms in sleep_ms.
+                for wi in 0..pool.len {
+                    if !pool[wi].is_busy() { continue }
+                    match pool[wi].poll(2) {
+                        .Some(res) => {
+                            completed += 1
+                            inp_copy := pool[wi].cur_input.clone()
+                            it := pool[wi].cur_iter
+                            handle_exec_result(&cfg, &mut corp, &mut store, &inp_copy, it, &res, &mut total_crashes)
+                        },
+                        .None => {},
+                    }
+                    break
+                }
+            }
+
+            now := sys.now_ms()
+            if !cfg.quiet && now - last_report >= 5000 {
+                el := now - t_start
+                eps := if el > 0 { (completed * 1000) / el } else { completed }
+                print(f"[fuzz:{cfg.target}] iters={completed} exec/s={eps} corpus={corp.len()} feats={corp.feature_count()} crashes={store.unique_count()}")
+                last_report = now
+            }
+        }
+        for wi in 0..pool.len {
+            pool[wi].stop()
+        }
+    }
+
+    elapsed := sys.now_ms() - t_start
+    CampaignStats {
+        target: cfg.target.clone(),
+        execs: completed,
+        elapsed_ms: if elapsed > 0 { elapsed } else { 1 },
+        corpus_size: corp.len(),
+        features: corp.feature_count(),
+        total_crashes: total_crashes,
+        unique_crashes: store.unique_count(),
+    }
+}

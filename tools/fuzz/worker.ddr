@@ -1,0 +1,537 @@
+capability filesystem, process, stdio
+
+// Persistent process-isolated worker pool with length-prefixed stdin/stdout IPC.
+
+import std.bytes as bytes
+import std.fs as fs
+import std.io as io
+import std.process as process
+import std.text as text
+import std.wire as wire
+import sys
+import .targets as targets
+
+pub const MAX_WIRE_INPUT: i32 = 65536
+pub const WORKER_RECYCLE_EXECS: i32 = 4000
+const SHUTDOWN_LEN: u32 = 4294967295 // 0xFFFFFFFF
+
+// Magic 8-byte frame prefix: "DFUZRESP"
+fn push_magic(out: &mut []u8) {
+    out.push(b'D'); out.push(b'F'); out.push(b'U'); out.push(b'Z')
+    out.push(b'R'); out.push(b'E'); out.push(b'S'); out.push(b'P')
+}
+
+fn find_magic(buf: &[]u8) -> i32 {
+    if buf.len < 8 { return -1 }
+    lim := buf.len - 7
+    for i in 0..lim {
+        if buf[i] == b'D' && buf[i + 1] == b'F' && buf[i + 2] == b'U' && buf[i + 3] == b'Z' &&
+        buf[i + 4] == b'R' && buf[i + 5] == b'E' && buf[i + 6] == b'S' && buf[i + 7] == b'P' {
+            return i
+        }
+    }
+    -1
+}
+
+// -------------------------------------------------------------------------
+// Child worker loop (runs inside `dunder-fuzz --worker --target <name>`)
+// -------------------------------------------------------------------------
+pub fn run_worker_loop(target: string, dunder_bin: string) -> i32 {
+    if !targets.is_valid_target(target) {
+        eprint("dunder-fuzz worker: unknown target: " + target)
+        return 2
+    }
+    mut work_dir := ""
+    if target == "diff" {
+        td := fs.temp_dir("dunder-fuzz-diff-")
+        if !td.ok {
+            eprint("dunder-fuzz worker: failed to create temp dir")
+            return 2
+        }
+        work_dir = td.value
+    }
+    defer {
+        if work_dir != "" { _ := fs.remove_all(work_dir) }
+    }
+
+    mut stdin := io.stdin()
+    mut stdout := io.stdout()
+    mut hdr: []u8 = []
+    mut payload: []u8 = []
+    mut resp: []u8 = []
+
+    while true {
+        hdr.clear()
+        match io.read_exact(&mut stdin, &mut hdr, 4) {
+            .Ok => {},
+            .Err(_) => { break },
+        }
+        raw_len := u32(bytes.u32_le(&hdr, 0))
+        if raw_len == SHUTDOWN_LEN { break }
+        if raw_len > u32(MAX_WIRE_INPUT) {
+            eprint("dunder-fuzz worker: input exceeds MAX_WIRE_INPUT")
+            return 2
+        }
+        ilen := i32(raw_len)
+        payload.clear()
+        if ilen > 0 {
+            match io.read_exact(&mut stdin, &mut payload, ilen) {
+                .Ok => {},
+                .Err(_) => { break },
+            }
+        }
+
+        res := targets.eval_target(target, &payload, dunder_bin.clone(), work_dir.clone())
+
+        resp.clear()
+        push_magic(&mut resp)
+        resp.push(if res.ok { u8(0) } else { u8(1) })
+        wire.put_u32_le(&mut resp, u32(res.features.len))
+        for i in 0..res.features.len {
+            wire.put_u64_le(&mut resp, res.features[i])
+        }
+        mut sig_b: []u8 = []
+        bytes.append_utf8(&mut sig_b, res.sig)
+        wire.put_u32_le(&mut resp, u32(sig_b.len))
+        bytes.extend(&mut resp, &sig_b)
+
+        mut det_b: []u8 = []
+        bytes.append_utf8(&mut det_b, res.detail)
+        wire.put_u32_le(&mut resp, u32(det_b.len))
+        bytes.extend(&mut resp, &det_b)
+
+        match io.write_all(&mut stdout, &resp) {
+            .Ok => {},
+            .Err(_) => { break },
+        }
+    }
+    0
+}
+
+// -------------------------------------------------------------------------
+// Controller-side persistent worker handle & protocol parser
+// -------------------------------------------------------------------------
+pub enum ExecStatus {
+    Ok,
+    OracleFail,
+    Trap,
+    Signal,
+    Timeout,
+    WorkerError,
+}
+
+pub fn exec_status_name(st: ExecStatus) -> string {
+    match st {
+        .Ok => "ok",
+        .OracleFail => "oracle",
+        .Trap => "trap",
+        .Signal => "signal",
+        .Timeout => "timeout",
+        .WorkerError => "worker_error",
+    }
+}
+
+pub struct ExecResult {
+    status: ExecStatus,
+    exit_code: i32,
+    signal: i32,
+    signature: string,
+    detail: string,
+    stderr_text: string,
+    features: []u64,
+}
+
+fn try_decode_frame(buf: &mut []u8) -> Option<ExecResult> {
+    mpos := find_magic(&buf)
+    if mpos < 0 {
+        // Keep last 7 bytes in case magic spans read boundary
+        if buf.len > 64 {
+            bytes.consume_prefix(&mut buf, buf.len - 7)
+        }
+        return .None
+    }
+    if mpos > 0 {
+        bytes.consume_prefix(&mut buf, mpos)
+    }
+    // Need at least magic(8) + status(1) + n_feats(4) = 13 bytes
+    if buf.len < 13 { return .None }
+    st_byte := buf[8]
+    n_feats := i32(bytes.u32_le(&buf, 9))
+    if n_feats < 0 || n_feats > 1024 { return .None }
+    mut off := 13 + n_feats * 8
+    if buf.len < off + 4 { return .None }
+    sig_len := i32(bytes.u32_le(&buf, off))
+    off += 4
+    if sig_len < 0 || sig_len > 65536 || buf.len < off + sig_len + 4 { return .None }
+    sig_start := off
+    off += sig_len
+    det_len := i32(bytes.u32_le(&buf, off))
+    off += 4
+    if det_len < 0 || det_len > 262144 || buf.len < off + det_len { return .None }
+    det_start := off
+    frame_end := off + det_len
+
+    mut feats: []u64 = []
+    feats.reserve(n_feats)
+    for i in 0..n_feats {
+        feats.push(bytes.u64_le(&buf, 13 + i * 8))
+    }
+    sig := if sig_len > 0 {
+        bytes.decode_range(&buf, sig_start, sig_start + sig_len).unwrap_or_default()
+    } else { "" }
+    det := if det_len > 0 {
+        bytes.decode_range(&buf, det_start, det_start + det_len).unwrap_or_default()
+    } else { "" }
+    bytes.consume_prefix(&mut buf, frame_end)
+
+    st := if st_byte == 0 { ExecStatus.Ok } else { ExecStatus.OracleFail }
+    .Some(ExecResult {
+        status: st,
+        exit_code: 0,
+        signal: 0,
+        signature: sig,
+        detail: det,
+        stderr_text: "",
+        features: move feats,
+    })
+}
+
+fn trap_code_desc(code: i32) -> string {
+    if code == 101 { return "integer overflow or out-of-range cast" }
+    if code == 102 { return "integer division or remainder by zero" }
+    if code == 103 { return "index/slice out of bounds or empty pop" }
+    if code == 104 { return "failed assert" }
+    if code == 105 { return "unwrap/expect failure or panic" }
+    if code == 106 { return "invalid UTF-8 boundary or unreachable" }
+    if code == 107 { return "invalid float-to-integer conversion" }
+    if code == 108 { return "invalid closed enum discriminant" }
+    if code == 109 { return "out of memory / allocation failure" }
+    if code >= 110 && code <= 112 { return "runtime memory/RC sentinel trap" }
+    "unexpected exit"
+}
+
+fn first_stderr_line(s: string) -> string {
+    trimmed := text.trim(s)
+    if trimmed.len == 0 { return "" }
+    mut end := trimmed.len
+    for i in 0..trimmed.len {
+        if trimmed[i] == b'\n' || trimmed[i] == b'\r' { end = i; break }
+    }
+    if end > 96 {
+        end = 96
+        while end > 0 && trimmed[end].bit_and(192) == 128 { end -= 1 }
+    }
+    trimmed[0..end]
+}
+
+fn is_dunder_trap_code(code: i32) -> bool {
+    code >= 101 && code <= 112
+}
+
+pub struct WorkerSlot {
+    self_exe: string,
+    target: string,
+    dunder_bin: string,
+    timeout_ms: i64,
+    child: Option<process.Child>,
+    in_flight: bool,
+    cur_input: []u8,
+    cur_iter: i64,
+    cur_seed: u64,
+    deadline_ms: i64,
+    rx_buf: []u8,
+    err_buf: []u8,
+    execs_on_proc: i32,
+}
+
+impl WorkerSlot {
+    pub fn new(self_exe: string, target: string, dunder_bin: string, timeout_ms: i64) -> Self {
+        Self {
+            self_exe: self_exe.clone(),
+            target: target.clone(),
+            dunder_bin: dunder_bin.clone(),
+            timeout_ms: if timeout_ms > 0 { timeout_ms } else { 2000 },
+            child: .None,
+            in_flight: false,
+            cur_input: [],
+            cur_iter: 0,
+            cur_seed: 0,
+            deadline_ms: 0,
+            rx_buf: [],
+            err_buf: [],
+            execs_on_proc: 0,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool { self.in_flight }
+
+    pub fn ensure_spawned(&mut self) -> Result<(), string> {
+        if self.child.is_some() && self.execs_on_proc < WORKER_RECYCLE_EXECS {
+            return .Ok
+        }
+        self.stop()
+        mut args: []string = ["--worker", "--target", self.target.clone()]
+        if self.dunder_bin != "" {
+            args.push("--dunder")
+            args.push(self.dunder_bin.clone())
+        }
+        mut cmd := process.Command::new(self.self_exe.clone(), move args)
+        cmd.set_stdio(.Pipe, .Pipe, .Pipe)
+        match cmd.spawn() {
+            .Ok(ch) => {
+                self.child = .Some(move ch)
+                self.rx_buf.clear()
+                self.err_buf.clear()
+                self.execs_on_proc = 0
+                .Ok
+            },
+            .Err(e) => .Err("failed to spawn worker: " + sys.error_message(e.code())),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.in_flight = false
+        self.rx_buf.clear()
+        self.err_buf.clear()
+        match &mut self.child {
+            .Some(ch) => {
+                mut bye: []u8 = []
+                wire.put_u32_le(&mut bye, SHUTDOWN_LEN)
+                _ := ch.write_stdin(&bye)
+                ch.close_stdin()
+                w := ch.wait(200)
+                if !w.exited {
+                    _ := ch.kill()
+                    _ := ch.wait(200)
+                }
+            },
+            .None => {},
+        }
+        self.child = .None
+        self.execs_on_proc = 0
+    }
+
+    fn drain_stderr_nonblock(&mut self) {
+        match &mut self.child {
+            .Some(ch) => {
+                for _ in 0..4 {
+                    if self.err_buf.len >= 8192 {
+                        mut discard: []u8 = []
+                        match ch.read_stderr(&mut discard, 4096, 0) {
+                            .Ok(n) => { if n <= 0 { break } },
+                            .Err(_) => { break },
+                        }
+                    } else {
+                        match ch.read_stderr(&mut self.err_buf, 4096, 0) {
+                            .Ok(n) => { if n <= 0 { break } },
+                            .Err(_) => { break },
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    fn classify_death(&mut self, timed_out: bool) -> ExecResult {
+        self.drain_stderr_nonblock()
+        mut code := 0
+        mut sig := 0
+        match &mut self.child {
+            .Some(ch) => {
+                if timed_out {
+                    _ := ch.kill()
+                }
+                w := ch.wait(500)
+                code = w.code
+                sig = w.signal
+                // Drain any remaining buffered stderr after exit
+                for _ in 0..4 {
+                    if self.err_buf.len >= 8192 { break }
+                    match ch.read_stderr(&mut self.err_buf, 4096, 0) {
+                        .Ok(n) => { if n <= 0 { break } },
+                        .Err(_) => { break },
+                    }
+                }
+            },
+            .None => {},
+        }
+        err_txt := bytes.decode(&self.err_buf).unwrap_or_default()
+        self.child = .None
+        self.in_flight = false
+        self.rx_buf.clear()
+        self.err_buf.clear()
+        self.execs_on_proc = 0
+
+        if timed_out {
+            return ExecResult {
+                status: .Timeout,
+                exit_code: 124,
+                signal: sig,
+                signature: f"{self.target}:timeout:{self.timeout_ms}ms",
+                detail: f"input exceeded timeout ({self.timeout_ms}ms)",
+                stderr_text: err_txt,
+                features: [],
+            }
+        }
+        if sig != 0 {
+            return ExecResult {
+                status: .Signal,
+                exit_code: code,
+                signal: sig,
+                signature: f"{self.target}:signal:{sig}",
+                detail: f"worker killed by signal {sig}",
+                stderr_text: err_txt,
+                features: [],
+            }
+        }
+        if is_dunder_trap_code(code) {
+            loc := first_stderr_line(err_txt.clone())
+            sig_str := if loc != "" { f"{self.target}:trap:{code}:{loc}" } else { f"{self.target}:trap:{code}" }
+            desc := trap_code_desc(code)
+            return ExecResult {
+                status: .Trap,
+                exit_code: code,
+                signal: 0,
+                signature: sig_str,
+                detail: f"Dunder runtime trap {code} ({desc})",
+                stderr_text: err_txt,
+                features: [],
+            }
+        }
+        loc2 := first_stderr_line(err_txt.clone())
+        sig2 := if loc2 != "" { f"{self.target}:crash-exit:{code}:{loc2}" } else { f"{self.target}:crash-exit:{code}" }
+        ExecResult {
+            status: .Trap,
+            exit_code: code,
+            signal: 0,
+            signature: sig2,
+            detail: f"worker exited unexpectedly with code {code}",
+            stderr_text: err_txt,
+            features: [],
+        }
+    }
+
+    pub fn send(&mut self, data: &[]u8, iter: i64, seed: u64) -> Result<(), string> {
+        self.ensure_spawned()?
+        mut req: []u8 = []
+        req.reserve(4 + data.len)
+        wire.put_u32_le(&mut req, u32(data.len))
+        bytes.extend(&mut req, &data)
+        self.err_buf.clear()
+        self.cur_input = data.clone()
+        self.cur_iter = iter
+        self.cur_seed = seed
+        mut wrote_ok := false
+        match &mut self.child {
+            .Some(ch) => {
+                wrote_ok = ch.write_stdin(&req).ok
+            },
+            .None => {},
+        }
+        if !wrote_ok {
+            // Worker died between jobs; respawn once and retry write
+            self.stop()
+            self.ensure_spawned()?
+            match &mut self.child {
+                .Some(ch) => {
+                    if !ch.write_stdin(&req).ok {
+                        return .Err("failed to write input to worker stdin")
+                    }
+                },
+                .None => { return .Err("worker missing after spawn") },
+            }
+        }
+        self.in_flight = true
+        self.deadline_ms = sys.now_ms() + self.timeout_ms
+        .Ok
+    }
+
+    // Poll once with up to `wait_ms` milliseconds (0 = non-blocking).
+    pub fn poll(&mut self, wait_ms: i64) -> Option<ExecResult> {
+        if !self.in_flight { return .None }
+        self.drain_stderr_nonblock()
+        match try_decode_frame(&mut self.rx_buf) {
+            .Some(mut r) => {
+                self.in_flight = false
+                self.execs_on_proc += 1
+                r.stderr_text = bytes.decode(&self.err_buf).unwrap_or_default()
+                self.err_buf.clear()
+                return .Some(r)
+            },
+            .None => {},
+        }
+
+        now := sys.now_ms()
+        if now >= self.deadline_ms {
+            return .Some(self.classify_death(true))
+        }
+        rem := self.deadline_ms - now
+        poll_slice := if wait_ms < 0 { rem } else if wait_ms < rem { wait_ms } else { rem }
+
+        mut eof := false
+        mut fatal := false
+        match &mut self.child {
+            .Some(ch) => {
+                match ch.read_stdout(&mut self.rx_buf, 65536, poll_slice) {
+                    .Ok(n) => {
+                        if n == 0 { eof = true }
+                    },
+                    .Err(e) => {
+                        if !e.is_would_block() && e != .TimedOut && e != .Interrupted {
+                            fatal = true
+                        }
+                    },
+                }
+            },
+            .None => { fatal = true },
+        }
+
+        match try_decode_frame(&mut self.rx_buf) {
+            .Some(mut r) => {
+                self.in_flight = false
+                self.execs_on_proc += 1
+                self.drain_stderr_nonblock()
+                r.stderr_text = bytes.decode(&self.err_buf).unwrap_or_default()
+                self.err_buf.clear()
+                return .Some(r)
+            },
+            .None => {},
+        }
+
+        if eof || fatal {
+            return .Some(self.classify_death(false))
+        }
+        if sys.now_ms() >= self.deadline_ms {
+            return .Some(self.classify_death(true))
+        }
+        .None
+    }
+
+    pub fn exec_sync(&mut self, data: &[]u8, iter: i64, seed: u64) -> ExecResult {
+        match self.send(&data, iter, seed) {
+            .Ok => {},
+            .Err(msg) => {
+                return ExecResult {
+                    status: .WorkerError,
+                    exit_code: -1,
+                    signal: 0,
+                    signature: "worker:spawn-error",
+                    detail: msg,
+                    stderr_text: "",
+                    features: [],
+                }
+            },
+        }
+        while true {
+            match self.poll(25) {
+                .Some(res) => { return res },
+                .None => {},
+            }
+        }
+        ExecResult {
+            status: .WorkerError, exit_code: -1, signal: 0,
+            signature: "worker:unreachable", detail: "", stderr_text: "", features: [],
+        }
+    }
+}

@@ -1,0 +1,796 @@
+capability filesystem, network, process, unsafe
+
+// High-value Dunder fuzz targets (in-memory compiler/stdlib + differential execution).
+
+import std.base64 as base64
+import std.bytes.utf8 as utf8
+import std.fs as fs
+import std.json as json
+import std.net as net
+import std.parse as parse
+import std.process as process
+import std.text as text
+import std.toml as toml
+import std.wire as wire
+import sys
+
+import ...selfhost.frontend.diagnostics as diag
+import ...selfhost.frontend.lexer as lexer
+import ...selfhost.frontend.parser as parser
+import ...selfhost.driver.fmt as fmt
+import ...selfhost.driver.modules as modules
+import ...selfhost.hir.hir_lower as hir_lower
+import ...selfhost.hir.hir_mono as hir_mono
+import ...selfhost.mir2.mir_check as mir_check
+import ...selfhost.backend.object_module as obj
+import ...selfhost.backend.ssa_driver as ssa_driver
+import ...selfhost.backend.link_inspect as link_inspect
+import ...selfhost.target as targets
+import ...packages.zlib.zlib as zlib
+import ...packages.http.http as http
+
+import .mutate as mutate
+
+pub struct TargetOutcome {
+    ok: bool,
+    sig: string,
+    detail: string,
+    features: []u64,
+}
+
+pub fn public_targets() -> []string {
+    ["lexer", "parser", "fmt", "frontend", "ssa", "stdlib", "diff"]
+}
+
+pub fn target_description(name: string) -> string {
+    if name == "lexer" { return "selfhost/frontend/lexer.scan (no trap, span bounds, no hang)" }
+    if name == "parser" { return "selfhost/frontend/parser.parse_source (no trap, span bounds, no ICE)" }
+    if name == "fmt" { return "selfhost/driver/fmt.format_source_str (idempotence + parse preservation)" }
+    if name == "frontend" { return "in-memory workspace -> HIR lower -> mono -> MIR2 check (zero ICE/trap)" }
+    if name == "ssa" { return "in-memory compile through ssa_driver with verify_ssa=true (arm64/x86_64/wasm32)" }
+    if name == "stdlib" { return "std.{json,toml,utf8,parse,base64,wire,net} + zlib + http + link_inspect" }
+    if name == "diff" { return "differential execution via dunder build --mir=on vs --mir=off" }
+    "unknown target"
+}
+
+pub fn is_valid_target(name: string) -> bool {
+    name == "lexer" || name == "parser" || name == "fmt" || name == "frontend" ||
+    name == "ssa" || name == "stdlib" || name == "diff" || name == "_selftest"
+}
+
+pub fn target_is_ddr(name: string) -> bool {
+    name != "stdlib"
+}
+
+pub fn target_ext(name: string) -> string {
+    if name == "stdlib" { return ".bin" }
+    ".ddr"
+}
+
+fn ok_outcome(move features: []u64) -> TargetOutcome {
+    TargetOutcome { ok: true, sig: "", detail: "", features: move features }
+}
+
+fn fail_outcome(move sig: string, move detail: string, move features: []u64) -> TargetOutcome {
+    TargetOutcome { ok: false, sig: move sig, detail: move detail, features: move features }
+}
+
+fn feat_tag(ns: u64, val: u64) -> u64 {
+    ns.shl(48).bit_xor(val.wrapping_mul(11400714819323198485))
+}
+
+fn bucket_i32(n: i32) -> u64 {
+    if n <= 0 { return 0 }
+    if n == 1 { return 1 }
+    if n <= 4 { return 2 }
+    if n <= 16 { return 3 }
+    if n <= 64 { return 4 }
+    if n <= 256 { return 5 }
+    6
+}
+
+fn is_ice_code(code: diag.ErrorCode) -> bool {
+    code == .E9001 || code == .E9100 || code == .E9101
+}
+
+fn find_ice(diags: &[]diag.Diagnostic) -> Option<string> {
+    for i in 0..diags.len {
+        if is_ice_code(diags[i].code) {
+            c := diag.code_str(diags[i].code)
+            return .Some(c + ": " + diags[i].message)
+        }
+    }
+    .None
+}
+
+fn ice_sig(stage: string, msg: string) -> string {
+    // Normalize `E9001: mir_verify(fn_name): <reason>` -> `E9001:<reason>` so distinct ICEs don't collapse.
+    code := if msg.len >= 5 { msg[0..5] } else { msg.clone() }
+    mut reason := ""
+    mut paren_close := -1
+    for i in 0..msg.len {
+        if i + 2 < msg.len && msg[i] == b')' && msg[i + 1] == b':' && msg[i + 2] == b' ' {
+            paren_close = i + 3
+            break
+        }
+    }
+    if paren_close > 0 && paren_close < msg.len {
+        mut end := paren_close + 48
+        if end > msg.len { end = msg.len }
+        while end > paren_close && end < msg.len && msg[end].bit_and(192) == 128 { end -= 1 }
+        reason = msg[paren_close..end]
+    } else if msg.len > 7 {
+        mut end := 55
+        if end > msg.len { end = msg.len }
+        while end > 7 && end < msg.len && msg[end].bit_and(192) == 128 { end -= 1 }
+        reason = msg[7..end]
+    }
+    if reason != "" { return f"{stage}:{code}:{reason}" }
+    f"{stage}:{code}"
+}
+
+fn diag_code_mask(diags: &[]diag.Diagnostic) -> u64 {
+    mut mask: u64 = 0
+    for i in 0..diags.len {
+        ord := diag.error_code_ord(diags[i].code)
+        if ord >= 0 && ord < 63 {
+            mask = mask.bit_or(u64(1).shl(ord))
+        }
+    }
+    mask
+}
+
+// -------------------------------------------------------------------------
+// 1. Lexer target
+// -------------------------------------------------------------------------
+fn eval_lexer(data: &[]u8) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    toks := lexer.scan(src.as_str())
+    mut feats: []u64 = []
+    mut kind_mask: u64 = 0
+    mut prev_start := -1
+    for i in 0..toks.tokens.len {
+        tk := &toks.tokens[i]
+        if tk.start < 0 || tk.end < tk.start || tk.end > src.len {
+            return fail_outcome(
+                "lexer:span-oob",
+                f"token #{i} span [{tk.start}..{tk.end}] out of bounds for len={src.len}",
+                move feats,
+            )
+        }
+        if tk.start < prev_start {
+            return fail_outcome(
+                "lexer:span-nonmonotonic",
+                f"token #{i} start {tk.start} < prev start {prev_start}",
+                move feats,
+            )
+        }
+        prev_start = tk.start
+        // Lightweight feature bit per token kind string hash
+        ks := lexer.kind_str(tk.kind)
+        bit := i32(ks.hash().bit_and(63))
+        kind_mask = kind_mask.bit_or(u64(1).shl(bit))
+    }
+    if toks.ok && toks.tokens.len == 0 {
+        return fail_outcome("lexer:empty-tokens", "lexer.scan returned ok=true with 0 tokens", move feats)
+    }
+    feats.push(feat_tag(1, kind_mask))
+    feats.push(feat_tag(2, (if toks.ok { u64(1) } else { u64(0) }).shl(8).bit_or(bucket_i32(toks.tokens.len))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 2. Parser target
+// -------------------------------------------------------------------------
+fn check_span_bounds(start: i32, end: i32, src_len: i32) -> bool {
+    start >= 0 && end >= start && end <= src_len
+}
+
+fn eval_parser(data: &[]u8) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    unit := parser.parse_source("fuzz.ddr", src.as_str())
+    m := &unit.module
+    mut feats: []u64 = []
+    match find_ice(&m.diagnostics) {
+        .Some(msg) => { return fail_outcome("parser:ice", msg, move feats) },
+        .None => {},
+    }
+    for i in 0..m.items.len {
+        sp := m.items[i].span
+        if !check_span_bounds(sp.start, sp.end, src.len) {
+            return fail_outcome(
+                "parser:item-span-oob",
+                f"item #{i} span [{sp.start}..{sp.end}] out of bounds for len={src.len}",
+                move feats,
+            )
+        }
+    }
+    for i in 0..m.stmts.len {
+        sp := m.stmts[i].span
+        if !check_span_bounds(sp.start, sp.end, src.len) {
+            return fail_outcome(
+                "parser:stmt-span-oob",
+                f"stmt #{i} span [{sp.start}..{sp.end}] out of bounds for len={src.len}",
+                move feats,
+            )
+        }
+    }
+    for i in 0..m.exprs.len {
+        sp := m.exprs[i].span
+        if !check_span_bounds(sp.start, sp.end, src.len) {
+            return fail_outcome(
+                "parser:expr-span-oob",
+                f"expr #{i} span [{sp.start}..{sp.end}] out of bounds for len={src.len}",
+                move feats,
+            )
+        }
+    }
+    for i in 0..m.diagnostics.len {
+        d := &m.diagnostics[i]
+        if !check_span_bounds(d.start, d.end, src.len) {
+            return fail_outcome(
+                "parser:diag-span-oob",
+                f"diag #{i} span [{d.start}..{d.end}] out of bounds for len={src.len}",
+                move feats,
+            )
+        }
+    }
+    feats.push(feat_tag(10, diag_code_mask(&m.diagnostics)))
+    feats.push(feat_tag(11,
+        (if m.ok { u64(1) } else { u64(0) }).shl(16)
+            .bit_or(bucket_i32(m.items.len).shl(8))
+            .bit_or(bucket_i32(m.exprs.len))
+        ))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 3. Formatter target (idempotence + parse preservation)
+// -------------------------------------------------------------------------
+fn eval_fmt(data: &[]u8) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    u1 := parser.parse_source("fuzz.ddr", src.as_str())
+    src_parses_clean := u1.module.ok && u1.module.diagnostics.len == 0
+    r1 := fmt.format_source_str("fuzz.ddr", src.as_str())
+    mut feats: []u64 = []
+    feats.push(feat_tag(20,
+        (if src_parses_clean { u64(1) } else { u64(0) })
+            .bit_or((if r1.ok { u64(2) } else { u64(0) }))
+            .bit_or((if r1.ok && r1.text != src { u64(4) } else { u64(0) }))
+            .bit_or(bucket_i32(r1.text.len).shl(8))
+        ))
+    if !r1.ok {
+        return ok_outcome(move feats)
+    }
+    // Idempotence oracle: fmt(fmt(s)) == fmt(s)
+    r2 := fmt.format_source_str("fuzz.ddr", r1.text.as_str())
+    if !r2.ok {
+        return fail_outcome(
+            "fmt:second-pass-error",
+            "fmt(s) succeeded, but fmt(fmt(s)) failed: " + r2.error,
+            move feats,
+        )
+    }
+    if r2.text != r1.text {
+        return fail_outcome(
+            "fmt:non-idempotent",
+            f"fmt(fmt(s)) != fmt(s) (pass1_len={r1.text.len}, pass2_len={r2.text.len})",
+            move feats,
+        )
+    }
+    // Parse preservation oracle: valid parse stays valid after formatting
+    if src_parses_clean {
+        u2 := parser.parse_source("fuzz.ddr", r1.text.as_str())
+        if !u2.module.ok || u2.module.diagnostics.len > 0 {
+            err := if u2.module.diagnostics.len > 0 {
+                diag.code_str(u2.module.diagnostics[0].code) + ": " + u2.module.diagnostics[0].message
+            } else { "module.ok=false" }
+            return fail_outcome(
+                "fmt:broke-parse",
+                "input parsed cleanly, but formatted output failed to parse: " + err,
+                move feats,
+            )
+        }
+    }
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 4. Frontend target (in-memory workspace -> HIR lower -> mono -> MIR2 check)
+// -------------------------------------------------------------------------
+fn eval_frontend(data: &[]u8) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    files: []modules.FileContent = [modules.FileContent { path: "fuzz.ddr", content: src.clone() }]
+    imps: []modules.MemoryImport = []
+    ws := modules.make_memory_workspace(&files, &imps)
+    mut feats: []u64 = []
+    match find_ice(&ws.diagnostics) {
+        .Some(msg) => { return fail_outcome("frontend:ws-ice", msg, move feats) },
+        .None => {},
+    }
+    mut parse_err := !ws.ok
+    for mi in 0..ws.modules.len {
+        match find_ice(&ws.modules[mi].diagnostics) {
+            .Some(msg) => { return fail_outcome("frontend:parse-ice", msg, move feats) },
+            .None => {},
+        }
+        if ws.modules[mi].diagnostics.len > 0 { parse_err = true }
+    }
+    if parse_err {
+        feats.push(feat_tag(30, 1))
+        return ok_outcome(move feats)
+    }
+
+    mut prog := hir_lower.lower_workspace(&ws, targets.MACOS, 1)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("frontend:hir-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        feats.push(feat_tag(30, u64(2).shl(40).bit_or(diag_code_mask(&prog.diagnostics))))
+        return ok_outcome(move feats)
+    }
+
+    hir_mono.monomorphize(&mut prog)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("frontend:mono-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        feats.push(feat_tag(30, u64(3).shl(40).bit_or(diag_code_mask(&prog.diagnostics))))
+        return ok_outcome(move feats)
+    }
+
+    chk := mir_check.check_program(&prog)
+    match find_ice(&chk.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("frontend:mir2-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    stage := if chk.ok { u64(5) } else { u64(4) }
+    feats.push(feat_tag(30, stage.shl(40).bit_or(diag_code_mask(&chk.diagnostics))))
+    feats.push(feat_tag(31, bucket_i32(prog.fns.len).shl(8).bit_or(bucket_i32(chk.bodies.len))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 5. SSA target (frontend + ssa_driver with verify_ssa=true across targets)
+// -------------------------------------------------------------------------
+fn run_ssa_for_target(src: string, target_kind: obj.TargetKind, tname: string, feats: &mut []u64) -> Option<(string, string)> {
+    platform := obj.target_to_platform(target_kind)
+    files: []modules.FileContent = [modules.FileContent { path: "fuzz.ddr", content: src.clone() }]
+    imps: []modules.MemoryImport = []
+    mut ws := modules.make_memory_workspace(&files, &imps)
+    match find_ice(&ws.diagnostics) {
+        .Some(msg) => { return .Some(("ssa:ws-ice:" + tname, msg)) },
+        .None => {},
+    }
+    if !ws.ok { return .None }
+    for mi in 0..ws.modules.len {
+        if ws.modules[mi].diagnostics.len > 0 { return .None }
+    }
+    mut prog := hir_lower.lower_workspace(&ws, platform, 1)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return .Some((ice_sig("ssa:hir-ice:" + tname, msg.clone()), msg)) },
+        .None => {},
+    }
+    if !prog.ok {
+        feats.push(feat_tag(40, u64(platform).shl(44).bit_or(diag_code_mask(&prog.diagnostics))))
+        return .None
+    }
+    // Check program has an entry or exported function before invoking backend
+    mut has_root := prog.entry_fn >= 0
+    if !has_root {
+        for fi in 0..prog.fns.len {
+            if prog.fns[fi].export_name != "" { has_root = true; break }
+        }
+    }
+    if !has_root {
+        feats.push(feat_tag(41, 1))
+        return .None
+    }
+    hir_mono.monomorphize(&mut prog)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return .Some((ice_sig("ssa:mono-ice:" + tname, msg.clone()), msg)) },
+        .None => {},
+    }
+    if !prog.ok { return .None }
+
+    mut chk := mir_check.check_program(&prog)
+    match find_ice(&chk.diagnostics) {
+        .Some(msg) => { return .Some((ice_sig("ssa:mir2-ice:" + tname, msg.clone()), msg)) },
+        .None => {},
+    }
+    if !chk.ok {
+        feats.push(feat_tag(42, u64(platform).shl(44).bit_or(diag_code_mask(&chk.diagnostics))))
+        return .None
+    }
+
+    mp := ssa_driver.new_mir_program_with_sources(move prog, move chk.bodies, move ws.sources)
+    mut opts := ssa_driver.default_options(target_kind)
+    opts.verify_ssa = true
+    opts.run_opt = true
+    opts.jobs = 1
+    out := ssa_driver.compile_mir_program_ssa_detailed(&mp, &mp.hir.types, &opts)
+    match find_ice(&out.diagnostics) {
+        .Some(msg) => { return .Some(("ssa:ice:" + tname, msg)) },
+        .None => {},
+    }
+    if !out.ok {
+        // Distinguish verify/lower/opt failures cleanly
+        mut kind := "compile-err"
+        if text.contains(out.error, "ssa_verify(pre-opt)") { kind = "verify-pre" }
+        else if text.contains(out.error, "ssa_verify(post-opt)") { kind = "verify-post" }
+        else if text.contains(out.error, "ssa_opt") { kind = "opt-err" }
+        else if text.contains(out.error, "ssa_lower") { kind = "lower-err" }
+        return .Some((f"ssa:{kind}:{tname}", out.error))
+    }
+    if out.image.len == 0 {
+        return .Some((f"ssa:empty-image:{tname}", "ssa_driver returned ok=true with 0-byte image"))
+    }
+    feats.push(feat_tag(45, u64(platform).shl(16).bit_or(bucket_i32(out.total_fns).shl(8)).bit_or(bucket_i32(out.image.len))))
+    .None
+}
+
+fn eval_ssa(data: &[]u8) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    mut feats: []u64 = []
+    match run_ssa_for_target(src.clone(), .Arm64Macos, "arm64", &mut feats) {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    match run_ssa_for_target(src.clone(), .X86_64Linux, "x86_64", &mut feats) {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    match run_ssa_for_target(src, .Wasm32, "wasm32", &mut feats) {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 6. Stdlib / packages / binary parser target
+// -------------------------------------------------------------------------
+fn bytes_contain_ascii(hay: &[]u8, needle: &str) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false }
+    limit := hay.len - needle.len + 1
+    for i in 0..limit {
+        mut matched := true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+fn fuzz_http_head_loopback(data: &[]u8) -> bool {
+    // Only invoke loopback TCP when input looks like an HTTP head so we don't exhaust TIME_WAIT ports.
+    if data.len < 10 || data.len > 4096 { return false }
+    if !bytes_contain_ascii(&data, "HTTP/") || !bytes_contain_ascii(&data, "\r\n") { return false }
+    mut listener := match net.TcpListener::listen_addr(net.SocketAddr::loopback_v4(u16(0)), 4) {
+        .Ok(l) => l,
+        .Err(_) => { return false },
+    }
+    addr := match listener.local_addr() {
+        .Ok(a) => a,
+        .Err(_) => { return false },
+    }
+    mut client := match net.TcpStream::connect_addr(addr) {
+        .Ok(c) => c,
+        .Err(_) => { return false },
+    }
+    server := match listener.accept() {
+        .Ok(s) => s,
+        .Err(_) => { return false },
+    }
+    _ := client.write_all(&data)
+    _ := client.shutdown_write()
+    req := http.read_head(&server, 50)
+    if req.ok() {
+        _ := http.parse_cookies(&req)
+        _ := http.parse_bearer(&req)
+        _ := http.parse_basic(&req)
+        _ := http.connection_wants_close(&req)
+    }
+    _ := client.close()
+    _ := listener.close()
+    req.ok()
+}
+
+fn eval_stdlib(data: &[]u8) -> TargetOutcome {
+    mut feats: []u64 = []
+    mut ok_mask: u64 = 0
+
+    // 1. std.bytes.utf8 + validate/decode agreement oracle
+    v_utf8 := utf8.validate_range(&data, 0, data.len)
+    d_utf8 := utf8.decode(&data)
+    if v_utf8 != d_utf8.is_ok() {
+        return fail_outcome(
+            "stdlib:utf8-mismatch",
+            f"utf8.validate_range={v_utf8} disagreed with utf8.decode.is_ok={d_utf8.is_ok()}",
+            move feats,
+        )
+    }
+    _ := utf8.decode_prefix(&data)
+    if v_utf8 { ok_mask = ok_mask.bit_or(1) }
+
+    // 2. std.json (raw bytes)
+    jdoc := json.Doc::parse_bytes(data.clone())
+    if jdoc.ok {
+        ok_mask = ok_mask.bit_or(2)
+        if jdoc.root >= 0 {
+            _ := jdoc.kind(jdoc.root)
+            _ := jdoc.node_count()
+        }
+    }
+
+    // 3. std.base64 round-trip oracle on raw bytes
+    enc_b64 := base64.encode(&data)
+    dec_rt := base64.decode(enc_b64)
+    if !dec_rt.ok || dec_rt.value.len != data.len {
+        return fail_outcome(
+            "stdlib:base64-roundtrip",
+            f"base64.decode(encode(x)) failed (ok={dec_rt.ok}, in_len={data.len}, out_len={dec_rt.value.len})",
+            move feats,
+        )
+    }
+    for i in 0..data.len {
+        if dec_rt.value[i] != data[i] {
+            return fail_outcome("stdlib:base64-roundtrip-byte", f"base64 roundtrip mismatch at byte {i}", move feats)
+        }
+    }
+
+    // 4. std.wire.Reader (exercise every decoder without trapping)
+    mut wr := wire.Reader::new()
+    _ := wr.read_u8(&data)
+    _ := wr.read_bool(&data)
+    _ := wr.read_u16_le(&data)
+    _ := wr.read_i32_le(&data)
+    _ := wr.read_u32_le(&data)
+    _ := wr.read_i64_le(&data)
+    _ := wr.read_u64_le(&data)
+    _ := wr.read_f32(&data)
+    _ := wr.read_f64(&data)
+    mut wr2 := wire.Reader::new()
+    _ := wr2.read_uvarint(&data)
+    _ := wr2.read_varint(&data)
+    _ := wr2.read_bytes(&data)
+    _ := wr2.read_str(&data)
+    if wr2.ok { ok_mask = ok_mask.bit_or(4) }
+
+    // 5. packages/zlib.decompress (capped to 64 KiB output)
+    match zlib.decompress(&data, 65536) {
+        .Ok(_) => { ok_mask = ok_mask.bit_or(8) },
+        .Err(_) => {},
+    }
+
+    // 6. selfhost/backend/link_inspect.inspect_bytes across native platforms
+    for plat in [targets.MACOS, targets.ARM64_LINUX, targets.X86_64_LINUX, targets.WINDOWS] {
+        lib := link_inspect.inspect_bytes(&data, plat)
+        if lib.ok {
+            ok_mask = ok_mask.bit_or(16)
+            _ := link_inspect.has_export(&lib, &data, "main")
+            _ := link_inspect.suggest_exports(&lib, &data, "m", 4)
+        }
+    }
+
+    // 7. packages/http form urlencoded (raw bytes) + optional loopback HTTP head
+    match http.parse_form_urlencoded(&data) {
+        .Ok(_) => { ok_mask = ok_mask.bit_or(32) },
+        .Err(_) => {},
+    }
+    if fuzz_http_head_loopback(&data) {
+        ok_mask = ok_mask.bit_or(64)
+    }
+
+    // 8. Text-based stdlib/package parsers (on valid UTF-8 or lossy view)
+    txt := match d_utf8 {
+        .Ok(s) => s,
+        .Err(_) => mutate.sanitize_utf8_lossy(&data),
+    }
+    match json.Doc::parse(txt.clone()) {
+        .Ok(_) => { ok_mask = ok_mask.bit_or(128) },
+        .Err(_) => {},
+    }
+    tres := toml.parse(txt.clone())
+    if tres.ok {
+        ok_mask = ok_mask.bit_or(256)
+        // TOML outputs JSON; verify the emitted JSON also parses cleanly without trapping!
+        if tres.json.len > 0 {
+            match json.Doc::parse(tres.json.clone()) {
+                .Ok(_) => {},
+                .Err(je) => {
+                    return fail_outcome(
+                        "stdlib:toml-invalid-json",
+                        "toml.parse succeeded but produced invalid JSON: " + je.message,
+                        move feats,
+                    )
+                },
+            }
+        }
+    }
+    if parse.Integer::parse(txt.clone()).ok { ok_mask = ok_mask.bit_or(512) }
+    if parse.Integer::hex(txt.clone()).ok { ok_mask = ok_mask.bit_or(1024) }
+    if parse.Unsigned::range(txt.clone(), 0, txt.len).ok { ok_mask = ok_mask.bit_or(2048) }
+    if parse.Float32::parse(txt.clone()).ok { ok_mask = ok_mask.bit_or(4096) }
+    if parse.Float64::parse(txt.clone()).ok { ok_mask = ok_mask.bit_or(8192) }
+    if base64.decode(txt.clone()).ok { ok_mask = ok_mask.bit_or(16384) }
+    if base64.decode_url(txt.clone()).ok { ok_mask = ok_mask.bit_or(32768) }
+    match http.parse_query(txt.clone()) {
+        .Ok(_) => { ok_mask = ok_mask.bit_or(65536) },
+        .Err(_) => {},
+    }
+    _ := http.percent_decode(txt.clone())
+    _ := http.percent_decode_bytes(txt.clone())
+    _ := http.form_decode(txt.clone())
+    _ := http.target_path(txt.clone())
+    _ := http.target_query(txt.clone())
+    _ := http.escape_html(txt.clone())
+    match net.IpAddr::parse(txt.clone()) {
+        .Ok(_) => { ok_mask = ok_mask.bit_or(131072) },
+        .Err(_) => {},
+    }
+    match net.SocketAddr::parse(txt) {
+        .Ok(_) => { ok_mask = ok_mask.bit_or(262144) },
+        .Err(_) => {},
+    }
+
+    feats.push(feat_tag(50, ok_mask))
+    feats.push(feat_tag(51, bucket_i32(data.len)))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 7. Differential execution target (`--mir=on` vs `--mir=off`)
+// -------------------------------------------------------------------------
+fn is_trap_exit(code: i32) -> bool {
+    code >= 101 && code <= 109
+}
+
+fn has_ice_text(s: string) -> bool {
+    text.contains(s, "E9001") || text.contains(s, "E9100") || text.contains(s, "E9101")
+}
+
+fn bytes_eq(a: &[]u8, b: &[]u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn run_dunder_build(dunder_bin: string, src_path: string, out_path: string, mir_flag: string) -> process.Output {
+    mut cmd := process.Command::new(dunder_bin.clone(), ["build", src_path.clone(), mir_flag.clone(), "--jobs", "1", "-o", out_path.clone()])
+    cmd.set_timeout(5000)
+    cmd.exec()
+}
+
+fn eval_diff(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome {
+    mut feats: []u64 = []
+    if dunder_bin == "" {
+        return fail_outcome("diff:no-dunder", "dunder compiler binary path not set (pass --dunder or DUNDER)", move feats)
+    }
+    src := mutate.sanitize_utf8_lossy(&data)
+    src_path := work_dir + "/prog.ddr"
+    bin_on := work_dir + "/prog_on"
+    bin_off := work_dir + "/prog_off"
+    _ := sys.remove_file(bin_on)
+    _ := sys.remove_file(bin_off)
+    w_src := sys.write_text(src_path, src)
+    if !w_src.ok {
+        return fail_outcome("diff:io-err", "failed to write temp source file", move feats)
+    }
+
+    b_on := run_dunder_build(dunder_bin.clone(), src_path.clone(), bin_on.clone(), "--mir=on")
+    b_off := run_dunder_build(dunder_bin, src_path, bin_off.clone(), "--mir=off")
+
+    on_err_txt := b_on.stderr_text() + b_on.stdout_text()
+    off_err_txt := b_off.stderr_text() + b_off.stdout_text()
+
+    if b_on.timed_out || b_off.timed_out {
+        return fail_outcome("diff:build-timeout", f"compiler timed out (mir=on:{b_on.timed_out}, mir=off:{b_off.timed_out})", move feats)
+    }
+    if b_on.signal != 0 || is_trap_exit(b_on.code) || has_ice_text(on_err_txt.clone()) {
+        return fail_outcome(
+            f"diff:build-crash-mir-on:{b_on.code}",
+            f"--mir=on compiler crash code={b_on.code} sig={b_on.signal}: {on_err_txt}",
+            move feats,
+        )
+    }
+    if b_off.signal != 0 || is_trap_exit(b_off.code) || has_ice_text(off_err_txt.clone()) {
+        return fail_outcome(
+            f"diff:build-crash-mir-off:{b_off.code}",
+            f"--mir=off compiler crash code={b_off.code} sig={b_off.signal}: {off_err_txt}",
+            move feats,
+        )
+    }
+
+    on_ok := b_on.succeeded()
+    off_ok := b_off.succeeded()
+    if on_ok != off_ok {
+        return fail_outcome(
+            "diff:compile-disagree",
+            f"--mir=on ok={on_ok} (code={b_on.code}) vs --mir=off ok={off_ok} (code={b_off.code})\non_err: {on_err_txt}\noff_err: {off_err_txt}",
+            move feats,
+        )
+    }
+    if !on_ok {
+        feats.push(feat_tag(60, 1))
+        return ok_outcome(move feats)
+    }
+
+    mut cmd_on := process.Command::new(bin_on, [])
+    cmd_on.set_timeout(1500)
+    r_on := cmd_on.exec()
+
+    mut cmd_off := process.Command::new(bin_off, [])
+    cmd_off.set_timeout(1500)
+    r_off := cmd_off.exec()
+
+    if r_on.timed_out && r_off.timed_out {
+        feats.push(feat_tag(60, 2))
+        return ok_outcome(move feats)
+    }
+    if r_on.timed_out != r_off.timed_out {
+        return fail_outcome(
+            "diff:timeout-disagree",
+            f"runtime timeout mismatch: --mir=on timed_out={r_on.timed_out} (code={r_on.code}) vs --mir=off timed_out={r_off.timed_out} (code={r_off.code})",
+            move feats,
+        )
+    }
+    if r_on.code != r_off.code || r_on.signal != r_off.signal {
+        return fail_outcome(
+            f"diff:exit-mismatch:{r_on.code}:{r_off.code}",
+            f"exit mismatch: --mir=on code={r_on.code} sig={r_on.signal} vs --mir=off code={r_off.code} sig={r_off.signal}\non_out: {r_on.stdout_text()}\noff_out: {r_off.stdout_text()}",
+            move feats,
+        )
+    }
+    if !bytes_eq(&r_on.stdout, &r_off.stdout) {
+        return fail_outcome(
+            "diff:stdout-mismatch",
+            f"stdout mismatch:\n--mir=on:  {r_on.stdout_text()}\n--mir=off: {r_off.stdout_text()}",
+            move feats,
+        )
+    }
+    if !bytes_eq(&r_on.stderr, &r_off.stderr) {
+        return fail_outcome(
+            "diff:stderr-mismatch",
+            f"stderr mismatch:\n--mir=on:  {r_on.stderr_text()}\n--mir=off: {r_off.stderr_text()}",
+            move feats,
+        )
+    }
+    feats.push(feat_tag(60, u64(3).shl(16).bit_or(u64(r_on.code.bit_and(255))).bit_or(bucket_i32(r_on.stdout.len).shl(8))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// Internal self-test target (for deterministic crash/timeout/shrink tests)
+// -------------------------------------------------------------------------
+fn eval_selftest(data: &[]u8) -> TargetOutcome {
+    s := mutate.sanitize_utf8_lossy(&data)
+    mut feats: []u64 = [feat_tag(99, bucket_i32(data.len))]
+    if text.contains(s, "TRAP_NOW") {
+        assert(false)
+    }
+    if text.contains(s, "HANG_NOW") {
+        while true { sys.sleep_ms(50) }
+    }
+    if text.contains(s, "ORACLE_FAIL") {
+        return fail_outcome("selftest:oracle", "detected ORACLE_FAIL marker", move feats)
+    }
+    ok_outcome(move feats)
+}
+
+pub fn eval_target(target: string, data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome {
+    if target == "lexer" { return eval_lexer(&data) }
+    if target == "parser" { return eval_parser(&data) }
+    if target == "fmt" { return eval_fmt(&data) }
+    if target == "frontend" { return eval_frontend(&data) }
+    if target == "ssa" { return eval_ssa(&data) }
+    if target == "stdlib" { return eval_stdlib(&data) }
+    if target == "diff" { return eval_diff(&data, dunder_bin, work_dir) }
+    if target == "_selftest" { return eval_selftest(&data) }
+    fail_outcome("unknown-target", "unknown fuzz target: " + target, [])
+}

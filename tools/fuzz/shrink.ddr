@@ -1,0 +1,329 @@
+capability filesystem, process
+
+// Built-in ddmin shrinker (line deletion -> balanced block removal -> byte/chunk ddmin)
+// reusing the persistent process-isolated worker oracle.
+
+import std.bytes as bytes
+import std.bytes.utf8 as utf8
+import .worker as worker
+
+pub struct ShrinkResult {
+    reproduced: bool,
+    original_len: i32,
+    minimized: []u8,
+    attempts: i32,
+    final_exec: worker.ExecResult,
+}
+
+fn matches_target_failure(orig: &worker.ExecResult, cand: &worker.ExecResult) -> bool {
+    if cand.status == .Ok || cand.status == .WorkerError { return false }
+    if orig.status != cand.status { return false }
+    if orig.status == .Trap && orig.exit_code != cand.exit_code { return false }
+    if orig.status == .Signal && orig.signal != cand.signal { return false }
+    if orig.signature != "" && cand.signature != "" && orig.signature != cand.signature { return false }
+    true
+}
+
+fn split_lines_bytes(data: &[]u8) -> [][]u8 {
+    mut lines: [][]u8 = []
+    mut start := 0
+    for i in 0..data.len {
+        if data[i] == b'\n' {
+            mut line: []u8 = []
+            bytes.extend_range(&mut line, &data, start, i + 1)
+            lines.push(move line)
+            start = i + 1
+        }
+    }
+    if start < data.len {
+        mut tail: []u8 = []
+        bytes.extend_range(&mut tail, &data, start, data.len)
+        lines.push(move tail)
+    }
+    lines
+}
+
+fn join_lines_excluding(lines: &[][]u8, skip_start: i32, skip_end: i32) -> []u8 {
+    mut out: []u8 = []
+    for i in 0..lines.len {
+        if i >= skip_start && i < skip_end { continue }
+        bytes.extend(&mut out, &lines[i])
+    }
+    out
+}
+
+fn join_lines_only(lines: &[][]u8, keep_start: i32, keep_end: i32) -> []u8 {
+    mut out: []u8 = []
+    for i in keep_start..keep_end {
+        bytes.extend(&mut out, &lines[i])
+    }
+    out
+}
+
+fn slice_excluding(data: &[]u8, skip_start: i32, skip_end: i32) -> []u8 {
+    mut out: []u8 = []
+    out.reserve(data.len - (skip_end - skip_start))
+    if skip_start > 0 { bytes.extend_range(&mut out, &data, 0, skip_start) }
+    if skip_end < data.len { bytes.extend_range(&mut out, &data, skip_end, data.len) }
+    out
+}
+
+fn slice_only(data: &[]u8, start: i32, end: i32) -> []u8 {
+    mut out: []u8 = []
+    if end > start {
+        out.reserve(end - start)
+        bytes.extend_range(&mut out, &data, start, end)
+    }
+    out
+}
+
+// Phase 1: ddmin over lines
+fn ddmin_lines(
+    w: &mut worker.WorkerSlot,
+    orig: &worker.ExecResult,
+    best: &mut []u8,
+    best_res: &mut worker.ExecResult,
+    attempts: &mut i32,
+    max_attempts: i32,
+) {
+    mut lines := split_lines_bytes(&best)
+    if lines.len <= 1 { return }
+    mut n := 2
+    while lines.len >= 2 && attempts < max_attempts {
+        if n > lines.len { n = lines.len }
+        chunk := (lines.len + n - 1) / n
+        mut reduced := false
+
+        // Try keeping a single chunk first (big win on large files)
+        if n > 2 || lines.len > 4 {
+            mut start := 0
+            while start < lines.len && attempts < max_attempts {
+                mut end := start + chunk
+                if end > lines.len { end = lines.len }
+                if end - start < lines.len {
+                    cand := join_lines_only(&lines, start, end)
+                    attempts += 1
+                    res := w.exec_sync(&cand, i64(attempts), 0)
+                    if matches_target_failure(&orig, &res) {
+                        best = move cand
+                        best_res = move res
+                        lines = split_lines_bytes(&best)
+                        n = 2
+                        reduced = true
+                        break
+                    }
+                }
+                start = end
+            }
+            if reduced { continue }
+        }
+
+        // Try removing each chunk
+        mut start := 0
+        while start < lines.len && attempts < max_attempts {
+            mut end := start + chunk
+            if end > lines.len { end = lines.len }
+            cand := join_lines_excluding(&lines, start, end)
+            if cand.len < best.len {
+                attempts += 1
+                res := w.exec_sync(&cand, i64(attempts), 0)
+                if matches_target_failure(&orig, &res) {
+                    best = move cand
+                    best_res = move res
+                    lines = split_lines_bytes(&best)
+                    if n > 2 { n -= 1 }
+                    reduced = true
+                    break
+                }
+            }
+            start = end
+        }
+        if !reduced {
+            if n >= lines.len { break }
+            n *= 2
+            if n > lines.len { n = lines.len }
+        }
+    }
+}
+
+fn find_matching_close(data: &[]u8, open_idx: i32, open_b: u8, close_b: u8) -> i32 {
+    mut depth := 0
+    for i in open_idx..data.len {
+        b := data[i]
+        if b == open_b { depth += 1 }
+        else if b == close_b {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    -1
+}
+
+// Phase 2: Balanced `{...}`, `(...)`, `[...]` block deletion / hollowing
+fn shrink_balanced_blocks(
+    w: &mut worker.WorkerSlot,
+    orig: &worker.ExecResult,
+    best: &mut []u8,
+    best_res: &mut worker.ExecResult,
+    attempts: &mut i32,
+    max_attempts: i32,
+) {
+    mut progress := true
+    while progress && attempts < max_attempts {
+        progress = false
+        mut i := 0
+        while i < best.len && attempts < max_attempts {
+            b := best[i]
+            mut close_b: u8 = 0
+            if b == b'{' { close_b = b'}' }
+            else if b == b'(' { close_b = b')' }
+            else if b == b'[' { close_b = b']' }
+            if close_b != 0 {
+                end := find_matching_close(&best, i, b, close_b)
+                if end > i + 1 {
+                    // 1. Try deleting the entire balanced block
+                    cand_del := slice_excluding(&best, i, end + 1)
+                    if cand_del.len < best.len {
+                        attempts += 1
+                        res := w.exec_sync(&cand_del, i64(attempts), 0)
+                        if matches_target_failure(&orig, &res) {
+                            best = move cand_del
+                            best_res = move res
+                            progress = true
+                            break
+                        }
+                    }
+                    // 2. Try hollowing interior (`{ ... }` -> `{}`)
+                    if end > i + 1 {
+                        cand_hol := slice_excluding(&best, i + 1, end)
+                        if cand_hol.len < best.len {
+                            attempts += 1
+                            res := w.exec_sync(&cand_hol, i64(attempts), 0)
+                            if matches_target_failure(&orig, &res) {
+                                best = move cand_hol
+                                best_res = move res
+                                progress = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// Phase 3: Byte/chunk ddmin
+fn ddmin_bytes(
+    w: &mut worker.WorkerSlot,
+    orig: &worker.ExecResult,
+    best: &mut []u8,
+    best_res: &mut worker.ExecResult,
+    attempts: &mut i32,
+    max_attempts: i32,
+    preserve_utf8: bool,
+) {
+    if best.len <= 1 { return }
+    mut n := 2
+    while best.len >= 2 && attempts < max_attempts {
+        if n > best.len { n = best.len }
+        chunk := (best.len + n - 1) / n
+        mut reduced := false
+
+        // Try keeping a single chunk
+        if n > 2 || best.len > 16 {
+            mut start := 0
+            while start < best.len && attempts < max_attempts {
+                mut end := start + chunk
+                if end > best.len { end = best.len }
+                if end - start < best.len {
+                    cand := slice_only(&best, start, end)
+                    if !preserve_utf8 || utf8.validate_range(&cand, 0, cand.len) {
+                        attempts += 1
+                        res := w.exec_sync(&cand, i64(attempts), 0)
+                        if matches_target_failure(&orig, &res) {
+                            best = move cand
+                            best_res = move res
+                            n = 2
+                            reduced = true
+                            break
+                        }
+                    }
+                }
+                start = end
+            }
+            if reduced { continue }
+        }
+
+        // Try deleting each chunk
+        mut start := 0
+        while start < best.len && attempts < max_attempts {
+            mut end := start + chunk
+            if end > best.len { end = best.len }
+            cand := slice_excluding(&best, start, end)
+            if cand.len < best.len && (!preserve_utf8 || utf8.validate_range(&cand, 0, cand.len)) {
+                attempts += 1
+                res := w.exec_sync(&cand, i64(attempts), 0)
+                if matches_target_failure(&orig, &res) {
+                    best = move cand
+                    best_res = move res
+                    if n > 2 { n -= 1 }
+                    reduced = true
+                    break
+                }
+            }
+            start = end
+        }
+        if !reduced {
+            if n >= best.len { break }
+            n *= 2
+            if n > best.len { n = best.len }
+        }
+    }
+}
+
+pub fn shrink_input(
+    w: &mut worker.WorkerSlot,
+    input: &[]u8,
+    is_text: bool,
+    max_attempts: i32,
+) -> ShrinkResult {
+    orig := w.exec_sync(&input, 0, 0)
+    if orig.status == .Ok || orig.status == .WorkerError {
+        return ShrinkResult {
+            reproduced: false,
+            original_len: input.len,
+            minimized: input.clone(),
+            attempts: 1,
+            final_exec: move orig,
+        }
+    }
+    mut best := input.clone()
+    mut best_res := worker.ExecResult {
+        status: orig.status,
+        exit_code: orig.exit_code,
+        signal: orig.signal,
+        signature: orig.signature.clone(),
+        detail: orig.detail.clone(),
+        stderr_text: orig.stderr_text.clone(),
+        features: [],
+    }
+    mut attempts := 1
+    budget := if max_attempts > 0 { max_attempts } else { 400 }
+    preserve_utf8 := is_text && utf8.validate_range(&best, 0, best.len)
+
+    if is_text {
+        ddmin_lines(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget)
+        shrink_balanced_blocks(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget)
+    }
+    ddmin_bytes(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget, preserve_utf8)
+
+    ShrinkResult {
+        reproduced: true,
+        original_len: input.len,
+        minimized: move best,
+        attempts: attempts,
+        final_exec: move best_res,
+    }
+}

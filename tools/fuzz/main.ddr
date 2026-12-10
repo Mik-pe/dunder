@@ -1,0 +1,412 @@
+capability filesystem, process, stdio
+
+// Dunder native fuzzing suite CLI (`dunder-fuzz`, auto-dispatched as `dunder fuzz`).
+
+import std.fs as fs
+import std.parse as parse
+import std.process as process
+import std.text as text
+import sys
+
+import .artifacts as artifacts
+import .prng as prng
+import .runner as runner
+import .shrink as shrink
+import .targets as targets
+import .worker as worker
+
+fn parent_dir(path: string) -> string {
+    mut end := path.len
+    while end > 1 && path[end - 1] == b'/' { end -= 1 }
+    mut i := end - 1
+    while i >= 0 {
+        if path[i] == b'/' {
+            if i == 0 { return "/" }
+            return path[0..i]
+        }
+        i -= 1
+    }
+    ""
+}
+
+fn resolve_self_exe() -> string {
+    arg0 := sys.arg(0)
+    rp := fs.realpath(arg0.clone())
+    if rp.ok && rp.value != "" { return rp.value }
+    arg0
+}
+
+fn resolve_dunder_bin(explicit: string, self_exe: string) -> string {
+    if explicit != "" {
+        rp := fs.realpath(explicit.clone())
+        if rp.ok && rp.value != "" { return rp.value }
+        return explicit.clone()
+    }
+    env_bin := text.trim(process.env_or("DUNDER", ""))
+    if env_bin != "" { return env_bin }
+    dir := parent_dir(self_exe)
+    if dir != "" {
+        sib := dir + "/dunder"
+        if sys.metadata(sib.clone()).is_file { return sib }
+    }
+    if sys.metadata("build/selfhost/arm64-macos/dunder").is_file {
+        rp := fs.realpath("build/selfhost/arm64-macos/dunder")
+        if rp.ok { return rp.value }
+        return "build/selfhost/arm64-macos/dunder"
+    }
+    "dunder"
+}
+
+fn parse_i64_arg(flag: string, val: string) -> Option<i64> {
+    p := parse.Integer::parse(val.clone())
+    if !p.ok {
+        eprint(f"dunder fuzz: invalid integer for {flag}: {val}")
+        return .None
+    }
+    .Some(p.value)
+}
+
+fn parse_u64_arg(flag: string, val: string) -> Option<u64> {
+    p := parse.Unsigned::range(val.clone(), 0, val.len)
+    if !p.ok {
+        eprint(f"dunder fuzz: invalid unsigned integer for {flag}: {val}")
+        return .None
+    }
+    .Some(p.value)
+}
+
+fn print_help() {
+    print("Dunder native fuzzing suite (`dunder fuzz` / `dunder-fuzz`)")
+    print("")
+    print("Usage:")
+    print("  dunder fuzz list")
+    print("  dunder fuzz run --target <name|all> [options]")
+    print("  dunder fuzz repro --target <name> <file> [--timeout-ms MS] [--dunder PATH]")
+    print("  dunder fuzz shrink --target <name> <crash_file> [-o <minimized_file>] [--timeout-ms MS] [--dunder PATH]")
+    print("")
+    print("Run options:")
+    print("  --target <name|all>   Target to fuzz (see `dunder fuzz list`)")
+    print("  --iters N             Stop after N iterations per target")
+    print("  --time SECS           Stop after SECS seconds per target")
+    print("  --seed N              Deterministic 64-bit PRNG seed (default: OS random)")
+    print("  --jobs N              Parallel persistent worker processes (default: 1)")
+    print("  --corpus DIR          Seed corpus directory (default: built-in + repo fixtures)")
+    print("  --out DIR             Crash artifact output dir (default: build/fuzz-crashes)")
+    print("  --timeout-ms MS       Per-input worker timeout in ms (default: 2000; diff: 12000)")
+    print("  --shrink              Auto-minimize newly discovered unique crashes with ddmin")
+    print("  --dunder PATH         Explicit dunder compiler binary (for `diff` target)")
+    print("  --quiet               Suppress periodic progress lines")
+}
+
+fn cmd_list() -> i32 {
+    names := targets.public_targets()
+    print("Available fuzz targets:")
+    for i in 0..names.len {
+        name := names[i].clone()
+        desc := targets.target_description(name.clone())
+        print(f"  {name} - {desc}")
+    }
+    0
+}
+
+fn cmd_worker(start_idx: i32, self_exe: string) -> i32 {
+    argc := sys.arg_count()
+    mut target := ""
+    mut dunder_arg := ""
+    mut i := start_idx
+    while i < argc {
+        a := sys.arg(i)
+        if a == "--target" && i + 1 < argc {
+            target = sys.arg(i + 1); i += 2
+        } else if a == "--dunder" && i + 1 < argc {
+            dunder_arg = sys.arg(i + 1); i += 2
+        } else {
+            i += 1
+        }
+    }
+    if target == "" {
+        eprint("dunder fuzz --worker: missing --target <name>")
+        return 2
+    }
+    dunder_bin := resolve_dunder_bin(dunder_arg, self_exe)
+    worker.run_worker_loop(target, dunder_bin)
+}
+
+fn cmd_repro(start_idx: i32, self_exe: string) -> i32 {
+    argc := sys.arg_count()
+    mut target := ""
+    mut file_path := ""
+    mut timeout_ms: i64 = 0
+    mut dunder_arg := ""
+    mut i := start_idx
+    while i < argc {
+        a := sys.arg(i)
+        if a == "--target" && i + 1 < argc {
+            target = sys.arg(i + 1); i += 2
+        } else if a == "--timeout-ms" && i + 1 < argc {
+            match parse_i64_arg("--timeout-ms", sys.arg(i + 1)) {
+                .Some(v) => { timeout_ms = v },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--dunder" && i + 1 < argc {
+            dunder_arg = sys.arg(i + 1); i += 2
+        } else if !text.starts_with(a, "-") && file_path == "" {
+            file_path = a; i += 1
+        } else {
+            eprint("dunder fuzz repro: unknown argument: " + a)
+            return 2
+        }
+    }
+    if target == "" || !targets.is_valid_target(target.clone()) {
+        eprint("dunder fuzz repro: valid --target <name> required")
+        return 2
+    }
+    if file_path == "" {
+        eprint("dunder fuzz repro: missing input file path")
+        return 2
+    }
+    raw := sys.read_u8(file_path.clone())
+    if !raw.ok {
+        eprint("dunder fuzz repro: cannot read " + file_path + ": " + sys.error_message(raw.error))
+        return 2
+    }
+    eff_timeout := if timeout_ms > 0 { timeout_ms } else if target == "diff" { 12000 } else { 3000 }
+    dunder_bin := resolve_dunder_bin(dunder_arg, self_exe.clone())
+    mut w := worker.WorkerSlot::new(self_exe, target.clone(), dunder_bin, eff_timeout)
+    res := w.exec_sync(&raw.value, 0, 0)
+    w.stop()
+
+    if res.status == .Ok {
+        print(f"OK: target={target} file={file_path} ({raw.value.len}B) passed cleanly")
+        return 0
+    }
+    print(f"FAIL: target={target} status={worker.exec_status_name(res.status)} sig={res.signature}")
+    if res.detail != "" { print("  detail: " + res.detail) }
+    if res.exit_code != 0 || res.signal != 0 {
+        print(f"  exit_code={res.exit_code} signal={res.signal}")
+    }
+    if res.stderr_text != "" { print("  stderr: " + res.stderr_text) }
+    1
+}
+
+fn cmd_shrink(start_idx: i32, self_exe: string) -> i32 {
+    argc := sys.arg_count()
+    mut target := ""
+    mut file_path := ""
+    mut out_path := ""
+    mut timeout_ms: i64 = 0
+    mut max_attempts := 400
+    mut dunder_arg := ""
+    mut i := start_idx
+    while i < argc {
+        a := sys.arg(i)
+        if a == "--target" && i + 1 < argc {
+            target = sys.arg(i + 1); i += 2
+        } else if (a == "-o" || a == "--out") && i + 1 < argc {
+            out_path = sys.arg(i + 1); i += 2
+        } else if a == "--timeout-ms" && i + 1 < argc {
+            match parse_i64_arg("--timeout-ms", sys.arg(i + 1)) {
+                .Some(v) => { timeout_ms = v },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--max-attempts" && i + 1 < argc {
+            match parse_i64_arg("--max-attempts", sys.arg(i + 1)) {
+                .Some(v) => { max_attempts = i32(v) },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--dunder" && i + 1 < argc {
+            dunder_arg = sys.arg(i + 1); i += 2
+        } else if !text.starts_with(a, "-") && file_path == "" {
+            file_path = a; i += 1
+        } else {
+            eprint("dunder fuzz shrink: unknown argument: " + a)
+            return 2
+        }
+    }
+    if target == "" || !targets.is_valid_target(target.clone()) {
+        eprint("dunder fuzz shrink: valid --target <name> required")
+        return 2
+    }
+    if file_path == "" {
+        eprint("dunder fuzz shrink: missing crash file path")
+        return 2
+    }
+    raw := sys.read_u8(file_path.clone())
+    if !raw.ok {
+        eprint("dunder fuzz shrink: cannot read " + file_path + ": " + sys.error_message(raw.error))
+        return 2
+    }
+    eff_timeout := if timeout_ms > 0 { timeout_ms } else if target == "diff" { 12000 } else { 3000 }
+    dunder_bin := resolve_dunder_bin(dunder_arg, self_exe.clone())
+    mut w := worker.WorkerSlot::new(self_exe, target.clone(), dunder_bin, eff_timeout)
+    sr := shrink.shrink_input(&mut w, &raw.value, targets.target_is_ddr(target.clone()), max_attempts)
+    w.stop()
+
+    if !sr.reproduced {
+        eprint(f"dunder fuzz shrink: input {file_path} did not reproduce a failure on target {target}")
+        return 1
+    }
+    dest := if out_path != "" { out_path } else { file_path + ".min" }
+    wr := sys.write_u8(dest.clone(), &sr.minimized)
+    if !wr.ok {
+        eprint("dunder fuzz shrink: cannot write " + dest + ": " + sys.error_message(wr.error))
+        return 2
+    }
+    print(f"SHRUNK: target={target} {sr.original_len}B -> {sr.minimized.len}B in {sr.attempts} attempts")
+    print(f"  status={worker.exec_status_name(sr.final_exec.status)} sig={sr.final_exec.signature}")
+    print(f"  wrote: {dest}")
+    0
+}
+
+fn cmd_run(start_idx: i32, self_exe: string) -> i32 {
+    argc := sys.arg_count()
+    mut target := ""
+    mut iters: i64 = 0
+    mut time_secs: i64 = 0
+    mut has_seed := false
+    mut seed: u64 = 0
+    mut jobs := 1
+    mut corpus_dir := ""
+    mut out_dir := "build/fuzz-crashes"
+    mut timeout_ms: i64 = 0
+    mut auto_shrink := false
+    mut quiet := false
+    mut dunder_arg := ""
+
+    mut i := start_idx
+    while i < argc {
+        a := sys.arg(i)
+        if a == "--target" && i + 1 < argc {
+            target = sys.arg(i + 1); i += 2
+        } else if a == "--iters" && i + 1 < argc {
+            match parse_i64_arg("--iters", sys.arg(i + 1)) {
+                .Some(v) => { iters = v },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--time" && i + 1 < argc {
+            match parse_i64_arg("--time", sys.arg(i + 1)) {
+                .Some(v) => { time_secs = v },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--seed" && i + 1 < argc {
+            match parse_u64_arg("--seed", sys.arg(i + 1)) {
+                .Some(v) => { seed = v; has_seed = true },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--jobs" && i + 1 < argc {
+            match parse_i64_arg("--jobs", sys.arg(i + 1)) {
+                .Some(v) => { jobs = i32(v) },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--corpus" && i + 1 < argc {
+            corpus_dir = sys.arg(i + 1); i += 2
+        } else if a == "--out" && i + 1 < argc {
+            out_dir = sys.arg(i + 1); i += 2
+        } else if a == "--timeout-ms" && i + 1 < argc {
+            match parse_i64_arg("--timeout-ms", sys.arg(i + 1)) {
+                .Some(v) => { timeout_ms = v },
+                .None => { return 2 },
+            }
+            i += 2
+        } else if a == "--shrink" {
+            auto_shrink = true; i += 1
+        } else if a == "--quiet" {
+            quiet = true; i += 1
+        } else if a == "--dunder" && i + 1 < argc {
+            dunder_arg = sys.arg(i + 1); i += 2
+        } else {
+            eprint("dunder fuzz run: unknown argument: " + a)
+            return 2
+        }
+    }
+
+    if target == "" {
+        eprint("dunder fuzz run: missing --target <name|all>")
+        return 2
+    }
+    mut run_targets: []string = []
+    if target == "all" {
+        run_targets = targets.public_targets()
+    } else if targets.is_valid_target(target.clone()) {
+        run_targets.push(target.clone())
+    } else {
+        eprint("dunder fuzz run: unknown target: " + target)
+        return 2
+    }
+
+    if !has_seed { seed = prng.random_seed() }
+    dunder_bin := resolve_dunder_bin(dunder_arg, self_exe.clone())
+    mut store := artifacts.ArtifactStore::new(out_dir.clone())
+
+    mut total_unique := 0
+    for ti in 0..run_targets.len {
+        tname := run_targets[ti].clone()
+        eff_timeout := if timeout_ms > 0 { timeout_ms } else if tname == "diff" { 12000 } else { 2000 }
+        t_seed := seed.wrapping_add(u64(ti).wrapping_mul(11400714819323198485))
+        before_u := store.unique_count()
+        cfg := runner.RunConfig {
+            self_exe: self_exe.clone(),
+            dunder_bin: dunder_bin.clone(),
+            target: tname.clone(),
+            iters: iters,
+            time_secs: time_secs,
+            seed: t_seed,
+            jobs: jobs,
+            corpus_dir: corpus_dir.clone(),
+            out_dir: out_dir.clone(),
+            timeout_ms: eff_timeout,
+            auto_shrink: auto_shrink,
+            quiet: quiet,
+        }
+        stats := runner.run_campaign(&cfg, &mut store)
+        new_u := stats.unique_crashes - before_u
+        total_unique += new_u
+        eps := (stats.execs * 1000) / stats.elapsed_ms
+        print(f"SUMMARY target={stats.target} seed={t_seed} iters={stats.execs} elapsed={stats.elapsed_ms}ms exec/s={eps} corpus={stats.corpus_size} features={stats.features} crashes={new_u} (total_hits={stats.total_crashes})")
+    }
+
+    if total_unique > 0 {
+        print(f"Found {total_unique} unique crash(es) under {out_dir}")
+        return 1
+    }
+    0
+}
+
+fn main() -> i32 {
+    argc := sys.arg_count()
+    if argc < 2 {
+        print_help()
+        return 0
+    }
+    self_exe := resolve_self_exe()
+    sub := sys.arg(1)
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        print_help()
+        return 0
+    }
+    if sub == "--worker" || sub == "worker" {
+        return cmd_worker(2, self_exe)
+    }
+    if sub == "list" {
+        return cmd_list()
+    }
+    if sub == "run" {
+        return cmd_run(2, self_exe)
+    }
+    if sub == "repro" {
+        return cmd_repro(2, self_exe)
+    }
+    if sub == "shrink" {
+        return cmd_shrink(2, self_exe)
+    }
+    eprint("dunder fuzz: unknown subcommand: " + sub)
+    print_help()
+    2
+}

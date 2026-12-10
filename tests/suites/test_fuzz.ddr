@@ -1,0 +1,228 @@
+capability process, filesystem, stdio
+
+// Deterministic smoke, unit, crash-isolation, timeout, shrinker, and extension-dispatch tests
+// for Dunder's native fuzzing suite (`tools/fuzz/`).
+
+import .harness as harness
+import ...tools.fuzz.prng as prng
+import ...tools.fuzz.corpus as corpus
+import ...tools.fuzz.mutate as mutate
+import ...tools.fuzz.gen as gen
+import std.bytes as bytes
+import std.fs as fs
+import std.process as process
+import std.text as text
+import sys
+
+fn check_prng_and_corpus() -> bool {
+    mut a := prng.Rng::from_seed(123456789)
+    mut b := prng.Rng::from_seed(123456789)
+    mut c := prng.Rng::from_seed(987654321)
+    mut diff := 0
+    for _ in 0..64 {
+        va := a.next_u64()
+        vb := b.next_u64()
+        vc := c.next_u64()
+        if va != vb { return harness.fail("PRNG not deterministic for identical seeds") }
+        if va != vc { diff += 1 }
+        r := a.range_i32(-10, 20)
+        if r < -10 || r >= 20 { return harness.fail("PRNG range_i32 out of bounds: " + r.str()) }
+        _ := b.range_i32(-10, 20)
+    }
+    if diff < 60 { return harness.fail("PRNG streams from distinct seeds did not diverge") }
+
+    // Corpus deduplication & feature-guided retention
+    mut corp := corpus.Corpus::new(64)
+    if !corp.add_text("fn main() {}") { return harness.fail("corpus failed to accept first seed") }
+    if corp.add_text("fn main() {}") { return harness.fail("corpus accepted duplicate seed") }
+    if corp.len() != 1 { return harness.fail("expected corpus len 1") }
+
+    inp1 := corpus.str_to_bytes("fn main() { _ := 1 }")
+    f1: []u64 = [101, 202]
+    added1 := corp.observe_features(&inp1, &f1)
+    if added1 != 2 || corp.len() != 2 || corp.feature_count() != 2 {
+        return harness.fail("corpus did not retain input with novel features")
+    }
+    inp2 := corpus.str_to_bytes("fn main() { _ := 2 }")
+    added2 := corp.observe_features(&inp2, &f1)
+    if added2 != 0 || corp.len() != 2 {
+        return harness.fail("corpus should not retain input with zero novel features")
+    }
+
+    // Mutators produce bounded diverse outputs and valid lossy UTF-8
+    mut rng := prng.Rng::from_seed(42)
+    seed := corpus.str_to_bytes("fn main() { x := 1 }\n")
+    mut unique_muts := Set<u64>::new()
+    for _ in 0..40 {
+        m := mutate.mutate(&seed, &corp, true, &mut rng)
+        if m.len > mutate.MAX_MUTATED_LEN {
+            return harness.fail("mutator exceeded MAX_MUTATED_LEN")
+        }
+        _ := unique_muts.insert(corpus.hash_bytes_fnv(&m))
+        s := mutate.sanitize_utf8_lossy(&m)
+        mut raw_s: []u8 = []
+        bytes.append_utf8(&mut raw_s, s)
+        if bytes.decode(&raw_s).is_err() {
+            return harness.fail("sanitize_utf8_lossy produced invalid UTF-8")
+        }
+    }
+    if unique_muts.len() < 15 {
+        return harness.fail("mutator diversity too low: " + unique_muts.len().str())
+    }
+
+    // Grammar generator produces well-formed Dunder programs
+    mut grng := prng.Rng::from_seed(77)
+    for i in 0..6 {
+        dp := gen.gen_diff_program(&mut grng)
+        if !text.contains(dp, "fn main() -> i32") || !text.contains(dp, "print(") {
+            return harness.fail(f"gen_diff_program #{i} missing expected structure")
+        }
+        cp := gen.gen_compiler_program(&mut grng)
+        if !text.contains(cp, "fn main()") {
+            return harness.fail(f"gen_compiler_program #{i} missing fn main()")
+        }
+    }
+    true
+}
+
+fn check_extension_and_worker_isolation(compiler: string, root: string, work: string) -> bool {
+    bin_dir := work + "/bin"
+    if !fs.mkdir_all(bin_dir.clone()).ok { return harness.fail("mkdir_all failed") }
+    fuzz_bin := bin_dir + "/dunder-fuzz"
+
+    // Build dunder-fuzz from tools/fuzz/main.ddr
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(
+        compiler.clone(),
+        ["build", root + "/tools/fuzz/main.ddr", "--mir=off", "--jobs", "1", "-o", fuzz_bin.clone()],
+        root.clone(), 0, false, 60000, &mut out,
+    ) {
+        return false
+    }
+
+    // Verify `dunder fuzz list` extension dispatch via DUNDER_HOME
+    mut list_cmd := process.Command::new(compiler.clone(), ["fuzz", "list"])
+    list_cmd.set_cwd(root.clone())
+    list_cmd.set_env("DUNDER_HOME", work.clone())
+    list_cmd.set_timeout(10000)
+    list_res := list_cmd.exec()
+    if !list_res.succeeded() {
+        return harness.fail("dunder fuzz list failed: " + list_res.stderr_text() + list_res.stdout_text())
+    }
+    ltxt := list_res.stdout_text()
+    for tname in ["lexer", "parser", "fmt", "frontend", "ssa", "stdlib", "diff"] {
+        if !text.contains(ltxt, "  " + tname + " - ") {
+            return harness.fail("dunder fuzz list missing target " + tname + ":\n" + ltxt)
+        }
+    }
+
+    // Worker isolation: clean input passes
+    ok_file := work + "/selftest_ok.ddr"
+    if !sys.write_text(ok_file.clone(), "fn main() {}\n").ok { return harness.fail("write ok_file failed") }
+    if !harness.run_checked_timeout(
+        fuzz_bin.clone(), ["repro", "--target", "_selftest", ok_file], work.clone(), 0, false, 10000, &mut out,
+    ) {
+        return false
+    }
+
+    // Worker isolation: Dunder runtime trap (104) is caught without killing controller
+    trap_file := work + "/selftest_trap.ddr"
+    trap_src := "// header comment\nfn unused() {\n    x := 1 + 2\n}\n// marker: TRAP_NOW here\nfn tail() {}\n"
+    if !sys.write_text(trap_file.clone(), trap_src).ok { return harness.fail("write trap_file failed") }
+    if !harness.run_checked_timeout(
+        fuzz_bin.clone(), ["repro", "--target", "_selftest", trap_file.clone()], work.clone(), 1, false, 10000, &mut out,
+    ) {
+        return false
+    }
+    if !text.contains(out.stdout_text(), "status=trap") || !text.contains(out.stdout_text(), "exit_code=104") {
+        return harness.fail("expected trap 104 report, got:\n" + out.stdout_text())
+    }
+
+    // Worker isolation: hung input is killed on timeout
+    hang_file := work + "/selftest_hang.ddr"
+    if !sys.write_text(hang_file.clone(), "HANG_NOW\n").ok { return harness.fail("write hang_file failed") }
+    if !harness.run_checked_timeout(
+        fuzz_bin.clone(), ["repro", "--target", "_selftest", "--timeout-ms", "150", hang_file], work.clone(), 1, false, 5000, &mut out,
+    ) {
+        return false
+    }
+    if !text.contains(out.stdout_text(), "status=timeout") {
+        return harness.fail("expected timeout report, got:\n" + out.stdout_text())
+    }
+
+    // ddmin shrinker on oracle failure
+    oracle_file := work + "/selftest_oracle.ddr"
+    oracle_src := "line_a\nline_b\n{ unused_block_1 }\nfoo_ORACLE_FAIL_bar\n{ unused_block_2 }\nline_z\n"
+    oracle_min := work + "/selftest_oracle.min"
+    if !sys.write_text(oracle_file.clone(), oracle_src).ok { return harness.fail("write oracle_file failed") }
+    if !harness.run_checked_timeout(
+        fuzz_bin.clone(), ["shrink", "--target", "_selftest", oracle_file, "-o", oracle_min.clone()], work.clone(), 0, false, 15000, &mut out,
+    ) {
+        return false
+    }
+    min_o := sys.read_text(oracle_min.clone())
+    if !min_o.ok || min_o.value != "ORACLE_FAIL" {
+        return harness.fail("expected ddmin to shrink oracle input to 'ORACLE_FAIL', got: '" + min_o.value + "'")
+    }
+
+    // ddmin shrinker across worker traps (respawning worker repeatedly!)
+    trap_min := work + "/selftest_trap.min"
+    if !harness.run_checked_timeout(
+        fuzz_bin.clone(), ["shrink", "--target", "_selftest", trap_file, "-o", trap_min.clone()], work.clone(), 0, false, 15000, &mut out,
+    ) {
+        return false
+    }
+    min_t := sys.read_text(trap_min.clone())
+    if !min_t.ok || min_t.value != "TRAP_NOW" {
+        return harness.fail("expected ddmin to shrink trap input to 'TRAP_NOW', got: '" + min_t.value + "'")
+    }
+
+    // Deterministic fast smoke-fuzz runs across targets (including parallel --jobs 2)
+    crash_dir := work + "/crashes"
+    smoke_specs: [](string, string, string) = [
+        ("lexer", "150", "1"),
+        ("lexer", "100", "2"),
+        ("parser", "150", "1"),
+        ("fmt", "60", "1"),
+        ("stdlib", "150", "1"),
+        ("frontend", "35", "1"),
+        ("ssa", "10", "1"),
+        ("diff", "2", "1"),
+    ]
+    for i in 0..smoke_specs.len {
+        tname := smoke_specs[i].0.clone()
+        iters := smoke_specs[i].1.clone()
+        jobs := smoke_specs[i].2.clone()
+        mut rargs: []string = [
+            "run", "--target", tname.clone(), "--iters", iters, "--seed", "7",
+            "--jobs", jobs, "--out", crash_dir.clone(), "--dunder", compiler.clone(), "--quiet",
+        ]
+        if !harness.run_checked_timeout(fuzz_bin.clone(), move rargs, root.clone(), 0, false, 20000, &mut out) {
+            return harness.fail("smoke fuzz failed on target " + tname + ":\n" + out.stdout_text() + out.stderr_text())
+        }
+        if !text.contains(out.stdout_text(), "SUMMARY target=" + tname) {
+            return harness.fail("missing SUMMARY line for target " + tname + ":\n" + out.stdout_text())
+        }
+    }
+
+    true
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    if cli.extra_args.len > 0 { _ := sys.eprint("unexpected argument: " + cli.extra_args[0]); return 2 }
+
+    t0 := sys.now_ms()
+    tmp := fs.temp_dir("dunder-test-fuzz-")
+    if !tmp.ok { _ := sys.eprint("temp_dir failed"); return 1 }
+    work := tmp.value
+    defer { _ := fs.remove_all(work) }
+
+    if !check_prng_and_corpus() { return 1 }
+    if !check_extension_and_worker_isolation(cli.compiler, cli.root, work) { return 1 }
+
+    elapsed := sys.now_ms() - t0
+    print(f"PASS fuzz suite ({elapsed}ms)")
+    0
+}
