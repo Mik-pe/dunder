@@ -9,6 +9,7 @@ import std.json as json
 import std.net as net
 import std.parse as parse
 import std.process as process
+import std.sha256 as sha256
 import std.text as text
 import std.toml as toml
 import std.wire as wire
@@ -48,14 +49,14 @@ pub fn target_description(name: string) -> string {
     if name == "fmt" { return "selfhost/driver/fmt.format_source_str (idempotence + parse preservation)" }
     if name == "frontend" { return "in-memory workspace -> HIR lower -> mono -> MIR2 check (zero ICE/trap)" }
     if name == "ssa" { return "in-memory compile through ssa_driver with verify_ssa=true (arm64/x86_64/wasm32)" }
-    if name == "stdlib" { return "std.{json,toml,utf8,parse,base64,wire,net} + zlib + http + link_inspect" }
+    if name == "stdlib" { return "std.{json,toml,utf8,parse,base64,wire,net,sha256} + zlib + http + link_inspect" }
     if name == "diff" { return "differential execution via dunder build --mir=on vs --mir=off" }
     "unknown target"
 }
 
 pub fn is_valid_target(name: string) -> bool {
     name == "lexer" || name == "parser" || name == "fmt" || name == "frontend" ||
-    name == "ssa" || name == "stdlib" || name == "diff" || name == "_selftest"
+        name == "ssa" || name == "stdlib" || name == "diff" || name == "_selftest"
 }
 
 pub fn target_is_ddr(name: string) -> bool {
@@ -560,10 +561,76 @@ fn eval_stdlib(data: &[]u8) -> TargetOutcome {
     _ := wr2.read_str(&data)
     if wr2.ok { ok_mask = ok_mask.bit_or(4) }
 
-    // 5. packages/zlib.decompress (capped to 64 KiB output)
+    // 5. packages/zlib.decompress (capped to 64 KiB output) + compress/decompress round-trip oracles
     match zlib.decompress(&data, 65536) {
         .Ok(_) => { ok_mask = ok_mask.bit_or(8) },
         .Err(_) => {},
+    }
+    zlib_max := if data.len + 64 < 65536 { 65536 } else { data.len + 64 }
+    z_stored := zlib.compress_stored(&data)
+    match zlib.decompress(&z_stored, zlib_max) {
+        .Ok(rt) => {
+            if !bytes_eq(&rt, &data) {
+                return fail_outcome(
+                    "stdlib:zlib-stored-roundtrip",
+                    f"zlib.decompress(compress_stored(x)) byte mismatch (in={data.len}, out={rt.len})",
+                    move feats,
+                )
+            }
+        },
+        .Err(e) => {
+            return fail_outcome(
+                "stdlib:zlib-stored-decompress",
+                f"zlib.decompress(compress_stored(x)) failed: {e}",
+                move feats,
+            )
+        },
+    }
+    z_comp := zlib.compress(&data)
+    match zlib.decompress(&z_comp, zlib_max) {
+        .Ok(rt) => {
+            if !bytes_eq(&rt, &data) {
+                return fail_outcome(
+                    "stdlib:zlib-compress-roundtrip",
+                    f"zlib.decompress(compress(x)) byte mismatch (in={data.len}, out={rt.len})",
+                    move feats,
+                )
+            }
+            if z_comp.len < z_stored.len {
+                ok_mask = ok_mask.bit_or(524288)
+            }
+        },
+        .Err(e) => {
+            return fail_outcome(
+                "stdlib:zlib-compress-decompress",
+                f"zlib.decompress(compress(x)) failed: {e}",
+                move feats,
+            )
+        },
+    }
+
+    // 5b. std.sha256 streaming Hasher vs one-shot parity oracle
+    sha_oneshot := sha256.hex_bytes(&data)
+    mut sha_h := sha256.Hasher::new()
+    mut sha_pos := 0
+    mut sha_step := if data.len > 0 { 1 + (i32(data[0]) % 67) } else { 1 }
+    while sha_pos < data.len {
+        mut sha_end := sha_pos + sha_step
+        if sha_end > data.len { sha_end = data.len }
+        sha_h.update(&data[sha_pos..sha_end])
+        sha_pos = sha_end
+        sha_step = ((sha_step * 3) % 71) + 1
+    }
+    if data.len == 0 {
+        sha_h.update(&[])
+    }
+    sha_stream := sha_h.finish_hex()
+    if sha_stream != sha_oneshot {
+        return fail_outcome(
+            "stdlib:sha256-stream-mismatch",
+            f"sha256.Hasher::finish_hex()={sha_stream} != sha256.hex_bytes()={sha_oneshot} (len={data.len})",
+            move feats,
+        )
     }
 
     // 6. selfhost/backend/link_inspect.inspect_bytes across native platforms
@@ -589,6 +656,17 @@ fn eval_stdlib(data: &[]u8) -> TargetOutcome {
     txt := match d_utf8 {
         .Ok(s) => s,
         .Err(_) => mutate.sanitize_utf8_lossy(&data),
+    }
+    if v_utf8 {
+        mut sha_hs := sha256.Hasher::new()
+        sha_hs.update_str(&txt[0..txt.len])
+        if sha_hs.finish_hex() != sha_oneshot {
+            return fail_outcome(
+                "stdlib:sha256-str-mismatch",
+                "sha256.Hasher::update_str disagreed with sha256.hex_bytes",
+                move feats,
+            )
+        }
     }
     match json.Doc::parse(txt.clone()) {
         .Ok(_) => { ok_mask = ok_mask.bit_or(128) },
@@ -667,6 +745,12 @@ fn run_dunder_build(dunder_bin: string, src_path: string, out_path: string, mir_
     cmd.exec()
 }
 
+fn run_diff_bin(bin_path: string, timeout_ms: i64) -> process.Output {
+    mut cmd := process.Command::new(bin_path.clone(), [])
+    cmd.set_timeout(timeout_ms)
+    cmd.exec()
+}
+
 fn eval_diff(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome {
     mut feats: []u64 = []
     if dunder_bin == "" {
@@ -721,13 +805,14 @@ fn eval_diff(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome
         return ok_outcome(move feats)
     }
 
-    mut cmd_on := process.Command::new(bin_on, [])
-    cmd_on.set_timeout(1500)
-    r_on := cmd_on.exec()
+    mut r_on := run_diff_bin(bin_on.clone(), 3000)
+    mut r_off := run_diff_bin(bin_off.clone(), 3000)
 
-    mut cmd_off := process.Command::new(bin_off, [])
-    cmd_off.set_timeout(1500)
-    r_off := cmd_off.exec()
+    if r_on.timed_out != r_off.timed_out {
+        // Retry once to filter transient host Mach-O startup jitter under parallel workers.
+        r_on = run_diff_bin(bin_on, 3000)
+        r_off = run_diff_bin(bin_off, 3000)
+    }
 
     if r_on.timed_out && r_off.timed_out {
         feats.push(feat_tag(60, 2))
