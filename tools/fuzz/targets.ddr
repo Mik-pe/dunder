@@ -40,7 +40,7 @@ pub struct TargetOutcome {
 }
 
 pub fn public_targets() -> []string {
-    ["lexer", "parser", "fmt", "frontend", "ssa", "stdlib", "diff"]
+    ["lexer", "parser", "fmt", "frontend", "ssa", "stdlib", "diff", "diff-wasm"]
 }
 
 pub fn target_description(name: string) -> string {
@@ -51,12 +51,14 @@ pub fn target_description(name: string) -> string {
     if name == "ssa" { return "in-memory compile through ssa_driver with verify_ssa=true (arm64/x86_64/wasm32)" }
     if name == "stdlib" { return "std.{json,toml,utf8,parse,base64,wire,net,sha256} + zlib + http + link_inspect" }
     if name == "diff" { return "differential execution via dunder build --mir=on vs --mir=off" }
+    if name == "diff-wasm" { return "cross-backend differential execution: native (--mir=on) vs wasm32-wasi via node:wasi" }
     "unknown target"
 }
 
 pub fn is_valid_target(name: string) -> bool {
     name == "lexer" || name == "parser" || name == "fmt" || name == "frontend" ||
-        name == "ssa" || name == "stdlib" || name == "diff" || name == "_selftest"
+        name == "ssa" || name == "stdlib" || name == "diff" || name == "diff-wasm" ||
+        name == "_selftest"
 }
 
 pub fn target_is_ddr(name: string) -> bool {
@@ -839,7 +841,7 @@ fn eval_diff(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome
             move feats,
         )
     }
-    if !bytes_eq(&r_on.stderr, &r_off.stderr) {
+    if !is_trap_exit(r_on.code) && !bytes_eq(&r_on.stderr, &r_off.stderr) {
         return fail_outcome(
             "diff:stderr-mismatch",
             f"stderr mismatch:\n--mir=on:  {r_on.stderr_text()}\n--mir=off: {r_off.stderr_text()}",
@@ -847,6 +849,254 @@ fn eval_diff(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome
         )
     }
     feats.push(feat_tag(60, u64(3).shl(16).bit_or(u64(r_on.code.bit_and(255))).bit_or(bucket_i32(r_on.stdout.len).shl(8))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 8. Cross-backend differential execution (`native --mir=on` vs `wasm32-wasi`)
+// -------------------------------------------------------------------------
+const WASI_RUNNER_FILE: string = "run_wasi.cjs"
+const WASI_ERR_MARKER: string = "__DUNDER_WASI_ERR__:"
+
+fn wasi_runner_cjs_source() -> string {
+    "'use strict';\n" +
+        "const fs = require('node:fs');\n" +
+        "const { WASI } = require('node:wasi');\n" +
+        "const buf = fs.readFileSync(process.argv[2]);\n" +
+        "if (!WebAssembly.validate(buf)) {\n" +
+        "  process.stderr.write('" + WASI_ERR_MARKER + "invalid-wasm\\n');\n" +
+        "  process.exitCode = 201;\n" +
+        "} else {\n" +
+        "  try {\n" +
+        "    const mod = new WebAssembly.Module(buf);\n" +
+        "    const imps = WebAssembly.Module.imports(mod);\n" +
+        "    const bad = imps.find(i => i.module !== 'wasi_snapshot_preview1');\n" +
+        "    if (bad) {\n" +
+        "      process.stderr.write('" + WASI_ERR_MARKER + "non-wasi-import:' + bad.module + '\\n');\n" +
+        "      process.exitCode = 202;\n" +
+        "    } else {\n" +
+        "      const exps = WebAssembly.Module.exports(mod).map(e => e.name);\n" +
+        "      if (!exps.includes('_start')) {\n" +
+        "        process.stderr.write('" + WASI_ERR_MARKER + "missing-start\\n');\n" +
+        "        process.exitCode = 204;\n" +
+        "      } else {\n" +
+        "        const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n" +
+        "        const inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi.wasiImport });\n" +
+        "        const rc = wasi.start(inst);\n" +
+        "        process.exitCode = typeof rc === 'number' ? (rc & 255) : 0;\n" +
+        "      }\n" +
+        "    }\n" +
+        "  } catch (err) {\n" +
+        "    const name = err && err.name ? err.name + ':' : '';\n" +
+        "    const msg = err && err.message ? err.message : String(err);\n" +
+        "    process.stderr.write('" + WASI_ERR_MARKER + "runtime:' + name + msg + '\\n');\n" +
+        "    process.exitCode = 203;\n" +
+        "  }\n" +
+        "}\n"
+}
+
+pub fn write_wasi_runner(work_dir: string) -> bool {
+    if work_dir == "" { return false }
+    runner_path := work_dir + "/" + WASI_RUNNER_FILE
+    sys.write_text(runner_path, wasi_runner_cjs_source()).ok
+}
+
+pub fn has_node_wasi() -> bool {
+    mut cmd := process.Command::new("node", ["--no-warnings", "-e", "require('node:wasi')"])
+    cmd.set_timeout(3000)
+    res := cmd.exec()
+    res.succeeded()
+}
+
+fn has_non_wasi_os_construct(src: string) -> bool {
+    text.contains(src, "import std.fs") ||
+        text.contains(src, "import std.net") ||
+        text.contains(src, "import std.process") ||
+        text.contains(src, "import std.thread") ||
+        text.contains(src, "import std.sync") ||
+        text.contains(src, "import std.env") ||
+        text.contains(src, "import std.os") ||
+        text.contains(src, "import std.signal") ||
+        text.contains(src, "import std.time") ||
+        text.contains(src, "import sys") ||
+        text.contains(src, "task scope") ||
+        text.contains(src, "@link") ||
+        text.contains(src, "extern \"") ||
+        text.contains(src, "ffi_fn") ||
+        text.contains(src, "capability filesystem") ||
+        text.contains(src, "capability network") ||
+        text.contains(src, "capability process")
+}
+
+fn has_platform_dependent_construct(src: string) -> bool {
+    has_non_wasi_os_construct(src.clone()) ||
+        text.contains(src, "target_is(") ||
+        text.contains(src, "usize") ||
+        text.contains(src, "isize") ||
+        text.contains(src, ".addr()") ||
+        text.contains(src, ".as_ptr()")
+}
+
+fn run_dunder_build_wasm(dunder_bin: string, src_path: string, out_path: string) -> process.Output {
+    mut cmd := process.Command::new(
+        dunder_bin.clone(),
+        ["build", src_path.clone(), "--target", "wasm32-wasi", "--mir=on", "--jobs", "1", "-o", out_path.clone()],
+    )
+    cmd.set_timeout(5000)
+    cmd.exec()
+}
+
+fn run_wasi_bin(runner_path: string, wasm_path: string, timeout_ms: i64) -> process.Output {
+    mut cmd := process.Command::new("node", ["--no-warnings", runner_path.clone(), wasm_path.clone()])
+    cmd.set_timeout(timeout_ms)
+    cmd.exec()
+}
+
+fn eval_diff_wasm(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome {
+    mut feats: []u64 = []
+    if dunder_bin == "" {
+        return fail_outcome("diff-wasm:no-dunder", "dunder compiler binary path not set (pass --dunder or DUNDER)", move feats)
+    }
+    runner_js := work_dir + "/" + WASI_RUNNER_FILE
+    if !sys.metadata(runner_js.clone()).is_file {
+        if !write_wasi_runner(work_dir.clone()) {
+            return fail_outcome("diff-wasm:io-err", "failed to write temp WASI runner script", move feats)
+        }
+    }
+
+    src := mutate.sanitize_utf8_lossy(&data)
+    src_path := work_dir + "/prog.ddr"
+    bin_nat := work_dir + "/prog_nat"
+    wasm_out := work_dir + "/prog.wasm"
+    _ := sys.remove_file(bin_nat.clone())
+    _ := sys.remove_file(wasm_out.clone())
+    w_src := sys.write_text(src_path.clone(), src.clone())
+    if !w_src.ok {
+        return fail_outcome("diff-wasm:io-err", "failed to write temp source file", move feats)
+    }
+
+    b_nat := run_dunder_build(dunder_bin.clone(), src_path.clone(), bin_nat.clone(), "--mir=on")
+    b_wasm := run_dunder_build_wasm(dunder_bin, src_path, wasm_out.clone())
+
+    nat_err_txt := b_nat.stderr_text() + b_nat.stdout_text()
+    wasm_err_txt := b_wasm.stderr_text() + b_wasm.stdout_text()
+
+    if b_nat.timed_out || b_wasm.timed_out {
+        return fail_outcome(
+            "diff-wasm:build-timeout",
+            f"compiler timed out (native:{b_nat.timed_out}, wasm32-wasi:{b_wasm.timed_out})",
+            move feats,
+        )
+    }
+    if b_nat.signal != 0 || is_trap_exit(b_nat.code) || has_ice_text(nat_err_txt.clone()) {
+        return fail_outcome(
+            f"diff-wasm:build-crash-native:{b_nat.code}",
+            f"native --mir=on compiler crash code={b_nat.code} sig={b_nat.signal}: {nat_err_txt}",
+            move feats,
+        )
+    }
+    if b_wasm.signal != 0 || is_trap_exit(b_wasm.code) || has_ice_text(wasm_err_txt.clone()) {
+        return fail_outcome(
+            f"diff-wasm:build-crash-wasm:{b_wasm.code}",
+            f"wasm32-wasi --mir=on compiler crash code={b_wasm.code} sig={b_wasm.signal}: {wasm_err_txt}",
+            move feats,
+        )
+    }
+
+    nat_ok := b_nat.succeeded()
+    wasm_ok := b_wasm.succeeded()
+    if nat_ok != wasm_ok {
+        if has_non_wasi_os_construct(src.clone()) {
+            feats.push(feat_tag(65, 10))
+            return ok_outcome(move feats)
+        }
+        return fail_outcome(
+            "diff-wasm:compile-disagree",
+            f"native ok={nat_ok} (code={b_nat.code}) vs wasm32-wasi ok={wasm_ok} (code={b_wasm.code})\nnat_err: {nat_err_txt}\nwasm_err: {wasm_err_txt}",
+            move feats,
+        )
+    }
+    if !nat_ok {
+        feats.push(feat_tag(65, 1))
+        return ok_outcome(move feats)
+    }
+    if has_platform_dependent_construct(src.clone()) {
+        // Mutated program uses platform-dependent or non-WASI constructs; both compiled cleanly.
+        feats.push(feat_tag(65, 11))
+        return ok_outcome(move feats)
+    }
+
+    mut r_nat := run_diff_bin(bin_nat.clone(), 3000)
+    mut r_wasm := run_wasi_bin(runner_js.clone(), wasm_out.clone(), 3000)
+
+    if r_nat.timed_out != r_wasm.timed_out {
+        // Retry once to filter transient host/Node startup jitter under parallel workers.
+        r_nat = run_diff_bin(bin_nat, 3000)
+        r_wasm = run_wasi_bin(runner_js, wasm_out, 3000)
+    }
+
+    if r_nat.timed_out && r_wasm.timed_out {
+        feats.push(feat_tag(65, 2))
+        return ok_outcome(move feats)
+    }
+    if r_nat.timed_out != r_wasm.timed_out {
+        return fail_outcome(
+            "diff-wasm:timeout-disagree",
+            f"runtime timeout mismatch: native timed_out={r_nat.timed_out} (code={r_nat.code}) vs wasm32-wasi timed_out={r_wasm.timed_out} (code={r_wasm.code})",
+            move feats,
+        )
+    }
+
+    wasm_stderr := r_wasm.stderr_text()
+    if text.contains(wasm_stderr, WASI_ERR_MARKER) {
+        if text.contains(wasm_stderr, WASI_ERR_MARKER + "non-wasi-import:") && has_non_wasi_os_construct(src) {
+            feats.push(feat_tag(65, 12))
+            return ok_outcome(move feats)
+        }
+        if text.contains(wasm_stderr, WASI_ERR_MARKER + "invalid-wasm") {
+            return fail_outcome("diff-wasm:invalid-wasm", "WebAssembly.validate failed: " + wasm_stderr, move feats)
+        }
+        if text.contains(wasm_stderr, WASI_ERR_MARKER + "missing-start") {
+            return fail_outcome("diff-wasm:missing-start", "WASM module missing _start export: " + wasm_stderr, move feats)
+        }
+        // If both native and WASM hit stack overflow (native SIGBUS/SIGSEGV + WASM call stack exhausted), treat as matching crash.
+        if (r_nat.signal == 10 || r_nat.signal == 11) && text.contains(wasm_stderr, "call stack") {
+            feats.push(feat_tag(65, 13))
+            return ok_outcome(move feats)
+        }
+        return fail_outcome(
+            f"diff-wasm:wasm-runtime-err:{r_wasm.code}",
+            f"WASM runtime error (native code={r_nat.code} sig={r_nat.signal}): {wasm_stderr}\nnat_out: {r_nat.stdout_text()}\nwasm_out: {r_wasm.stdout_text()}",
+            move feats,
+        )
+    }
+
+    if r_wasm.code < 0 && r_wasm.signal == 0 && !has_node_wasi() {
+        return fail_outcome("diff-wasm:no-node", "node with built-in node:wasi not available on PATH", move feats)
+    }
+
+    if r_nat.code != r_wasm.code || r_nat.signal != r_wasm.signal {
+        return fail_outcome(
+            f"diff-wasm:exit-mismatch:{r_nat.code}:{r_wasm.code}",
+            f"exit mismatch: native code={r_nat.code} sig={r_nat.signal} vs wasm32-wasi code={r_wasm.code} sig={r_wasm.signal}\nnat_out: {r_nat.stdout_text()}\nwasm_out: {r_wasm.stdout_text()}\nnat_err: {r_nat.stderr_text()}\nwasm_err: {wasm_stderr}",
+            move feats,
+        )
+    }
+    if !bytes_eq(&r_nat.stdout, &r_wasm.stdout) {
+        return fail_outcome(
+            "diff-wasm:stdout-mismatch",
+            f"stdout mismatch:\nnative:      {r_nat.stdout_text()}\nwasm32-wasi: {r_wasm.stdout_text()}",
+            move feats,
+        )
+    }
+    if !is_trap_exit(r_nat.code) && !bytes_eq(&r_nat.stderr, &r_wasm.stderr) {
+        return fail_outcome(
+            "diff-wasm:stderr-mismatch",
+            f"stderr mismatch:\nnative:      {r_nat.stderr_text()}\nwasm32-wasi: {wasm_stderr}",
+            move feats,
+        )
+    }
+    feats.push(feat_tag(65, u64(3).shl(16).bit_or(u64(r_nat.code.bit_and(255))).bit_or(bucket_i32(r_nat.stdout.len).shl(8))))
     ok_outcome(move feats)
 }
 
@@ -876,6 +1126,7 @@ pub fn eval_target(target: string, data: &[]u8, dunder_bin: string, work_dir: st
     if target == "ssa" { return eval_ssa(&data) }
     if target == "stdlib" { return eval_stdlib(&data) }
     if target == "diff" { return eval_diff(&data, dunder_bin, work_dir) }
+    if target == "diff-wasm" { return eval_diff_wasm(&data, dunder_bin, work_dir) }
     if target == "_selftest" { return eval_selftest(&data) }
     fail_outcome("unknown-target", "unknown fuzz target: " + target, [])
 }

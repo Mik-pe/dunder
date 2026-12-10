@@ -38,7 +38,7 @@ To achieve high throughput while surviving traps, signals, and exponential hangs
 - **Deterministic PRNG (`prng.ddr`)**: SplitMix64 seeding + Xoshiro256++ generator (`--seed N` reproduces campaigns deterministically; omitting `--seed` draws OS entropy via `std.random`).
 - **Auto-seed Corpus & Structural Feedback (`corpus.ddr`)**: loads built-in synthetic seeds plus `--corpus DIR` (or repo fixtures under `examples/` and `tests/fixtures/`). Each worker returns structural feature hashes (token kind masks, AST/diagnostic code sets, compiler stages reached, parser success classes); inputs discovering unseen features are retained in the dynamic corpus.
 - **Mutators (`mutate.ddr`)**: bit/byte flips, arithmetic deltas, slice delete/duplicate/swap, byte & line-level splicing, nested delimiter bursts, boundary integers/UTF-8 edge cases, and Dunder/stdlib token dictionaries.
-- **Typed Grammar Generator (`gen.ddr`)**: generates valid, self-contained, overflow-safe Dunder programs (wrapping arithmetic, safe divisors/shifts, structs, enums, `match`, slices, loops, recursion, generics, traits, closures, `Result`/`?`) to reach deep MIR2/SSA/ISel passes and differential execution.
+- **Typed Grammar Generator (`gen.ddr`)**: generates valid, self-contained, overflow-safe, deterministic Dunder programs (wrapping & saturating arithmetic across `i8`/`u8`/`i32`/`u32`/`i64`/`u64`, shifts/rotates/unsigned & signed div/rem, sign/zero-extension casts, `f32`/`f64` arithmetic/comparisons/`.min`/`.max`/`.clamp`/`-0.0`/float-to-int conversions, nested structs, large `sret` (>16B) return values, multi-variant enums with payloads, `match`, slices, loops with `break`/`continue`, recursion, generics, traits, closures, `Map`/`Set`, UTF-8 string operations, `Result`/`?`) to reach deep MIR2/SSA/ISel passes and cross-backend differential execution.
 - **ddmin Shrinker (`shrink.ddr`)**: minimizes failing inputs using the same process-isolated worker oracle in three stages:
   1. Line-based ddmin
   2. Balanced `{...}`, `(...)`, `[...]` block deletion and hollowing
@@ -54,7 +54,16 @@ To achieve high throughput while surviving traps, signals, and exponential hangs
 | `frontend` | `modules.make_memory_workspace` -> `hir_lower` -> `hir_mono` -> `mir_check` | Zero traps, zero hangs, zero `E9001`/`E9100`/`E9101` ICEs across all stages |
 | `ssa` | In-memory frontend -> `ssa_driver.compile_mir_program_ssa_detailed` (`verify_ssa = true`) across `arm64`, `x86_64`, `wasm32` | Zero traps, zero hangs, zero ICEs, pre-opt and post-opt `ssa_verify` green, non-empty emitted binary image |
 | `stdlib` | `std.{json,toml,bytes.utf8,parse,base64,wire,net}`, `packages/zlib.decompress`, `packages/http` (`parse_query`, `parse_form_urlencoded`, `percent_decode`, `form_decode`, `read_head`), `selfhost/backend/link_inspect.inspect_bytes` | Zero traps, zero hangs, `utf8.validate_range == utf8.decode.is_ok()`, `base64.decode(encode(x)) == x`, valid JSON output when `toml.parse` succeeds |
-| `diff` | Grammar-generated & mutated `.ddr` compiled via `$DUNDER build --mir=on` vs `--mir=off` | Zero compiler traps/ICEs/timeouts, compile success/failure agreement, identical exit code, signal, stdout, and stderr |
+| `diff` | Grammar-generated & mutated `.ddr` compiled via `$DUNDER build --mir=on` vs `--mir=off` | Zero compiler traps/ICEs/timeouts, compile success/failure agreement, identical exit code, signal, stdout, and stderr (on matching trap exits `101`–`112`, differing trap/backtrace stderr formatting is allowed) |
+| `diff-wasm` | Grammar-generated & mutated `.ddr` compiled via host native (`--mir=on`) vs `--target wasm32-wasi --mir=on` and executed natively vs `node:wasi` | Zero compiler traps/ICEs/timeouts, valid WASM module (`WebAssembly.validate`), compile agreement (excluding mutated non-WASI OS/FFI imports), identical exit code (including traps `101`–`112`), identical stdout, and identical stderr on non-trap exits |
+
+### Cross-Backend Differential Fuzzing (`diff-wasm`)
+
+`diff-wasm` compares the host native backend (`arm64-macos`, `arm64-linux`, `x86_64-linux`, or `x86_64-windows`) against `wasm32-wasi` by running each compiled `.wasm` module under Node's built-in `node:wasi` (`WASI` preview1 with `returnOnExit: true`). Each worker writes a temporary `run_wasi.cjs` harness inside its per-worker temp directory (removed automatically on exit).
+
+- **Prerequisite**: `node` with built-in `node:wasi` on `$PATH`. If unavailable, `dunder fuzz run --target all` skips `diff-wasm` cleanly and explicit `--target diff-wasm` reports a clear error.
+- **`--target all` pacing**: when running `--target all`, `diff-wasm` runs with a modest iteration share (`max(20, iters / 20)`, or `25` by default when `--iters`/`--time` are omitted) so full campaigns stay fast; pass `--target diff-wasm --iters N` for dedicated cross-backend campaigns.
+- **Trap-stderr tolerance**: on both `diff` and `diff-wasm`, when both executions trap with the exact same Dunder trap exit code (`101`–`112`), stdout and exit code must still match identically while differing trap diagnostic or backtrace formatting on stderr is permitted.
 
 ## CLI Reference
 
@@ -70,7 +79,7 @@ dunder fuzz run --target <name|all> \
   [--jobs N] \
   [--corpus DIR] \
   [--out DIR] \
-  [--timeout-ms MS] \
+  [--timeout-ms MS] \   # default: 2000 (diff: 12000, diff-wasm: 15000)
   [--shrink] \
   [--dunder PATH] \
   [--quiet]
@@ -97,7 +106,7 @@ build/fuzz-crashes/
 
 ## Verification Test Suite
 
-`tests/suites/test_fuzz.ddr` runs a fast (<5s), deterministic verification suite covering PRNG determinism, corpus deduplication and feature retention, mutators, grammar generation, `dunder fuzz list` extension dispatch, worker trap/timeout isolation, ddmin shrinking across both oracle failures and OS traps, and deterministic smoke-fuzz runs across all 7 targets:
+`tests/suites/test_fuzz.ddr` runs a fast, deterministic verification suite covering PRNG determinism, corpus deduplication and feature retention, mutators, grammar generation, `dunder fuzz list` extension dispatch, worker trap/timeout isolation, ddmin shrinking across both oracle failures and OS traps, and deterministic smoke-fuzz runs across all 8 targets (skipping `diff-wasm` gracefully when `node:wasi` is unavailable):
 
 ```sh
 build/selfhost/arm64-macos/dunder run tests/suites/test_fuzz.ddr --mir=off --jobs 1 -- build/selfhost/arm64-macos/dunder
