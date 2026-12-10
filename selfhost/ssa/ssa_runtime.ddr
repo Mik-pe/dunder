@@ -12,6 +12,7 @@
 
 capability unsafe
 
+import sys
 import ..frontend.diagnostics as diag
 import ..target as targets
 import ..hir.hir_types as ht
@@ -4863,19 +4864,24 @@ fn is_map_intrinsic_rt(id: i32) -> bool {
     id == hb.INTRINSIC_MAP_INSERT_SLOT
 }
 
-struct ReachShared {
-    types_addr: i64,
+struct ReachRO {
+    order: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
 }
 
-struct ReachChunkIn {
+struct ReachIn {
+    first_batch: i32,
+    types_addr: i64,
     funcs_addr: i64,
-    lo: i32,
-    hi: i32,
+    nf: i32,
+    ro_addr: i64,
+    counter_addr: i64,
     for_expand: bool,
 }
 
 struct ReachChunkOut {
-    lo: i32,
+    fidxs: []i32,
     fn_flags: []i32,
     callee_starts: []i32,
     callee_lens: []i32,
@@ -4886,29 +4892,39 @@ struct ReachChunkOut {
     ev_tys: []i32,
 }
 
+@thread_safe
+fn rt_next_batch_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
+}
+
 fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expand: bool,
     callees: &mut []i32, ev_kinds: &mut []i32, ev_tys: &mut []i32) -> i32 {
     nt := types.entries.len
+    has_maps := for_expand && types.map_insts.len > 0
     mut flags := 0
     for bb in 0..sf.blocks.len {
-        blk := sf.blocks[bb]
+        blk := &sf.blocks[bb]
         for bi in 0..blk.inst_len {
             ins := &sf.insts[sf.block_insts[blk.inst_start + bi]]
             if ins.kind == .ConstFn && ins.aux >= 0 {
                 callees.push(ins.aux)
-            } else if for_expand && ins.kind == .Binary && (ins.aux == hb.BINOP_EQ || ins.aux == hb.BINOP_NE) &&
+            } else if has_maps && ins.kind == .Binary && (ins.aux == hb.BINOP_EQ || ins.aux == hb.BINOP_NE) &&
                 ins.op_a >= 0 && ins.op_a < sf.vals.len {
-                aty := strip_ref_ty_rt(&types, sf.vals[ins.op_a].ty)
-                mi := ht.find_map_inst(&types, aty)
-                if mi >= 0 {
-                    flags = flags.bit_or(8)
-                    if !types.map_insts[mi].is_set {
-                        ev_kinds.push(4); ev_tys.push(types.map_insts[mi].val_ty)
-                    }
-                    kty := types.map_insts[mi].key_ty
-                    if map_key_kind_for_ty(&types, kty) == KEY_KIND_CUSTOM {
-                        ev_kinds.push(3); ev_tys.push(kty)
-                        ev_kinds.push(4); ev_tys.push(kty)
+                raw_ty := sf.vals[ins.op_a].ty
+                if raw_ty >= 21 {
+                    aty := strip_ref_ty_rt(&types, raw_ty)
+                    mi := ht.find_map_inst(&types, aty)
+                    if mi >= 0 {
+                        flags = flags.bit_or(8)
+                        if !types.map_insts[mi].is_set {
+                            ev_kinds.push(4); ev_tys.push(types.map_insts[mi].val_ty)
+                        }
+                        kty := types.map_insts[mi].key_ty
+                        if map_key_kind_for_ty(&types, kty) == KEY_KIND_CUSTOM {
+                            ev_kinds.push(3); ev_tys.push(kty)
+                            ev_kinds.push(4); ev_tys.push(kty)
+                        }
                     }
                 }
             } else if for_expand && ins.kind == .ClosureMake && ins.ty >= 0 && ins.ty < nt {
@@ -5037,8 +5053,9 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
 }
 
 @thread_safe
-fn reach_scan_one_in_place(funcs_addr: i64, fidx: i32, for_expand: bool, types: &ht.SealedTypeTable,
+fn reach_scan_one_in_place(funcs_addr: i64, nf: i32, fidx: i32, for_expand: bool, types: &ht.SealedTypeTable,
     callees: &mut []i32, ev_kinds: &mut []i32, ev_tys: &mut []i32) -> i32 {
+    if fidx < 0 || fidx >= nf { return 0 }
     anchor := 0
     opt_f := unsafe { ptr(usize(funcs_addr)).cast_const<ssa.SsaFunc>().add(usize(fidx)).as_ref(&anchor) }
     match opt_f {
@@ -5048,10 +5065,12 @@ fn reach_scan_one_in_place(funcs_addr: i64, fidx: i32, for_expand: bool, types: 
 }
 
 @thread_safe
-fn reach_chunk_worker(move win: ReachChunkIn, sh: &ReachShared) -> ReachChunkOut {
-    anchor := 0
-    opt_t := unsafe { ptr(usize(sh.types_addr)).cast_const<ht.SealedTypeTable>().as_ref(&anchor) }
-    cnt := win.hi - win.lo
+fn reach_steal_worker(sh: ReachIn) -> ReachChunkOut {
+    t_anchor := 0
+    r_anchor := 0
+    opt_t := unsafe { ptr(usize(sh.types_addr)).cast_const<ht.SealedTypeTable>().as_ref(&t_anchor) }
+    opt_ro := unsafe { ptr(usize(sh.ro_addr)).cast_const<ReachRO>().as_ref(&r_anchor) }
+    mut fidxs: []i32 = []
     mut fn_flags: []i32 = []
     mut callee_starts: []i32 = []
     mut callee_lens: []i32 = []
@@ -5060,28 +5079,39 @@ fn reach_chunk_worker(move win: ReachChunkIn, sh: &ReachShared) -> ReachChunkOut
     mut ev_lens: []i32 = []
     mut ev_kinds: []i32 = []
     mut ev_tys: []i32 = []
-    fn_flags.reserve(cnt)
-    callee_starts.reserve(cnt)
-    callee_lens.reserve(cnt)
-    ev_starts.reserve(cnt)
-    ev_lens.reserve(cnt)
     match opt_t {
         .Some(types) => {
-            for fidx in win.lo..win.hi {
-                cs0 := callees.len
-                es0 := ev_kinds.len
-                fl := reach_scan_one_in_place(win.funcs_addr, fidx, win.for_expand, &types, &mut callees, &mut ev_kinds, &mut ev_tys)
-                fn_flags.push(fl)
-                callee_starts.push(cs0)
-                callee_lens.push(callees.len - cs0)
-                ev_starts.push(es0)
-                ev_lens.push(ev_kinds.len - es0)
+            match opt_ro {
+                .Some(ro) => {
+                    n_batches := ro.batch_starts.len
+                    mut next_pinned := sh.first_batch
+                    while true {
+                        mut b := next_pinned
+                        if b >= 0 { next_pinned = -1 } else { b = rt_next_batch_idx(sh.counter_addr) }
+                        if b >= n_batches { break }
+                        bs := ro.batch_starts[b]
+                        be := ro.batch_ends[b]
+                        for p in bs..be {
+                            fidx := ro.order[p]
+                            cs0 := callees.len
+                            es0 := ev_kinds.len
+                            fl := reach_scan_one_in_place(sh.funcs_addr, sh.nf, fidx, sh.for_expand, &types, &mut callees, &mut ev_kinds, &mut ev_tys)
+                            fidxs.push(fidx)
+                            fn_flags.push(fl)
+                            callee_starts.push(cs0)
+                            callee_lens.push(callees.len - cs0)
+                            ev_starts.push(es0)
+                            ev_lens.push(ev_kinds.len - es0)
+                        }
+                    }
+                }
+                .None => {}
             }
         }
         .None => {}
     }
     ReachChunkOut {
-        lo: win.lo,
+        fidxs: move fidxs,
         fn_flags: move fn_flags,
         callee_starts: move callee_starts,
         callee_lens: move callee_lens,
@@ -5158,53 +5188,81 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
     }
 
     if jobs > 1 && !target_is("windows") && n_fns >= 128 {
-        // Parallel per-function event extraction across contiguous weight-balanced chunks,
-        // followed by deterministic BFS merge (100% identical to --jobs 1!).
-        mut n_workers := jobs
-        if n_workers > 8 { n_workers = 8 }
-        if n_workers > n_fns { n_workers = n_fns }
-        mut total_w: i64 = 0
+        // Guided work-stealing per-function event extraction across all `jobs` workers
+        // (heavy functions 1-by-1 first, light functions in batches of 32), followed by
+        // deterministic BFS merge (100% identical to --jobs 1!).
+        mut order: []i32 = []
+        mut light: []i32 = []
+        order.reserve(n_fns)
+        light.reserve(n_fns)
         for fi in 0..n_fns {
-            total_w += i64(prog.funcs[fi].blocks.len * 4 + prog.funcs[fi].insts.len + 1)
+            w := prog.funcs[fi].blocks.len * 4 + prog.funcs[fi].insts.len
+            if w > 400 { order.push(fi) } else { light.push(fi) }
         }
-        mut cuts: []i32 = [0]
-        mut acc_w: i64 = 0
-        mut next_cut := 1
-        for fi in 0..n_fns {
-            acc_w += i64(prog.funcs[fi].blocks.len * 4 + prog.funcs[fi].insts.len + 1)
-            while next_cut < n_workers && acc_w * i64(n_workers) >= total_w * i64(next_cut) {
-                cuts.push(fi + 1)
-                next_cut += 1
-            }
-        }
-        while cuts.len <= n_workers { cuts.push(n_fns) }
-        cuts[n_workers] = n_fns
+        n_heavy := order.len
+        for li in 0..light.len { order.push(light[li]) }
 
+        mut batch_starts: []i32 = []
+        mut batch_ends: []i32 = []
+        for hi in 0..n_heavy {
+            batch_starts.push(hi)
+            batch_ends.push(hi + 1)
+        }
+        mut lpos := n_heavy
+        while lpos < n_fns {
+            mut lend := lpos + 32
+            if lend > n_fns { lend = n_fns }
+            batch_starts.push(lpos)
+            batch_ends.push(lend)
+            lpos = lend
+        }
+        mut n_workers := jobs
+        if n_workers > batch_starts.len { n_workers = batch_starts.len }
+
+        ro := ReachRO {
+            order: move order,
+            batch_starts: move batch_starts,
+            batch_ends: move batch_ends,
+        }
+        mut counter_slot: i64 = 1
+        types_addr := unsafe { i64(usize(addr(&types))) }
         funcs_addr := unsafe { i64(prog.funcs.as_ptr().addr()) }
-        rsh := ReachShared { types_addr: unsafe { i64(usize(addr(&types))) } }
+        ro_addr := unsafe { i64(usize(addr(&ro))) }
+        counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
         mut outs: []ReachChunkOut = []
         outs.reserve(n_workers)
-        task scope reach_workers(n_workers - 1, shared rsh) {
+        task scope reach_workers(n_workers - 1) {
             mut tasks: []Task<ReachChunkOut> = []
             tasks.reserve(n_workers - 1)
-            for w in 1..n_workers {
-                win := ReachChunkIn { funcs_addr: funcs_addr, lo: cuts[w], hi: cuts[w + 1], for_expand: for_expand }
-                tasks.push(reach_workers.spawn(reach_chunk_worker, move win))
+            for _ in 1..n_workers {
+                tasks.push(reach_workers.spawn(reach_steal_worker, ReachIn {
+                    first_batch: -1, types_addr: types_addr, funcs_addr: funcs_addr, nf: n_fns,
+                    ro_addr: ro_addr, counter_addr: counter_addr, for_expand: for_expand,
+                }))
             }
-            win0 := ReachChunkIn { funcs_addr: funcs_addr, lo: cuts[0], hi: cuts[1], for_expand: for_expand }
-            outs.push(reach_chunk_worker(move win0, &rsh))
+            outs.push(reach_steal_worker(ReachIn {
+                first_batch: 0, types_addr: types_addr, funcs_addr: funcs_addr, nf: n_fns,
+                ro_addr: ro_addr, counter_addr: counter_addr, for_expand: for_expand,
+            }))
             for _ in 1..n_workers {
                 outs.push(tasks.remove(0).join())
             }
         }
+        _ := counter_slot
+        _ := ro.batch_starts.len
 
         mut fn_chunk: []i32 = []
+        mut fn_off: []i32 = []
         fn_chunk.reserve(n_fns)
-        for _ in 0..n_fns { fn_chunk.push(0) }
+        fn_off.reserve(n_fns)
+        for _ in 0..n_fns { fn_chunk.push(0); fn_off.push(0) }
         for ci in 0..outs.len {
-            lo := outs[ci].lo
-            cnt := outs[ci].fn_flags.len
-            for k in 0..cnt { fn_chunk[lo + k] = ci }
+            fids := &outs[ci].fidxs
+            for k in 0..fids.len {
+                fi := fids[k]
+                fn_chunk[fi] = ci
+                fn_off[fi] = k
+            }
         }
 
         mut qi := 0
@@ -5214,7 +5272,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                 qi += 1
                 ci := fn_chunk[fidx]
                 co := &outs[ci]
-                off := fidx - co.lo
+                off := fn_off[fidx]
                 fl := co.fn_flags[off]
                 if fl.bit_and(1) != 0 { r.need_bump = true }
                 if fl.bit_and(2) != 0 { r.need_rc = true }
@@ -5490,6 +5548,112 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
     r
 }
 
+struct PerTypeSynthRO {
+    work_tys: []i32,
+    work_slots: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
+    custom_hash: []i32,
+    custom_eq: []i32,
+    ml: MapLayout,
+}
+
+struct PerTypeSynthIn {
+    first_batch: i32,
+    types_addr: i64,
+    prog_addr: i64,
+    reg_addr: i64,
+    ro_addr: i64,
+    out_addr: i64,
+    out_len: i32,
+    counter_addr: i64,
+}
+
+@thread_safe
+fn store_synth_func_at(out_addr: i64, out_len: i32, slot: i32, move sf: ssa.SsaFunc) {
+    if slot < 0 || slot >= out_len { return }
+    mut anchor := 0
+    opt_dst := unsafe { ptr(usize(out_addr)).cast_mut<ssa.SsaFunc>().add(usize(slot)).as_mut(&mut anchor) }
+    match opt_dst {
+        .Some(dst) => {
+            _ := replace(&mut dst, move sf)
+        }
+        .None => {}
+    }
+}
+
+@thread_safe
+fn per_type_synth_worker(sh: PerTypeSynthIn) -> i32 {
+    t_a := 0
+    p_a := 0
+    g_a := 0
+    r_a := 0
+    opt_t := unsafe { ptr(usize(sh.types_addr)).cast_const<ht.SealedTypeTable>().as_ref(&t_a) }
+    opt_p := unsafe { ptr(usize(sh.prog_addr)).cast_const<ssa.SsaProgram>().as_ref(&p_a) }
+    opt_g := unsafe { ptr(usize(sh.reg_addr)).cast_const<RuntimeRegistry>().as_ref(&g_a) }
+    opt_ro := unsafe { ptr(usize(sh.ro_addr)).cast_const<PerTypeSynthRO>().as_ref(&r_a) }
+    match opt_t {
+        .Some(types) => {
+            match opt_p {
+                .Some(prog) => {
+                    match opt_g {
+                        .Some(reg) => {
+                            match opt_ro {
+                                .Some(ro) => {
+                                    n_batches := ro.batch_starts.len
+                                    mut next_pinned := sh.first_batch
+                                    while true {
+                                        mut b := next_pinned
+                                        if b >= 0 { next_pinned = -1 } else { b = rt_next_batch_idx(sh.counter_addr) }
+                                        if b >= n_batches { break }
+                                        bs := ro.batch_starts[b]
+                                        be := ro.batch_ends[b]
+                                        for k in bs..be {
+                                            ty := ro.work_tys[k]
+                                            mut slot := ro.work_slots[k]
+                                            if reg.drop_fns[ty] >= 0 {
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_drop(reg.drop_fns[ty], ty, &types, &prog, &reg))
+                                                slot += 1
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_clone(reg.clone_fns[ty], ty, false, &types, &reg, &reg.clone_fns))
+                                                slot += 1
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_clone(reg.iso_clone_fns[ty], ty, true, &types, &reg, &reg.iso_clone_fns))
+                                                slot += 1
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_freeze(reg.freeze_fns[ty], ty, &types, &reg))
+                                                slot += 1
+                                            }
+                                            if reg.exp_drop_fns[ty] >= 0 {
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_exp_drop(reg.exp_drop_fns[ty], ty, &types, &prog, &reg, &ro.ml))
+                                                slot += 1
+                                            }
+                                            if reg.exp_clone_fns[ty] >= 0 {
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_exp_clone(reg.exp_clone_fns[ty], ty, &types, &reg, &ro.ml))
+                                                slot += 1
+                                            }
+                                            if reg.hash_fns[ty] >= 0 {
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_hash(reg.hash_fns[ty], ty, &types, &prog, &reg, &ro.custom_hash))
+                                                slot += 1
+                                            }
+                                            if reg.eq_fns[ty] >= 0 {
+                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_eq(reg.eq_fns[ty], ty, &types, &prog, &reg, &ro.custom_eq))
+                                                slot += 1
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    0
+}
+
 fn empty_registry(plat: i32, layout: WorkerLayoutSpec, next_id: i32) -> RuntimeRegistry {
     RuntimeRegistry {
         platform: plat,
@@ -5709,25 +5873,101 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
         _ := ssa.add_program_func(&mut prog, synth_map_drop(reg.fn_map_drop, &ml))
     }
 
-    // Emit reachable per-type helpers
+    // Emit reachable per-type helpers (parallelized deterministically when jobs > 1!)
+    mut work_tys: []i32 = []
+    mut work_slots: []i32 = []
+    mut total_synth := 0
     for ty in 0..n_tys {
-        if reg.drop_fns[ty] >= 0 {
-            _ := ssa.add_program_func(&mut prog, synth_type_drop(reg.drop_fns[ty], ty, &types, &prog, &reg))
-            _ := ssa.add_program_func(&mut prog, synth_type_clone(reg.clone_fns[ty], ty, false, &types, &reg, &reg.clone_fns))
-            _ := ssa.add_program_func(&mut prog, synth_type_clone(reg.iso_clone_fns[ty], ty, true, &types, &reg, &reg.iso_clone_fns))
-            _ := ssa.add_program_func(&mut prog, synth_type_freeze(reg.freeze_fns[ty], ty, &types, &reg))
+        mut cnt := 0
+        if reg.drop_fns[ty] >= 0 { cnt += 4 }
+        if reg.exp_drop_fns[ty] >= 0 { cnt += 1 }
+        if reg.exp_clone_fns[ty] >= 0 { cnt += 1 }
+        if reg.hash_fns[ty] >= 0 { cnt += 1 }
+        if reg.eq_fns[ty] >= 0 { cnt += 1 }
+        if cnt > 0 {
+            work_tys.push(ty)
+            work_slots.push(total_synth)
+            total_synth += cnt
         }
-        if reg.exp_drop_fns[ty] >= 0 {
-            _ := ssa.add_program_func(&mut prog, synth_exp_drop(reg.exp_drop_fns[ty], ty, &types, &prog, &reg, &ml))
+    }
+
+    if jobs > 1 && !target_is("windows") && work_tys.len >= 32 {
+        mut batch_starts: []i32 = []
+        mut batch_ends: []i32 = []
+        mut bpos := 0
+        while bpos < work_tys.len {
+            mut bend := bpos + 8
+            if bend > work_tys.len { bend = work_tys.len }
+            batch_starts.push(bpos)
+            batch_ends.push(bend)
+            bpos = bend
         }
-        if reg.exp_clone_fns[ty] >= 0 {
-            _ := ssa.add_program_func(&mut prog, synth_exp_clone(reg.exp_clone_fns[ty], ty, &types, &reg, &ml))
+        mut n_sw := jobs
+        if n_sw > batch_starts.len { n_sw = batch_starts.len }
+        mut synth_out: []ssa.SsaFunc = []
+        synth_out.reserve(total_synth)
+        for _ in 0..total_synth { synth_out.push(ssa.empty_func()) }
+        ro := PerTypeSynthRO {
+            work_tys: move work_tys,
+            work_slots: move work_slots,
+            batch_starts: move batch_starts,
+            batch_ends: move batch_ends,
+            custom_hash: move custom_hash,
+            custom_eq: move custom_eq,
+            ml: ml,
         }
-        if reg.hash_fns[ty] >= 0 {
-            _ := ssa.add_program_func(&mut prog, synth_type_hash(reg.hash_fns[ty], ty, &types, &prog, &reg, &custom_hash))
+        mut counter_slot: i64 = 1
+        types_addr := unsafe { i64(usize(addr(&types))) }
+        prog_addr := unsafe { i64(usize(addr(&prog))) }
+        reg_addr := unsafe { i64(usize(addr(&reg))) }
+        ro_addr := unsafe { i64(usize(addr(&ro))) }
+        out_addr := unsafe { i64(synth_out.as_mut_ptr().addr()) }
+        counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
+        task scope synth_workers(n_sw - 1) {
+            mut tasks: []Task<i32> = []
+            tasks.reserve(n_sw - 1)
+            for _ in 1..n_sw {
+                tasks.push(synth_workers.spawn(per_type_synth_worker, PerTypeSynthIn {
+                    first_batch: -1, types_addr: types_addr, prog_addr: prog_addr,
+                    reg_addr: reg_addr, ro_addr: ro_addr, out_addr: out_addr, out_len: total_synth, counter_addr: counter_addr,
+                }))
+            }
+            _ := per_type_synth_worker(PerTypeSynthIn {
+                first_batch: 0, types_addr: types_addr, prog_addr: prog_addr,
+                reg_addr: reg_addr, ro_addr: ro_addr, out_addr: out_addr, out_len: total_synth, counter_addr: counter_addr,
+            })
+            for _ in 1..n_sw {
+                _ := tasks.remove(0).join()
+            }
         }
-        if reg.eq_fns[ty] >= 0 {
-            _ := ssa.add_program_func(&mut prog, synth_type_eq(reg.eq_fns[ty], ty, &types, &prog, &reg, &custom_eq))
+        _ := counter_slot
+        _ := ro.batch_starts.len
+        prog.funcs.reserve(prog.funcs.len + total_synth)
+        for si in 0..total_synth {
+            sf := replace(&mut synth_out[si], ssa.empty_func())
+            _ := ssa.add_program_func(&mut prog, move sf)
+        }
+    } else {
+        for k in 0..work_tys.len {
+            ty := work_tys[k]
+            if reg.drop_fns[ty] >= 0 {
+                _ := ssa.add_program_func(&mut prog, synth_type_drop(reg.drop_fns[ty], ty, &types, &prog, &reg))
+                _ := ssa.add_program_func(&mut prog, synth_type_clone(reg.clone_fns[ty], ty, false, &types, &reg, &reg.clone_fns))
+                _ := ssa.add_program_func(&mut prog, synth_type_clone(reg.iso_clone_fns[ty], ty, true, &types, &reg, &reg.iso_clone_fns))
+                _ := ssa.add_program_func(&mut prog, synth_type_freeze(reg.freeze_fns[ty], ty, &types, &reg))
+            }
+            if reg.exp_drop_fns[ty] >= 0 {
+                _ := ssa.add_program_func(&mut prog, synth_exp_drop(reg.exp_drop_fns[ty], ty, &types, &prog, &reg, &ml))
+            }
+            if reg.exp_clone_fns[ty] >= 0 {
+                _ := ssa.add_program_func(&mut prog, synth_exp_clone(reg.exp_clone_fns[ty], ty, &types, &reg, &ml))
+            }
+            if reg.hash_fns[ty] >= 0 {
+                _ := ssa.add_program_func(&mut prog, synth_type_hash(reg.hash_fns[ty], ty, &types, &prog, &reg, &custom_hash))
+            }
+            if reg.eq_fns[ty] >= 0 {
+                _ := ssa.add_program_func(&mut prog, synth_type_eq(reg.eq_fns[ty], ty, &types, &prog, &reg, &custom_eq))
+            }
         }
     }
     if for_expand {

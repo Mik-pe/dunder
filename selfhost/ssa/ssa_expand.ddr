@@ -5,6 +5,7 @@
 
 capability unsafe
 
+import sys
 import ..hir.hir_types as ht
 import ..hir.hir_body as hb
 import ssa_ir as ssa
@@ -1070,7 +1071,9 @@ fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.Runtime
         if ins_kind != .Binary || (ins_aux != hb.BINOP_EQ && ins_aux != hb.BINOP_NE) { continue }
         ins_op_a := f.insts[iid].op_a
         if ins_op_a < 0 || ins_op_a >= f.vals.len { continue }
-        aty := strip_ref_ty(&types, f.vals[ins_op_a].ty)
+        raw_ty := f.vals[ins_op_a].ty
+        if raw_ty < 21 { continue }
+        aty := strip_ref_ty(&types, raw_ty)
         if ht.find_map_inst(&types, aty) < 0 { continue }
         ins := f.insts[iid]
 
@@ -1124,18 +1127,29 @@ fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.Runtime
     false
 }
 
-struct ExpandShared {
+struct ExpandRO {
+    order: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
+}
+
+struct ExpandIn {
+    first_batch: i32,
     types_addr: i64,
     reg_addr: i64,
     funcs_addr: i64,
+    nf: i32,
+    ro_addr: i64,
+    counter_addr: i64,
     ml: rt.MapLayout,
     compute_preds_after: bool,
     fuzz_cov: bool,
 }
 
-struct ExpandRangeIn {
-    lo: i32,
-    hi: i32,
+@thread_safe
+fn expand_next_batch_idx(counter_addr: i64) -> i32 {
+    unsafe { return i32(sys.atomic_fetch_add_i64(ptr(usize(counter_addr)), 1)) }
+    0
 }
 
 fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout, f: &mut ssa.SsaFunc,
@@ -1171,8 +1185,9 @@ fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.Map
 }
 
 @thread_safe
-fn expand_one_in_place(funcs_addr: i64, idx: i32, types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry,
+fn expand_one_in_place(funcs_addr: i64, nf: i32, idx: i32, types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry,
     ml: &rt.MapLayout, compute_preds_after: bool, fuzz_cov: bool) {
+    if idx < 0 || idx >= nf { return }
     mut anchor := 0
     opt_f := unsafe { ptr(usize(funcs_addr)).cast_mut<ssa.SsaFunc>().add(usize(idx)).as_mut(&mut anchor) }
     match opt_f {
@@ -1182,17 +1197,33 @@ fn expand_one_in_place(funcs_addr: i64, idx: i32, types: &ht.SealedTypeTable, re
 }
 
 @thread_safe
-fn expand_range_worker(win: ExpandRangeIn, sh: &ExpandShared) -> i32 {
+fn expand_steal_worker(sh: ExpandIn) -> i32 {
     t_anchor := 0
     r_anchor := 0
+    o_anchor := 0
     opt_t := unsafe { ptr(usize(sh.types_addr)).cast_const<ht.SealedTypeTable>().as_ref(&t_anchor) }
     opt_r := unsafe { ptr(usize(sh.reg_addr)).cast_const<rt.RuntimeRegistry>().as_ref(&r_anchor) }
+    opt_ro := unsafe { ptr(usize(sh.ro_addr)).cast_const<ExpandRO>().as_ref(&o_anchor) }
     match opt_t {
         .Some(types) => {
             match opt_r {
                 .Some(reg) => {
-                    for i in win.lo..win.hi {
-                        expand_one_in_place(sh.funcs_addr, i, &types, &reg, &sh.ml, sh.compute_preds_after, sh.fuzz_cov)
+                    match opt_ro {
+                        .Some(ro) => {
+                            n_batches := ro.batch_starts.len
+                            mut next_pinned := sh.first_batch
+                            while true {
+                                mut b := next_pinned
+                                if b >= 0 { next_pinned = -1 } else { b = expand_next_batch_idx(sh.counter_addr) }
+                                if b >= n_batches { break }
+                                bs := ro.batch_starts[b]
+                                be := ro.batch_ends[b]
+                                for p in bs..be {
+                                    expand_one_in_place(sh.funcs_addr, sh.nf, ro.order[p], &types, &reg, &sh.ml, sh.compute_preds_after, sh.fuzz_cov)
+                                }
+                            }
+                        }
+                        .None => {}
                     }
                 }
                 .None => {}
@@ -1216,45 +1247,66 @@ pub fn expand_program_jobs_mut_fuzz(types: &mut ht.SealedTypeTable, prog: &mut s
         return reg
     }
 
-    mut n_chunks := jobs
-    if n_chunks > n_orig { n_chunks = n_orig }
-    mut total_w: i64 = 0
+    mut order: []i32 = []
+    mut light: []i32 = []
+    order.reserve(n_orig)
+    light.reserve(n_orig)
     for i in 0..n_orig {
-        total_w += i64(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
+        w := prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4
+        if w > 400 { order.push(i) } else { light.push(i) }
     }
-    mut cuts: []i32 = [0]
-    mut acc_w: i64 = 0
-    mut next_cut := 1
-    for i in 0..n_orig {
-        acc_w += i64(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
-        while next_cut < n_chunks && acc_w * i64(n_chunks) >= total_w * i64(next_cut) {
-            cuts.push(i + 1)
-            next_cut += 1
-        }
-    }
-    while cuts.len <= n_chunks { cuts.push(n_orig) }
-    cuts[n_chunks] = n_orig
+    n_heavy := order.len
+    for li in 0..light.len { order.push(light[li]) }
 
-    sh := ExpandShared {
-        types_addr: unsafe { i64(usize(addr(&types))) },
-        reg_addr: unsafe { i64(usize(addr(&reg))) },
-        funcs_addr: unsafe { i64(prog.funcs.as_mut_ptr().addr()) },
-        ml: ml,
-        compute_preds_after: compute_preds_after,
-        fuzz_cov: fuzz_cov,
+    mut batch_starts: []i32 = []
+    mut batch_ends: []i32 = []
+    for hi in 0..n_heavy {
+        batch_starts.push(hi)
+        batch_ends.push(hi + 1)
     }
-    task scope expand_workers(n_chunks - 1, shared sh) {
+    mut lpos := n_heavy
+    while lpos < n_orig {
+        mut lend := lpos + 32
+        if lend > n_orig { lend = n_orig }
+        batch_starts.push(lpos)
+        batch_ends.push(lend)
+        lpos = lend
+    }
+    mut n_workers := jobs
+    if n_workers > batch_starts.len { n_workers = batch_starts.len }
+
+    ro := ExpandRO {
+        order: move order,
+        batch_starts: move batch_starts,
+        batch_ends: move batch_ends,
+    }
+    mut counter_slot: i64 = 1
+    types_addr := unsafe { i64(usize(addr(&types))) }
+    reg_addr := unsafe { i64(usize(addr(&reg))) }
+    funcs_addr := unsafe { i64(prog.funcs.as_mut_ptr().addr()) }
+    ro_addr := unsafe { i64(usize(addr(&ro))) }
+    counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
+    task scope expand_workers(n_workers - 1) {
         mut tasks: []Task<i32> = []
-        tasks.reserve(n_chunks - 1)
-        for ci in 1..n_chunks {
-            win := ExpandRangeIn { lo: cuts[ci], hi: cuts[ci + 1] }
-            tasks.push(expand_workers.spawn(expand_range_worker, win))
+        tasks.reserve(n_workers - 1)
+        for _ in 1..n_workers {
+            tasks.push(expand_workers.spawn(expand_steal_worker, ExpandIn {
+                first_batch: -1, types_addr: types_addr, reg_addr: reg_addr,
+                funcs_addr: funcs_addr, nf: n_orig, ro_addr: ro_addr, counter_addr: counter_addr,
+                ml: ml, compute_preds_after: compute_preds_after, fuzz_cov: fuzz_cov,
+            }))
         }
-        _ := expand_range_worker(ExpandRangeIn { lo: cuts[0], hi: cuts[1] }, &sh)
-        for _ in 1..n_chunks {
+        _ := expand_steal_worker(ExpandIn {
+            first_batch: 0, types_addr: types_addr, reg_addr: reg_addr,
+            funcs_addr: funcs_addr, nf: n_orig, ro_addr: ro_addr, counter_addr: counter_addr,
+            ml: ml, compute_preds_after: compute_preds_after, fuzz_cov: fuzz_cov,
+        })
+        for _ in 1..n_workers {
             _ := tasks.remove(0).join()
         }
     }
+    _ := counter_slot
+    _ := ro.batch_starts.len
     reg
 }
 
