@@ -2,12 +2,11 @@
 
 This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.3.0`. Shipped milestones and release notes live in [Releases](releases.md).
 
-## Incremental compilation measurement and compiler profiling
+## Incremental compilation expansion
 
-CLI `--incremental` is wired to the content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, `@embed_bytes`/statics hashing, and sound fallbacks), and `--timings=json` emits structured v1 JSON phase timings. Remaining work:
+CLI `--incremental` is wired to the content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, and sound fallbacks), `--timings=json` emits structured v1 JSON phase timings, and `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports for the SSA pipeline. Remaining work:
 
-1. Wire `--profile-compiler` to emit machine-readable per-function profiling reports for the current SSA pipeline.
-2. Extend incremental fragment reuse to cover additional build configurations (custom link configs, parallel fragment emission, and library outputs) and benchmark a private leaf edit on a 100k-line corpus against the interactive latency target of **p95 ≤ 100 ms** end-to-end (including relinking and signing). [Incremental compilation](incremental.md) · [Measurement protocol](performance.md)
+1. Extend incremental fragment reuse to cover additional build configurations (custom link configs, parallel fragment emission, and library outputs) and benchmark a private leaf edit on a 100k-line corpus against the interactive latency target of **p95 ≤ 100 ms** end-to-end (including relinking and signing). [Incremental compilation](incremental.md) · [Measurement protocol](performance.md)
 
 ## Coverage-guided fuzzing
 
