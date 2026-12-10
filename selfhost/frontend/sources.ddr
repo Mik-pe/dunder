@@ -218,18 +218,42 @@ pub fn find_embed_site(store: &SourceStore, file_id: i32, expr_id: i32) -> i32 {
     store.embed_sites.get_or(embed_site_key(file_id, expr_id), -1)
 }
 
-// --- Flat UTF-8 StringInterner (zero per-symbol heap allocations) ---
+// --- Flat UTF-8 StringInterner (zero per-symbol heap allocations during lex/parse, cached strings on materialize) ---
 
 pub struct StringInterner {
     buf: []u8,
     starts: []i32,
+    hashes: []u64,
     buckets: []i32,
+    flat_text: string,
+    flat_len: i32,
+    fallback_strs: []string,
 }
 
 pub fn new_interner() -> StringInterner {
-    StringInterner { buf: [], starts: [0], buckets: [] }
+    StringInterner { buf: [], starts: [0], hashes: [], buckets: [], flat_text: "", flat_len: 0, fallback_strs: [] }
 }
 
+pub fn new_interner_with_cap(est_syms: i32, est_bytes: i32) -> StringInterner {
+    mut buf: []u8 = []
+    mut starts: []i32 = []
+    mut hashes: []u64 = []
+    mut buckets: []i32 = []
+    if est_bytes > 0 { buf.reserve(est_bytes) }
+    mut cap := 128
+    if est_syms > 0 {
+        starts.reserve(est_syms + 1)
+        hashes.reserve(est_syms)
+        need := (est_syms * 10) / 7 + 16
+        while cap < need && cap < 131072 { cap = cap * 2 }
+    }
+    starts.push(0)
+    buckets.reserve(cap)
+    for _ in 0..cap { buckets.push(-1) }
+    StringInterner { buf: move buf, starts: move starts, hashes: move hashes, buckets: move buckets, flat_text: "", flat_len: 0, fallback_strs: [] }
+}
+
+@inline
 fn hash_bytes(data: &[]u8, start: i32, end: i32) -> u64 {
     mut h: u64 = 14695981039346656037
     for i in start..end {
@@ -239,6 +263,7 @@ fn hash_bytes(data: &[]u8, start: i32, end: i32) -> u64 {
     h
 }
 
+@inline
 fn bytes_match(a: &[]u8, a_start: i32, a_end: i32, b: &[]u8, b_start: i32, b_end: i32) -> bool {
     len := a_end - a_start
     if len != b_end - b_start { return false }
@@ -255,9 +280,7 @@ fn rehash_interner(it: &mut StringInterner, new_cap: i32) {
     mask := u64(new_cap - 1)
     count := it.starts.len - 1
     for id in 0..count {
-        s := it.starts[id]
-        e := it.starts[id + 1]
-        mut slot := i32(hash_bytes(&it.buf, s, e).bit_and(mask))
+        mut slot := i32(it.hashes[id].bit_and(mask))
         while new_buckets[slot] >= 0 {
             slot = (slot + 1).bit_and(new_cap - 1)
         }
@@ -271,16 +294,56 @@ impl StringInterner {
         if self.starts.len > 0 { self.starts.len - 1 } else { 0 }
     }
 
+    pub fn materialize(&mut self) {
+        end_byte := self.buf.len
+        if self.flat_len == end_byte && self.fallback_strs.len == 0 { return }
+        if self.fallback_strs.len == 0 && end_byte > self.flat_len {
+            match utf8.decode_range(&self.buf, self.flat_len, end_byte) {
+                .Ok(tail) => {
+                    if self.flat_len == 0 {
+                        self.flat_text = move tail
+                    } else {
+                        self.flat_text = self.flat_text + tail
+                    }
+                    self.flat_len = end_byte
+                    return
+                },
+                .Err(_) => {},
+            }
+        }
+        // Fallback only if buf contains invalid UTF-8 bytes
+        count := self.len()
+        if self.fallback_strs.len < count {
+            self.fallback_strs.reserve(count)
+            for id in self.fallback_strs.len..count {
+                s := self.starts[id]
+                e := self.starts[id + 1]
+                if s == e {
+                    self.fallback_strs.push("")
+                } else {
+                    dec := match utf8.decode_range(&self.buf, s, e) {
+                        .Ok(v) => v,
+                        .Err(_) => "",
+                    }
+                    self.fallback_strs.push(move dec)
+                }
+            }
+        }
+    }
+
     pub fn find_bytes(&self, data: &[]u8, start: i32, end: i32) -> i32 {
         if self.buckets.len == 0 || start < 0 || end < start || end > data.len { return -1 }
         mask := self.buckets.len - 1
-        mut slot := i32(hash_bytes(&data, start, end).bit_and(u64(mask)))
+        h := hash_bytes(&data, start, end)
+        mut slot := i32(h.bit_and(u64(mask)))
         while true {
             id := self.buckets[slot]
             if id < 0 { return -1 }
-            s := self.starts[id]
-            e := self.starts[id + 1]
-            if bytes_match(&self.buf, s, e, &data, start, end) { return id }
+            if self.hashes[id] == h {
+                s := self.starts[id]
+                e := self.starts[id + 1]
+                if bytes_match(&self.buf, s, e, &data, start, end) { return id }
+            }
             slot = (slot + 1).bit_and(mask)
         }
         -1
@@ -311,15 +374,66 @@ impl StringInterner {
                 new_id := self.len()
                 for i in start..end { self.buf.push(data[i]) }
                 self.starts.push(self.buf.len)
+                self.hashes.push(h)
                 self.buckets[slot] = new_id
                 return new_id
             }
-            s := self.starts[id]
-            e := self.starts[id + 1]
-            if bytes_match(&self.buf, s, e, &data, start, end) { return id }
+            if self.hashes[id] == h {
+                s := self.starts[id]
+                e := self.starts[id + 1]
+                if bytes_match(&self.buf, s, e, &data, start, end) { return id }
+            }
             slot = (slot + 1).bit_and(mask)
         }
         -1
+    }
+
+    pub fn intern_from(&mut self, from: &StringInterner) -> []i32 {
+        n_syms := from.len()
+        mut map_arr: []i32 = []
+        if n_syms == 0 { return map_arr }
+        map_arr.reserve(n_syms)
+        if self.buckets.len == 0 {
+            mut cap := 128
+            need := (n_syms * 10) / 7 + 16
+            while cap < need && cap < 131072 { cap = cap * 2 }
+            rehash_interner(&mut self, cap)
+        }
+        for sid in 0..n_syms {
+            s := from.starts[sid]
+            e := from.starts[sid + 1]
+            h := from.hashes[sid]
+            count := self.starts.len - 1
+            if (count + 1) * 10 >= self.buckets.len * 7 {
+                rehash_interner(&mut self, self.buckets.len * 2)
+            }
+            mask := self.buckets.len - 1
+            mut slot := i32(h.bit_and(u64(mask)))
+            mut out_id := -1
+            while true {
+                id := self.buckets[slot]
+                if id < 0 {
+                    new_id := count
+                    for i in s..e { self.buf.push(from.buf[i]) }
+                    self.starts.push(self.buf.len)
+                    self.hashes.push(h)
+                    self.buckets[slot] = new_id
+                    out_id = new_id
+                    break
+                }
+                if self.hashes[id] == h {
+                    ds := self.starts[id]
+                    de := self.starts[id + 1]
+                    if bytes_match(&self.buf, ds, de, &from.buf, s, e) {
+                        out_id = id
+                        break
+                    }
+                }
+                slot = (slot + 1).bit_and(mask)
+            }
+            map_arr.push(out_id)
+        }
+        map_arr
     }
 
     pub fn intern(&mut self, s: &str) -> i32 {
@@ -335,11 +449,31 @@ impl StringInterner {
         &self.buf[self.starts[id]..self.starts[id + 1]]
     }
 
+    pub fn get_str_ref(&self, id: i32) -> &str from self {
+        if id < 0 || id + 1 >= self.starts.len { return "" }
+        s := self.starts[id]
+        e := self.starts[id + 1]
+        if s == e { return "" }
+        if e <= self.flat_len {
+            return &self.flat_text[s..e]
+        }
+        if id < self.fallback_strs.len {
+            return self.fallback_strs[id].as_str()
+        }
+        ""
+    }
+
     pub fn get_str(&self, id: i32) -> string {
         if id < 0 || id + 1 >= self.starts.len { return "" }
         s := self.starts[id]
         e := self.starts[id + 1]
         if s == e { return "" }
+        if e <= self.flat_len {
+            return self.flat_text[s..e]
+        }
+        if id < self.fallback_strs.len {
+            return self.fallback_strs[id].clone()
+        }
         match utf8.decode_range(&self.buf, s, e) {
             .Ok(v) => v,
             .Err(_) => "",
@@ -414,4 +548,40 @@ impl StringInterner {
     assert(it.len() == 302)
     assert(it.eq_sym(a, "alpha"))
     assert(it.eq_sym(b, "beta"))
+}
+
+@test fn string_interner_materialize_get_str_ref_and_intern_from() {
+    mut it := new_interner_with_cap(8, 64)
+    a := it.intern("alpha")
+    b := it.intern("åäö")
+    e := it.intern("")
+    it.materialize()
+    assert(it.get_str_ref(a) == "alpha")
+    assert(it.get_str_ref(b) == "åäö")
+    assert(it.get_str_ref(e) == "")
+    assert(it.get_str(a) == "alpha" && it.get_str(b) == "åäö")
+
+    // Incremental tail materialize after new symbols
+    c := it.intern("gamma")
+    it.materialize()
+    assert(it.get_str_ref(a) == "alpha" && it.get_str_ref(c) == "gamma")
+
+    // intern_from preserves hashes and remaps cleanly
+    mut dst := new_interner_with_cap(8, 64)
+    _ := dst.intern("beta")
+    mp := dst.intern_from(&it)
+    dst.materialize()
+    assert(mp.len == it.len())
+    assert(dst.get_str_ref(mp[a]) == "alpha")
+    assert(dst.get_str_ref(mp[b]) == "åäö")
+    assert(dst.get_str_ref(mp[c]) == "gamma")
+
+    // Invalid UTF-8 fallback still decodes valid symbols safely
+    mut bad := new_interner()
+    g0 := bad.intern("ok_sym")
+    bad_bytes: []u8 = [255, 254]
+    b0 := bad.intern_bytes(&bad_bytes, 0, 2)
+    bad.materialize()
+    assert(bad.get_str_ref(g0) == "ok_sym")
+    assert(bad.get_str_ref(b0) == "")
 }

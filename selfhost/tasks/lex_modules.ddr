@@ -7,14 +7,40 @@ import ..frontend.diagnostics as diag
 import ..frontend.sources as sources
 import ..frontend.parser as parser
 
-struct SharedWave {
-    first: i32,
-    platform: i32,
-    is_test: bool,
-    cwd: string,
+struct PrediscoverJob {
+    mod_ids: []i32,
     paths: []string,
     texts: []string,
     needs_read: []bool,
+    cwd: string,
+    platform: i32,
+    is_test: bool,
+}
+
+struct PrediscoverItem {
+    mod_id: i32,
+    needs_read: bool,
+    read_ok: bool,
+    read_err: string,
+    text: string,
+    resolved_dir: string,
+    line_starts: []i32,
+    code_weight: i32,
+    hdr_ok: bool,
+    hdr_unit: parser.ParsedUnit,
+}
+
+struct PrediscoverOut {
+    items: []PrediscoverItem,
+}
+
+struct SharedWave {
+    platform: i32,
+    is_test: bool,
+    mod_ids: []i32,
+    paths: []string,
+    texts: []string,
+    weights: []i32,
 }
 
 struct ParseStealIn {
@@ -25,14 +51,9 @@ struct ParseStealIn {
 
 struct ParseStealOut {
     rel_ids: []i32,
-    read_ok: []bool,
-    read_errs: []string,
-    texts: []string,
-    resolved_dirs: []string,
     units: []parser.ParsedUnit,
     cfg_diags: [][]diag.Diagnostic,
     uses_json: []bool,
-    line_starts: [][]i32,
 }
 
 struct RemapJob {
@@ -60,28 +81,513 @@ fn lex_next_idx(counter_addr: i64) -> i32 {
     0
 }
 
-fn compute_line_starts_fast(src: &str) -> []i32 {
+@inline
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b >= 128
+}
+
+@inline
+fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || b >= 128
+}
+
+@inline
+fn bytes_eq_word(bs: &[]u8, start: i32, end: i32, word: &str) -> bool {
+    if end - start != word.len { return false }
+    wb := word.as_bytes()
+    for i in 0..wb.len {
+        if bs[start + i] != wb[i] { return false }
+    }
+    true
+}
+
+// Fast prefix-only scanner: stops IMMEDIATELY at the first non-header top-level declaration
+// (typically ~200-500 bytes into the file — never scans function bodies!).
+fn find_header_end_fast(bs: &[]u8) -> i32 {
+    n := bs.len
+    mut header_end := 0
+    mut in_cap := false
+    mut in_import := false
+    mut import_saw_brace := false
+    mut in_attr := false
+    mut brace_depth := 0
+    mut paren_depth := 0
+    mut i := 0
+    while i < n {
+        b := bs[i]
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 10 {
+            if paren_depth == 0 && brace_depth == 0 {
+                if in_cap || (in_import && !import_saw_brace) {
+                    header_end = i + 1
+                    in_cap = false
+                    in_import = false
+                }
+                in_attr = false
+            }
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && bs[i + 1] == 47 {
+            i += 2
+            while i < n && bs[i] != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && bs[i + 1] == 42 {
+            i += 2
+            mut cdepth := 1
+            while i < n && cdepth > 0 {
+                if bs[i] == 47 && i + 1 < n && bs[i + 1] == 42 { cdepth += 1; i += 2 }
+                else if bs[i] == 42 && i + 1 < n && bs[i + 1] == 47 { cdepth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        if b == 34 || b == 39 {
+            q := b
+            i += 1
+            while i < n {
+                c := bs[i]
+                if c == q { i += 1; break }
+                if c == 92 { i += 2; continue }
+                if c == 10 { break }
+                i += 1
+            }
+            continue
+        }
+        if is_ident_start_byte(b) {
+            wstart := i
+            i += 1
+            while i < n && is_ident_byte(bs[i]) { i += 1 }
+            if brace_depth == 0 && paren_depth == 0 {
+                if in_attr {
+                    in_attr = false
+                } else if in_cap || in_import {
+                    // Stay inside capability / import clause
+                } else if bytes_eq_word(&bs, wstart, i, "capability") {
+                    in_cap = true
+                } else if bytes_eq_word(&bs, wstart, i, "import") {
+                    in_import = true
+                    import_saw_brace = false
+                } else if bytes_eq_word(&bs, wstart, i, "pub") {
+                    // Wait for following keyword (`import` vs `fn`/`struct`/...)
+                } else {
+                    return header_end
+                }
+            }
+            continue
+        }
+        if b == 64 {
+            if brace_depth == 0 && paren_depth == 0 {
+                if in_cap || (in_import && !import_saw_brace) {
+                    header_end = i
+                    in_cap = false
+                    in_import = false
+                }
+                in_attr = true
+            }
+        } else if b == 59 {
+            if brace_depth == 0 && paren_depth == 0 && (in_cap || (in_import && !import_saw_brace)) {
+                header_end = i + 1
+                in_cap = false
+                in_import = false
+            }
+        } else if b == 123 {
+            if in_import && brace_depth == 0 && paren_depth == 0 {
+                import_saw_brace = true
+            }
+            brace_depth += 1
+        } else if b == 125 {
+            if brace_depth > 0 { brace_depth -= 1 }
+            if in_import && import_saw_brace && brace_depth == 0 && paren_depth == 0 {
+                header_end = i + 1
+                in_import = false
+                import_saw_brace = false
+            }
+        } else if b == 40 || b == 91 {
+            paren_depth += 1
+        } else if b == 41 || b == 93 {
+            if paren_depth > 0 { paren_depth -= 1 }
+        }
+        i += 1
+    }
+    if in_cap || in_import { return n }
+    header_end
+}
+
+@inline
+fn match_import_kw_at(bs: &[]u8, pos: i32) -> bool {
+    n := bs.len
+    if pos + 7 <= n && bs[pos] == 105 && bs[pos + 1] == 109 && bs[pos + 2] == 112 &&
+       bs[pos + 3] == 111 && bs[pos + 4] == 114 && bs[pos + 5] == 116 &&
+       (bs[pos + 6] == 32 || bs[pos + 6] == 9 || bs[pos + 6] == 34) {
+        return true
+    }
+    false
+}
+
+fn line_may_have_late_import(bs: &[]u8, line_pos: i32) -> bool {
+    n := bs.len
+    mut p := line_pos
+    while p < n && (bs[p] == 32 || bs[p] == 9) { p += 1 }
+    if p >= n { return false }
+    b0 := bs[p]
+    if b0 == 105 {
+        return match_import_kw_at(&bs, p)
+    }
+    if b0 == 112 {
+        if p + 4 <= n && bs[p + 1] == 117 && bs[p + 2] == 98 && (bs[p + 3] == 32 || bs[p + 3] == 9) {
+            mut q := p + 4
+            while q < n && (bs[q] == 32 || bs[q] == 9) { q += 1 }
+            return match_import_kw_at(&bs, q)
+        }
+        return false
+    }
+    if b0 == 64 {
+        // Detect same-line `@cfg(...) import foo` or `@cfg(...) pub import foo`
+        mut q := p + 1
+        while q < n && bs[q] != 10 {
+            if bs[q] == 47 && q + 1 < n && bs[q + 1] == 47 { break }
+            if bs[q] == 105 && (bs[q - 1] == 32 || bs[q - 1] == 9 || bs[q - 1] == 41) && match_import_kw_at(&bs, q) {
+                return true
+            }
+            q += 1
+        }
+    }
+    false
+}
+
+fn has_multiline_quote_or_block_comment(bs: &[]u8, limit: i32) -> bool {
+    mut i := 0
+    while i + 1 < limit {
+        b := bs[i]
+        if b == 47 && bs[i + 1] == 42 { return true }
+        if b == 34 && i + 2 < limit && bs[i + 1] == 34 && bs[i + 2] == 34 { return true }
+        i += 1
+    }
+    false
+}
+
+// Fast newline scan for `line_starts` + O(lines) late-import check (handles leading ws, multi-space `pub  import`, same-line `@cfg(...) import`).
+fn scan_lines_and_late_imports(src: &str, header_end: i32, late_lines: &mut []i32) -> []i32 {
     bs := src.as_bytes()
     n := bs.len
     mut starts: []i32 = []
     starts.reserve(n / 32 + 16)
     starts.push(0)
+    if header_end == 0 && n > 0 && line_may_have_late_import(&bs, 0) {
+        late_lines.push(0)
+    }
     for i in 0..n {
-        if bs[i] == 10 { starts.push(i + 1) }
+        if bs[i] == 10 {
+            next_p := i + 1
+            starts.push(next_p)
+            if next_p >= header_end && next_p < n {
+                b0 := bs[next_p]
+                if (b0 == 105 || b0 == 112 || b0 == 64 || b0 == 32 || b0 == 9) && line_may_have_late_import(&bs, next_p) {
+                    late_lines.push(starts.len - 1)
+                }
+            }
+        }
     }
     starts
 }
 
+fn prediscover_one(mod_id: i32, path: string, move txt_in: string, needs_read: bool, cwd: &str, platform: i32, is_test: bool) -> PrediscoverItem {
+    mut txt := move txt_in
+    mut rdir := ""
+    if needs_read {
+        r := sys.read_text(path.clone())
+        if !r.ok {
+            return PrediscoverItem {
+                mod_id: mod_id,
+                needs_read: true,
+                read_ok: false,
+                read_err: sys.error_message(r.error),
+                text: "",
+                resolved_dir: "",
+                line_starts: [],
+                code_weight: 0,
+                hdr_ok: false,
+                hdr_unit: parser.ParsedUnit { module: ast.new_module(-1, ""), interner: sources.new_interner() },
+            }
+        }
+        txt = move r.value
+        rdir = modules.resolve_disk_mod_dir(cwd, path.as_str())
+    }
+    bs := txt.as_bytes()
+    header_end := find_header_end_fast(&bs)
+    mut late_lines: []i32 = []
+    line_starts := scan_lines_and_late_imports(txt.as_str(), header_end, &mut late_lines)
+    // Line count accurately weights dense code vs huge embedded string blobs (`bundled.ddr` ~70 vs `arm64_isel.ddr` ~13,000)!
+    code_weight := if line_starts.len > 0 { line_starts.len } else { 1 }
+
+    mut hdr_ok := true
+    mut hdr_mod := ast.new_module(mod_id, path.clone())
+    mut hdr_itn := sources.new_interner()
+
+    if late_lines.len == 0 {
+        if header_end > 0 {
+            hdr_slice := &txt[0..header_end]
+            hdr_mod = parser.parse_source_with(mod_id, path.clone(), hdr_slice, &mut hdr_itn)
+            mut cdiags: []diag.Diagnostic = []
+            modules.prune_cfg_module(&mut hdr_mod, &hdr_itn, platform, is_test, mod_id, &mut cdiags)
+            if !hdr_mod.ok || hdr_mod.diagnostics.len > 0 || cdiags.len > 0 {
+                hdr_ok = false
+            }
+        }
+    } else {
+        // Rare file with a top-level `import` after declarations (e.g. test helper import like `derive.ddr:1410`).
+        // Bail out conservatively if block comments, triple-quoted strings, `@cfg`, or braced multiline imports appear!
+        mut can_combine := !has_multiline_quote_or_block_comment(&bs, bs.len)
+        mut combined := if header_end > 0 { txt[0..header_end] } else { "" }
+        if can_combine {
+            for li_idx in 0..late_lines.len {
+                lno := late_lines[li_idx]
+                ls := line_starts[lno]
+                le := if lno + 1 < line_starts.len { line_starts[lno + 1] } else { txt.len }
+                // Bail out if the late line itself is indented or starts with '@' (e.g. same-line `@cfg(...) import ...`)
+                mut lfirst := ls
+                while lfirst < le && (bs[lfirst] == 32 || bs[lfirst] == 9) { lfirst += 1 }
+                if lfirst >= le || lfirst > ls || bs[lfirst] == 64 { can_combine = false; break }
+                // Walk backwards skipping blank lines & `//` comment lines; bail out if the preceding non-blank/non-comment
+                // line starts with '@' or ends with ')' (single-line or multiline `@cfg(...)` above late import).
+                mut pl := lno - 1
+                while pl >= 0 {
+                    ps := line_starts[pl]
+                    pe := line_starts[pl + 1]
+                    mut p1 := ps
+                    while p1 < pe && (bs[p1] == 32 || bs[p1] == 9 || bs[p1] == 13 || bs[p1] == 10) { p1 += 1 }
+                    if p1 >= pe || (p1 + 1 < pe && bs[p1] == 47 && bs[p1 + 1] == 47) {
+                        pl -= 1
+                        continue
+                    }
+                    if bs[p1] == 64 { can_combine = false; break }
+                    mut last_b: u8 = 0
+                    mut q := p1
+                    while q < pe && bs[q] != 10 && bs[q] != 13 {
+                        if bs[q] == 47 && q + 1 < pe && bs[q + 1] == 47 { break }
+                        if bs[q] != 32 && bs[q] != 9 { last_b = bs[q] }
+                        q += 1
+                    }
+                    if last_b == 41 { can_combine = false }
+                    break
+                }
+                if !can_combine { break }
+                // Bail out if this import line opens a brace (`import foo.{ ... }`)
+                for ci in ls..le {
+                    if bs[ci] == 123 { can_combine = false; break }
+                }
+                if !can_combine { break }
+                combined += "\n" + txt[ls..le]
+            }
+        }
+        if !can_combine {
+            hdr_ok = false
+        } else if combined.len > 0 {
+            hdr_mod = parser.parse_source_with(mod_id, path.clone(), combined.as_str(), &mut hdr_itn)
+            mut cdiags: []diag.Diagnostic = []
+            modules.prune_cfg_module(&mut hdr_mod, &hdr_itn, platform, is_test, mod_id, &mut cdiags)
+            if !hdr_mod.ok || hdr_mod.diagnostics.len > 0 || cdiags.len > 0 {
+                hdr_ok = false
+            }
+        }
+    }
+
+    PrediscoverItem {
+        mod_id: mod_id,
+        needs_read: needs_read,
+        read_ok: true,
+        read_err: "",
+        text: if needs_read { move txt } else { "" },
+        resolved_dir: move rdir,
+        line_starts: move line_starts,
+        code_weight: code_weight,
+        hdr_ok: hdr_ok,
+        hdr_unit: parser.ParsedUnit { module: move hdr_mod, interner: move hdr_itn },
+    }
+}
+
+fn prediscover_worker(move job: PrediscoverJob) -> PrediscoverOut {
+    n := job.mod_ids.len
+    mut items: []PrediscoverItem = []
+    items.reserve(n)
+    mut texts := move job.texts
+    for k in 0..n {
+        mid := job.mod_ids[k]
+        p := job.paths[k].clone()
+        nr := job.needs_read[k]
+        t := replace(&mut texts[k], "")
+        items.push(prediscover_one(mid, move p, move t, nr, job.cwd.as_str(), job.platform, job.is_test))
+    }
+    PrediscoverOut { items: move items }
+}
+
+fn run_prediscover_wave(disc: &mut modules.ModuleDiscovery, start: i32, end: i32, workers: i32) -> bool {
+    count := end - start
+    if count <= 0 { return true }
+    plat := modules.wave_platform(&disc)
+    is_test := modules.wave_is_tests(&disc)
+    cwd := modules.wave_cwd(&mut disc)
+
+    mut all_items: []PrediscoverItem = []
+    all_items.reserve(count)
+    if count < 8 || workers <= 1 {
+        for k in 0..count {
+            mid := start + k
+            nr := modules.wave_needs_read(&disc, mid)
+            p := modules.wave_file_path(&disc, mid)
+            t := if nr { "" } else { modules.wave_file_text(&disc, mid) }
+            all_items.push(prediscover_one(mid, move p, move t, nr, cwd.as_str(), plat, is_test))
+        }
+    } else {
+        mut nw := workers
+        if nw > count { nw = count }
+        // LPT pack by raw byte size so large disk files (`bundled.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`) spread across cores!
+        mut szs: []i32 = []
+        mut ord: []i32 = []
+        szs.reserve(count)
+        ord.reserve(count)
+        for k in 0..count {
+            szs.push(modules.wave_file_bytes(&disc, start + k) + 1)
+            ord.push(k)
+        }
+        sort_mods_desc_by_weight(&mut ord, &szs)
+
+        mut b_ids: [][]i32 = []
+        mut b_paths: [][]string = []
+        mut b_texts: [][]string = []
+        mut b_nr: [][]bool = []
+        mut b_loads: []i64 = []
+        b_ids.reserve(nw)
+        b_paths.reserve(nw)
+        b_texts.reserve(nw)
+        b_nr.reserve(nw)
+        b_loads.reserve(nw)
+        for _ in 0..nw {
+            b_ids.push([])
+            b_paths.push([])
+            b_texts.push([])
+            b_nr.push([])
+            b_loads.push(0)
+        }
+        for oi in 0..count {
+            k := ord[oi]
+            mut best := 0
+            mut best_l := b_loads[0]
+            for w in 1..nw {
+                if b_loads[w] < best_l { best = w; best_l = b_loads[w] }
+            }
+            mid := start + k
+            nr := modules.wave_needs_read(&disc, mid)
+            b_ids[best].push(mid)
+            b_paths[best].push(modules.wave_file_path(&disc, mid))
+            if nr { b_texts[best].push("") } else { b_texts[best].push(modules.wave_file_text(&disc, mid)) }
+            b_nr[best].push(nr)
+            b_loads[best] += i64(szs[k])
+        }
+        mut outs: []PrediscoverOut = []
+        outs.reserve(nw)
+        task scope pjobs(nw - 1) with (filesystem) {
+            mut ptasks: []Task<PrediscoverOut> = []
+            ptasks.reserve(nw - 1)
+            for w in 1..nw {
+                jb := PrediscoverJob {
+                    mod_ids: replace(&mut b_ids[w], []),
+                    paths: replace(&mut b_paths[w], []),
+                    texts: replace(&mut b_texts[w], []),
+                    needs_read: replace(&mut b_nr[w], []),
+                    cwd: cwd.clone(),
+                    platform: plat,
+                    is_test: is_test,
+                }
+                ptasks.push(pjobs.spawn(prediscover_worker, move jb))
+            }
+            jb0 := PrediscoverJob {
+                mod_ids: replace(&mut b_ids[0], []),
+                paths: replace(&mut b_paths[0], []),
+                texts: replace(&mut b_texts[0], []),
+                needs_read: replace(&mut b_nr[0], []),
+                cwd: cwd.clone(),
+                platform: plat,
+                is_test: is_test,
+            }
+            outs.push(prediscover_worker(move jb0))
+            for _ in 1..nw {
+                outs.push(ptasks.remove(0).join())
+            }
+        }
+        mut owner_w: []i32 = []
+        mut owner_p: []i32 = []
+        owner_w.reserve(count)
+        owner_p.reserve(count)
+        for _ in 0..count { owner_w.push(-1); owner_p.push(-1) }
+        for wi in 0..outs.len {
+            for p in 0..outs[wi].items.len {
+                rel := outs[wi].items[p].mod_id - start
+                owner_w[rel] = wi
+                owner_p[rel] = p
+            }
+        }
+        for k in 0..count {
+            wi := owner_w[k]
+            p := owner_p[k]
+            if wi < 0 { continue }
+            it := replace(&mut outs[wi].items[p], PrediscoverItem {
+                mod_id: -1, needs_read: false, read_ok: false, read_err: "",
+                text: "", resolved_dir: "", line_starts: [], code_weight: 0, hdr_ok: false,
+                hdr_unit: parser.ParsedUnit { module: ast.new_module(-1, ""), interner: sources.new_interner() },
+            })
+            all_items.push(move it)
+        }
+    }
+
+    // Commit loaded texts, line_starts, and code weights for all files in this wave.
+    for k in 0..all_items.len {
+        mid := all_items[k].mod_id
+        if mid < 0 { continue }
+        if !all_items[k].read_ok {
+            err := replace(&mut all_items[k].read_err, "")
+            modules.record_wave_read_error(&mut disc, mid, move err)
+            continue
+        }
+        if all_items[k].needs_read {
+            txt := replace(&mut all_items[k].text, "")
+            rdir := replace(&mut all_items[k].resolved_dir, "")
+            modules.finish_deferred_disk_module(&mut disc, mid, move txt, move rdir)
+        }
+        ls := replace(&mut all_items[k].line_starts, [])
+        modules.set_wave_line_starts(&mut disc, mid, move ls)
+        modules.set_wave_code_weight(&mut disc, mid, all_items[k].code_weight)
+    }
+
+    // Enqueue imports in EXACT deterministic `start..end` order!
+    mut all_ok := true
+    for k in 0..all_items.len {
+        mid := all_items[k].mod_id
+        if mid < 0 || !all_items[k].read_ok || !all_items[k].hdr_ok {
+            all_ok = false
+            break
+        }
+        if all_items[k].hdr_unit.module.items.len > 0 {
+            if !modules.prediscover_imports_from_header(&mut disc, mid, &all_items[k].hdr_unit.module, &all_items[k].hdr_unit.interner) {
+                all_ok = false
+                break
+            }
+        }
+    }
+    all_ok
+}
+
+// Pure-compute parse worker: ZERO OS/extern calls so `task scope (shared sh)` is 100% zero-copy!
 fn parse_steal_worker(move win: ParseStealIn, sh: &SharedWave) -> ParseStealOut {
     mut rel_ids: []i32 = []
-    mut read_ok: []bool = []
-    mut read_errs: []string = []
-    mut texts: []string = []
-    mut resolved_dirs: []string = []
     mut units: []parser.ParsedUnit = []
     mut cfg_diags: [][]diag.Diagnostic = []
     mut uses_json: []bool = []
-    mut line_starts: [][]i32 = []
     n := win.sorted_rel_ids.len
     mut next_pinned := win.first_idx
     while true {
@@ -89,80 +595,39 @@ fn parse_steal_worker(move win: ParseStealIn, sh: &SharedWave) -> ParseStealOut 
         if pos >= 0 { next_pinned = -1 } else { pos = lex_next_idx(win.counter_addr) }
         if pos >= n { break }
         rel := win.sorted_rel_ids[pos]
-        mod_id := sh.first + rel
+        mod_id := sh.mod_ids[rel]
         path := sh.paths[rel].clone()
-        if sh.needs_read[rel] {
-            r := sys.read_text(path.clone())
-            if !r.ok {
-                rel_ids.push(rel)
-                read_ok.push(false)
-                read_errs.push(sys.error_message(r.error))
-                texts.push("")
-                resolved_dirs.push("")
-                units.push(parser.ParsedUnit { module: ast.new_module(-1, ""), interner: sources.new_interner() })
-                cfg_diags.push([])
-                uses_json.push(false)
-                line_starts.push([])
-                continue
-            }
-            txt := move r.value
-            rdir := modules.resolve_disk_mod_dir(sh.cwd.as_str(), path.as_str())
-            mut interner := sources.new_interner()
-            mut m := parser.parse_source_with(mod_id, path, txt.as_str(), &mut interner)
-            mut cdiags: []diag.Diagnostic = []
-            modules.prune_cfg_module(&mut m, &interner, sh.platform, sh.is_test, mod_id, &mut cdiags)
-            uj := modules.module_derive_uses_json(&m, &interner)
-            ls := compute_line_starts_fast(txt.as_str())
-            rel_ids.push(rel)
-            read_ok.push(true)
-            read_errs.push("")
-            texts.push(move txt)
-            resolved_dirs.push(move rdir)
-            units.push(parser.ParsedUnit { module: move m, interner: move interner })
-            cfg_diags.push(move cdiags)
-            uses_json.push(uj)
-            line_starts.push(move ls)
-        } else {
-            src := sh.texts[rel].as_str()
-            mut interner := sources.new_interner()
-            mut m := parser.parse_source_with(mod_id, path, src, &mut interner)
-            mut cdiags: []diag.Diagnostic = []
-            modules.prune_cfg_module(&mut m, &interner, sh.platform, sh.is_test, mod_id, &mut cdiags)
-            uj := modules.module_derive_uses_json(&m, &interner)
-            ls := compute_line_starts_fast(src)
-            rel_ids.push(rel)
-            read_ok.push(true)
-            read_errs.push("")
-            texts.push("")
-            resolved_dirs.push("")
-            units.push(parser.ParsedUnit { module: move m, interner: move interner })
-            cfg_diags.push(move cdiags)
-            uses_json.push(uj)
-            line_starts.push(move ls)
-        }
+        src := sh.texts[rel].as_str()
+        w := sh.weights[rel]
+        mut est_syms := w / 2 + 64
+        if est_syms > 4096 { est_syms = 4096 }
+        mut interner := sources.new_interner_with_cap(est_syms, est_syms * 12)
+        mut m := parser.parse_source_with(mod_id, path, src, &mut interner)
+        mut cdiags: []diag.Diagnostic = []
+        modules.prune_cfg_module(&mut m, &interner, sh.platform, sh.is_test, mod_id, &mut cdiags)
+        uj := modules.module_derive_uses_json(&m, &interner)
+        rel_ids.push(rel)
+        units.push(parser.ParsedUnit { module: move m, interner: move interner })
+        cfg_diags.push(move cdiags)
+        uses_json.push(uj)
     }
     ParseStealOut {
         rel_ids: move rel_ids,
-        read_ok: move read_ok,
-        read_errs: move read_errs,
-        texts: move texts,
-        resolved_dirs: move resolved_dirs,
         units: move units,
         cfg_diags: move cfg_diags,
         uses_json: move uses_json,
-        line_starts: move line_starts,
     }
 }
 
-fn sort_mods_desc_by_size(ids: &mut []i32, sizes: &[]i32) {
+fn sort_mods_desc_by_weight(ids: &mut []i32, weights: &[]i32) {
     n := ids.len
     mut gap := n / 2
     while gap > 0 {
         for i in gap..n {
             tmp := ids[i]
-            ts := sizes[tmp]
+            tw := weights[tmp]
             mut j := i
-            while j >= gap && sizes[ids[j - gap]] < ts {
+            while j >= gap && (weights[ids[j - gap]] < tw || (weights[ids[j - gap]] == tw && ids[j - gap] > tmp)) {
                 ids[j] = ids[j - gap]
                 j -= gap
             }
@@ -177,67 +642,80 @@ pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: 
         modules.parse_wave_serial(&mut disc, first, last, 1)
         return
     }
-    count := last - first
-    mut total: i64 = 0
-    mut any_disk := false
-    for mod_id in first..last {
-        size := modules.wave_file_bytes(&disc, mod_id)
-        if size > 2097152 {
-            modules.parse_wave_serial(&mut disc, first, last, 1)
-            return
+    // 1. Lightweight import-only header pre-discovery across BFS waves -> discovers all reachable modules,
+    //    reads disk files in parallel, resolves dirs, and computes line_starts + code-line weights!
+    mut cur_start := first
+    mut predis_ok := true
+    while predis_ok && cur_start < modules.wave_file_count(&disc) {
+        cur_end := modules.wave_file_count(&disc)
+        mut too_big := false
+        for mid in cur_start..cur_end {
+            if modules.wave_file_bytes(&disc, mid) > 2097152 { too_big = true; break }
         }
-        if modules.wave_needs_read(&disc, mod_id) { any_disk = true }
-        total += i64(size)
+        if too_big {
+            if cur_start == first {
+                modules.parse_wave_serial(&mut disc, first, last, 1)
+                return
+            }
+            break
+        }
+        predis_ok = run_prediscover_wave(&mut disc, cur_start, cur_end, workers)
+        cur_start = cur_end
     }
-    if count < 2 || (!any_disk && total < 32768) || (any_disk && total < 8192 && count < 4) {
+
+    final_end := cur_start
+    if final_end <= first {
         modules.parse_wave_serial(&mut disc, first, last, 1)
         return
     }
 
+    // Collect all unparsed modules in `first..final_end` (all texts already loaded in memory!)
+    mut mod_ids: []i32 = []
     mut paths: []string = []
     mut texts: []string = []
-    mut needs_read: []bool = []
-    mut sizes: []i32 = []
+    mut weights: []i32 = []
     mut rel_order: []i32 = []
-    paths.reserve(count)
-    texts.reserve(count)
-    needs_read.reserve(count)
-    sizes.reserve(count)
-    rel_order.reserve(count)
-    for k in 0..count {
-        mid := first + k
-        nr := modules.wave_needs_read(&disc, mid)
+    mut total_lines: i64 = 0
+    for mid in first..final_end {
+        if modules.wave_is_parsed(&disc, mid) { continue }
+        if modules.wave_needs_read(&disc, mid) { continue }
+        w := modules.wave_code_weight(&disc, mid)
+        rel := mod_ids.len
+        mod_ids.push(mid)
         paths.push(modules.wave_file_path(&disc, mid))
-        if nr {
-            texts.push("")
-        } else {
-            texts.push(modules.wave_file_text(&disc, mid))
-        }
-        needs_read.push(nr)
-        sizes.push(modules.wave_file_bytes(&disc, mid))
-        rel_order.push(k)
+        texts.push(modules.wave_file_text(&disc, mid))
+        weights.push(w)
+        rel_order.push(rel)
+        total_lines += i64(w)
     }
-    sort_mods_desc_by_size(&mut rel_order, &sizes)
+
+    count := mod_ids.len
+    if count < 2 || total_lines < 400 {
+        modules.parse_wave_serial(&mut disc, first, final_end, 1)
+        return
+    }
+
+    sort_mods_desc_by_weight(&mut rel_order, &weights)
     remap_order := rel_order.clone()
 
     sh := SharedWave {
-        first: first,
         platform: modules.wave_platform(&disc),
         is_test: modules.wave_is_tests(&disc),
-        cwd: modules.wave_cwd(&mut disc),
+        mod_ids: move mod_ids,
         paths: move paths,
         texts: move texts,
-        needs_read: move needs_read,
+        weights: move weights,
     }
 
     mut n_workers := workers
     if n_workers > count { n_workers = count }
 
+    // 2. ONE unified zero-copy parallel parse wave!
     mut counter_slot: i64 = 1
     counter_addr := unsafe { i64(usize(addr(&mut counter_slot))) }
     mut outs: []ParseStealOut = []
     outs.reserve(n_workers)
-    task scope jobs(n_workers - 1, shared sh) with (filesystem) {
+    task scope jobs(n_workers - 1, shared sh) {
         mut tasks: []Task<ParseStealOut> = []
         tasks.reserve(n_workers - 1)
         for _ in 1..n_workers {
@@ -265,34 +743,17 @@ pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: 
     owner_w.reserve(count)
     owner_p.reserve(count)
     for _ in 0..count { owner_w.push(-1); owner_p.push(-1) }
+    mut total_exprs: i64 = 0
     for wi in 0..outs.len {
         for p in 0..outs[wi].rel_ids.len {
             rel := outs[wi].rel_ids[p]
             owner_w[rel] = wi
             owner_p[rel] = p
+            total_exprs += i64(outs[wi].units[p].module.exprs.len)
         }
-    }
-    mut total_exprs: i64 = 0
-    for i in 0..count {
-        wi := owner_w[i]
-        p := owner_p[i]
-        if wi < 0 { continue }
-        mid := first + i
-        if !outs[wi].read_ok[p] {
-            err := replace(&mut outs[wi].read_errs[p], "")
-            modules.record_wave_read_error(&mut disc, mid, move err)
-            continue
-        }
-        if sh.needs_read[i] {
-            txt := replace(&mut outs[wi].texts[p], "")
-            rdir := replace(&mut outs[wi].resolved_dirs[p], "")
-            modules.finish_deferred_disk_module(&mut disc, mid, move txt, move rdir)
-        }
-        ls := replace(&mut outs[wi].line_starts[p], [])
-        modules.set_wave_line_starts(&mut disc, mid, move ls)
-        total_exprs += i64(outs[wi].units[p].module.exprs.len)
     }
 
+    // 3. ONE unified parallel AST symbol remap + deterministic admission!
     if count >= 4 && total_exprs >= 16000 {
         mut n_rw := n_workers
         if n_rw > count { n_rw = count }
@@ -310,24 +771,22 @@ pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: 
             b_maps.push([])
             b_loads.push(0)
         }
-        // Build symbol remap tables in EXACT deterministic 0..count order!
         mut all_maps: [][]i32 = []
         all_maps.reserve(count)
         for i in 0..count {
             wi := owner_w[i]
             p := owner_p[i]
-            if wi < 0 || !outs[wi].read_ok[p] {
+            if wi < 0 {
                 all_maps.push([])
                 continue
             }
             all_maps.push(modules.build_sym_remap(&mut disc, &outs[wi].units[p].interner))
         }
-        // Pack modules into LPT-balanced buckets in descending size order (zero-copy move!)
         for k in 0..count {
             i := remap_order[k]
             wi := owner_w[i]
             p := owner_p[i]
-            if wi < 0 || !outs[wi].read_ok[p] { continue }
+            if wi < 0 { continue }
             m_exprs := i64(outs[wi].units[p].module.exprs.len + 1)
             mut best := 0
             mut best_l := b_loads[0]
@@ -379,27 +838,27 @@ pub fn scan(disc: &mut modules.ModuleDiscovery, first: i32, last: i32, workers: 
         for i in 0..count {
             wi := owner_w[i]
             p := owner_p[i]
-            if wi < 0 || !outs[wi].read_ok[p] { continue }
+            if wi < 0 { continue }
             rw := rowner_w[i]
             rp := rowner_p[i]
             if rw < 0 { continue }
             m := replace(&mut routs[rw].mods[rp], ast.new_module(-1, ""))
             cdiags := replace(&mut outs[wi].cfg_diags[p], [])
             uj := outs[wi].uses_json[p]
-            if !modules.admit_remapped_module(&mut disc, first + i, move m, move cdiags, uj) { break }
+            if !modules.admit_remapped_module(&mut disc, sh.mod_ids[i], move m, move cdiags, uj) { break }
         }
     } else {
         for i in 0..count {
             wi := owner_w[i]
             p := owner_p[i]
-            if wi < 0 || !outs[wi].read_ok[p] { continue }
+            if wi < 0 { continue }
             mut unit := replace(&mut outs[wi].units[p], parser.ParsedUnit {
                 module: ast.new_module(-1, ""),
                 interner: sources.new_interner(),
             })
             cdiags := replace(&mut outs[wi].cfg_diags[p], [])
             uj := outs[wi].uses_json[p]
-            if !modules.admit_preprocessed_unit(&mut disc, first + i, move unit, move cdiags, uj) { break }
+            if !modules.admit_preprocessed_unit(&mut disc, sh.mod_ids[i], move unit, move cdiags, uj) { break }
         }
     }
 }

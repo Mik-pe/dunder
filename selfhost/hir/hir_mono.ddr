@@ -120,6 +120,7 @@ fn clone_and_substitute_fn(
 
     n_exprs := prog.fns[template_id].expr_len
     buf.exprs.reserve(n_exprs)
+    mut cml := false
     for i in 0..n_exprs {
         ex := hb.fn_expr(&prog, template_id, i)
         ek := ex.kind
@@ -134,6 +135,10 @@ fn clone_and_substitute_fn(
         eu := ex.in_unsafe
         es := ex.span_start
         ee := ex.span_end
+        if !cml && ((ek == .Call && (ec == 0 || ec == 2)) || ek == .MethodCall || ek == .FnRef || ek == .Closure) &&
+            ea >= 0 && ea < prog.fns.len && prog.fns[ea].is_extern && prog.fns[ea].extern_lib == "__missing_link" {
+            cml = true
+        }
         new_ety := hs.substitute_type(&mut tb, ety, &from_tys, &to_tys)
         new_eb := if (ek == .Call && (ec == 1 || (ec == 3 && ea != hb.INTRINSIC_EMBED_BYTES) || (ec == 4 && etxt != "__task_clause"))) ||
             ek == .MethodCall || ek == .Cast {
@@ -192,6 +197,7 @@ fn clone_and_substitute_fn(
     buf.pat_list.reserve(pl_ln)
     for i in 0..pl_ln { buf.pat_list.push(prog.pat_list[pl_st + i]) }
 
+    nf.calls_missing_link = cml
     hb.commit_fn_arena(&mut prog, &mut nf, move buf)
     hb.add_fn(&mut prog, move nf)
 }
@@ -213,18 +219,55 @@ fn make_subst_key(from_tys: &[]i32, to_tys: &[]i32) -> string {
     key
 }
 
+fn ensure_mono_method_maps(
+    prog: &hb.HirProgram,
+    n_init_fns: i32,
+    n_init_tys: i32,
+    maps_built: &mut bool,
+    concrete_ty_head: &mut []i32,
+    concrete_fn_next: &mut []i32,
+    gen_mname_map: &mut Map<string, i64>,
+    gen_fn_next: &mut []i32,
+) {
+    if maps_built { return }
+    maps_built = true
+    concrete_ty_head.reserve(n_init_tys)
+    for _ in 0..n_init_tys { concrete_ty_head.push(-1) }
+    concrete_fn_next.reserve(n_init_fns)
+    gen_fn_next.reserve(n_init_fns)
+    for _ in 0..n_init_fns {
+        concrete_fn_next.push(-1)
+        gen_fn_next.push(-1)
+    }
+    mut fi_rev := n_init_fns - 1
+    while fi_rev >= 0 {
+        f := &prog.fns[fi_rev]
+        if f.method_name != "" && (f.owner_ty >= 0 || f.owner_def >= 0) {
+            if f.is_generic_template {
+                prev := i32(gen_mname_map.get_or(f.method_name, -1))
+                gen_fn_next[fi_rev] = prev
+                gen_mname_map.put(f.method_name.clone(), i64(fi_rev))
+            } else if f.owner_ty >= 0 && f.owner_ty < concrete_ty_head.len {
+                concrete_fn_next[fi_rev] = concrete_ty_head[f.owner_ty]
+                concrete_ty_head[f.owner_ty] = fi_rev
+            }
+        }
+        fi_rev -= 1
+    }
+}
+
 fn find_concrete_method(
     prog: &hb.HirProgram,
     owner_ty: i32,
     mname: &str,
     param_cnt: i32,
-    concrete_fn_map: &Map<string, i64>,
+    concrete_ty_head: &[]i32,
     concrete_fn_next: &[]i32,
 ) -> i32 {
-    want_key := owner_ty.str() + ":" + mname.str()
-    mut cand := i32(concrete_fn_map.get_or(want_key, -1))
+    if owner_ty < 0 || owner_ty >= concrete_ty_head.len { return -1 }
+    mut cand := concrete_ty_head[owner_ty]
     while cand >= 0 {
-        if prog.fns[cand].param_count == param_cnt {
+        if prog.fns[cand].param_count == param_cnt && prog.fns[cand].method_name.as_str() == mname {
             return cand
         }
         cand = concrete_fn_next[cand]
@@ -266,7 +309,7 @@ fn build_mono_default_expr(
     tb: &mut ht.TypeTableBuilder,
     fid: i32,
     owner_ty: i32,
-    concrete_fn_map: &Map<string, i64>,
+    concrete_ty_head: &[]i32,
     concrete_fn_next: &[]i32,
     eu: bool,
     es_s: i32,
@@ -309,7 +352,7 @@ fn build_mono_default_expr(
         mut elems: []i32 = []
         for fi in 0..fc {
             fty := tb.fields[fs + fi].ty
-            mut fe := build_mono_default_expr(&mut prog, &mut tb, fid, fty, &concrete_fn_map, &concrete_fn_next, eu, es_s, es_e, -1)
+            mut fe := build_mono_default_expr(&mut prog, &mut tb, fid, fty, &concrete_ty_head, &concrete_fn_next, eu, es_s, es_e, -1)
             if fe < 0 {
                 fe = hb.fn_add_expr(&mut prog, fid, hb.make_expr(.LitInt, fty, 0, 0, 0, 0, 0, 0, "0", eu, es_s, es_e))
             }
@@ -319,7 +362,7 @@ fn build_mono_default_expr(
         expr = hb.make_expr(.TupleLit, owner_ty, 0, 0, 0, al, elems.len, 0, "", eu, es_s, es_e)
         resolved = true
     } else {
-        cand := find_concrete_method(&prog, owner_ty, "default", 0, &concrete_fn_map, &concrete_fn_next)
+        cand := find_concrete_method(&prog, owner_ty, "default", 0, &concrete_ty_head, &concrete_fn_next)
         if cand >= 0 {
             msig := prog.fns[cand].sig_ty
             expr = hb.make_expr(.Call, prog.fns[cand].ret_ty, cand, msig, 0, 0, 0, 0, "default", eu, es_s, es_e)
@@ -490,56 +533,41 @@ fn coerce_resolved_method_args(
 pub fn monomorphize(prog: &mut hb.HirProgram) {
     // 1. Single unseal + provisional layout computation
     mut tb := ht.unseal(replace(&mut prog.types, ht.new_builder(0).seal()))
-    ht.compute_layouts(&mut tb)
+    init_types_len := tb.entries.len
+    if tb.dirty_from < init_types_len {
+        ht.compute_layouts(&mut tb)
+    }
 
-    // 1b. Build O(1) method lookup indexes using HirFn metadata (owner_ty / method_name)
+    // 1b. Lazy O(1) flat-indexed method lookup tables (zero string allocs; built only on deferred lookup)
     n_init_fns := prog.fns.len
-    mut concrete_fn_map := Map<string, i64>::new()
-    mut concrete_mnames := Set<string>::new()
+    mut maps_built := false
+    mut concrete_ty_head: []i32 = []
     mut concrete_fn_next: []i32 = []
     mut gen_mname_map := Map<string, i64>::new()
     mut gen_fn_next: []i32 = []
-    concrete_fn_next.reserve(n_init_fns)
-    gen_fn_next.reserve(n_init_fns)
-    for _ in 0..n_init_fns {
-        concrete_fn_next.push(-1)
-        gen_fn_next.push(-1)
-    }
-    mut fi_rev := n_init_fns - 1
-    while fi_rev >= 0 {
-        f := &prog.fns[fi_rev]
-        if f.method_name != "" && (f.owner_ty >= 0 || f.owner_def >= 0) {
-            if f.is_generic_template {
-                prev := i32(gen_mname_map.get_or(f.method_name, -1))
-                gen_fn_next[fi_rev] = prev
-                gen_mname_map.put(f.method_name.clone(), i64(fi_rev))
-            } else if f.owner_ty >= 0 {
-                _ := concrete_mnames.insert(f.method_name.clone())
-                key := f.owner_ty.str() + ":" + f.method_name
-                prev := i32(concrete_fn_map.get_or(key, -1))
-                concrete_fn_next[fi_rev] = prev
-                concrete_fn_map.put(move key, i64(fi_rev))
-            }
-        }
-        fi_rev -= 1
-    }
 
-    // 2. Worklist monomorphization over all concrete HirFns calling generic templates
+    // 2. Worklist monomorphization over ONLY concrete HirFns flagged with `needs_mono_scan`
     mut mono_cache := Map<string, i64>::new()
     mut template_inst_cnt: []i32 = []
-    template_inst_cnt.reserve(n_init_fns)
-    for _ in 0..n_init_fns { template_inst_cnt.push(0) }
     mut has_static_bytes := false
+    mut dispose_dirty := false
     mut work: []i32 = []
-    work.reserve(n_init_fns)
+    work.reserve(256)
     for fid in 0..n_init_fns {
-        if !prog.fns[fid].is_generic_template && !prog.fns[fid].is_extern && prog.fns[fid].body_stmt >= 0 {
+        if !prog.fns[fid].is_generic_template && !prog.fns[fid].is_extern &&
+            prog.fns[fid].body_stmt >= 0 && prog.fns[fid].needs_mono_scan {
             work.push(fid)
         }
     }
+    if work.len > 0 || tb.extra_dispose.len() > 0 {
+        template_inst_cnt.reserve(n_init_fns)
+        for _ in 0..n_init_fns { template_inst_cnt.push(0) }
+    }
 
     mut head := 0
-    while head < work.len {
+    mut mono_done := false
+    while !mono_done {
+      while head < work.len {
         fid := work[head]
         head += 1
 
@@ -587,7 +615,9 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                     }
                 }
             } else {
-                resolved_nf = find_concrete_method(&prog, it_ty, "next", 1, &concrete_fn_map, &concrete_fn_next)
+                ensure_mono_method_maps(&prog, n_init_fns, init_types_len, &mut maps_built,
+                    &mut concrete_ty_head, &mut concrete_fn_next, &mut gen_mname_map, &mut gen_fn_next)
+                resolved_nf = find_concrete_method(&prog, it_ty, "next", 1, &concrete_ty_head, &concrete_fn_next)
             }
             if resolved_nf >= 0 {
                 prog.stmts[prog.fns[fid].stmt_start + si_f].expr_b = resolved_nf
@@ -669,7 +699,8 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                         ex0_se := prog.exprs[ep0].span_end
                         ex0_u := prog.exprs[ep0].in_unsafe
                         if mname.len > 0 && arg_start0 >= 0 && arg_start0 < prog.fns[fid].expr_list_len {
-                            has_conc_m := concrete_mnames.contains(mname)
+                            ensure_mono_method_maps(&prog, n_init_fns, init_types_len, &mut maps_built,
+                                &mut concrete_ty_head, &mut concrete_fn_next, &mut gen_mname_map, &mut gen_fn_next)
                             gen_head := i32(gen_mname_map.get_or(mname, -1))
                             recv_eid := prog.expr_list[prog.fns[fid].expr_list_start + arg_start0]
                             rty := hb.fn_expr(&prog, fid, recv_eid).ty
@@ -686,8 +717,8 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                                 skip_prim_intrinsic := (bk != .Struct && bk != .Enum) &&
                                     (mname == "str" || mname == "to_string" || mname == "hash" || mname == "clone")
                                 mut found_mf := -1
-                                if !skip_prim_intrinsic && has_conc_m {
-                                    found_mf = find_concrete_method(&prog, base_ty, mname.as_str(), arg_len0, &concrete_fn_map, &concrete_fn_next)
+                                if !skip_prim_intrinsic {
+                                    found_mf = find_concrete_method(&prog, base_ty, mname.as_str(), arg_len0, &concrete_ty_head, &concrete_fn_next)
                                 }
                                 if !skip_prim_intrinsic && found_mf < 0 && gen_head >= 0 {
                                     mut cand := gen_head
@@ -860,10 +891,9 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                     ex0_u := prog.exprs[ep0].in_unsafe
                     if mname != "" && owner_ty >= 0 && owner_ty < tb.entries.len &&
                         tb.entries[owner_ty].kind != .TypeParam {
-                        mut found_mf := -1
-                        if concrete_mnames.contains(mname) {
-                            found_mf = find_concrete_method(&prog, owner_ty, mname.as_str(), arg_len0, &concrete_fn_map, &concrete_fn_next)
-                        }
+                        ensure_mono_method_maps(&prog, n_init_fns, init_types_len, &mut maps_built,
+                            &mut concrete_ty_head, &mut concrete_fn_next, &mut gen_mname_map, &mut gen_fn_next)
+                        mut found_mf := find_concrete_method(&prog, owner_ty, mname.as_str(), arg_len0, &concrete_ty_head, &concrete_fn_next)
                         if found_mf < 0 {
                             ok_k := tb.entries[owner_ty].kind
                             mut cand := i32(gen_mname_map.get_or(mname, -1))
@@ -950,7 +980,7 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                             continue
                         }
                         if mname == "default" && arg_len0 == 0 {
-                            if build_mono_default_expr(&mut prog, &mut tb, fid, owner_ty, &concrete_fn_map, &concrete_fn_next,
+                            if build_mono_default_expr(&mut prog, &mut tb, fid, owner_ty, &concrete_ty_head, &concrete_fn_next,
                                 ex0_u, ex0_ss, ex0_se, ei) >= 0 {
                                 continue
                             }
@@ -1043,18 +1073,21 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                         if sub_err == ret_err {
                             prog.exprs[prog.fns[fid].expr_start + ei].b = -1
                         } else if eb == -2 || (eb >= 0 && eb < prog.fns.len && prog.fns[eb].is_generic_template) {
+                            ensure_mono_method_maps(&prog, n_init_fns, init_types_len, &mut maps_built,
+                                &mut concrete_ty_head, &mut concrete_fn_next, &mut gen_mname_map, &mut gen_fn_next)
                             mut found_from := -1
-                            want_k := ret_err.str() + ":from"
-                            mut cand := i32(concrete_fn_map.get_or(want_k, -1))
+                            mut cand := if ret_err >= 0 && ret_err < concrete_ty_head.len { concrete_ty_head[ret_err] } else { -1 }
                             while cand >= 0 {
-                                tn := prog.fns[cand].trait_name.clone()
-                                is_fr := tn == "From" || (tn.len > 5 && tn[tn.len - 5] == 46 && tn[(tn.len - 4)..tn.len] == "From")
-                                if is_fr && prog.fns[cand].param_count == 1 && prog.fns[cand].ret_ty == ret_err &&
-                                    prog.fns[cand].sig_ty >= 0 && prog.fns[cand].sig_ty < tb.entries.len &&
-                                    ht.builder_callable_param_count(&tb, prog.fns[cand].sig_ty) == 1 &&
-                                    tb.params[ht.builder_callable_param_start(&tb, prog.fns[cand].sig_ty)].ty == sub_err {
-                                    found_from = cand
-                                    break
+                                if prog.fns[cand].method_name == "from" {
+                                    tn := prog.fns[cand].trait_name.clone()
+                                    is_fr := tn == "From" || (tn.len > 5 && tn[tn.len - 5] == 46 && tn[(tn.len - 4)..tn.len] == "From")
+                                    if is_fr && prog.fns[cand].param_count == 1 && prog.fns[cand].ret_ty == ret_err &&
+                                        prog.fns[cand].sig_ty >= 0 && prog.fns[cand].sig_ty < tb.entries.len &&
+                                        ht.builder_callable_param_count(&tb, prog.fns[cand].sig_ty) == 1 &&
+                                        tb.params[ht.builder_callable_param_start(&tb, prog.fns[cand].sig_ty)].ty == sub_err {
+                                        found_from = cand
+                                        break
+                                    }
                                 }
                                 cand = concrete_fn_next[cand]
                             }
@@ -1254,8 +1287,9 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
             }
         }
 
-        // Instantiate generic `dispose` methods for concrete generic structs/enums
-        if head >= work.len {
+      }
+      // Instantiate generic `dispose` methods for concrete generic structs/enums
+      if tb.extra_dispose.len() > 0 {
             n_gi := tb.gen_insts.len
             mut def_disp_tpl := Map<i64, i64>::new()
             for ti in 0..n_gi {
@@ -1299,21 +1333,29 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
                     ht.set_dispose_fn(&mut tb, cty, conc_d)
                     tb.entries[cty].flags = tb.entries[cty].flags.bit_or(ht.TF_DISPOSE).bit_or(ht.TF_SELF_DISPOSE)
                     ht.mark_dirty(&mut tb, 0)
+                    dispose_dirty = true
                 }
+            }
+      }
+      if head >= work.len { mono_done = true }
+    }
+
+    // 2b. Clear template `dispose_fn` references (O(extra_dispose.len) instead of O(types.len))
+    if tb.extra_dispose.len() > 0 {
+        dkeys := tb.extra_dispose.keys()
+        for ki in 0..dkeys.len {
+            ti := dkeys[ki]
+            df := ht.builder_dispose_fn(&tb, ti)
+            if df >= 0 && df < prog.fns.len && prog.fns[df].is_generic_template {
+                ht.set_dispose_fn(&mut tb, ti, -1)
             }
         }
     }
 
-    // 2b. Clear template `dispose_fn` references
-    for ti in 0..tb.entries.len {
-        df := ht.builder_dispose_fn(&tb, ti)
-        if df >= 0 && df < prog.fns.len && prog.fns[df].is_generic_template {
-            ht.set_dispose_fn(&mut tb, ti, -1)
-        }
+    // 3. Recompute transitive TF_COPY, TF_DISPOSE, TF_SENDABLE, TF_SYNC, ClosureEnv flags & sizes (skip if 0 new types & clean)
+    if tb.entries.len != init_types_len || dispose_dirty || tb.dirty_from < tb.entries.len {
+        ht.compute_layouts(&mut tb)
     }
-
-    // 3. Recompute transitive TF_COPY, TF_DISPOSE, TF_SENDABLE, TF_SYNC, ClosureEnv flags & sizes
-    ht.compute_layouts(&mut tb)
 
     // 4. Resolve ParamMode::BorrowOrCopy -> CopyVal (if TF_COPY) or SharedBorrow / MoveVal
     for pi in 0..tb.params.len {
@@ -1337,6 +1379,7 @@ pub fn monomorphize(prog: &mut hb.HirProgram) {
         ln := prog.fns[fid].local_len
         for li in 0..ln {
             lp := ls + li
+            if !prog.locals[lp].is_param { break }
             if prog.locals[lp].mode == .BorrowOrCopy {
                 lty := prog.locals[lp].ty
                 if ht.builder_is_copy(&tb, lty) {
