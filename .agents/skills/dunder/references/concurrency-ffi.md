@@ -43,7 +43,7 @@ fn run_batch(jobs: []Job, prefix: string) -> i64 {
   - Derived structurally for transparent structs/enums/tuples/arrays.
   - Non-`@resource` `opaque struct`: safe `impl Sendable for T {}` / `impl Sync for T {}` allowed (verified by compiler).
   - `@resource`, raw pointers, or interior mutability: requires `capability unsafe` and `unsafe impl Sendable for T {}` / `unsafe impl Sync for T {}`.
-- `task scope` is supported on native targets (not Wasm or `--runtime-profile`).
+- `task scope` is supported on native targets (including `arm64-macos`, `arm64-linux`, `x86_64-linux`, and Win64 `x86_64-windows` via `CreateThread`/`WaitForSingleObject`; not Wasm or `--runtime-profile`).
 
 ## `std.sync` primitives (futex + `SyncSlab`, 0-FD channels)
 
@@ -123,6 +123,7 @@ fn demo() {
 
 - **Typed raw pointers**: `*const T`, `*mut T`.
   - Safe methods: `.is_null()`, `.addr()`, `.cast<U>()`, `.cast_const()`, `.cast_mut()`.
+  - Unsafe dereference & zero-copy fields: inside `unsafe`, `*p`, `(*p).field`, `p.field`, `p.field = v`, `(*p).field = v`, `p.x += 1`, and `addr_of_mut(p.field)` access/mutate fields directly at offset without copying the enclosing struct (writes through `*const T` are rejected `E4002`; non-`Copy` field overwrites run drop; call methods via `(*p).method()` so raw-ptr methods never collide).
   - Unsafe methods: `.add(n)`, `.sub(n)`, `.offset(n)`, `.byte_add(n)`, `.read()`, `.write(v)`, `.read_unaligned()`, `.write_unaligned(v)`, `.as_ref(&owner)`, `.as_mut(&mut owner)`.
 - **Layout & memory helpers**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`, `ffi.copy_bytes(dst, src, count)` (overlap-safe), `ffi.zero_bytes(dst, count)`.
 - **Function pointers & `ffi_fn`**: `extern "C" fn` supports `.addr() -> usize` and `.as_ptr() -> *const ffi.c_void`; `Option<extern "C" fn(...)>` is null-optimized and supports `= .None` in `static mut`. Convert a dynamic symbol pointer to a typed function inside `unsafe` with `ffi_fn<FnType>(sym)` (or via an explicitly typed binding `f: FnType = ffi_fn(sym)`); calling raw `ptr` directly is rejected (`E3001`).
@@ -131,4 +132,4 @@ fn demo() {
 - **`extern` block attributes**: `@link(...)` (`weak = true`, `delay = true`), member attrs `pub`, `@link_name("sym")`, `@weak`, `@delay`, `@thread_safe`, `@requires(...)`. Functions inside `extern` blocks are implicitly unsafe (omit `unsafe` before `fn`); call them inside `unsafe { ... }`.
 - **Dynamic loading**: `std.dl` (`@resource(dispose) Library::open`, `.symbol`, `load_required_symbols`, `load_optional_symbols`).
 - **Exporting & linking native libraries**: mark C-ABI entry points with `@export("sym_name") extern "C" fn ...` (or `extern "system"`, requires `capability unsafe`) and build with `dunder build --staticlib` (`.a`/`.lib`), `dunder build --dylib` (`.dylib`/`.so`/`.dll`), `--kind <bin|staticlib|dylib>`, or `kind = "staticlib" | "dylib"` in `dunder.toml`. Internal helpers remain local/hidden so multiple Dunder static libraries link cleanly into one host binary. Consume local shared libraries cross-platform with bare `@link("mylib")` plus `-L <dir>` / `--lib-dir <dir>`, `--link <path>`, or `[native] lib_dirs = [...]` in `dunder.toml` (supports runtime `delay = true` thunks on Windows): Dunder verifies target architecture and exported symbols at compile time (`E5003` with `"did you mean"` suggestions on both `build` and `check`), injects the matching RPATH automatically (`@executable_path`, `@loader_path`, `@executable_path/../Frameworks`, `$ORIGIN`), and stages the library beside the output binary (or inside `Contents/Frameworks/` for `--app`; opt out with `--no-stage` or `stage = false`).
-- **Dependency policy**: external dependencies using `@link` require explicit `native_libs = ["..."]` in the consumer's `dunder.toml` (`E5003`).
+- **Dependency policy**: external dependencies with reachable `@link` items on the active target require explicit `native_libs = ["..."]` in the consumer's `dunder.toml` (`E5003`).

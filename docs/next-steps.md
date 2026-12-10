@@ -4,15 +4,9 @@ This document tracks open, unimplemented engineering work and hardware verificat
 
 ## Incremental compilation expansion
 
-CLI `--incremental` is wired to the content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, and sound fallbacks), `--timings=json` emits structured v1 JSON phase timings, and `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports for the SSA pipeline. Remaining work:
+CLI `--incremental` is wired to the content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, and sound fallbacks), `--timings=json` emits structured v1 JSON phase timings, `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports, and `--fuzz-cov` provides 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`) for `dunder-fuzz`. Remaining work:
 
 1. Extend incremental fragment reuse to cover additional build configurations (custom link configs, parallel fragment emission, and library outputs) and benchmark a private leaf edit on a 100k-line corpus against the interactive latency target of **p95 ≤ 100 ms** end-to-end (including relinking and signing). [Incremental compilation](incremental.md) · [Measurement protocol](performance.md)
-
-## Coverage-guided fuzzing
-
-Multi-package `[workspace]` support (`dunder.toml`, shared `dunder.lock`, shared build cache, `--workspace` / `-p`), declaration-level `@cfg(...)`, reachability- and target-scoped dependency `capabilities` / `native_libs` grants (`pkg_grants.ddr`), and cross-backend `diff-wasm` fuzzing have landed. Remaining work:
-
-1. Expand coverage-guided fuzzing (`tools/fuzz/`, [Fuzzing](fuzzing.md)) with optional lightweight SSA edge-coverage instrumentation (`--fuzz-cov`).
 
 ## Measure memory routines on physical x86-64
 

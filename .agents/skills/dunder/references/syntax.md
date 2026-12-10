@@ -45,7 +45,10 @@ pub opaque struct Counter { value: i32 } // exported type; construction & field 
 - **Tuples**: `(A, B)`, `(A, B, C)`, ... (at least 2 elements); index with `.0`, `.1`.
 - **Fixed arrays `[T; N]`**: inline stack/aggregate storage (max 1,048,575 bytes); `Copy` if `T: Copy`; repeat literal `[val; N]`.
 - **Dynamic arrays `[]T`**: heap-owned, move-only, POD elements stored unboxed/contiguously. Empty `[]` requires a type annotation (`mut xs: []i32 = []`).
+- **Owned heap pointer `Box<T>`**: pointer-sized, move-only heap allocation (`Box::new(move v)`, `b.as_ref()`, `b.as_mut()`, `Box::into_inner(move b)`, `Box::into_raw(move b) -> *mut T`, `unsafe Box::from_raw(p)`). Breaks recursive type cycles (`struct Node { next: Option<Box<Node>> }`), auto-derefs for fields/indexing/methods, runs inner `dispose`, and handles ZSTs and over-aligned types (`align > 16`).
 - **Borrowed slices `&[]T`**: 2-word `Copy` `(ptr, len)` view created with `&arr` or `&arr[a..b]`. Bare `arr[a..b]` without `&` is rejected (use `(&arr[a..b]).clone()` for an owned copy).
+- **Flat struct composition (`using`)**: mark an inline struct field with contextual `using` (`struct Button { using base: WidgetHeader, label: string }`) to promote fields & methods and coerce `&Button -> &WidgetHeader` / `&mut Button -> &mut WidgetHeader` with zero vtables and `@repr(C)` compatibility (direct fields shadow; ambiguous diamond `using` is `E3001`; `using` remains valid as a variable/parameter name).
+- **Enum discriminant**: `e.discriminant() -> i32` returns the integer tag of any unit, payload (without moving), `@repr(<int>)`, `Option`, or `Result` enum (auto-derefs `&Enum`/`Box<Enum>`).
 - **Ranges**: `a..b` (half-open), `a..=b` (inclusive) over `i32`.
 - **Numeric rules**:
   - No implicit conversions: write `i64(x)`, `f64(n)`, `u8(v)`. Untyped numeric literals unify bidirectionally across `if`/`match` branches (e.g. `if x > 10.0 { 10.0 } else { x }` for `x: f32`). Narrowing checks range and traps (`101`); float-to-int traps (`107`) on NaN/Inf/out-of-range.
@@ -111,9 +114,9 @@ impl Describe for Item {            // omit `pub` inside `impl Trait for Type`
 @derive(Encode, Decode)             // requires `import std.json` (also Decode(deny_duplicate_fields))
 struct User { name: string, age: i32 }
 
-// Generics & where bounds (monomorphized)
-struct Box<T> where T: Storable { value: T }
-impl Box<T> where T: Display {
+// Generics & where bounds (monomorphized; no `dyn Trait` / vtables)
+struct Wrapper<T> where T: Storable { value: T }
+impl Wrapper<T> where T: Display {
     pub fn show(&self) -> string { self.value.str() }
 }
 fn label<T: Ordered + Display>(x: T) -> string { f"{x.describe()}:{x}" }
@@ -155,7 +158,7 @@ borrow_cl := fn[&v, &mut out]() { out.push(v.len) }      // borrowing closure (c
   - Any type implementing `Iterator` (`fn next(&mut self) -> Option<Item>`).
 - **`while`**: `while cond { ... }` or pattern binding `while <pat> := <expr> { ... }` (e.g. `while .Some(x) := iter.next() { ... }`; `while true { ... }` for infinite loops; there is no `loop` keyword). `break` / `continue` target the innermost loop.
 - **`defer`**: `defer expr` or `defer { ... }` runs LIFO on every normal/early exit (`return`, `?`, `break`, `continue`, block exit). `return`/`break`/`continue`/`?` are forbidden inside `defer` (`E1005`/`E4001`). Does not run on trap/panic.
-- **`?`**: works on `Result<T, E>` (requires identical `E` in return type — no implicit conversion) and `Option<T>`.
+- **`?`**: works on `Option<T>` and `Result<T, E>`; converts `InnerErr -> OuterErr` automatically when `impl From<InnerErr> for OuterErr` is in scope (exact-match `?` has zero overhead).
 - **`return`**: explicit `return expr` or final expression without `;`. Put a fallback return after loops that exit only via `return` (`E3002`).
 
 ## Modules, imports & capabilities
@@ -165,16 +168,25 @@ borrow_cl := fn[&v, &mut out]() { out.push(v.len) }      // borrowing closure (c
 capability filesystem, network, process, stdio, unsafe
 
 // Dot-separated paths, no quotes, no .ddr extension (E2001)
-import math                       // ./math.ddr -> alias `math`
-import .sys as local_sys          // leading `.` forces local sibling
-import ..shared.config            // `..` parent dir, `...` grandparent
-import geometry.vector as vec     // explicit alias
-import std.fs as fs               // standard library module
-import std.json.Doc               // capitalized final segment imports pub type/const directly
-import std.math as _              // load trait/method impls without binding a name
+import math                         // ./math.ddr -> alias `math`
+import .sys as local_sys            // leading `.` forces local sibling
+import ..shared.config              // `..` parent dir, `...` grandparent
+import .sub.{Foo, bar as baz}       // grouped imports
+pub import .sub.Foo                 // re-export public symbol or module facade (`pub import .sub`)
+import geometry.vector as vec       // explicit alias
+import std.fs as fs                 // standard library module
+import std.json.Doc                 // capitalized final segment imports pub type/const directly
+import std.math as _                // load trait/method impls without binding a name
+
+// Conditional compilation (`@cfg` on imports, items, extern blocks, struct/union fields, enum variants)
+@cfg(all(os = "linux", not(arch = "wasm32")))
+import .linux_impl as os_impl
+@cfg(test)
+fn test_helper() -> i32 { 1 }
 ```
 
-- Modules do not re-export their imports. Circular imports and mutual recursion are supported.
+- Use `pub import` to build facade modules (cycles -> `E2001`; re-exporting private items -> `E2004`). Circular imports and mutual recursion are supported.
+- `@cfg(...)` supports `test`, `target = "..."`, `os = "..."`, `arch = "..."`, `not(...)`, `any(...)`, `all(...)`, and stacked `@cfg(...)` (ANDed); pruned items and imports are stripped before file loading and `@derive`.
 
 ## Testing syntax (`@test` & `assert`)
 

@@ -22,7 +22,8 @@
   - `Set<K>::new()`, `.len()`, `.is_empty()`, `.reserve(n)`, `.contains(k)`, `.insert(move k) -> bool`, `.remove(k) -> bool`, `.take(k)`, `.retain(&mut FnMut(&K) -> bool)`, `.clear()`, `.values() -> []K`, `for v in &set`
 
 ### Prelude & structural traits
-- **Prelude traits**: `Eq` (`eq`, `ne`), `Ord: Eq` (`cmp`, `lt`, `le`, `gt`, `ge`), `Hash: Eq` (`hash() -> u64`), `Display` (`str() -> string`), `Default` (`default() -> Self`), `Iterator` (`next(&mut self) -> Option<Item>`).
+- **Prelude traits**: `Eq` (`eq`, `ne`), `Ord: Eq` (`cmp`, `lt`, `le`, `gt`, `ge`), `Hash: Eq` (`hash() -> u64`), `Display` (`str() -> string`), `Default` (`default() -> Self`), `From<T>` (`from(move value: T) -> Self`, used automatically by `?`), `Iterator` (`next(&mut self) -> Option<Item>`).
+- **Owned heap pointer**: `Box<T>` (`Box::new(move v)`, `b.as_ref()`, `b.as_mut()`, `Box::into_inner(move b)`, `Box::into_raw(move b) -> *mut T`, `unsafe Box::from_raw(p)`).
 - **Compiler structural traits** (do not manually impl `Copy`/`Clone`): `Copy`, `Clone`, `Storable`, `Sendable`, `Sync`.
 - **Serialization traits**: `std.json.{Encode, Decode}` and `std.wire.{Encode, Decode}`.
 
@@ -41,7 +42,8 @@
 - **`std.text.view`**: zero-alloc `&str` helpers: `scalar_at`, `starts_with`, `ends_with`, `find`, `contains`, `trim_start`, `trim_end`, `trim`, `strip_prefix`, `strip_suffix`, `before`, `after`.
 - **`std.parse`**: `FromStr` trait + `parse.value<T: FromStr + Storable>(string) -> Result<T, string>`; low-level `Integer::parse`/`hex`/`range`, `Unsigned::range`, `Float32::parse`, `Float64::parse`.
 - **`std.path`**: lexical ops: `is_absolute`, `join`, `basename`, `dirname`, `stem`, `extension -> Option<string>`, `with_extension`, `normalize`.
-- **`std.cmp` / `std.mem` / `std.hash`**: `cmp.{min, max, clamp, Reverse}`, `mem.{swap, replace, take}`, `hash.{of, Hasher, combine}`.
+- **`std.cmp` / `std.mem` / `std.hash`**: `cmp.{min, max, clamp, Reverse}`, `mem.{swap, replace, take, forget}`, `hash.{of, Hasher, combine}`.
+- **`std.sparse`**: pure-safe DOD containers: `SparseSet<T: Storable>` (`new`, `with_capacity`, `len`, `is_empty`, `capacity`, `reserve`, `clear`, `contains`, `insert -> Option<T>`, O(1) swap-remove `remove -> Option<T>`, `at`/`at_mut`, `get`/`get_mut`, contiguous `ids() -> &[]u32` / `values() -> &[]T`, `for_each`/`for_each_mut`, `Default`/`Sendable`/`Sync`) and `BitSet` (`new`, `with_capacity`, `len`, `is_empty`, `clear`, `set`, `clear_bit`, `test`, `toggle`, `count_ones`, `next_set(from) -> i32`, `union_with`, `intersect_with`, `difference_with`, `words`, `Default`/`Eq`/`Sendable`/`Sync`).
 - **`std.math`**: `PI`, `min`/`max`/`clamp`, `sin`/`cos`/`tan`, `exp`, `log`, `pow`, `atan2`, `total_cmp_f64`/`total_cmp_f32`, trap-free `checked_{add,sub,mul,div,rem}_{i32,i64,u32,u64,usize}`.
 - **`std.base64`**: `encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`.
 - **`std.json`** (all key/string inputs accept `&str` and coerce from `string`):
@@ -68,12 +70,12 @@
 - **`std.process`** (`process`, except `host_os/arch/target/cpus`): `Command::new(move prog, move args)` (`.add_arg`, `.set_cwd`, `.set_env`, `.set_stdin`, `.set_timeout`, `.exec() -> Output`, `.spawn() -> Result<Child, IoError>`), `Executable::grant`, **2.0 `@resource(dispose)` `Child`** (`.pid`, `.take_stdin/stdout/stderr`, `.read_stdout_line(timeout_ms)`, `.wait`, `.try_wait`, `.kill`, `.detach(move self) -> i32`), **2.0 `@resource(dispose)` `ChildSet`** (`insert(move child)`), free `run`, `run_in`, `status`, `replace`, `env(&str)`, `env_or(&str, &str)`, `set_env(&str, &str)`, `unset_env(&str)`.
 - **`std.signal`** (no cap; `unsafe` for `close_raw_watcher`): `Signal` (`.Int`, `.Pipe`, `.Term`), `@resource(dispose) SignalWatcher`, `ignore_sigpipe`, `install_shutdown_handler`, `shutdown_requested`.
 - **`std.terminal`** (`stdio`; `columns(&str)` needs no cap; `unsafe` for raw handle fns): `columns(&str) -> Option<i32>`, `size()`, `window_size_of(&fs.FileReader)`, `@resource(dispose) RawMode` (`enter()`, `enter_on_file(&fs.FileReader)`, `restore()`).
-- **`std.alloc` / `std.vm` / `std.dl` / `std.ffi` / `std.thread`**: low-level allocator, virtual memory, dynamic loading, C FFI, and raw OS threads (`capability unsafe`).
+- **`std.alloc` / `std.vm` / `std.dl` / `std.ffi` / `std.thread`**: low-level allocator (`RawAllocator`, `Global`, `System`, `Capped`, `Tracking`, `Bump`, `OwnedBuf`, `Arena`/`FrozenArena`, plus SoA-backed generational `Pool<T>`/`Id<T>` with `values()`, `at`/`at_mut`, `get`/`get_mut`, `with_pair_mut`, `with_capacity`/`reserve`/`capacity`, `for_each`/`for_each_mut`), virtual memory, dynamic loading, C FFI, and raw OS threads (`capability unsafe` for raw ops).
 
 ## `sys` vs `std.*`
 
 Prefer `std.*` for streaming I/O, networking, processes, clocks, and sync. Use `import sys` for:
-- CLI args & process info: `sys.arg_count()`, `sys.arg(i)`, `sys.pid()`, `sys.now_ms()`, `sys.sleep_ms(ms)`.
+- CLI args & process info: `sys.arg_count()`, `sys.arg(i)`, `sys.pid()`, `sys.now_ms()`, `sys.sleep_ms(ms)`, plus `--fuzz-cov` hooks `sys.fuzz_cov_ptr() -> ptr`, `sys.fuzz_cov_len() -> i32`, `sys.fuzz_cov_reset()`.
 - Stderr (`capability stdio`): `sys.eprint(text)`, `sys.write_stderr(text)`.
 - Quick one-shot regular-file I/O (`capability filesystem`): `sys.read(path)`, `sys.read_bytes(path)`, `sys.write(path, text)`, `sys.write_bytes(path, &bytes)` (returning `Result<..., sys.IoError>`), plus `read_text`, `write_text`, `metadata`, `mkdir`, `rename`, `remove_file`, `remove_dir`, `same_file`.
 - Common error type: `sys.IoError` (`.NotFound`, `.PermissionDenied`, `.WouldBlock`, `.Interrupted`, `.NoSpace`, `.InvalidUtf8`, `.UnexpectedEof`, `.WriteZero`, `.Unsupported`, `.Other(i32)`).

@@ -33,16 +33,18 @@ subsystem = "console"           # "console" | "gui" (Windows)
 bundle_id = "org.example.myapp" # macOS / iOS `--app`
 entitlements = "macos/entitlements.plist"
 frameworks = ["vendor/Foo.framework"]
+[workspace]
+members = ["crates/*"]          # multi-package workspace: shared dunder.lock & build/ cache; use --workspace or -p <name>
 ```
 
 - Git dependencies accept at most one of `branch`, `tag`, or `rev` (plus optional `subdir`), pinned in `dunder.lock`.
-- Capabilities (`filesystem`, `network`, `process`, `stdio`, `unsafe`) and `native_libs` must be explicitly granted at every hop in the dependency graph.
+- Capabilities (`filesystem`, `network`, `process`, `stdio`, `unsafe`) and `native_libs` must be explicitly granted at every hop in the dependency graph, and are enforced **only for symbols reachable on the active target** (respecting `@cfg(...)` and `target_is(...)`).
 
 ## Bundled packages (`packages/`)
 
 | Package | `dunder.toml` grants | Key APIs |
 | --- | --- | --- |
-| **`http`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["c"]` | **2.0 `opaque struct Request`** (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Servers: `Handler` + `serve(&listener, &cfg, &cancel, &handler)` and head-first streaming `StreamHandler` + `serve_stream(...)` (with `BodyReader::set_max_bytes`, early rejection before body / `100 Continue`). `&str` helpers: `header`, `target_path`, `target_query`, `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`. |
+| **`http`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["c"]` | **2.0 `opaque struct Request`** (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Servers: plain function `serve_fn` / `serve_fn_with_cancel` / `serve_fn_with_config` (`fn(&Request) -> Response`, zero dummy struct), `Handler` + `serve(&listener, &cfg, &cancel, &handler)`, and head-first streaming `StreamHandler` + `serve_stream(...)` (with `BodyReader::set_max_bytes`, early rejection before body / `100 Continue`). `&str` helpers: `header`, `target_path`, `target_query`, `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`. |
 | **`http_client`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"]` | `@resource(dispose) Client` (`Client::new()`, `.request(&Request)`, `.request_monitored(...)`, `.send_ref(&RequestRef)`, `.send_ref_monitored(...)`, `.request_bytes(...)`, `.get(&str)`, `.post(&str, &[]u8)`, `.close()`). `Request` (owned) and `RequestRef` (borrowing `&[]u8` body). One-shot `get`, `post`, `request`, `request_monitored_with_ca`. Uses system libcurl, verifies TLS, no auto-redirects. |
 | **`sqlite`** | `capabilities = ["filesystem", "unsafe"]`, `native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"]` | `@resource(dispose)` `Database` (`open(path, read_only)`, `exec`, `query`, `query_one`, `query_set`/`execute_set -> Result<ResultSet, SqliteError>`, `prepare(&str) -> Result<Statement, SqliteError>`, `begin(&mut self)`/`begin_immediate(&mut self) -> Result<Transaction, SqliteError> from self`, plus zero-copy `*_params(&str, &[]SqlParam)`). `Transaction` (`commit`, `rollback`; auto-rollback on drop). `ResultSet` + borrowing `RowView` (`as_i64`, `as_f64`, `as_str -> Option<&str>`, `as_bytes -> Option<&[]u8>`, `get_text`/`get_blob`, `field_str`/`field_text`/`field_blob`, `value`). `Statement` (`bind_null/i64/f64/str/bytes/value/all/param/params`, `step`, `reset`, `col_i64/f64/text/blob/value`, `exec`, `query_set`). `SqlValue` (owned) and `SqlParam` (borrowed `.Text(&str)` / `.Blob(&[]u8)`). |
 | **`cli`** | none | `App::new(name, version, about)`, `Command::new(name, about)` (fluent `flag`/`count_flag`/`option`/`arg`/`subcommand` taking `&str`), `parse(&app, &args)` / `parse_argv(&app) -> Result<Matches, ParseError>`, `render_help(&app)`. `Matches`: `has_flag`, `flag_count`, `get`, `get_or`, `get_i64`, `positionals()`, `subcommand_name()`, **2.0 `subcommand(&self) -> Option<&Matches> from self`**. |
@@ -51,22 +53,23 @@ frameworks = ["vendor/Foo.framework"]
 
 ## CLI commands & flags
 
-- **Check**: `dunder check [file.ddr | --example name] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
+- **Check**: `dunder check [file.ddr | --example name] [--workspace | -p <pkg>] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--profile-compiler] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`), omitting `<stdlib/*>` bindings by default (`--include-stdlib` opts in; `--diagnostics-only` emits only diagnostics and status).
-- **Test**: `dunder test [file.ddr | --all [dir]] [-f|--filter <pat>] [--affected] [--isolate] [--verify-ssa] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
+  - `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase timings and top-20 per-function SSA timings/code sizes on stderr.
+- **Test**: `dunder test [file.ddr | --all [dir]] [--workspace | -p <pkg>] [-f|--filter <pat>] [--affected] [--isolate] [--verify-ssa] [--fuzz-cov] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
 - **Build & run**:
-  - `dunder build [file.ddr | --example name] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--timings[=json]] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
-  - `dunder run [file.ddr | --example name] [options] [-- program-args...]`
+  - `dunder build [file.ddr | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
+  - `dunder run [file.ddr | --example name] [-p <pkg>] [options] [-- program-args...]`
   - `dunder install [file.ddr | --example name] [--dir D | --prefix D] [-L|--lib-dir D] [--link P] [--no-stage]`
 - **Project & tools**:
   - `dunder init [name] [--lib]`
-  - `dunder fmt [--check | --stdout] [path...]`
-  - `dunder clean [--all]`
-  - `dunder update [--offline] [--locked]`
+  - `dunder fmt [--check | --stdout] [--workspace | -p <pkg>] [path...]`
+  - `dunder clean [--all] [--workspace]`
+  - `dunder update [--workspace | -p <pkg>] [--offline] [--locked]`
   - `dunder upgrade [--check] [--version tag] [--force]`
   - `dunder lsp [--stdio]`
   - `dunder shim zsh`
-  - `dunder fuzz <list|run|repro|shrink>` (extension `dunder-fuzz`, built from `tools/fuzz/main.ddr`)
+  - `dunder fuzz <list|run|repro|shrink>` (extension `dunder-fuzz`, build with `--fuzz-cov` from `tools/fuzz/main.ddr` for 64 KiB edge coverage across `lexer`/`parser`/`fmt`/`frontend`/`ssa`/`stdlib`/`diff`/`diff-wasm`)
 - **Discovery & help**:
   - `dunder --version`
   - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, `esp32`)
@@ -88,6 +91,8 @@ frameworks = ["vendor/Foo.framework"]
 
 ## Runtime trap exit codes (abort-only)
 
+Native executable traps (`101`–`112`) print `trap <code>: <reason>` (plus `<file>:<line>:<col> in <fn>` under `-g`) and a zero-allocation symbolized frame-pointer backtrace to stderr (`wasm32-wasi` prints the reason line; `sys.exit(code)` remains silent):
+
 | Exit code | Cause |
 | --- | --- |
 | `101` | Integer arithmetic overflow or out-of-range narrowing cast |
@@ -95,7 +100,8 @@ frameworks = ["vendor/Foo.framework"]
 | `103` | Array/string index out of bounds, invalid slice range, or `.pop()` on empty array |
 | `104` | Failed `assert(...)` or `@test` assertion |
 | `105` | `.unwrap()` / `.expect()` on `.None` or `.Err` |
-| `106` | String slice landed inside a multi-byte UTF-8 character |
+| `106` | String slice landed inside a multi-byte UTF-8 character, invalid rune, or `unreachable()` |
 | `107` | Invalid float-to-integer conversion (NaN, Inf, or out of range) |
 | `108` | Invalid closed enum discriminant |
 | `109` | Out of memory / allocation failure |
+| `112` | Runtime invariant violation (corrupted refcount / invalid task scope) |

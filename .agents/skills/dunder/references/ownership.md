@@ -3,7 +3,7 @@
 ## Copy vs move semantics
 
 - **`Copy` types**: primitives (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`, `bool`, `rune`), raw pointers (`*const T`, `*mut T`), non-capturing `fn(...)`, shared borrows (`&T`, `&str`, `&[]T`), fieldless enums, and structs/tuples/data-enums/`[T; N]` whose fields/elements are all `Copy`.
-- **Move-only types**: `string`, `[]T`, `Map<K, V>`, `Set<K>`, `&mut T`, `Fn`/`FnMut`/`FnOnce`, `Task<R>`, `@resource` types, and any aggregate containing them.
+- **Move-only types**: `string`, `[]T`, `Box<T>`, `Map<K, V>`, `Set<K>`, `&mut T`, `Fn`/`FnMut`/`FnOnce`, `Task<R>`, `@resource` types, and any aggregate containing them.
 - **Explicit `.clone()`**:
   - `string.clone()` is an O(1) atomic refcount retain.
   - `[]T.clone()` allocates an independent copy of the buffer.
@@ -50,8 +50,10 @@ fn demo() {
   Explicit `move h` still moves it. Passing an owned `mut x` still requires `&mut x`.
 - **Disjoint struct-field borrows**: Borrowing `&mut s.a` allows concurrent reads, `&`, or `&mut` of sibling fields (`s.b`, `&mut s.c`), including `for e in &mut self.items` while reading or mutating `self.count`. Indexing an array conservatively locks the entire array field.
 - **Partial field moves**: Moving an owned field leaves sibling fields usable; reassigning the field restores the whole struct. Forbidden on `@resource(dispose)` structs in safe code.
-- **In-place mutation helpers** (`std.mem` / prelude): `prev := replace(&mut slot, move next_val)` and `swap(&mut a, &mut b)`.
-- **Borrow storage**: Shared borrows (`&T`, `&str`, `&[]T`) may be stored in struct fields and enum payloads. `&mut T` may appear in enum payloads (`Option<&mut T>`) but **not** in struct fields (`E3001`).
+- **In-place mutation & drop control** (`std.mem` / prelude): `prev := replace(&mut slot, move next_val)`, `swap(&mut a, &mut b)`, and `std.mem.forget(move val)` (consumes a value without running its `dispose`/drop).
+- **Borrowing structs & tuples**: Stack-scoped structs, enums, and tuples may store `&T`, `&mut T`, `&str`, `&[]T`, `&Fn(...)`, and `&mut FnMut(...)` fields (e.g. `struct Pass { state: &mut State, emit: &mut FnMut(i32) }`, `Option<(&mut T, &mut T)>`). Immutable owned `p: Pass` allows mutating through `p.state.x = 1` and calling `p.emit(v)` while forbidding rebinding `p.state = ...`; shared `&Pass` blocks mutation and `FnMut` calls (`E4002`). `@repr(C)` structs and `union`s still reject borrow fields (`E3099`).
+- **Heap ownership (`Box<T>`)**: `Box::new(move v)` allocates a single owned heap value (rejected in `@no_alloc` `E5005` and `@repr(C)`/`extern "C"` `E3099`). Immutable `b: Box<S>` forbids mutating `b.x = 1` (`E4002`), auto-deref borrows tie loans to `b`, and dropping `b` runs inner `T::dispose` before freeing.
+- **Returned borrows (`from`)**: Multi-origin return types (`PairMut`, `Option<(&mut T, &mut T)>`) link all return origin slots to their `from` source(s); `Iterator::next` rejects `from self.<field>` when the field contains `&mut` (`E4003`).
 
 ## Returned read borrows (`from`)
 
@@ -108,7 +110,9 @@ region scratch(4096) {              // capacity in bytes (default 64 KiB if omit
 
 ## Data-Oriented Design (DOD) idioms for Dunder 2.0
 
-- Prefer **compact POD structs/enums** (`Copy`) in contiguous `[]T` arrays — Dunder unboxes POD values inline in `[]T`, `[T; N]`, `Map`, and `Set`.
-- Use **index handles (`i32`) into flat arrays/arenas** instead of pointer graphs or cloned nested structs.
-- Expose **borrowing views (`&str`, `&[]T`, `Option<&V> from self`)** and `pub opaque struct` boundaries so hot paths avoid cloning strings or collections.
-- Pre-size growing buffers (`out.reserve(n)`, `StringBuilder::with_capacity(n)`, `Map.reserve(n)`) and reuse buffers with `.clear()`.
+Dunder intentionally has **no `dyn Trait`, no vtables, and no OOP inheritance hierarchies**:
+
+- Prefer **compact POD structs/enums** (`Copy`) in contiguous `[]T` arrays, SoA-backed **`std.alloc.Pool<T>` / `Id<T>`** (exposing contiguous `values()` + `with_pair_mut`), **`std.sparse.SparseSet<T>`** (contiguous `ids()`/`values()`, O(1) swap-remove), and **`std.sparse.BitSet`** (`count_ones` / `next_set`).
+- Compose structs flat with **`using base: Header`** instead of inheritance, and express closed polymorphism with tagged `enum`s (plus `.discriminant() -> i32`).
+- Use **borrowing structs** (`&T` / `&mut T` / `&mut FnMut(...)` fields), **plain function values (`fn(...)`)**, and **`from self`** views to pass behavior and hot slices with zero hidden indirection or cloning.
+- Use **`Box<T>`** only when genuinely needed (recursive tree/list nodes or large infrequent heap indirection), and pre-size growing buffers (`reserve(n)` + `clear()`).
