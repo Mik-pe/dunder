@@ -3,6 +3,8 @@
 // to synthesized `ssa_runtime` helpers and inline SSA CFG blocks, leaving only target primitives
 // (`SYS_*`, `SIMD_*`, bit ops, float math, raw ptr loads/stores, tasks, sync, and leaf string/arr ops) for ISel.
 
+capability unsafe
+
 import ..hir.hir_types as ht
 import ..hir.hir_body as hb
 import ssa_ir as ssa
@@ -1123,21 +1125,17 @@ fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.Runtime
 }
 
 struct ExpandShared {
-    types: ht.SealedTypeTable,
-    reg: rt.RuntimeRegistry,
+    types_addr: i64,
+    reg_addr: i64,
+    funcs_addr: i64,
     ml: rt.MapLayout,
+    compute_preds_after: bool,
     fuzz_cov: bool,
 }
 
-struct ExpandChunkIn {
-    indices: []i32,
-    funcs: []ssa.SsaFunc,
-    compute_preds_after: bool,
-}
-
-struct ExpandChunkOut {
-    indices: []i32,
-    funcs: []ssa.SsaFunc,
+struct ExpandRangeIn {
+    lo: i32,
+    hi: i32,
 }
 
 fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout, f: &mut ssa.SsaFunc,
@@ -1172,21 +1170,43 @@ fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.Map
     }
 }
 
-fn expand_chunk_worker(move chunk: ExpandChunkIn, sh: &ExpandShared) -> ExpandChunkOut {
-    mut funcs := move chunk.funcs
-    for i in 0..funcs.len {
-        expand_func(&sh.types, &sh.reg, &sh.ml, &mut funcs[i], chunk.compute_preds_after, sh.fuzz_cov)
+@thread_safe
+fn expand_one_in_place(funcs_addr: i64, idx: i32, types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry,
+    ml: &rt.MapLayout, compute_preds_after: bool, fuzz_cov: bool) {
+    mut anchor := 0
+    opt_f := unsafe { ptr(usize(funcs_addr)).cast_mut<ssa.SsaFunc>().add(usize(idx)).as_mut(&mut anchor) }
+    match opt_f {
+        .Some(f) => expand_func(&types, &reg, &ml, &mut f, compute_preds_after, fuzz_cov),
+        .None => {}
     }
-    ExpandChunkOut {
-        indices: move chunk.indices,
-        funcs: move funcs,
+}
+
+@thread_safe
+fn expand_range_worker(win: ExpandRangeIn, sh: &ExpandShared) -> i32 {
+    t_anchor := 0
+    r_anchor := 0
+    opt_t := unsafe { ptr(usize(sh.types_addr)).cast_const<ht.SealedTypeTable>().as_ref(&t_anchor) }
+    opt_r := unsafe { ptr(usize(sh.reg_addr)).cast_const<rt.RuntimeRegistry>().as_ref(&r_anchor) }
+    match opt_t {
+        .Some(types) => {
+            match opt_r {
+                .Some(reg) => {
+                    for i in win.lo..win.hi {
+                        expand_one_in_place(sh.funcs_addr, i, &types, &reg, &sh.ml, sh.compute_preds_after, sh.fuzz_cov)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
     }
+    0
 }
 
 pub fn expand_program_jobs_mut_fuzz(types: &mut ht.SealedTypeTable, prog: &mut ssa.SsaProgram, start_fn_id: i32,
     jobs: i32, compute_preds_after: bool, fuzz_cov: bool) -> rt.RuntimeRegistry {
     n_orig := prog.funcs.len
-    mut reg := rt.synthesize_runtime_for_expand(&types, &mut prog, start_fn_id)
+    reg := rt.synthesize_runtime_for_expand_jobs(&types, &mut prog, start_fn_id, jobs)
     ml := rt.map_layout_for_platform(types.platform)
 
     if jobs <= 1 || target_is("windows") || n_orig < 64 {
@@ -1198,56 +1218,41 @@ pub fn expand_program_jobs_mut_fuzz(types: &mut ht.SealedTypeTable, prog: &mut s
 
     mut n_chunks := jobs
     if n_chunks > n_orig { n_chunks = n_orig }
-    mut chunks: []ExpandChunkIn = []
-    mut loads: []i64 = []
-    chunks.reserve(n_chunks)
-    loads.reserve(n_chunks)
-    for _ in 0..n_chunks {
-        chunks.push(ExpandChunkIn { indices: [], funcs: [], compute_preds_after: compute_preds_after })
-        loads.push(0)
-    }
+    mut total_w: i64 = 0
     for i in 0..n_orig {
-        w := i64(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
-        mut best := 0
-        for ci in 1..n_chunks {
-            if loads[ci] < loads[best] { best = ci }
-        }
-        loads[best] += w
-        f := replace(&mut prog.funcs[i], ssa.empty_func())
-        chunks[best].indices.push(i)
-        chunks[best].funcs.push(move f)
+        total_w += i64(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
     }
+    mut cuts: []i32 = [0]
+    mut acc_w: i64 = 0
+    mut next_cut := 1
+    for i in 0..n_orig {
+        acc_w += i64(prog.funcs[i].insts.len + prog.funcs[i].blocks.len * 4 + 1)
+        while next_cut < n_chunks && acc_w * i64(n_chunks) >= total_w * i64(next_cut) {
+            cuts.push(i + 1)
+            next_cut += 1
+        }
+    }
+    while cuts.len <= n_chunks { cuts.push(n_orig) }
+    cuts[n_chunks] = n_orig
 
-    plat := types.platform
-    mut sh := ExpandShared {
-        types: replace(&mut types, ht.empty_sealed(plat)),
-        reg: move reg,
+    sh := ExpandShared {
+        types_addr: unsafe { i64(usize(addr(&types))) },
+        reg_addr: unsafe { i64(usize(addr(&reg))) },
+        funcs_addr: unsafe { i64(prog.funcs.as_mut_ptr().addr()) },
         ml: ml,
+        compute_preds_after: compute_preds_after,
         fuzz_cov: fuzz_cov,
     }
-    mut outs: []ExpandChunkOut = []
-    outs.reserve(n_chunks)
-    mut ch0 := replace(&mut chunks[0], ExpandChunkIn { indices: [], funcs: [], compute_preds_after: false })
     task scope expand_workers(n_chunks - 1, shared sh) {
-        mut tasks: []Task<ExpandChunkOut> = []
+        mut tasks: []Task<i32> = []
         tasks.reserve(n_chunks - 1)
         for ci in 1..n_chunks {
-            ch := replace(&mut chunks[ci], ExpandChunkIn { indices: [], funcs: [], compute_preds_after: false })
-            tasks.push(expand_workers.spawn(expand_chunk_worker, move ch))
+            win := ExpandRangeIn { lo: cuts[ci], hi: cuts[ci + 1] }
+            tasks.push(expand_workers.spawn(expand_range_worker, win))
         }
-        outs.push(expand_chunk_worker(move ch0, &sh))
+        _ := expand_range_worker(ExpandRangeIn { lo: cuts[0], hi: cuts[1] }, &sh)
         for _ in 1..n_chunks {
-            outs.push(tasks.remove(0).join())
-        }
-    }
-    types = replace(&mut sh.types, ht.empty_sealed(plat))
-    reg = move sh.reg
-
-    for ci in 0..outs.len {
-        for k in 0..outs[ci].indices.len {
-            idx := outs[ci].indices[k]
-            f := replace(&mut outs[ci].funcs[k], ssa.empty_func())
-            prog.funcs[idx] = move f
+            _ := tasks.remove(0).join()
         }
     }
     reg
