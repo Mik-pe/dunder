@@ -167,6 +167,92 @@ colliding, and transitive dependencies do not leak into the root package's
 namespace. However, duplicate keys within the same `dunder.toml` and cycles
 between packages cause errors before compilation begins.
 
+## Workspaces
+
+A multi-package repository can group related packages under a `[workspace]`
+section in a root `dunder.toml`. A workspace shares a single `dunder.lock`,
+a single `build/` output directory, and a shared incremental SSA fragment cache
+at `<workspace>/build/.dunder-ssa-cache/<target>`.
+
+### Virtual and hybrid workspaces
+
+A **virtual workspace** has only a `[workspace]` table and no top-level package
+`name` or `root`:
+
+```toml
+[workspace]
+members = ["crates/*", "ws_app"]
+exclude = ["crates/experimental"]
+```
+
+A **hybrid workspace** declares both a root package (`name` and `root`) and a
+`[workspace]` table. The root package is automatically included as a workspace
+member alongside the listed `members` (listing `"."` in `members` is also
+accepted and deduplicated):
+
+```toml
+name = "ws_app"
+version = "0.1.0"
+root = "src/main.ddr"
+
+[dependencies]
+pkg_a = { path = "crates/pkg_a" }
+
+[workspace]
+members = ["crates/*"]
+```
+
+Member and `exclude` patterns must be relative paths inside the workspace root
+(absolute paths, backslashes, and `..` segments are rejected). `*` matches zero
+or more characters within a single path segment (for example `crates/*` or
+`packages/pkg_*`). Expanded member directories are sorted deterministically,
+deduplicated, filtered by `exclude`, verified to stay inside the workspace root,
+and required to contain a valid package `dunder.toml` with a unique `name`.
+
+Packages inside a workspace depend on each other using normal relative `path`
+dependencies in their own `dunder.toml`, for example
+`pkg_a = { path = "../pkg_a" }`.
+
+### Shared lockfile and build cache
+
+When working inside any member of a workspace:
+
+- `dunder.lock` is stored at the workspace root (`<workspace>/dunder.lock`).
+- Checking, building, testing, or updating a single member preserves lockfile
+  entries belonging to other workspace members rather than pruning them.
+- `dunder update --workspace` (or `dunder update` at a virtual workspace root)
+  resolves all workspace members together against one shared store and prunes
+  stale pins cleanly.
+- Default build outputs go under `<workspace>/build/<target>/...` (and test
+  suites under `<workspace>/build/<target>/tests/<member>/suite`).
+- With `--incremental`, compiled SSA fragments are cached in
+  `<workspace>/build/.dunder-ssa-cache/<target>` so members reuse shared codegen.
+
+### Workspace commands
+
+- `--workspace` runs across all expanded workspace members in deterministic
+  order for `check`, `test`, `build`, `update`, `fmt`, and `clean`. In
+  `dunder build --workspace`, source-only library members (without `kind` or
+  `fn main()`) are type-checked and borrow-checked while binary and
+  `staticlib`/`dylib` members emit their artifacts.
+- `-p <name>` / `--package <name>` targets a single workspace member by its
+  `name` from anywhere in the workspace (`build`, `run`, `check`, `test`,
+  `build-tests`, `install`, `update`, and `fmt`).
+- Running `dunder check`, `dunder test`, `dunder build`, `dunder update`,
+  `dunder fmt`, or `dunder clean` directly from a virtual workspace root
+  operates on the whole workspace automatically. Use `-p <name>` with
+  `dunder run` or `dunder install` in a virtual workspace.
+
+```sh
+dunder check --workspace
+dunder test --workspace
+dunder build --workspace --incremental
+dunder run -p ws_app
+dunder fmt --workspace --check
+dunder update --workspace
+dunder clean
+```
+
 ## Runnable examples
 
 Run `dunder --list-examples` to display one name per line. The command starts
