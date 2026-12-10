@@ -1,0 +1,553 @@
+capability process, filesystem, stdio
+
+import .harness as harness
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.process as process
+import std.text as text
+import sys
+
+fn run_compiler(compiler: string, move args: []string, cwd: string, cache_dir: string, out: &mut process.Output) -> bool {
+    mut cmd := process.Command::new(compiler.clone(), move args)
+    cmd.set_cwd(cwd.clone())
+    cmd.set_env(if target_is("windows") { "LOCALAPPDATA" } else { "XDG_CACHE_HOME" }, cache_dir.clone())
+    cmd.set_timeout(60000)
+    out = cmd.exec()
+    if !out.succeeded() {
+        return harness.fail(f"compiler exited {out.code}: stdout={out.stdout_text()} stderr={out.stderr_text()}")
+    }
+    true
+}
+
+fn same_file_bytes(a: string, b: string) -> bool {
+    ra := sys.read_u8(a)
+    rb := sys.read_u8(b)
+    if !ra.ok || !rb.ok { return false }
+    bytes.equal(&ra.value, &rb.value)
+}
+
+fn expected_profile_phases() -> []string {
+    [
+        "load",
+        "hir_lower",
+        "hir_mono",
+        "mir2_check",
+        "ssa_lower",
+        "ssa_expand",
+        "ssa_opt",
+        "ssa_prune",
+        "isel",
+        "image_emit",
+        "fragment_cache",
+        "publish",
+    ]
+}
+
+fn validate_profile_common(stderr_text: string, want_op: string, want_inc: bool, doc_out: &mut json.Doc) -> bool {
+    lines := harness.lines(stderr_text)
+    if lines.len != 1 {
+        return harness.fail(f"expected single-line compiler profile json, got {lines.len} lines: {stderr_text}")
+    }
+    doc := json.Doc::parse_text(lines[0])
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return harness.fail("invalid compiler profile json: " + stderr_text)
+    }
+    root := doc.root
+    if doc.get_str(root, "schema") != .Some("dunder-compiler-profile-v1") {
+        return harness.fail("unexpected profile schema: " + stderr_text)
+    }
+    if doc.get_str(root, "operation") != .Some(want_op.clone()) {
+        return harness.fail("unexpected profile operation: " + stderr_text)
+    }
+    if doc.get_str(root, "unit") != .Some("ns") {
+        return harness.fail("unexpected profile unit: " + stderr_text)
+    }
+    if doc.get_bool(root, "clock_ok") != .Some(true) {
+        return harness.fail("expected clock_ok=true: " + stderr_text)
+    }
+    if doc.get_bool(root, "incremental") != .Some(want_inc) {
+        return harness.fail("unexpected incremental flag: " + stderr_text)
+    }
+    total_ns := doc.get_i64(root, "total_ns").unwrap_or(-1)
+    covered_ns := doc.get_i64(root, "covered_ns").unwrap_or(-1)
+    other_ns := doc.get_i64(root, "other_ns").unwrap_or(-1)
+    if total_ns <= 0 || covered_ns <= 0 || other_ns < 0 || covered_ns + other_ns != total_ns {
+        return harness.fail("invalid profile totals: " + stderr_text)
+    }
+
+    phases_obj := doc.field(root, "phases")
+    calls_obj := doc.field(root, "calls")
+    work_obj := doc.field(root, "work")
+    phase_names := expected_profile_phases()
+    if doc.kind(phases_obj) != .Object || doc.count(phases_obj) != phase_names.len ||
+        doc.kind(calls_obj) != .Object || doc.count(calls_obj) != phase_names.len ||
+        doc.kind(work_obj) != .Object || doc.count(work_obj) != phase_names.len {
+        return harness.fail("profile phases/calls/work count mismatch: " + stderr_text)
+    }
+    mut phase_sum: i64 = 0
+    for pname in &phase_names {
+        pv := doc.get_i64(phases_obj, pname.clone())
+        cv := doc.get_i64(calls_obj, pname.clone())
+        if pv.is_none() || pv.unwrap() < 0 || cv.is_none() || cv.unwrap() < 0 {
+            return harness.fail("missing or negative phase " + pname + ": " + stderr_text)
+        }
+        phase_sum += pv.unwrap()
+    }
+    if phase_sum != covered_ns {
+        return harness.fail("sum of phase timings does not equal covered_ns: " + stderr_text)
+    }
+    doc_out = doc
+    true
+}
+
+fn test_incremental_std_bytes_collision(compiler: string, work: string) -> bool {
+    proj := work + "/std_bytes_inc"
+    if !fs.mkdir_all(proj).ok { return harness.fail("mkdir_all failed for std_bytes_inc") }
+    src := proj + "/main.ddr"
+    code := "import std.bytes as bytes\n\n" +
+        "fn main() {\n" +
+        "    raw: []u8 = [u8(0xde), u8(0xad), u8(0xbe), u8(0xef)]\n" +
+        "    print(bytes.hex(&raw))\n" +
+        "    txt_bytes := bytes.from_text(\"hello world\")\n" +
+        "    print(bytes.decode(&txt_bytes).unwrap())\n" +
+        "    print(bytes.decode_range(&txt_bytes, 6, 11).unwrap())\n" +
+        "}\n"
+    if !sys.write_text(src, code).ok { return harness.fail("failed writing std_bytes_inc/main.ddr") }
+
+    cold_bin := proj + "/cold_bin"
+    warm_bin := proj + "/warm_bin"
+    ref_bin := proj + "/ref_bin"
+    cache_dir := proj + "/cache"
+    if !fs.mkdir_all(cache_dir).ok { return harness.fail("mkdir_all failed for std_bytes cache") }
+    mut out := harness.empty_output()
+
+    // Non-incremental baseline
+    if !run_compiler(compiler, ["build", src.clone(), "-o", ref_bin.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    if !harness.run_checked_timeout(ref_bin, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "deadbeef\nhello world\nworld\n", "std.bytes non-incremental") {
+        return false
+    }
+
+    // Cold incremental build
+    if !run_compiler(compiler, ["build", src.clone(), "--incremental", "--timings=json", "-o", cold_bin.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    cold_doc := json.Doc::parse_text(out.stderr_text())
+    if !cold_doc.ok || cold_doc.get_i64(cold_doc.field(cold_doc.root, "functions"), "emitted").unwrap_or(0) <= 0 ||
+        cold_doc.get_i64(cold_doc.field(cold_doc.root, "functions"), "reused").unwrap_or(-1) != 0 {
+        return harness.fail("cold std.bytes incremental expected reused == 0 and emitted > 0: " + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(cold_bin, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "deadbeef\nhello world\nworld\n", "std.bytes cold incremental") {
+        return false
+    }
+
+    // Warm incremental build: must reuse all fragments and be byte-identical to cold
+    if !run_compiler(compiler, ["build", src.clone(), "--incremental", "--timings=json", "-o", warm_bin.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    warm_doc := json.Doc::parse_text(out.stderr_text())
+    warm_fns := warm_doc.field(warm_doc.root, "functions")
+    if !warm_doc.ok || warm_doc.get_i64(warm_fns, "reused").unwrap_or(0) <= 0 ||
+        warm_doc.get_i64(warm_fns, "emitted").unwrap_or(-1) != 0 {
+        return harness.fail("warm std.bytes incremental expected reused > 0 and emitted == 0: " + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(warm_bin, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "deadbeef\nhello world\nworld\n", "std.bytes warm incremental") {
+        return false
+    }
+    if !same_file_bytes(cold_bin, warm_bin) {
+        return harness.fail("cold and warm std.bytes incremental binaries differ")
+    }
+    true
+}
+
+fn test_incremental_cross_module_same_name_collision(compiler: string, work: string) -> bool {
+    proj := work + "/cross_mod_inc"
+    src_dir := proj + "/src"
+    if !fs.mkdir_all(src_dir).ok { return harness.fail("mkdir_all failed for cross_mod_inc") }
+
+    manifest_src := "name = \"inc_collision_demo\"\nversion = \"0.1.0\"\nroot = \"src/main.ddr\"\n"
+    inner_v1 := "pub struct Token {\n" +
+        "    val: i32,\n" +
+        "}\n\n" +
+        "impl Token {\n" +
+        "    pub fn decode(&self) -> i32 {\n" +
+        "        self.val + 10\n" +
+        "    }\n" +
+        "}\n\n" +
+        "pub fn decode(x: i32) -> i32 {\n" +
+        "    x * 3 + 7\n" +
+        "}\n"
+    outer_src := "import .inner as inner\n\n" +
+        "pub struct Token {\n" +
+        "    val: i32,\n" +
+        "}\n\n" +
+        "impl Token {\n" +
+        "    pub fn decode(&self) -> i32 {\n" +
+        "        inner_tok := inner.Token { val: self.val }\n" +
+        "        inner_tok.decode() + 100\n" +
+        "    }\n" +
+        "}\n\n" +
+        "pub fn decode(x: i32) -> i32 {\n" +
+        "    inner.decode(x) + 1\n" +
+        "}\n"
+    main_v1 := "import .inner as inner\n" +
+        "import .outer as outer\n" +
+        "import std.bytes as bytes\n\n" +
+        "fn main() {\n" +
+        "    print(outer.decode(5))\n" +
+        "    print(inner.decode(5))\n" +
+        "    ot := outer.Token { val: 4 }\n" +
+        "    it := inner.Token { val: 4 }\n" +
+        "    print(ot.decode())\n" +
+        "    print(it.decode())\n" +
+        "    raw: []u8 = [u8(0xca), u8(0xfe), u8(0xba), u8(0xbe)]\n" +
+        "    print(bytes.hex(&raw))\n" +
+        "}\n"
+
+    if !sys.write_text(proj + "/dunder.toml", manifest_src).ok ||
+        !sys.write_text(src_dir + "/inner.ddr", inner_v1).ok ||
+        !sys.write_text(src_dir + "/outer.ddr", outer_src).ok ||
+        !sys.write_text(src_dir + "/main.ddr", main_v1).ok {
+        return harness.fail("failed writing cross_mod_inc project files")
+    }
+
+    bin_cold := proj + "/bin_cold"
+    bin_warm := proj + "/bin_warm"
+    cache_dir := proj + "/cache"
+    if !fs.mkdir_all(cache_dir).ok { return harness.fail("mkdir_all failed for cross_mod cache") }
+    mut out := harness.empty_output()
+
+    // 1. Cold incremental build
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--incremental", "--timings=json", "-o", bin_cold.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    if !harness.run_checked_timeout(bin_cold, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "23\n22\n114\n14\ncafebabe\n", "cross-module cold incremental") {
+        return false
+    }
+
+    // 2. Warm incremental build: cache reuse + byte-identity
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--incremental", "--timings=json", "-o", bin_warm.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    wdoc := json.Doc::parse_text(out.stderr_text())
+    wfns := wdoc.field(wdoc.root, "functions")
+    if !wdoc.ok || wdoc.get_i64(wfns, "reused").unwrap_or(0) <= 0 ||
+        wdoc.get_i64(wfns, "emitted").unwrap_or(-1) != 0 {
+        return harness.fail("cross-module warm build expected full cache reuse: " + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(bin_warm, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "23\n22\n114\n14\ncafebabe\n", "cross-module warm incremental") {
+        return false
+    }
+    if !same_file_bytes(bin_cold, bin_warm) {
+        return harness.fail("cross-module cold and warm incremental binaries differ")
+    }
+
+    // 3. Cross-target x86_64-linux cold & warm incremental byte-identity
+    x86_cold := proj + "/x86_cold"
+    x86_warm := proj + "/x86_warm"
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--target", "x86_64-linux", "--incremental", "--timings=json", "-o", x86_cold.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--target", "x86_64-linux", "--incremental", "--timings=json", "-o", x86_warm.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    xdoc := json.Doc::parse_text(out.stderr_text())
+    xfns := xdoc.field(xdoc.root, "functions")
+    if !xdoc.ok || xdoc.get_i64(xfns, "reused").unwrap_or(0) <= 0 ||
+        xdoc.get_i64(xfns, "emitted").unwrap_or(-1) != 0 {
+        return harness.fail("x86_64-linux warm incremental expected full reuse: " + out.stderr_text())
+    }
+    if !same_file_bytes(x86_cold, x86_warm) {
+        return harness.fail("x86_64-linux cold and warm incremental binaries differ")
+    }
+
+    // 4. Leaf edit in inner.ddr: unchanged callers (outer.decode, main) stay cached while inner recompiles
+    inner_v2 := "pub struct Token {\n" +
+        "    val: i32,\n" +
+        "}\n\n" +
+        "impl Token {\n" +
+        "    pub fn decode(&self) -> i32 {\n" +
+        "        self.val + 20\n" +
+        "    }\n" +
+        "}\n\n" +
+        "pub fn decode(x: i32) -> i32 {\n" +
+        "    x * 3 + 50\n" +
+        "}\n"
+    if !sys.write_text(src_dir + "/inner.ddr", inner_v2).ok {
+        return harness.fail("failed updating src/inner.ddr")
+    }
+    bin_edit := proj + "/bin_edit"
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--incremental", "--timings=json", "-o", bin_edit.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    edoc := json.Doc::parse_text(out.stderr_text())
+    efns := edoc.field(edoc.root, "functions")
+    if !edoc.ok || edoc.get_i64(efns, "reused").unwrap_or(0) <= 0 ||
+        edoc.get_i64(efns, "emitted").unwrap_or(0) <= 0 {
+        return harness.fail("leaf edit expected partial reuse (reused > 0 && emitted > 0): " + out.stderr_text())
+    }
+    if !harness.run_checked_timeout(bin_edit, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "66\n65\n124\n24\ncafebabe\n", "cross-module leaf-edit incremental") {
+        return false
+    }
+
+    // Verify leaf-edit incremental binary is byte-identical to a fresh cold incremental build
+    fresh_cache := proj + "/fresh_cache"
+    if !fs.mkdir_all(fresh_cache).ok { return harness.fail("mkdir_all failed for fresh_cache") }
+    bin_edit_cold := proj + "/bin_edit_cold"
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--incremental", "-o", bin_edit_cold.clone()], proj, fresh_cache, &mut out) {
+        return false
+    }
+    if !same_file_bytes(bin_edit, bin_edit_cold) {
+        return harness.fail("leaf-edit incremental binary differs from clean cold incremental binary")
+    }
+
+    // 5. Callee switch between two same-named, identical-signature callees (outer.decode -> inner.decode)
+    main_v2 := "import .inner as inner\n" +
+        "import .outer as outer\n" +
+        "import std.bytes as bytes\n\n" +
+        "fn main() {\n" +
+        "    print(inner.decode(5))\n" +
+        "    print(outer.decode(5))\n" +
+        "    ot := outer.Token { val: 4 }\n" +
+        "    it := inner.Token { val: 4 }\n" +
+        "    print(ot.decode())\n" +
+        "    print(it.decode())\n" +
+        "    raw: []u8 = [u8(0xca), u8(0xfe), u8(0xba), u8(0xbe)]\n" +
+        "    print(bytes.hex(&raw))\n" +
+        "}\n"
+    if !sys.write_text(src_dir + "/main.ddr", main_v2).ok {
+        return harness.fail("failed updating src/main.ddr")
+    }
+    bin_swapped := proj + "/bin_swapped"
+    if !run_compiler(compiler, ["build", "src/main.ddr", "--incremental", "-o", bin_swapped.clone()], proj, cache_dir, &mut out) {
+        return false
+    }
+    if !harness.run_checked_timeout(bin_swapped, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "65\n66\n124\n24\ncafebabe\n", "cross-module callee-switch incremental") {
+        return false
+    }
+    true
+}
+
+fn validate_fn_samples(doc: &json.Doc, expect_code_bytes: bool, max_count: i32, ctx: string) -> bool {
+    fns := doc.field(doc.root, "functions")
+    if doc.kind(fns) != .Array {
+        return harness.fail(ctx + ": functions is not an array")
+    }
+    cnt := doc.count(fns)
+    if cnt <= 0 || cnt > max_count {
+        return harness.fail(f"{ctx}: unexpected functions count {cnt} (expected 1..{max_count})")
+    }
+    mut prev_total: i64 = 9223372036854775807
+    for i in 0..cnt {
+        row := doc.at(fns, i)
+        nm := doc.get_str(row, "name").unwrap_or("")
+        pth := doc.get_str(row, "path").unwrap_or("")
+        l_ns := doc.get_i64(row, "lower_ns").unwrap_or(-1)
+        e_ns := doc.get_i64(row, "expand_ns").unwrap_or(-1)
+        o_ns := doc.get_i64(row, "opt_ns").unwrap_or(-1)
+        i_ns := doc.get_i64(row, "isel_ns").unwrap_or(-1)
+        t_ns := doc.get_i64(row, "total_ns").unwrap_or(-1)
+        blks := doc.get_i64(row, "blocks").unwrap_or(-1)
+        insts := doc.get_i64(row, "insts").unwrap_or(-1)
+        cbytes := doc.get_i64(row, "code_bytes").unwrap_or(-1)
+        if nm == "" || pth == "" || l_ns < 0 || e_ns < 0 || o_ns < 0 || i_ns < 0 ||
+            t_ns != l_ns + e_ns + o_ns + i_ns || blks <= 0 || insts < 0 || cbytes < 0 {
+            return harness.fail(f"{ctx}: malformed function sample at index {i}")
+        }
+        if expect_code_bytes && cbytes <= 0 {
+            return harness.fail(f"{ctx}: expected code_bytes > 0 for {nm}")
+        }
+        if t_ns > prev_total {
+            return harness.fail(f"{ctx}: functions not sorted descending by total_ns at index {i}")
+        }
+        prev_total = t_ns
+    }
+    true
+}
+
+fn test_profile_compiler_check_and_build(compiler: string, work: string) -> bool {
+    proj := work + "/profile_demo"
+    if !fs.mkdir_all(proj).ok { return harness.fail("mkdir_all failed for profile_demo") }
+
+    helper_src := "@inline(never)\n" +
+        "pub fn accumulate(n: i32) -> i64 {\n" +
+        "    mut sum: i64 = 0\n" +
+        "    for i in 0..n {\n" +
+        "        sum += i64(i * 3 + 1)\n" +
+        "    }\n" +
+        "    sum\n" +
+        "}\n\n" +
+        "@inline(never)\n" +
+        "pub fn mix(a: i64, b: i64) -> i64 {\n" +
+        "    mut acc := a\n" +
+        "    for i in 0..8 {\n" +
+        "        acc = acc + b + i64(i)\n" +
+        "    }\n" +
+        "    acc\n" +
+        "}\n"
+    app_src := "import .helper as helper\n\n" +
+        "fn main() {\n" +
+        "    a := helper.accumulate(12)\n" +
+        "    b := helper.mix(a, 5)\n" +
+        "    print(b)\n" +
+        "}\n"
+    if !sys.write_text(proj + "/helper.ddr", helper_src).ok ||
+        !sys.write_text(proj + "/app.ddr", app_src).ok {
+        return harness.fail("failed writing profile_demo files")
+    }
+
+    mut out := harness.empty_output()
+
+    // 1. `dunder check --profile-compiler`
+    if !harness.run_checked_timeout(compiler, ["check", "app.ddr", "--profile-compiler"], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+    mut check_doc := json.Doc::parse_text("{}")
+    if !validate_profile_common(out.stderr_text(), "check", false, &mut check_doc) { return false }
+    if check_doc.get_i64(check_doc.root, "modules") != .Some(2) {
+        return harness.fail("check profile expected 2 modules: " + out.stderr_text())
+    }
+    cphases := check_doc.field(check_doc.root, "phases")
+    if check_doc.get_i64(cphases, "load").unwrap_or(0) <= 0 ||
+        check_doc.get_i64(cphases, "hir_lower").unwrap_or(0) <= 0 ||
+        check_doc.get_i64(cphases, "mir2_check").unwrap_or(0) <= 0 {
+        return harness.fail("check profile expected non-zero frontend/mir2 phase timings: " + out.stderr_text())
+    }
+    for skipped in ["ssa_lower", "ssa_expand", "ssa_opt", "ssa_prune", "isel", "image_emit", "fragment_cache", "publish"] {
+        if check_doc.get_i64(cphases, skipped.clone()) != .Some(0) {
+            return harness.fail("check profile expected zero for " + skipped + ": " + out.stderr_text())
+        }
+    }
+    if check_doc.count(check_doc.field(check_doc.root, "functions")) != 0 {
+        return harness.fail("check profile expected empty functions array: " + out.stderr_text())
+    }
+
+    // 2. `dunder check --agent --profile-compiler` keeps stdout clean NDJSON and stderr profile JSON
+    if !harness.run_checked_timeout(compiler, ["check", "app.ddr", "--agent", "--diagnostics-only", "--profile-compiler"], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+    if !harness.agent_ok(&out) { return false }
+    mut agent_doc := json.Doc::parse_text("{}")
+    if !validate_profile_common(out.stderr_text(), "check", false, &mut agent_doc) { return false }
+
+    // 3. `dunder build --profile-compiler`
+    bin_prof := proj + "/app_prof"
+    bin_plain := proj + "/app_plain"
+    if !harness.run_checked_timeout(compiler, ["build", "app.ddr", "--profile-compiler", "-o", bin_prof.clone()], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+    mut build_doc := json.Doc::parse_text("{}")
+    if !validate_profile_common(out.stderr_text(), "build", false, &mut build_doc) { return false }
+    if build_doc.get_i64(build_doc.root, "code_bytes").unwrap_or(0) <= 0 {
+        return harness.fail("build profile expected code_bytes > 0: " + out.stderr_text())
+    }
+    bphases := build_doc.field(build_doc.root, "phases")
+    if build_doc.get_i64(bphases, "load").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "hir_lower").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "mir2_check").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "ssa_lower").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "ssa_opt").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "isel").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "image_emit").unwrap_or(0) <= 0 ||
+        build_doc.get_i64(bphases, "publish").unwrap_or(0) <= 0 {
+        return harness.fail("build profile expected positive SSA/backend phase timings: " + out.stderr_text())
+    }
+    if !validate_fn_samples(&build_doc, true, 20, "native build profile") { return false }
+
+    // Verify profiled binary runs identically and is byte-identical to non-profiled build
+    if !harness.run_checked_timeout(bin_prof, [], proj, 0, false, 15000, &mut out) ||
+        !harness.stdout_is(&out, "278\n", "profiled app execution") {
+        return false
+    }
+    if !harness.run_checked_timeout(compiler, ["build", "app.ddr", "--jobs", "1", "-o", bin_plain.clone()], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+    if !same_file_bytes(bin_plain, bin_prof) {
+        return harness.fail("profiled build changed binary bytes compared to plain build")
+    }
+
+    // 4. `dunder build --target x86_64-linux --profile-compiler`
+    bin_x86 := proj + "/app_x86"
+    if !harness.run_checked_timeout(compiler, ["build", "app.ddr", "--target", "x86_64-linux", "--profile-compiler", "-o", bin_x86.clone()], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+    mut x86_doc := json.Doc::parse_text("{}")
+    if !validate_profile_common(out.stderr_text(), "build", false, &mut x86_doc) { return false }
+    if x86_doc.get_str(x86_doc.root, "target") != .Some("x86_64-linux") {
+        return harness.fail("x86_64 profile target mismatch: " + out.stderr_text())
+    }
+    if !validate_fn_samples(&x86_doc, true, 20, "x86_64-linux build profile") { return false }
+
+    // 5. `dunder build --incremental --profile-compiler` records fragment_cache phase
+    inc_cache := proj + "/inc_cache"
+    if !fs.mkdir_all(inc_cache).ok { return harness.fail("mkdir_all failed for inc_cache") }
+    bin_inc := proj + "/app_inc"
+    if !run_compiler(compiler, ["build", "app.ddr", "--incremental", "--profile-compiler", "-o", bin_inc.clone()], proj, inc_cache, &mut out) {
+        return false
+    }
+    mut inc_doc := json.Doc::parse_text("{}")
+    if !validate_profile_common(out.stderr_text(), "build", true, &mut inc_doc) { return false }
+    iphases := inc_doc.field(inc_doc.root, "phases")
+    if inc_doc.get_i64(iphases, "fragment_cache").unwrap_or(0) <= 0 ||
+        inc_doc.get_i64(iphases, "image_emit").unwrap_or(0) <= 0 ||
+        inc_doc.get_i64(inc_doc.root, "code_bytes").unwrap_or(0) <= 0 {
+        return harness.fail("incremental profile expected positive fragment_cache, image_emit, code_bytes: " + out.stderr_text())
+    }
+
+    // 6. Top-20 cap & deterministic sorting on >20 functions
+    mut many_src := ""
+    for i in 0..26 {
+        many_src = many_src + f"@inline(never)\nfn work_{i}(x: i64) -> i64 {{\n" +
+            f"    mut acc := x + {i}\n" +
+            f"    for k in 0..{(i % 5) + 3} {{ acc += i64(k) * 2 }}\n" +
+            "    acc\n}\n\n"
+    }
+    many_src = many_src + "fn main() {\n    mut total: i64 = 0\n"
+    for i in 0..26 {
+        many_src = many_src + f"    total += work_{i}(total % 7)\n"
+    }
+    many_src = many_src + "    print(total)\n}\n"
+    if !sys.write_text(proj + "/many.ddr", many_src).ok {
+        return harness.fail("failed writing many.ddr")
+    }
+    bin_many := proj + "/many_prof"
+    if !harness.run_checked_timeout(compiler, ["build", "many.ddr", "--profile-compiler", "-o", bin_many.clone()], proj, 0, false, 60000, &mut out) {
+        return false
+    }
+    mut many_doc := json.Doc::parse_text("{}")
+    if !validate_profile_common(out.stderr_text(), "build", false, &mut many_doc) { return false }
+    if many_doc.count(many_doc.field(many_doc.root, "functions")) != 20 {
+        return harness.fail("expected top-20 cap on 27-function program: " + out.stderr_text())
+    }
+    if !validate_fn_samples(&many_doc, true, 20, "top-20 cap profile") { return false }
+    if !text.contains(out.stderr_text(), "\"schema\":\"dunder-compiler-profile-v1\"") {
+        return harness.fail("missing schema string in profile output")
+    }
+    true
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    tmp := fs.temp_dir("dunder-prof-inc-")
+    if !tmp.ok { _ := sys.eprint("temp_dir failed"); return 1 }
+    work := tmp.value
+
+    mut ok := test_incremental_std_bytes_collision(cli.compiler, work)
+    if ok { ok = test_incremental_cross_module_same_name_collision(cli.compiler, work) }
+    if ok { ok = test_profile_compiler_check_and_build(cli.compiler, work) }
+
+    _ := fs.remove_all(work)
+    if !ok { return 1 }
+    print("PASS profile and incremental: cross-module symbol disambiguation, cold/warm/leaf-edit byte-identity, and --profile-compiler v1 JSON verified")
+    0
+}
