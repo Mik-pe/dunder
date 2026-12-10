@@ -1008,11 +1008,19 @@ fn synth_task_worker_entry(fn_id: i32, arena_init_fn: i32, layout: &WorkerLayout
 // 6. Type-Driven Synthesized Helpers (Drop, Clone, IsoClone, SharedRcFreeze)
 // =========================================================================
 
+pub fn box_native_align(plat: i32) -> i32 {
+    if plat == 3 || plat == 4 { 8 } else { 16 }
+}
+
+pub fn box_word_size(plat: i32) -> i32 {
+    if plat == 3 || plat == 4 { 4 } else { 8 }
+}
+
 fn needs_type_helpers(types: &ht.SealedTypeTable, ty: i32) -> bool {
     if ty < 0 || ty >= types.entries.len { return false }
     e := &types.entries[ty]
     k := e.kind
-    if k == .String || k == .Array { return true }
+    if k == .String || k == .Array || k == .Box { return true }
     if k == .Struct || k == .Tuple || k == .Enum || k == .FixedArr || k == .ClosureEnv {
         if ht.has_dispose(&types, ty) || !ht.is_copy(&types, ty) { return true }
     }
@@ -1055,7 +1063,7 @@ fn emit_field_drop(f: &mut ssa.SsaFunc, cur_bb: i32, types: &ht.SealedTypeTable,
     if fty < 0 || fty >= drop_fns.len || drop_fns[fty] < 0 { return cur_bb }
     fk := types.entries[fty].kind
     next_bb := ssa.add_block(&mut f)
-    if fk == .String || fk == .Array || fk == .ClosureEnv {
+    if fk == .String || fk == .Array || fk == .ClosureEnv || fk == .Box {
         h := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, field_addr, 0, -1, 0, 0)
         args: []i32 = [h]
         _ := emit_call_term(&mut f, cur_bb, drop_fns[fty], -1, &args, ht.TY_UNIT, next_bb)
@@ -1084,6 +1092,30 @@ fn synth_type_drop(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, prog: &ssa.S
     e := &types.entries[ty]
     k := e.kind
     mut cur_bb := bb_work
+
+    // Box<T>: drop inner value in place, then free heap block if size > 0
+    if k == .Box {
+        inner_ty := e.inner_a
+        cur_bb = emit_field_drop(&mut f, cur_bb, &types, p, inner_ty, &reg.drop_fns)
+        isz := if inner_ty >= 0 && inner_ty < types.entries.len { types.entries[inner_ty].size } else { 0 }
+        ial := if inner_ty >= 0 && inner_ty < types.entries.len && types.entries[inner_ty].align > 0 { types.entries[inner_ty].align } else { 1 }
+        if isz > 0 {
+            ptr_it := if types.platform == 3 || types.platform == 4 { ht.TY_U32 } else { ht.TY_U64 }
+            mut free_p := p
+            if ial > box_native_align(types.platform) {
+                meta := box_word_size(types.platform)
+                pi := ssa.emit_cast(&mut f, cur_bb, ptr_it, p, 0, 0)
+                c_meta := ssa.emit_const_int(&mut f, cur_bb, ptr_it, i64(meta), 0, 0)
+                mp_i := ssa.emit_binary(&mut f, cur_bb, ptr_it, hb.BINOP_SUB, pi, c_meta, 0, 0)
+                mp := ssa.emit_cast(&mut f, cur_bb, ht.TY_PTR, mp_i, 0, 0)
+                free_p = ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, mp, 0, -1, 0, 0)
+            }
+            cur_bb = emit_sys_pool_free(&mut f, cur_bb, free_p)
+        }
+        _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
+        ssa.compute_preds(&mut f)
+        return f
+    }
 
     // String: release RC; if last owner (rc == 1), return (RC already poisoned to -1 by release_checked).
     if k == .String {
@@ -1268,7 +1300,7 @@ fn emit_field_clone_or_iso(f: &mut ssa.SsaFunc, cur_bb: i32, types: &ht.SealedTy
     if fty < 0 || fty >= helper_fns.len || helper_fns[fty] < 0 { return cur_bb }
     fk := types.entries[fty].kind
     next_bb := ssa.add_block(&mut f)
-    if fk == .String || fk == .Array || fk == .ClosureEnv {
+    if fk == .String || fk == .Array || fk == .ClosureEnv || fk == .Box {
         h := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, src_addr, 0, -1, 0, 0)
         args: []i32 = [h]
         ch := emit_call_term(&mut f, cur_bb, helper_fns[fty], -1, &args, ht.TY_PTR, next_bb)
@@ -1306,6 +1338,51 @@ fn synth_type_clone(fn_id: i32, ty: i32, is_iso: bool, types: &ht.SealedTypeTabl
 
     e := &types.entries[ty]
     k := e.kind
+
+    // Box<T>: allocate fresh box, copy inner bytes, and deep-clone inner value if needed
+    if k == .Box {
+        inner_ty := e.inner_a
+        isz := if inner_ty >= 0 && inner_ty < types.entries.len { types.entries[inner_ty].size } else { 0 }
+        ial := if inner_ty >= 0 && inner_ty < types.entries.len && types.entries[inner_ty].align > 0 { types.entries[inner_ty].align } else { 1 }
+        ptr_it := if types.platform == 3 || types.platform == 4 { ht.TY_U32 } else { ht.TY_U64 }
+        if isz <= 0 {
+            sent_i := ssa.emit_const_int(&mut f, bb_work, ptr_it, i64(ial), 0, 0)
+            sent_p := ssa.emit_cast(&mut f, bb_work, ht.TY_PTR, sent_i, 0, 0)
+            _ := ssa.set_return(&mut f, bb_work, sent_p, 0, 0)
+            ssa.compute_preds(&mut f)
+            return f
+        }
+        mut new_p := -1
+        mut bb_cp := bb_work
+        if ial > box_native_align(types.platform) {
+            meta := box_word_size(types.platform)
+            c_tot := ssa.emit_const_int(&mut f, bb_work, ptr_it, i64(isz + ial + meta), 0, 0)
+            (raw_p, bb_al) := emit_sys_alloc(&mut f, bb_work, c_tot, ptr_it)
+            raw_i := ssa.emit_cast(&mut f, bb_al, ptr_it, raw_p, 0, 0)
+            c_pad := ssa.emit_const_int(&mut f, bb_al, ptr_it, i64(meta + ial - 1), 0, 0)
+            sum_i := ssa.emit_binary(&mut f, bb_al, ptr_it, hb.BINOP_ADD, raw_i, c_pad, 0, 0)
+            mask_v: i64 = i64(ial - 1).bit_not()
+            c_mask := ssa.emit_const_int(&mut f, bb_al, ptr_it, mask_v, 0, 0)
+            al_i := ssa.emit_binary(&mut f, bb_al, ptr_it, hb.BINOP_AND, sum_i, c_mask, 0, 0)
+            c_meta := ssa.emit_const_int(&mut f, bb_al, ptr_it, i64(meta), 0, 0)
+            mp_i := ssa.emit_binary(&mut f, bb_al, ptr_it, hb.BINOP_SUB, al_i, c_meta, 0, 0)
+            mp := ssa.emit_cast(&mut f, bb_al, ht.TY_PTR, mp_i, 0, 0)
+            ssa.emit_store(&mut f, bb_al, ht.TY_PTR, mp, raw_p, 0, -1, 0, 0)
+            new_p = ssa.emit_cast(&mut f, bb_al, ht.TY_PTR, al_i, 0, 0)
+            bb_cp = bb_al
+        } else {
+            c_sz := ssa.emit_const_int(&mut f, bb_work, ptr_it, i64(isz), 0, 0)
+            (alloc_p, bb_al) := emit_sys_alloc(&mut f, bb_work, c_sz, ptr_it)
+            new_p = alloc_p
+            bb_cp = bb_al
+        }
+        c_cp := ssa.emit_const_int(&mut f, bb_cp, ht.TY_I64, i64(isz), 0, 0)
+        mut bb_fin := emit_sys_memcpy(&mut f, bb_cp, new_p, src, c_cp, ptr_it)
+        bb_fin = emit_field_clone_or_iso(&mut f, bb_fin, &types, new_p, src, inner_ty, &child_fns)
+        _ := ssa.set_return(&mut f, bb_fin, new_p, 0, 0)
+        ssa.compute_preds(&mut f)
+        return f
+    }
 
     // String: clone uses rt_rc_retain (respects all RC bands); iso_clone deep-copies into local arena with rc=1!
     if k == .String {
@@ -1446,7 +1523,7 @@ fn emit_field_freeze(f: &mut ssa.SsaFunc, cur_bb: i32, types: &ht.SealedTypeTabl
     if fty < 0 || fty >= freeze_fns.len || freeze_fns[fty] < 0 { return cur_bb }
     fk := types.entries[fty].kind
     next_bb := ssa.add_block(&mut f)
-    if fk == .String || fk == .Array || fk == .ClosureEnv {
+    if fk == .String || fk == .Array || fk == .ClosureEnv || fk == .Box {
         h := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, field_addr, 0, -1, 0, 0)
         args: []i32 = [h]
         _ := emit_call_term(&mut f, cur_bb, freeze_fns[fty], -1, &args, ht.TY_UNIT, next_bb)
@@ -1479,6 +1556,15 @@ fn synth_type_freeze(fn_id: i32, ty: i32, types: &ht.SealedTypeTable,
     e := &types.entries[ty]
     k := e.kind
     desc_id := if ty >= 0 && ty < reg.type_desc_ids.len { reg.type_desc_ids[ty] } else { -1 }
+
+    // Box<T>: freeze inner value if needed
+    if k == .Box {
+        inner_ty := e.inner_a
+        cur_bb_b := emit_field_freeze(&mut f, bb_work, &types, p, inner_ty, &reg.freeze_fns)
+        _ := ssa.set_return(&mut f, cur_bb_b, -1, 0, 0)
+        ssa.compute_preds(&mut f)
+        return f
+    }
 
     // String: write RC_FROZEN_STR (-2) if rc > 0
     if k == .String {
@@ -3429,7 +3515,7 @@ pub fn type_needs_exp_drop(types: &ht.SealedTypeTable, ty: i32, depth: i32) -> b
     if depth > 12 || ty < 0 || ty >= types.entries.len { return false }
     te := &types.entries[ty]
     k := te.kind
-    if ht.dispose_fn(&types, ty) >= 0 || k == .String || k == .Array || k == .ClosureEnv || k == .FnPtr { return true }
+    if ht.dispose_fn(&types, ty) >= 0 || k == .String || k == .Array || k == .ClosureEnv || k == .FnPtr || k == .Box { return true }
     if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return true }
     if k == .Struct || k == .Tuple {
         for fi in 0..te.count {
@@ -3452,7 +3538,7 @@ fn type_needs_exp_clone(types: &ht.SealedTypeTable, ty: i32, depth: i32) -> bool
     if depth > 12 || ty < 0 || ty >= types.entries.len { return false }
     te := &types.entries[ty]
     k := te.kind
-    if k == .String || k == .Array { return true }
+    if k == .String || k == .Array || k == .Box { return true }
     if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return true }
     if k == .Struct || k == .Tuple {
         for fi in 0..te.count {
@@ -3551,6 +3637,37 @@ fn synth_exp_drop(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, prog: &ssa.Ss
             cur_bb = bb_d
         }
         _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
+        ssa.compute_preds(&mut f)
+        return f
+    }
+
+    if k == .Box {
+        inner_ty := e.inner_a
+        bp := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, p, 0, -1, 0, 0)
+        bb_live := ssa.add_block(&mut f)
+        bp_null := emit_is_null(&mut f, cur_bb, bp)
+        _ := ssa.set_branch(&mut f, cur_bb, bp_null, bb_ret, &no_args, bb_live, &no_args, 0, 0)
+        mut bb_cur := bb_live
+        if inner_ty >= 0 && inner_ty < reg.exp_drop_fns.len && reg.exp_drop_fns[inner_ty] >= 0 {
+            bb_after := ssa.add_block(&mut f)
+            _ := emit_call_term(&mut f, bb_cur, reg.exp_drop_fns[inner_ty], -1, &[bp], ht.TY_UNIT, bb_after)
+            bb_cur = bb_after
+        }
+        isz := if inner_ty >= 0 && inner_ty < types.entries.len { types.entries[inner_ty].size } else { 0 }
+        ial := if inner_ty >= 0 && inner_ty < types.entries.len && types.entries[inner_ty].align > 0 { types.entries[inner_ty].align } else { 1 }
+        if isz > 0 {
+            mut free_p := bp
+            if ial > box_native_align(types.platform) {
+                meta := box_word_size(types.platform)
+                bp_i := ssa.emit_cast(&mut f, bb_cur, ml.ptr_int_ty, bp, 0, 0)
+                c_meta := ssa.emit_const_int(&mut f, bb_cur, ml.ptr_int_ty, i64(meta), 0, 0)
+                mp_i := ssa.emit_binary(&mut f, bb_cur, ml.ptr_int_ty, hb.BINOP_SUB, bp_i, c_meta, 0, 0)
+                mp := ssa.emit_cast(&mut f, bb_cur, ht.TY_PTR, mp_i, 0, 0)
+                free_p = ssa.emit_load(&mut f, bb_cur, ht.TY_PTR, mp, 0, -1, 0, 0)
+            }
+            bb_cur = emit_sys_pool_free(&mut f, bb_cur, free_p)
+        }
+        _ := ssa.set_return(&mut f, bb_cur, -1, 0, 0)
         ssa.compute_preds(&mut f)
         return f
     }
@@ -3815,6 +3932,60 @@ fn synth_exp_clone(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, reg: &Runtim
         return f
     }
 
+    if k == .Box {
+        inner_ty := e.inner_a
+        old_p := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, p, 0, -1, 0, 0)
+        bb_live := ssa.add_block(&mut f)
+        op_null := emit_is_null(&mut f, cur_bb, old_p)
+        _ := ssa.set_branch(&mut f, cur_bb, op_null, bb_ret, &no_args, bb_live, &no_args, 0, 0)
+        isz := if inner_ty >= 0 && inner_ty < types.entries.len { types.entries[inner_ty].size } else { 0 }
+        ial := if inner_ty >= 0 && inner_ty < types.entries.len && types.entries[inner_ty].align > 0 { types.entries[inner_ty].align } else { 1 }
+        if isz <= 0 {
+            sent_i := ssa.emit_const_int(&mut f, bb_live, ml.ptr_int_ty, i64(ial), 0, 0)
+            sent_p := ssa.emit_cast(&mut f, bb_live, ht.TY_PTR, sent_i, 0, 0)
+            ssa.emit_store(&mut f, bb_live, ht.TY_PTR, p, sent_p, 0, -1, 0, 0)
+            _ := ssa.set_return(&mut f, bb_live, -1, 0, 0)
+            ssa.compute_preds(&mut f)
+            return f
+        }
+        mut new_p := -1
+        mut bb_copy := bb_live
+        if ial > box_native_align(types.platform) {
+            meta := box_word_size(types.platform)
+            c_tot := ssa.emit_const_int(&mut f, bb_live, ml.ptr_int_ty, i64(isz + ial + meta), 0, 0)
+            (raw_p, bb_al) := emit_sys_alloc(&mut f, bb_live, c_tot, ml.ptr_int_ty)
+            raw_i := ssa.emit_cast(&mut f, bb_al, ml.ptr_int_ty, raw_p, 0, 0)
+            c_pad := ssa.emit_const_int(&mut f, bb_al, ml.ptr_int_ty, i64(meta + ial - 1), 0, 0)
+            sum_i := ssa.emit_binary(&mut f, bb_al, ml.ptr_int_ty, hb.BINOP_ADD, raw_i, c_pad, 0, 0)
+            mask_v: i64 = i64(ial - 1).bit_not()
+            c_mask := ssa.emit_const_int(&mut f, bb_al, ml.ptr_int_ty, mask_v, 0, 0)
+            al_i := ssa.emit_binary(&mut f, bb_al, ml.ptr_int_ty, hb.BINOP_AND, sum_i, c_mask, 0, 0)
+            c_meta := ssa.emit_const_int(&mut f, bb_al, ml.ptr_int_ty, i64(meta), 0, 0)
+            mp_i := ssa.emit_binary(&mut f, bb_al, ml.ptr_int_ty, hb.BINOP_SUB, al_i, c_meta, 0, 0)
+            mp := ssa.emit_cast(&mut f, bb_al, ht.TY_PTR, mp_i, 0, 0)
+            ssa.emit_store(&mut f, bb_al, ht.TY_PTR, mp, raw_p, 0, -1, 0, 0)
+            new_p = ssa.emit_cast(&mut f, bb_al, ht.TY_PTR, al_i, 0, 0)
+            bb_copy = bb_al
+        } else {
+            c_sz := ssa.emit_const_int(&mut f, bb_live, ml.ptr_int_ty, i64(isz), 0, 0)
+            (alloc_p, bb_al) := emit_sys_alloc(&mut f, bb_live, c_sz, ml.ptr_int_ty)
+            new_p = alloc_p
+            bb_copy = bb_al
+        }
+        c_cp := ssa.emit_const_int(&mut f, bb_copy, ht.TY_I64, i64(isz), 0, 0)
+        bb_done := emit_sys_memcpy(&mut f, bb_copy, new_p, old_p, c_cp, ml.ptr_int_ty)
+        ssa.emit_store(&mut f, bb_done, ht.TY_PTR, p, new_p, 0, -1, 0, 0)
+        if inner_ty >= 0 && inner_ty < reg.exp_clone_fns.len && reg.exp_clone_fns[inner_ty] >= 0 {
+            bb_fin := ssa.add_block(&mut f)
+            _ := emit_call_term(&mut f, bb_done, reg.exp_clone_fns[inner_ty], -1, &[new_p], ht.TY_UNIT, bb_fin)
+            _ := ssa.set_return(&mut f, bb_fin, -1, 0, 0)
+        } else {
+            _ := ssa.set_return(&mut f, bb_done, -1, 0, 0)
+        }
+        ssa.compute_preds(&mut f)
+        return f
+    }
+
     if k == .String {
         s := ssa.emit_load(&mut f, cur_bb, ht.TY_STRING, p, 0, -1, 0, 0)
         bb_st := ssa.add_block(&mut f)
@@ -4068,6 +4239,24 @@ fn synth_type_hash(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, prog: &ssa.S
 
     basis := ssa.emit_const_int(&mut f, bb0, ht.TY_U64, -3750763034362895579, 0, 0)
     prime := ssa.emit_const_int(&mut f, bb0, ht.TY_U64, 1099511628211, 0, 0)
+
+    if k == .Box {
+        inner_ty := te.inner_a
+        bp := ssa.emit_load(&mut f, bb0, ht.TY_PTR, p, 0, -1, 0, 0)
+        if inner_ty >= 0 && inner_ty < reg.hash_fns.len && reg.hash_fns[inner_ty] >= 0 {
+            bb_nz := ssa.add_block(&mut f)
+            bb_z := ssa.add_block(&mut f)
+            bb_ret := ssa.add_block(&mut f)
+            bp_null := emit_is_null(&mut f, bb0, bp)
+            _ := ssa.set_branch(&mut f, bb0, bp_null, bb_z, &no_args, bb_nz, &no_args, 0, 0)
+            z0 := ssa.emit_const_int(&mut f, bb_z, ht.TY_U64, 0, 0, 0)
+            _ := ssa.set_return(&mut f, bb_z, z0, 0, 0)
+            res := emit_call_term(&mut f, bb_nz, reg.hash_fns[inner_ty], -1, &[bp], ht.TY_U64, bb_ret)
+            _ := ssa.set_return(&mut f, bb_ret, res, 0, 0)
+            ssa.compute_preds(&mut f)
+            return f
+        }
+    }
 
     if k == .Array || k == .FixedArr || k == .FatSlice {
         elem_ty := te.inner_a
@@ -4359,6 +4548,22 @@ fn synth_type_eq(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, prog: &ssa.Ssa
     bf_c := ssa.emit_const_int(&mut f, bb_false, ht.TY_BOOL, 0, 0, 0)
     _ := ssa.set_return(&mut f, bb_false, bf_c, 0, 0)
 
+    if k == .Box {
+        inner_ty := te.inner_a
+        bpa := ssa.emit_load(&mut f, bb0, ht.TY_PTR, pa, 0, -1, 0, 0)
+        bpb := ssa.emit_load(&mut f, bb0, ht.TY_PTR, pb, 0, -1, 0, 0)
+        if inner_ty >= 0 && inner_ty < reg.eq_fns.len && reg.eq_fns[inner_ty] >= 0 {
+            bb_ret := ssa.add_block(&mut f)
+            res := emit_call_term(&mut f, bb0, reg.eq_fns[inner_ty], -1, &[bpa, bpb], ht.TY_BOOL, bb_ret)
+            _ := ssa.set_return(&mut f, bb_ret, res, 0, 0)
+            ssa.compute_preds(&mut f)
+            return f
+        }
+        _ := ssa.set_goto(&mut f, bb0, bb_true, &no_args, 0, 0)
+        ssa.compute_preds(&mut f)
+        return f
+    }
+
     if k == .Array || k == .FixedArr || k == .FatSlice {
         elem_ty := te.inner_a
         es_raw := aligned_stride(&types, elem_ty)
@@ -4512,7 +4717,7 @@ fn mark_rt_desc_rec(types: &ht.SealedTypeTable, ty: i32, out: &mut []bool) {
     out[ty] = true
     te := &types.entries[ty]
     k := te.kind
-    if k == .Array || k == .FixedArr {
+    if k == .Array || k == .FixedArr || k == .Box {
         mark_rt_desc_rec(&types, te.inner_a, &mut out)
     } else if k == .Struct || k == .Tuple || k == .ClosureEnv {
         for fi in 0..te.count { mark_rt_desc_rec(&types, types.fields[te.inner_a + fi].ty, &mut out) }
@@ -4535,7 +4740,7 @@ fn mark_exp_drop_rec(types: &ht.SealedTypeTable, ty: i32, r: &mut RuntimeReach) 
         mi := ht.find_map_inst(&types, ty)
         mark_exp_drop_rec(&types, types.map_insts[mi].key_ty, &mut r)
         if !types.map_insts[mi].is_set { mark_exp_drop_rec(&types, types.map_insts[mi].val_ty, &mut r) }
-    } else if k == .Array || k == .FixedArr {
+    } else if k == .Array || k == .FixedArr || k == .Box {
         mark_exp_drop_rec(&types, te.inner_a, &mut r)
     } else if k == .Struct || k == .Tuple {
         for fi in 0..te.count { mark_exp_drop_rec(&types, types.fields[te.inner_a + fi].ty, &mut r) }
@@ -4558,7 +4763,7 @@ fn mark_exp_clone_rec(types: &ht.SealedTypeTable, ty: i32, r: &mut RuntimeReach)
         mi := ht.find_map_inst(&types, ty)
         mark_exp_clone_rec(&types, types.map_insts[mi].key_ty, &mut r)
         if !types.map_insts[mi].is_set { mark_exp_clone_rec(&types, types.map_insts[mi].val_ty, &mut r) }
-    } else if k == .Array || k == .FixedArr {
+    } else if k == .Array || k == .FixedArr || k == .Box {
         mark_exp_clone_rec(&types, te.inner_a, &mut r)
     } else if k == .Struct || k == .Tuple {
         for fi in 0..te.count { mark_exp_clone_rec(&types, types.fields[te.inner_a + fi].ty, &mut r) }
@@ -4576,7 +4781,7 @@ fn mark_hash_rec(types: &ht.SealedTypeTable, ty: i32, r: &mut RuntimeReach) {
     r.need_hash_core = true
     te := &types.entries[ty]
     k := te.kind
-    if k == .Array || k == .FixedArr || k == .FatSlice {
+    if k == .Array || k == .FixedArr || k == .FatSlice || k == .Box {
         mark_hash_rec(&types, te.inner_a, &mut r)
     } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
         mi := ht.find_map_inst(&types, ty)
@@ -4599,7 +4804,7 @@ fn mark_eq_rec(types: &ht.SealedTypeTable, ty: i32, r: &mut RuntimeReach) {
     k := te.kind
     if k == .String || k == .FatStr {
         r.need_bytes_eq = true
-    } else if k == .Array || k == .FixedArr || k == .FatSlice {
+    } else if k == .Array || k == .FixedArr || k == .FatSlice || k == .Box {
         mark_eq_rec(&types, te.inner_a, &mut r)
     } else if k == .Struct && ht.find_map_inst(&types, ty) >= 0 {
         r.need_map_core = true
