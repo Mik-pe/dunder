@@ -2,6 +2,26 @@
 
 ## Dunder 2.6
 
+### 2.6.3
+
+`2.6.3` fixes x86-64 SysV `task scope` worker argument passing:
+
+- **x86-64 SysV worker argument overflow (`x86_isel.ddr`)**:
+  - The Linux task trampoline only loaded six GP slots and four XMM slots,
+    so workers with more arguments than that (for example several 16-byte
+    SIMD vectors, which travel as GP pairs) received garbage.
+    `INTRINSIC_TASK_SPAWN` now places worker arguments exactly like a direct
+    call: GP args in `rdi..r9` (`rsi..r9` after an sret pointer), FP args in
+    `xmm0..xmm7`, and pairs that no longer fit, `REPR_MEM` aggregates, and
+    further overflow on the stack in argument order.
+  - `workspace` and `shared` pointers that overflow the GP registers are
+    written to reserved trailing stack words, and the `TaskNode` grows to
+    `256 B` to hold `xmm4..xmm7`.
+- **Verification (`tests/suites/test_simd_vm_threads.ddr`)**:
+  - The `task scope` overflow regression tests (`>8` GP / vector args with
+    `workspace` and `shared`, `7 GP + 16B struct + fat slices`) that were
+    limited to ARM64 now also run on x86-64 Linux.
+
 ### 2.6.2
 
 `2.6.2` makes LSP navigation for enums and same-module items semantic instead
