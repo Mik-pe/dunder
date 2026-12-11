@@ -116,6 +116,16 @@ struct ResolvedMember {
     output: TypeLocation,
 }
 
+// A source occurrence of an enum variant (or of the enum's name qualifying one), resolved by HIR typing.
+struct EnumSite {
+    mod_id: i32,
+    start: i32,
+    end: i32,
+    enum_mod: i32,
+    item: i32,
+    member: i32,        // variant member index, or -1 when the site names the enum type itself
+}
+
 struct ConfigInput {
     path: string,
     present: bool,
@@ -141,6 +151,7 @@ struct Analysis {
     ws: modules.ParsedWorkspace,
     lines: []positions.LineIndex,
     scopes: []ScopeIndex,
+    enum_sites: []EnumSite,
     diagnostics: []diag.Diagnostic,
 }
 
@@ -945,6 +956,7 @@ fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysi
 
     mut items: []diag.Diagnostic = []
     mut scopes: []ScopeIndex = []
+    mut enum_sites: []EnumSite = []
     mut lines: []positions.LineIndex = []
     nmods := ws.modules.len
     scopes.reserve(nmods)
@@ -1003,6 +1015,7 @@ fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysi
                 }
             }
         }
+        collect_enum_sites(&ws, &prog, &mut enum_sites)
     } else {
         items = agent.resolve_loader_diagnostics(&ws)
     }
@@ -1037,8 +1050,144 @@ fn build_analysis(state: &State, doc_path: string, directory: string) -> Analysi
         ws: move ws,
         lines: move lines,
         scopes: move scopes,
+        enum_sites: move enum_sites,
         diagnostics: move items,
     }
+}
+
+fn is_space_byte(b: i32) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+// True when the `.` before `name_start` begins a variant shorthand rather than a member access.
+fn shorthand_dot(src: &str, name_start: i32) -> bool {
+    if name_start < 1 || name_start > src.len || src[name_start - 1] != 46 { return false }
+    mut k := name_start - 1
+    while k > 0 && is_space_byte(i32(src[k - 1])) { k -= 1 }
+    if k == 0 { return true }
+    b := i32(src[k - 1])
+    if b == 125 { return k < name_start - 1 }
+    !lexer.name_byte(b) && b != 41 && b != 93 && b != 34 && b != 39 && b != 63 && b != 96 && b != 46
+}
+
+fn find_enum_item(m: &ast.Module, sym: i32) -> i32 {
+    if sym < 0 { return -1 }
+    for i in 0..m.items.len {
+        if m.items[i].kind == .Enum && m.items[i].name == sym { return i }
+    }
+    -1
+}
+
+// Records the variant named by a HIR enum literal or variant pattern. The variant name must follow
+// only a dotted qualifier (`.Never`, `Mode.Never`, `cfg.Mode.Never`), which rejects compiler-synthesized
+// nodes whose span covers unrelated source; a qualifier ending in the enum's name is recorded as a type site.
+fn add_enum_site(ws: &modules.ParsedWorkspace, types: &ht.SealedTypeTable, mod_id: i32, src: &str,
+    ty_in: i32, vidx: i32, start: i32, end: i32, seen: &mut Set<i64>, out: &mut []EnumSite) {
+    mut ty := ty_in
+    mut depth := 0
+    while ty >= 0 && ty < types.entries.len && depth < 8 &&
+        (types.entries[ty].kind == .Ref || types.entries[ty].kind == .MutRef) {
+        ty = types.entries[ty].inner_a
+        depth += 1
+    }
+    if ty < 0 || ty >= types.entries.len || types.entries[ty].kind != .Enum { return }
+    te := &types.entries[ty]
+    if vidx < 0 || vidx >= te.count { return }
+    emod := te.owner_mod
+    if emod < 0 || emod >= ws.modules.len || !is_real_module_path(sources.file_path(&ws.sources, emod)) { return }
+    if start < 0 || end > src.len || start >= end { return }
+    vname := types.variants[te.inner_a + vidx].name.clone()
+    sb := src.as_bytes()
+    mut found := -1
+    mut k := start
+    while k < end {
+        b := i32(sb[k])
+        if b == 46 {
+            vend := k + 1 + vname.len
+            if vend <= end && src[k + 1..vend] == vname && (vend >= src.len || !lexer.name_byte(i32(sb[vend]))) {
+                found = k + 1
+                break
+            }
+        } else if !lexer.name_byte(b) && !is_space_byte(b) {
+            break
+        }
+        k += 1
+    }
+    if found < 0 { return }
+    ename := base_type_name(ht.type_name(types, ty))
+    em := &ws.modules[emod]
+    item_idx := find_enum_item(em, ws.interner.find(ename.as_str()))
+    if item_idx < 0 { return }
+    vsym := ws.interner.find(vname.as_str())
+    rng := item_members(em, &em.items[item_idx])
+    mut mem_idx := -1
+    for mi in rng.0..(rng.0 + rng.1) {
+        if em.members[mi].name == vsym { mem_idx = mi; break }
+    }
+    if mem_idx < 0 { return }
+    if seen.insert(i64(mod_id) * 4294967296 + i64(found)) {
+        out.push(EnumSite { mod_id: mod_id, start: found, end: found + vname.len, enum_mod: emod, item: item_idx, member: mem_idx })
+    }
+    qend := found - 1
+    mut qstart := qend
+    while qstart > start && lexer.name_byte(i32(sb[qstart - 1])) { qstart -= 1 }
+    if qstart < qend && src[qstart..qend] == ename && seen.insert(i64(mod_id) * 4294967296 + i64(qstart)) {
+        out.push(EnumSite { mod_id: mod_id, start: qstart, end: qend, enum_mod: emod, item: item_idx, member: -1 })
+    }
+}
+
+fn collect_enum_sites(ws: &modules.ParsedWorkspace, prog: &hir_body.HirProgram, out: &mut []EnumSite) {
+    mut seen := Set<i64>::new()
+    for fi in 0..prog.fns.len {
+        f := &prog.fns[fi]
+        mi := f.owner_mod
+        if mi < 0 || mi >= ws.modules.len || !is_real_module_path(sources.file_path(&ws.sources, mi)) { continue }
+        src := sources.file_text_str(&ws.sources, mi)
+        for k in f.expr_start..(f.expr_start + f.expr_len) {
+            e := &prog.exprs[k]
+            if e.kind == .EnumLit && e.a >= 0 {
+                add_enum_site(ws, &prog.types, mi, src, e.ty, e.a, e.span_start, e.span_end, &mut seen, &mut out)
+            }
+        }
+        for k in f.pat_start..(f.pat_start + f.pat_len) {
+            p := &prog.pats[k]
+            if p.kind == .Variant {
+                add_enum_site(ws, &prog.types, mi, src, p.ty, p.tag, p.span_start, p.span_end, &mut seen, &mut out)
+            }
+        }
+    }
+}
+
+fn enum_site_at(analysis: &Analysis, mod_id: i32, offset: i32) -> i32 {
+    for i in 0..analysis.enum_sites.len {
+        s := &analysis.enum_sites[i]
+        if s.mod_id == mod_id && offset >= s.start && offset < s.end { return i }
+    }
+    -1
+}
+
+// Declaration range of the variant or enum a site resolves to.
+fn enum_site_decl(analysis: &Analysis, site: &EnumSite) -> sources.Span {
+    m := &analysis.ws.modules[site.enum_mod]
+    if site.member >= 0 {
+        mem := &m.members[site.member]
+        return sources.Span { start: mem.span.start, end: mem.span.start + analysis.ws.interner.sym_len(mem.name) }
+    }
+    it := &m.items[site.item]
+    if it.name_span.end > it.name_span.start { it.name_span } else { it.span }
+}
+
+fn enum_site_target(analysis: &Analysis, site: &EnumSite) -> Option<ReferenceTarget> {
+    ws := &analysis.ws
+    m := &ws.modules[site.enum_mod]
+    it := &m.items[site.item]
+    if site.member >= 0 { return member_declaration(ws, site.enum_mod, it, &m.members[site.member]) }
+    if it.name < 0 { return .None }
+    .Some(ReferenceTarget {
+        path: sources.file_path(&ws.sources, site.enum_mod),
+        mod_id: site.enum_mod, sym: it.name, name: ws.interner.get_str(it.name),
+        start: enum_site_decl(analysis, site).start, public: ast.item_is_pub(it), member: false,
+    })
 }
 
 fn analysis_is_current(state: &State, analysis: &Analysis, path: string, directory: string) -> bool {
@@ -1395,7 +1544,12 @@ fn format_member_signature(m: &ast.Module, interner: &sources.StringInterner, sr
         return oname + "." + mname + (if ft != "" { ": " + ft } else { "" })
     }
     if owner.kind == .Enum {
-        return oname + "::" + mname
+        mut variant := oname + "." + mname
+        if mem.span.start >= 0 && mem.span.end <= src.len {
+            decl := text.trim(src[mem.span.start..mem.span.end].str())
+            if text.starts_with(decl, mname + "(") { variant = oname + "." + decl }
+        }
+        return variant
     }
     mut out := ""
     if mem.is_pub { out += "pub " }
@@ -1524,7 +1678,18 @@ fn handle_hover(state: &mut State, doc: &json.Doc, id_node: i32, params: i32) {
     cur_mod := &ws.modules[0]
     word_sym := ws.interner.find(w.word.as_str())
     mut hover_text := ""
-    if w.has_dot && w.qualifier != "" {
+    site_idx := enum_site_at(analysis, 0, w.start)
+    if site_idx >= 0 {
+        site := &analysis.enum_sites[site_idx]
+        em := &ws.modules[site.enum_mod]
+        esrc := sources.file_text_str(&ws.sources, site.enum_mod)
+        hover_text = if site.member >= 0 {
+            format_member_signature(em, &ws.interner, esrc, site.item, site.member)
+        } else {
+            format_item_signature(em, &ws.interner, esrc, site.item)
+        }
+    }
+    if hover_text == "" && w.has_dot && w.qualifier != "" {
         imported := modules.imported_module(ws, 0, w.qualifier.as_str())
         bidx := find_binding_at_name(&analysis.scopes[0], &ws.interner, w.qualifier.as_str(), w.start)
         qual_ty := if bidx >= 0 { analysis.scopes[0].locals[bidx].ty_name.clone() } else { "" }
@@ -1633,12 +1798,22 @@ fn handle_definition(state: &mut State, doc: &json.Doc, id_node: i32, params: i3
     mut def_start := 0
     mut def_end := 0
 
+    // 0. Enum variant (including contextual `.Variant` shorthand) or qualifying enum name resolved by HIR
+    site_idx := enum_site_at(analysis, 0, w.start)
+    if site_idx >= 0 {
+        site := &analysis.enum_sites[site_idx]
+        sp := enum_site_decl(analysis, site)
+        found = true; def_mod = site.enum_mod
+        def_start = sp.start; def_end = sp.end
+    }
+
     // 1. Qualified member/impl method or module item lookup
-    if w.has_dot && w.qualifier != "" && word_sym >= 0 {
+    if !found && w.has_dot && w.qualifier != "" && word_sym >= 0 {
         imported := modules.imported_module(ws, 0, w.qualifier.as_str())
         bidx := find_binding_at_name(&analysis.scopes[0], &ws.interner, w.qualifier.as_str(), w.start)
         qual_ty := if bidx >= 0 { analysis.scopes[0].locals[bidx].ty_name.clone() } else { "" }
-        qual_base := base_type_name(qual_ty)
+        mut qual_base := base_type_name(qual_ty)
+        if qual_base == "" && imported < 0 { qual_base = w.qualifier.clone() }
         if qual_base != "" {
             for m_i in 0..ws.modules.len {
                 if !is_real_module_path(sources.file_path(&ws.sources, m_i)) { continue }
@@ -1710,6 +1885,27 @@ fn handle_definition(state: &mut State, doc: &json.Doc, id_node: i32, params: i3
         }
     }
 
+    // 5. Unresolved `.Variant` shorthand (e.g. while the file has errors): a uniquely named enum variant
+    if !found && w.has_dot && w.qualifier == "" && word_sym >= 0 && shorthand_dot(src, w.start) {
+        mut matches := 0
+        for m_i in 0..ws.modules.len {
+            if !is_real_module_path(sources.file_path(&ws.sources, m_i)) { continue }
+            pm := &ws.modules[m_i]
+            for it in &pm.items {
+                if it.kind != .Enum { continue }
+                rng := item_members(pm, it)
+                for mem_k in rng.0..(rng.0 + rng.1) {
+                    mem := &pm.members[mem_k]
+                    if mem.name == word_sym {
+                        matches += 1; def_mod = m_i
+                        def_start = mem.span.start; def_end = mem.span.start + w.word.len
+                    }
+                }
+            }
+        }
+        found = matches == 1
+    }
+
     if !found { send_null_result(&doc, id_node); return }
 
     mut rw := json.Writer::new()
@@ -1732,7 +1928,34 @@ fn write_reference(w: &mut json.Writer, state: &State, uri: string, lines: &posi
     w.end()
 }
 
-fn global_reference_target(ws: &modules.ParsedWorkspace, offset: i32) -> Option<ReferenceTarget> {
+// Narrows a qualified reference range such as `cfg.Mode` or `Mode<T>` to the referenced name.
+fn narrow_to_name(src: &str, start: i32, end: i32, name: string) -> (i32, i32) {
+    if name.len == 0 || end - start == name.len { return (start, end) }
+    mut k := start
+    while k + name.len <= end && k + name.len <= src.len {
+        if (k == start || src[k - 1] == 46) && src[k..k + name.len] == name &&
+            (k + name.len >= src.len || !lexer.name_byte(i32(src[k + name.len]))) {
+            return (k, k + name.len)
+        }
+        k += 1
+    }
+    (start, end)
+}
+
+fn root_item_target(ws: &modules.ParsedWorkspace, sym: i32) -> Option<ReferenceTarget> {
+    ii := find_item_def_in_module(&ws.modules[0], sym)
+    if ii < 0 { return .None }
+    it := &ws.modules[0].items[ii]
+    sp := if it.name_span.end > it.name_span.start { it.name_span } else { it.span }
+    .Some(ReferenceTarget {
+        path: sources.file_path(&ws.sources, 0),
+        mod_id: 0, sym: sym, name: ws.interner.get_str(sym),
+        start: sp.start, public: ast.item_is_pub(it), member: false,
+    })
+}
+
+fn global_reference_target(analysis: &Analysis, offset: i32, word: string) -> Option<ReferenceTarget> {
+    ws := &analysis.ws
     // Check if cursor is on an item declaration in module 0
     for s in &ws.symbols {
         if s.file_id == 0 && offset >= s.start && offset < s.end && s.kind < 7 {
@@ -1757,6 +1980,16 @@ fn global_reference_target(ws: &modules.ParsedWorkspace, offset: i32) -> Option<
                 })
             }
         }
+    }
+    // Check if cursor is on a same-module use (value or type position) of a module-0 item
+    sym := ws.interner.find(word.as_str())
+    if sym < 0 || find_binding_at_name(&analysis.scopes[0], &ws.interner, word.as_str(), offset) >= 0 { return .None }
+    root := &ws.modules[0]
+    for e in &root.exprs {
+        if e.kind == .Ident && e.sym == sym && in_span(e.span, offset) { return root_item_target(ws, sym) }
+    }
+    for t in &root.types {
+        if t.kind == .Named && t.name == sym && in_span(t.span, offset) { return root_item_target(ws, sym) }
     }
     .None
 }
@@ -1799,17 +2032,49 @@ fn write_global_references(w: &mut json.Writer, state: &State, search: &mut Refe
         ruri := path_to_uri(&state, p)
         rsrc := sources.file_text_str(&ws.sources, rf.owner)
         rlines := &analysis.lines[rf.owner]
-        if search.written.insert(ruri + "#" + rf.start.str()) {
-            write_reference(&mut w, &state, ruri, rlines, rsrc, rf.start, rf.end)
+        rng := narrow_to_name(rsrc, rf.start, rf.end, wanted.name)
+        if search.written.insert(ruri + "#" + rng.0.str()) {
+            write_reference(&mut w, &state, ruri, rlines, rsrc, rng.0, rng.1)
         }
     }
-    // Same-module AST Ident uses in target_mod
+    // Same-module AST Ident uses in target_mod that are not shadowed by a local binding
     tm := &ws.modules[target_mod]
     for e in &tm.exprs {
-        if e.kind == .Ident && e.sym == target_sym {
+        if e.kind == .Ident && e.sym == target_sym && find_binding_at_sym(&analysis.scopes[target_mod], target_sym, e.span.start) < 0 {
             if search.written.insert(turi + "#" + e.span.start.str()) {
                 write_reference(&mut w, &state, turi, tlines, tsrc, e.span.start, e.span.end)
             }
+        }
+    }
+    // Same-module type annotations and impl targets in target_mod
+    for t in &tm.types {
+        if t.kind != .Named || t.name != target_sym { continue }
+        rng := narrow_to_name(tsrc, t.span.start, t.span.end, wanted.name)
+        if search.written.insert(turi + "#" + rng.0.str()) {
+            write_reference(&mut w, &state, turi, tlines, tsrc, rng.0, rng.1)
+        }
+    }
+    for it in &tm.items {
+        if it.kind != .Impl || tm.impl_extras[it.extra_idx].target_name != target_sym { continue }
+        mut k := it.span.start + 4
+        while k < it.span.end && k < tsrc.len && i32(tsrc[k]) != 123 {
+            if (k == 0 || !lexer.name_byte(i32(tsrc[k - 1]))) && k + wanted.name.len <= tsrc.len &&
+                tsrc[k..k + wanted.name.len] == wanted.name &&
+                (k + wanted.name.len >= tsrc.len || !lexer.name_byte(i32(tsrc[k + wanted.name.len]))) {
+                if search.written.insert(turi + "#" + k.str()) {
+                    write_reference(&mut w, &state, turi, tlines, tsrc, k, k + wanted.name.len)
+                }
+            }
+            k += 1
+        }
+    }
+    // Enum names qualifying variants (`Mode.Auto`, `cfg.Mode.Auto`) in expressions and patterns
+    for site in &analysis.enum_sites {
+        if site.member >= 0 || site.enum_mod != target_mod || ws.modules[target_mod].items[site.item].name != target_sym { continue }
+        p := sources.file_path(&ws.sources, site.mod_id)
+        suri := path_to_uri(&state, p)
+        if search.written.insert(suri + "#" + site.start.str()) {
+            write_reference(&mut w, &state, suri, &analysis.lines[site.mod_id], sources.file_text_str(&ws.sources, site.mod_id), site.start, site.end)
         }
     }
 }
@@ -2095,6 +2360,17 @@ fn write_member_references_in_mod(w: &mut json.Writer, state: &State, search: &m
             write_reference(&mut w, &state, uri, lines, src, wanted.start, wanted.start + wanted.name.len)
         }
     }
+    // Enum variant uses resolved by HIR typing, including contextual `.Variant` shorthand and patterns
+    for site in &analysis.enum_sites {
+        if site.mod_id != mod_id || site.member < 0 || site.end - site.start != wanted.name.len { continue }
+        if ws.modules[site.enum_mod].members[site.member].name != target_sym { continue }
+        decl := enum_site_decl(analysis, &site)
+        if decl.start != wanted.start { continue }
+        dpath := sources.file_path(&ws.sources, site.enum_mod)
+        if (dpath == wanted.path || sys.same_file(dpath, wanted.path)) && search.written.insert(uri + "#" + site.start.str()) {
+            write_reference(&mut w, &state, uri, lines, src, site.start, site.end)
+        }
+    }
 }
 
 fn scan_reference_file(w: &mut json.Writer, state: &State, search: &mut ReferenceSearch,
@@ -2162,6 +2438,21 @@ fn write_workspace_references(w: &mut json.Writer, state: &State, search: &mut R
     }
 }
 
+fn write_member_reference_set(w: &mut json.Writer, state: &State, analysis: &Analysis, path: string,
+    wanted: &ReferenceTarget, include_declaration: bool) {
+    ws := &analysis.ws
+    mut search := ReferenceSearch {
+        scanned: Set<string>::new(), written: Set<string>::new(), include_declaration: include_declaration,
+    }
+    for mi in 0..ws.modules.len {
+        _ := search.scanned.insert(sources.file_path(&ws.sources, mi))
+        write_member_references_in_mod(&mut w, &state, &mut search, analysis, mi, wanted)
+    }
+    if wanted.public {
+        write_workspace_references(&mut w, &state, &mut search, path, wanted)
+    }
+}
+
 fn handle_references(state: &mut State, doc: &json.Doc, id_node: i32, params: i32) {
     uri := jcompat.get_str(&doc, doc.field(params, "textDocument"), "uri").value
     if uri == "" { send_null_result(&doc, id_node); return }
@@ -2181,30 +2472,26 @@ fn handle_references(state: &mut State, doc: &json.Doc, id_node: i32, params: i3
     rw.key("id"); write_rpc_id(&mut rw, &doc, id_node)
     rw.key("result"); rw.array()
     if cursor.word != "" {
-        match global_reference_target(ws, cursor.start) {
+        site_idx := enum_site_at(analysis, 0, cursor.start)
+        mut target: Option<ReferenceTarget> = if site_idx >= 0 { enum_site_target(analysis, &analysis.enum_sites[site_idx]) } else { .None }
+        if target.is_none() { target = global_reference_target(analysis, cursor.start, cursor.word.clone()) }
+        match move target {
             .Some(wanted) => {
-                mut search := ReferenceSearch {
-                    scanned: Set<string>::new(), written: Set<string>::new(), include_declaration: include_declaration,
+                if wanted.member {
+                    write_member_reference_set(&mut rw, &state, analysis, path, &wanted, include_declaration)
+                } else {
+                    mut search := ReferenceSearch {
+                        scanned: Set<string>::new(), written: Set<string>::new(), include_declaration: include_declaration,
+                    }
+                    write_global_references(&mut rw, &state, &mut search, analysis, &wanted)
+                    if wanted.public { write_workspace_references(&mut rw, &state, &mut search, path, &wanted) }
                 }
-                write_global_references(&mut rw, &state, &mut search, analysis, &wanted)
-                if wanted.public { write_workspace_references(&mut rw, &state, &mut search, path, &wanted) }
             },
             .None => {
                 if !write_local_references(&mut rw, &state, analysis, uri, offset, include_declaration) {
                     csym := ws.interner.find(cursor.word.as_str())
                     match selected_member_target(analysis, 0, cursor.start, csym) {
-                        .Some(wanted) => {
-                            mut search := ReferenceSearch {
-                                scanned: Set<string>::new(), written: Set<string>::new(), include_declaration: include_declaration,
-                            }
-                            for mi in 0..ws.modules.len {
-                                _ := search.scanned.insert(sources.file_path(&ws.sources, mi))
-                                write_member_references_in_mod(&mut rw, &state, &mut search, analysis, mi, &wanted)
-                            }
-                            if wanted.public {
-                                write_workspace_references(&mut rw, &state, &mut search, path, &wanted)
-                            }
-                        },
+                        .Some(wanted) => write_member_reference_set(&mut rw, &state, analysis, path, &wanted, include_declaration),
                         .None => {},
                     }
                 }
