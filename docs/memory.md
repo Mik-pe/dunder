@@ -519,14 +519,25 @@ the program that launches the target binary. The RSS limit applies when the targ
 
 ## Lexical scratch regions
 
-A time-bounded arena is created with `region name(byte_count)`.
-The capacity is an `i32` evaluated once on entry (without parentheses,
-the default capacity is 64 KiB). On entry (`RegionEnter`), the runtime saves
-the thread's current bump marker (`X19`/`X20` on ARM64, `R15` on x86-64). Each
-`alloc` allocates zeroed elements in the thread's arena, and at block exit, return,
-or loop exit (`RegionExit`), the runtime rewinds the marker if it is
-still in the same slab. Sub-blocks and loops can allocate from the
-same region.
+A lexical scratch arena is created with either `region name { ... }` (dynamically
+growing) or `region name(byte_count) { ... }` (fixed byte budget). Each region owns
+an isolated chain of scratch chunks (separate from the general heap) managed by
+the target-independent SSA region runtime (`RegionEnter` / `RegionExit`):
+
+- **`region name { ... }` (uncapped)**: grows automatically by chaining additional
+  scratch chunks as needed, freeing every chunk on block exit, `return`, `break`,
+  or `continue`.
+- **`region name(byte_count) { ... }` (capped)**: evaluates `byte_count` (`i32`)
+  once on entry and enforces it as a strict byte budget. Negative `byte_count`,
+  negative allocation count, count×stride overflow (`> 1 GiB`), or exceeding the
+  remaining byte budget traps with status `109`.
+- **General-heap isolation**: normal heap values allocated or cloned inside a
+  `region` (for example `values.clone()` or strings) live on the general heap and
+  are unaffected when the region exits.
+- **Nested regions & `@no_alloc`**: nested regions track each handle independently
+  (`outer.alloc(...)` inside an inner region charges `outer`'s budget and lifetime).
+  Because scratch regions allocate backing chunks from the runtime allocator,
+  `region` blocks are rejected inside `@no_alloc` functions (`E5005`).
 
 ```dunder
 struct Node { left: i32, right: i32, weight: i64 }
@@ -547,7 +558,8 @@ value. An entire view of scalars can be shared with a function taking `&[]T`;
 a `RegionSlice` of composite elements (`struct`, `enum`, `tuple`) is, by contrast,
 rejected as a whole `&[]T` parameter (`E4005`).
 The compiler rejects assignment, return, and raw addresses of the view itself, while
-out-of-bounds indexing gives status `103` and allocation failure in `rt.alloc` gives `109`.
+out-of-bounds indexing gives status `103` and capacity overflow, negative count, or
+allocation failure gives `109`.
 
 
 The self-host compiler supports marker allocation for scalars, regular flat

@@ -92,15 +92,19 @@ fn next(&mut self) -> Option<&str> from self.text { ... } // field-projected ori
 ## Lexical scratch regions (`region`)
 
 ```dunder
-region scratch(4096) {              // capacity in bytes (default 64 KiB if omitted: `region scratch { ... }`)
-    mut nodes: []Node = scratch.alloc(32)
+region scratch {                    // uncapped: dynamically grows isolated scratch chunks, freed on exit
+    mut tmp: []i64 = scratch.alloc(1024)
+    tmp[0] = 42
+}
+region bounded(4096) {              // explicit byte budget: traps 109 if allocations exceed 4096 bytes
+    mut nodes: []Node = bounded.alloc(32)
     nodes[0].weight = 12
     return nodes[0].weight          // copying a scalar/value out is OK; the slice itself cannot escape (E4005)
 }
 ```
 
-- Fast bump-allocated temporary storage freed in O(1) when the `region` block exits.
-- Region slices cannot escape the lexical scope or be stored in raw pointers (`E4005`).
+- Isolated from the general heap (cloning or allocating owned `[]T`/`string` inside a region is safe) and freed automatically when the `region` block exits (`return`, `break`, `continue`, or fallthrough).
+- Region slices cannot escape the lexical scope or be stored in raw pointers (`E4005`); `region` is rejected in `@no_alloc` (`E5005`).
 
 ## Allocation-free verification & inlining (`@no_alloc`, `@inline`)
 

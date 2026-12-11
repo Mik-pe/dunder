@@ -1,0 +1,283 @@
+capability process, filesystem, stdio
+
+import .harness as harness
+import std.fs as fs
+import sys
+
+fn check_run(compiler: string, work: string, name: string, code: string,
+    want_code: i32, want_stdout: string, check_wasm: bool) -> bool {
+    src := work + "/" + name + ".ddr"
+    if !sys.write_text(src, code).ok {
+        return harness.fail("cannot write " + src)
+    }
+
+    // 1. Native --mir=on --verify-ssa
+    bin_on := work + "/" + name + "_on"
+    mut bres := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["build", src.clone(), "--mir=on", "--verify-ssa", "-o", bin_on.clone()],
+        work, 0, false, 60000, &mut bres) {
+        return false
+    }
+    mut r_on := harness.empty_output()
+    if !harness.run_checked_timeout(bin_on, [], work, want_code, false, 30000, &mut r_on) {
+        return false
+    }
+    if want_code == 0 && r_on.stdout_text() != want_stdout {
+        return harness.fail(name + " (--mir=on): stdout mismatch\nwant: " + want_stdout + "\ngot:  " + r_on.stdout_text())
+    }
+
+    // 2. Native --mir=off --verify-ssa
+    bin_off := work + "/" + name + "_off"
+    mut bres2 := harness.empty_output()
+    if !harness.run_checked_timeout(compiler, ["build", src.clone(), "--mir=off", "--verify-ssa", "-o", bin_off.clone()],
+        work, 0, false, 60000, &mut bres2) {
+        return false
+    }
+    mut r_off := harness.empty_output()
+    if !harness.run_checked_timeout(bin_off, [], work, want_code, false, 30000, &mut r_off) {
+        return false
+    }
+    if want_code == 0 && r_off.stdout_text() != want_stdout {
+        return harness.fail(name + " (--mir=off): stdout mismatch\nwant: " + want_stdout + "\ngot:  " + r_off.stdout_text())
+    }
+
+    // 3. WASI cross-execution when node is available
+    if check_wasm {
+        wasm_out := work + "/" + name + ".wasm"
+        mut bw := harness.empty_output()
+        if !harness.run_checked_timeout(compiler, ["build", src.clone(), "--target", "wasm32-wasi", "--verify-ssa", "-o", wasm_out.clone()],
+            work, 0, false, 60000, &mut bw) {
+            return false
+        }
+        runner := work + "/run_wasi.cjs"
+        js := "const fs=require('node:fs');const {WASI}=require('node:wasi');\n" +
+            "const wasi=new WASI({version:'preview1',args:['app'],returnOnExit:true});\n" +
+            "(async()=>{\n" +
+            "  const mod=await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n" +
+            "  const inst=await WebAssembly.instantiate(mod,{wasi_snapshot_preview1:wasi.wasiImport});\n" +
+            "  process.exit(wasi.start(inst));\n" +
+            "})().catch(e=>{console.error(e);process.exit(99);});\n"
+        if !sys.write_text(runner, js).ok { return harness.fail("cannot write run_wasi.cjs") }
+        mut rw := harness.empty_output()
+        if !harness.run_checked_timeout("node", ["--no-warnings", runner, wasm_out], work, want_code, false, 30000, &mut rw) {
+            return false
+        }
+        if want_code == 0 && rw.stdout_text() != want_stdout {
+            return harness.fail(name + " (wasm32-wasi): stdout mismatch\nwant: " + want_stdout + "\ngot:  " + rw.stdout_text())
+        }
+    }
+    true
+}
+
+fn has_node_wasi(work: string) -> bool {
+    mut res := harness.empty_output()
+    if !harness.run_checked_timeout("node", ["--no-warnings", "-e", "require('node:wasi')"], work, 0, false, 10000, &mut res) {
+        return false
+    }
+    res.succeeded()
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    work_r := fs.temp_dir("dunder-test-regions-")
+    if !work_r.ok {
+        _ := harness.fail("cannot create temp dir")
+        return 1
+    }
+    work := work_r.value
+    defer { _ := fs.remove_all(work) }
+
+    can_wasm := has_node_wasi(work)
+
+    // 1. Core hybrid semantics:
+    //    - uncapped `region scratch { ... }` grows across multiple chunks & >300 KiB large alloc
+    //    - capped `region r(cap) { ... }` fits exact byte budget & alignment
+    //    - zero-cap `region z(0)` allows `alloc(0)`
+    //    - nested regions with cross-region `outer.alloc(...)` charge outer (not inner!)
+    //    - escaping heap `.clone()` / `string` / `[]i64` inside regions survive exit & subsequent heavy scratch reuse
+    //    - inlined functions containing regions work inside outer regions
+    //    - loop re-entry with continue / break / early return
+    ok_src := "@repr(C)\n" +
+        "struct Pair { tag: u8, val: i64 }\n" +
+        "@inline(always)\n" +
+        "fn helper_region(seed: i32) -> i64 {\n" +
+        "    region tmp(64) {\n" +
+        "        mut xs: []i64 = tmp.alloc(8)\n" +
+        "        xs[0] = i64(seed)\n" +
+        "        xs[7] = i64(seed) * 10\n" +
+        "        return xs[0] + xs[7]\n" +
+        "    }\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    // A. Uncapped growing region across >4 KiB, >16 KiB, and >300 KiB allocations\n" +
+        "    mut big_sum: i64 = 0\n" +
+        "    region dyn_r {\n" +
+        "        mut a: []u8 = dyn_r.alloc(3000)\n" +
+        "        mut b: []i64 = dyn_r.alloc(1000)\n" +
+        "        mut c: []i64 = dyn_r.alloc(40000)\n" +
+        "        assert(a[0] == u8(0) && a[2999] == u8(0))\n" +
+        "        assert(b[0] == 0 && b[999] == 0)\n" +
+        "        assert(c[0] == 0 && c[39999] == 0)\n" +
+        "        a[2999] = u8(7)\n" +
+        "        b[999] = 100\n" +
+        "        c[39999] = 2000\n" +
+        "        big_sum = i64(a[2999]) + b[999] + c[39999]\n" +
+        "    }\n" +
+        "    assert(big_sum == 2107)\n" +
+        "\n" +
+        "    // B. Exact capped budget + mixed alignments + zero-cap\n" +
+        "    region exact(32) {\n" +
+        "        mut x: []i64 = exact.alloc(2)\n" +
+        "        mut y: []i64 = exact.alloc(2)\n" +
+        "        mut z0: []i64 = exact.alloc(0)\n" +
+        "        x[1] = 11; y[1] = 22\n" +
+        "        assert(x[1] + y[1] == 33 && z0.len == 0)\n" +
+        "    }\n" +
+        "    region aligned(16) {\n" +
+        "        mut u: []u8 = aligned.alloc(1)\n" +
+        "        mut w: []i64 = aligned.alloc(1)\n" +
+        "        u[0] = u8(5); w[0] = 90\n" +
+        "        assert(i64(u[0]) + w[0] == 95)\n" +
+        "    }\n" +
+        "    region zero_r(0) {\n" +
+        "        e0: []i32 = zero_r.alloc(0)\n" +
+        "        assert(e0.len == 0)\n" +
+        "    }\n" +
+        "\n" +
+        "    // C. Escaped heap clones & strings allocated inside a region must NOT be corrupted on exit\n" +
+        "    mut escaped_vecs: [][]i64 = []\n" +
+        "    mut escaped_strs: []string = []\n" +
+        "    for i in 0..32 {\n" +
+        "        region frame(256) {\n" +
+        "            mut s: []i64 = frame.alloc(8)\n" +
+        "            for j in 0..8 { s[j] = i64(i * 100 + j) }\n" +
+        "            escaped_vecs.push(s.clone())\n" +
+        "            escaped_strs.push(f\"row-{i}-val-{s[7]}\")\n" +
+        "        }\n" +
+        "        region clobber {\n" +
+        "            mut junk: []i64 = clobber.alloc(64)\n" +
+        "            for j in 0..64 { junk[j] = -999999 }\n" +
+        "        }\n" +
+        "    }\n" +
+        "    for i in 0..32 {\n" +
+        "        for j in 0..8 { assert(escaped_vecs[i][j] == i64(i * 100 + j)) }\n" +
+        "        assert(escaped_strs[i] == f\"row-{i}-val-{i * 100 + 7}\")\n" +
+        "    }\n" +
+        "\n" +
+        "    // D. Nested regions + cross-region outer.alloc + inlined helper_region\n" +
+        "    mut nested_res: i64 = 0\n" +
+        "    region outer(64) {\n" +
+        "        region inner(16) {\n" +
+        "            mut oa: []i64 = outer.alloc(4)\n" +
+        "            mut ib: []i64 = inner.alloc(2)\n" +
+        "            oa[3] = 55\n" +
+        "            ib[1] = 44\n" +
+        "            nested_res += oa[3] + ib[1] + helper_region(3)\n" +
+        "        }\n" +
+        "        mut oc: []i64 = outer.alloc(4)\n" +
+        "        oc[3] = 12\n" +
+        "        nested_res += oc[3]\n" +
+        "    }\n" +
+        "    assert(nested_res == 55 + 44 + 33 + 12)\n" +
+        "\n" +
+        "    // E. @repr(C) struct + loop continue/break + try_reserve negative check\n" +
+        "    mut loop_acc: i64 = 0\n" +
+        "    for i in 0..100 {\n" +
+        "        region iter_r(128) {\n" +
+        "            mut ps: []Pair = iter_r.alloc(4)\n" +
+        "            ps[3] = Pair { tag: u8(1), val: i64(i) }\n" +
+        "            loop_acc += ps[3].val\n" +
+        "            if i == 10 { continue }\n" +
+        "            if i == 50 { break }\n" +
+        "        }\n" +
+        "    }\n" +
+        "    assert(loop_acc == 1275)\n" +
+        "    mut arr: []i32 = []\n" +
+        "    assert(arr.try_reserve(-1) == .InvalidCapacity)\n" +
+        "    assert(arr.try_reserve(16) == .Ok)\n" +
+        "    assert(arr.try_push(7))\n" +
+        "    print(\"PASS_REGIONS_CORE\")\n" +
+        "}\n"
+
+    mut ok := check_run(cli.compiler, work, "regions_core", ok_src, 0, "PASS_REGIONS_CORE\n", can_wasm)
+
+    // 2. Single-alloc cap overflow -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_single_overflow",
+            "fn main() { region r(32) { mut a: []i64 = r.alloc(5); _ := a[0] } }\n",
+            109, "", can_wasm)
+    }
+
+    // 3. Cumulative multi-alloc cap overflow -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_multi_overflow",
+            "fn main() { region r(32) { a: []i64 = r.alloc(2); b: []i64 = r.alloc(2); c: []u8 = r.alloc(1); _ := a.len + b.len + c.len } }\n",
+            109, "", can_wasm)
+    }
+
+    // 4. Zero-cap non-empty alloc -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_zero_cap",
+            "fn main() { region r(0) { a: []u8 = r.alloc(1); _ := a.len } }\n",
+            109, "", can_wasm)
+    }
+
+    // 5. Negative cap on entry -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_neg_cap",
+            "fn main() { n := -1; region r(n) { _ := 0 } }\n",
+            109, "", can_wasm)
+    }
+
+    // 6. Negative count on capped & uncapped alloc -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_neg_count_capped",
+            "fn main() { n := -4; region r(64) { a: []i32 = r.alloc(n); _ := a.len } }\n",
+            109, "", can_wasm)
+    }
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_neg_count_uncapped",
+            "fn main() { n := -1; region r { a: []i32 = r.alloc(n); _ := a.len } }\n",
+            109, "", can_wasm)
+    }
+
+    // 7. Count * stride overflow / >1 GiB -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_count_overflow",
+            "fn main() { n := 200000000; region r { a: []i64 = r.alloc(n); _ := a.len } }\n",
+            109, "", can_wasm)
+    }
+
+    // 8. Nested outer region budget still enforced after inner exits -> trap 109
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_nested_outer_overflow",
+            "fn main() {\n" +
+            "    region outer(64) {\n" +
+            "        region inner(16) {\n" +
+            "            a: []i64 = outer.alloc(4)\n" +
+            "            _ := a.len\n" +
+            "        }\n" +
+            "        b: []i64 = outer.alloc(5)\n" +
+            "        _ := b.len\n" +
+            "    }\n" +
+            "}\n",
+            109, "", can_wasm)
+    }
+
+    // 9. Adjacent capacity traps: arr.reserve(-1) -> 109, task scope(0) -> 112 (parity on native + Wasm)
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_arr_reserve_neg",
+            "fn main() { mut xs: []i32 = []; n := -1; xs.reserve(n) }\n",
+            109, "", can_wasm)
+    }
+    if ok {
+        ok = check_run(cli.compiler, work, "trap_task_scope_zero",
+            "fn main() { n := 0; task scope s(n) { _ := 0 } }\n",
+            112, "", false)
+    }
+
+    if !ok { return 1 }
+    print("PASS test_regions: hybrid scratch regions, isolation, nested caps, and native/WASI trap parity verified")
+    0
+}

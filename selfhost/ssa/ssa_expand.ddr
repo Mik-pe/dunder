@@ -1127,6 +1127,103 @@ fn split_and_expand_map_eq_in_block(types: &ht.SealedTypeTable, reg: &rt.Runtime
     false
 }
 
+fn find_region_state_ty(types: &ht.SealedTypeTable) -> i32 {
+    n := types.entries.len
+    mut lim := 64
+    if lim > n { lim = n }
+    for ty in 0..lim {
+        if types.entries[ty].kind == .Struct && ht.type_name(&types, ty) == "__RegionState" {
+            return ty
+        }
+    }
+    for ty in lim..n {
+        if types.entries[ty].kind == .Struct && ht.type_name(&types, ty) == "__RegionState" {
+            return ty
+        }
+    }
+    -1
+}
+
+fn find_region_slot(scopes: &[]i32, slots: &[]i32, sid: i32) -> i32 {
+    for i in 0..scopes.len {
+        if scopes[i] == sid { return slots[i] }
+    }
+    -1
+}
+
+fn split_and_expand_region_alloc_in_block(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry,
+    reg_scopes: &[]i32, reg_slots: &[]i32, f: &mut ssa.SsaFunc, bb: i32) -> bool {
+    bs := f.blocks[bb].inst_start
+    bn := f.blocks[bb].inst_len
+    for k in 0..bn {
+        iid := f.block_insts[bs + k]
+        if f.insts[iid].kind != .AllocHeap { continue }
+        sid := f.insts[iid].aux
+        if sid <= 0 { continue }
+        sl := find_region_slot(&reg_scopes, &reg_slots, sid)
+        if sl < 0 { continue }
+        ins := f.insts[iid]
+
+        s := if iid < f.inst_spans.len { f.inst_spans[iid].start } else { 0 }
+        e := if iid < f.inst_spans.len { f.inst_spans[iid].end } else { 0 }
+
+        mut tail_ids: []i32 = []
+        for t in (k + 1)..bn {
+            tail_ids.push(f.block_insts[bs + t])
+        }
+        orig_tid := f.blocks[bb].term_id
+        f.blocks[bb].inst_len = k
+
+        state_ptr := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+        cnt64 := if ins.op_a >= 0 {
+            if f.vals[ins.op_a].ty == ht.TY_I64 { ins.op_a }
+            else { ssa.emit_cast(&mut f, bb, ht.TY_I64, ins.op_a, s, e) }
+        } else {
+            ssa.emit_const_int(&mut f, bb, ht.TY_I64, 0, s, e)
+        }
+        imm := ssa.inst_imm(&ins)
+        stride: i64 = if imm > 0 { imm } else { 1 }
+        max_al: i64 = if types.platform == 3 || types.platform == 4 || types.platform == 8 { 8 } else { 16 }
+        elem_ty := ssa.inst_aux_ty(&ins)
+        mut elem_al: i64 = 1
+        if elem_ty >= 0 && elem_ty < types.entries.len {
+            al := types.entries[elem_ty].align
+            if al > 1 { elem_al = i64(al) }
+        }
+        if elem_al > max_al { elem_al = max_al }
+        stride_v := ssa.emit_const_int(&mut f, bb, ht.TY_I64, stride, s, e)
+        align_v := ssa.emit_const_int(&mut f, bb, ht.TY_I64, elem_al, s, e)
+
+        bb_after := ssa.add_block(&mut f)
+        bb_cont := ssa.add_block(&mut f)
+        if tail_ids.len > 0 {
+            new_s := f.block_insts.len
+            for t in 0..tail_ids.len {
+                ti := tail_ids[t]
+                f.block_insts.push(ti)
+                rv := f.insts[ti].res
+                if rv >= 0 && rv < f.vals.len { f.vals[rv].def_bb = bb_cont }
+            }
+            f.blocks[bb_cont].inst_start = new_s
+            f.blocks[bb_cont].inst_len = tail_ids.len
+        }
+        f.blocks[bb_cont].term_id = orig_tid
+        if orig_tid >= 0 && orig_tid < f.terms.len {
+            otm := f.terms[orig_tid]
+            if otm.dest_val >= 0 && otm.dest_val < f.vals.len {
+                f.vals[otm.dest_val].def_bb = bb_cont
+            }
+        }
+
+        alloc_ptr := emit_call(&mut f, bb, reg.fn_region_alloc, &[state_ptr, cnt64, stride_v, align_v], ht.TY_PTR, bb_after, s, e)
+        if ins.res >= 0 { finish_dest_copy(&mut f, bb_after, ins.res, alloc_ptr, s, e) }
+        no_args: []i32 = []
+        _ := ssa.set_goto(&mut f, bb_after, bb_cont, &no_args, s, e)
+        return true
+    }
+    false
+}
+
 struct ExpandRO {
     order: []i32,
     batch_starts: []i32,
@@ -1142,6 +1239,7 @@ struct ExpandIn {
     ro_addr: i64,
     counter_addr: i64,
     ml: rt.MapLayout,
+    rstate_ty: i32,
     compute_preds_after: bool,
     fuzz_cov: bool,
 }
@@ -1153,8 +1251,26 @@ fn expand_next_batch_idx(counter_addr: i64) -> i32 {
 }
 
 fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.MapLayout, f: &mut ssa.SsaFunc,
-    compute_preds_after: bool, fuzz_cov: bool) {
+    rstate_ty: i32, compute_preds_after: bool, fuzz_cov: bool) {
     has_maps := types.map_insts.len > 0
+    mut reg_scopes: []i32 = []
+    mut reg_slots: []i32 = []
+    if rstate_ty >= 0 {
+        for bbi in 0..f.blocks.len {
+            tid := f.blocks[bbi].term_id
+            if tid >= 0 && tid < f.terms.len {
+                tk := f.terms[tid].kind
+                if tk == .RegionEnter || tk == .RegionExit {
+                    sid := f.terms[tid].callee
+                    if sid > 0 && find_region_slot(&reg_scopes, &reg_slots, sid) < 0 {
+                        sl := ssa.add_slot(&mut f, rstate_ty, 32, 8, true, false, false, "")
+                        reg_scopes.push(sid)
+                        reg_slots.push(sl)
+                    }
+                }
+            }
+        }
+    }
     mut changed := false
     mut bb := 0
     while bb < f.blocks.len {
@@ -1163,13 +1279,48 @@ fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.Map
             // Re-scan newly split tail block when the loop reaches `bb_cont`
             continue
         }
+        if reg_scopes.len > 0 && split_and_expand_region_alloc_in_block(&types, &reg, &reg_scopes, &reg_slots, &mut f, bb) {
+            changed = true
+            continue
+        }
         tid := f.blocks[bb].term_id
         if tid >= 0 && tid < f.terms.len {
-            if f.terms[tid].kind == .IntrinsicCall {
+            tk := f.terms[tid].kind
+            if tk == .IntrinsicCall {
                 tm := f.terms[tid]
                 if expand_map_intrinsic(&types, &reg, &ml, &mut f, bb, tm) {
                     changed = true
                 } else if expand_other_intrinsic(&types, &reg, &ml, &mut f, bb, tm, fuzz_cov) {
+                    changed = true
+                }
+            } else if tk == .RegionEnter && reg_scopes.len > 0 {
+                tm := f.terms[tid]
+                sl := find_region_slot(&reg_scopes, &reg_slots, tm.callee)
+                if sl >= 0 {
+                    s := tm.span_start
+                    e := tm.span_end
+                    state_ptr := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+                    mut cap64 := -1
+                    mut is_cap := -1
+                    if tm.cond_val >= 0 {
+                        cap64 = if f.vals[tm.cond_val].ty == ht.TY_I64 { tm.cond_val }
+                            else { ssa.emit_cast(&mut f, bb, ht.TY_I64, tm.cond_val, s, e) }
+                        is_cap = ssa.emit_const_int(&mut f, bb, ht.TY_I32, 1, s, e)
+                    } else {
+                        cap64 = ssa.emit_const_int(&mut f, bb, ht.TY_I64, 0, s, e)
+                        is_cap = ssa.emit_const_int(&mut f, bb, ht.TY_I32, 0, s, e)
+                    }
+                    _ := emit_call(&mut f, bb, reg.fn_region_enter, &[state_ptr, cap64, is_cap], ht.TY_UNIT, tm.target_a, s, e)
+                    changed = true
+                }
+            } else if tk == .RegionExit && reg_scopes.len > 0 {
+                tm := f.terms[tid]
+                sl := find_region_slot(&reg_scopes, &reg_slots, tm.callee)
+                if sl >= 0 {
+                    s := tm.span_start
+                    e := tm.span_end
+                    state_ptr := ssa.emit_slot_addr(&mut f, bb, ht.TY_PTR, sl, 0, s, e)
+                    _ := emit_call(&mut f, bb, reg.fn_region_exit, &[state_ptr], ht.TY_UNIT, tm.target_a, s, e)
                     changed = true
                 }
             }
@@ -1186,12 +1337,12 @@ fn expand_func(types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry, ml: &rt.Map
 
 @thread_safe
 fn expand_one_in_place(funcs_addr: i64, nf: i32, idx: i32, types: &ht.SealedTypeTable, reg: &rt.RuntimeRegistry,
-    ml: &rt.MapLayout, compute_preds_after: bool, fuzz_cov: bool) {
+    ml: &rt.MapLayout, rstate_ty: i32, compute_preds_after: bool, fuzz_cov: bool) {
     if idx < 0 || idx >= nf { return }
     mut anchor := 0
     opt_f := unsafe { ptr(usize(funcs_addr)).cast_mut<ssa.SsaFunc>().add(usize(idx)).as_mut(&mut anchor) }
     match opt_f {
-        .Some(f) => expand_func(&types, &reg, &ml, &mut f, compute_preds_after, fuzz_cov),
+        .Some(f) => expand_func(&types, &reg, &ml, &mut f, rstate_ty, compute_preds_after, fuzz_cov),
         .None => {}
     }
 }
@@ -1219,7 +1370,7 @@ fn expand_steal_worker(sh: ExpandIn) -> i32 {
                                 bs := ro.batch_starts[b]
                                 be := ro.batch_ends[b]
                                 for p in bs..be {
-                                    expand_one_in_place(sh.funcs_addr, sh.nf, ro.order[p], &types, &reg, &sh.ml, sh.compute_preds_after, sh.fuzz_cov)
+                                    expand_one_in_place(sh.funcs_addr, sh.nf, ro.order[p], &types, &reg, &sh.ml, sh.rstate_ty, sh.compute_preds_after, sh.fuzz_cov)
                                 }
                             }
                         }
@@ -1239,10 +1390,13 @@ pub fn expand_program_jobs_mut_fuzz(types: &mut ht.SealedTypeTable, prog: &mut s
     n_orig := prog.funcs.len
     reg := rt.synthesize_runtime_for_expand_jobs(&types, &mut prog, start_fn_id, jobs)
     ml := rt.map_layout_for_platform(types.platform)
+    rstate_ty := if reg.fn_region_enter >= 0 && reg.fn_region_alloc >= 0 && reg.fn_region_exit >= 0 {
+        find_region_state_ty(&types)
+    } else { -1 }
 
     if jobs <= 1 || target_is("windows") || n_orig < 64 {
         for i in 0..n_orig {
-            expand_func(&types, &reg, &ml, &mut prog.funcs[i], compute_preds_after, fuzz_cov)
+            expand_func(&types, &reg, &ml, &mut prog.funcs[i], rstate_ty, compute_preds_after, fuzz_cov)
         }
         return reg
     }
@@ -1293,13 +1447,13 @@ pub fn expand_program_jobs_mut_fuzz(types: &mut ht.SealedTypeTable, prog: &mut s
             tasks.push(expand_workers.spawn(expand_steal_worker, ExpandIn {
                 first_batch: -1, types_addr: types_addr, reg_addr: reg_addr,
                 funcs_addr: funcs_addr, nf: n_orig, ro_addr: ro_addr, counter_addr: counter_addr,
-                ml: ml, compute_preds_after: compute_preds_after, fuzz_cov: fuzz_cov,
+                ml: ml, rstate_ty: rstate_ty, compute_preds_after: compute_preds_after, fuzz_cov: fuzz_cov,
             }))
         }
         _ := expand_steal_worker(ExpandIn {
             first_batch: 0, types_addr: types_addr, reg_addr: reg_addr,
             funcs_addr: funcs_addr, nf: n_orig, ro_addr: ro_addr, counter_addr: counter_addr,
-            ml: ml, compute_preds_after: compute_preds_after, fuzz_cov: fuzz_cov,
+            ml: ml, rstate_ty: rstate_ty, compute_preds_after: compute_preds_after, fuzz_cov: fuzz_cov,
         })
         for _ in 1..n_workers {
             _ := tasks.remove(0).join()
@@ -1319,9 +1473,12 @@ pub fn expand_program_fuzz(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
     n_orig := prog.funcs.len
     reg := rt.synthesize_runtime_for_expand(&types, &mut prog, start_fn_id)
     ml := rt.map_layout_for_platform(types.platform)
+    rstate_ty := if reg.fn_region_enter >= 0 && reg.fn_region_alloc >= 0 && reg.fn_region_exit >= 0 {
+        find_region_state_ty(&types)
+    } else { -1 }
 
     for i in 0..n_orig {
-        expand_func(&types, &reg, &ml, &mut prog.funcs[i], true, fuzz_cov)
+        expand_func(&types, &reg, &ml, &mut prog.funcs[i], rstate_ty, true, fuzz_cov)
     }
 
     reg

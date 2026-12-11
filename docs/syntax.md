@@ -452,9 +452,10 @@ In a function type, the source is specified with a one-based parameter index,
 for example `fn(&i32, &i32) -> &i32 from 1`. Calls through a function variable
 or closure also check the relationship between arguments, captured environment,
 and result. Lexical scratch arenas are declared as blocks with
-`region name(byte_count) { ... }` (or `region name { ... }` with a 64 KiB
-default capacity), where allocations via `name.alloc(n)` are bound to the
-region's lifetime and may not escape the block.
+`region name { ... }` (dynamically growing scratch chunks) or
+`region name(byte_count) { ... }` (strict `byte_count` budget, trapping with
+status `109` if exceeded), where allocations via `name.alloc(n)` are bound to
+the region's lifetime and may not escape the block.
 [Borrow and escape bounds](memory.md#local-read-borrows-and-range-views) ·
 [Lexical scratch regions](memory.md#lexical-scratch-regions).
 
