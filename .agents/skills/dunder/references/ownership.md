@@ -1,4 +1,4 @@
-# Dunder Ownership, Borrowing, Resources & Performance (2.4.0)
+# Dunder Ownership, Borrowing, Resources & Performance (2.5.0)
 
 ## Copy vs move semantics
 

@@ -1,4 +1,4 @@
-# Dunder Standard Library, Prelude & `sys` Reference (2.4.0)
+# Dunder Standard Library, Prelude & `sys` Reference (2.5.0)
 
 ## Prelude (available everywhere without `import`)
 
@@ -57,7 +57,7 @@
 - **`std.crypto`**: `random`, `equal` (constant-time), `hmac_sha256`, `hkdf_sha256`, `argon2id_hash`/`argon2id_verify`, `aes256_gcm_seal`/`aes256_gcm_open`, `ed25519_{keygen,public_key,sign,verify}`, `zeroize`, `@resource(dispose) SecretBytes`.
 - **`std.time`**: `monotonic_ns()`, `monotonic_ms()`, `MonotonicClock` (`.Deadline`, `.Raw`), `unix_now()`, `unix_now_secs()`, `unix_now_ms()`, `utc_from_unix`, `local_from_unix -> Option<DateTime>`, `unix_from_utc`, `format_rfc3339`, `format_rfc3339_ms`, `format_http_date`.
 - **`std.utf16`**: `append(&mut []u16, &str)`, `terminated(string) -> []u16`.
-- **`std.simd`**: 16B-aligned 128-bit vectors (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) lowered to NEON/SSE.
+- **`std.simd`**: `@repr(C, align(16), simd)` register-resident 128-bit vectors (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) allocated in ARM64 NEON `Q` registers (`q0..q7` ABI, `v19..v31` live) and x86-64 SSE, with `zero`, `splat`, `load_unaligned`/`store_unaligned`, `to_v128`/`from_v128`, arithmetic/FMA/swizzle, and `U8x16` search ops (`eq`, `gt`, `bit_and`/`bit_or`/`bit_xor`/`bit_not`, `any_nonzero`, `movemask`).
 - **`std.sync`**: see `dunder --skill concurrency-ffi`.
 
 ### Effectful & systems modules (require `capability ...`)

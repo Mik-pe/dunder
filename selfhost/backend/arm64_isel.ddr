@@ -45,6 +45,7 @@ pub enum ValClass {
     Void,
     Gp,     // single GP reg (scalars, bool, ptr, refs, String, Array, FnPtr, ClosureEnv, small enum <= 4B)
     Fp,     // single FP reg (f32 / f64)
+    Vec128, // single 128-bit NEON Q reg (v19..v31; q0..q7 for ABI args/ret)
     Fat,    // 2-word GP pair (ptr, len) for FatStr / FatSlice / RegionSlice
     Agg,    // memory-backed stack home (Struct, Tuple, Union, FixedArr, Range, payload Enum > 4B)
 }
@@ -73,6 +74,7 @@ pub struct RegAllocPlan {
     used_callee_gp: []i32,
     used_callee_fp: []i32,
     spill_count: i32,
+    has_vec_regs: bool,
     live_starts: []i32,
     live_ends: []i32,
     crosses_call: []bool,
@@ -100,6 +102,7 @@ pub fn classify_type(types: &ht.SealedTypeTable, ty: i32) -> ValClass {
     }
     if k == .Enum && (te.size <= 4 || ht.is_opt_extern_fn(&types, ty) || (ht.repr_ty(&types, ty) >= 0 && te.size <= 8)) { return .Gp }
     if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return .Gp }
+    if k == .Struct && ht.is_simd128_ty(&types, ty) { return .Vec128 }
     .Agg
 }
 
@@ -193,12 +196,15 @@ fn arm64_ra_config() -> ra.RegAllocTargetConfig {
     for r in 0..8 { fp_caller.push(r) }
     mut fp_callee: []i32 = []
     for r in 8..16 { fp_callee.push(r) }
+    mut vec_caller: []i32 = []
+    for r in 19..32 { vec_caller.push(r) }
     ra.RegAllocTargetConfig {
         classify_mode: ra.CLASSIFY_ARM64,
         gp_caller_regs: move gp_caller,
         gp_callee_regs: move gp_callee,
         fp_caller_regs: move fp_caller,
         fp_callee_regs: move fp_callee,
+        vec_caller_regs: move vec_caller,
         use_loop_weights: true,
         remat_const_int: true,
         remat_slot_addr: true,
@@ -213,6 +219,7 @@ fn empty_plan() -> RegAllocPlan {
         used_callee_gp: [],
         used_callee_fp: [],
         spill_count: 0,
+        has_vec_regs: false,
         live_starts: [],
         live_ends: [],
         crosses_call: [],
@@ -249,27 +256,31 @@ fn arm64_plan_from_ra_into(out: &mut ra.RegAllocOut, plan: &mut RegAllocPlan) {
         l := out.locs[v]
         cls: ValClass = if l.repr == ra.REPR_GP {
             .Gp
-        } else if l.repr == ra.REPR_FP {
-            .Fp
-        } else if l.repr == ra.REPR_PAIR {
-            .Fat
         } else if l.repr == ra.REPR_MEM {
             .Agg
+        } else if l.repr == ra.REPR_PAIR {
+            .Fat
+        } else if l.repr == ra.REPR_FP {
+            .Fp
+        } else if l.repr == ra.REPR_VEC128 {
+            .Vec128
         } else {
             .Void
         }
-        kind: LocKind = if l.kind == ra.LOC_GP_REG || l.kind == ra.LOC_FP_REG || l.kind == ra.LOC_PAIR_REG {
+        kind: LocKind = if l.kind == ra.LOC_GP_REG {
             .Reg
-        } else if l.kind == ra.LOC_GP_SPILL || l.kind == ra.LOC_FP_SPILL || l.kind == ra.LOC_PAIR_SPILL {
-            .Spill
-        } else if l.kind == ra.LOC_MEM_HOME {
-            .AggHome
         } else if l.kind == ra.LOC_CONST_INT {
             .ConstInt
         } else if l.kind == ra.LOC_SLOT_ADDR {
             .SlotAddr
-        } else {
+        } else if l.kind == ra.LOC_MEM_HOME {
+            .AggHome
+        } else if l.kind == ra.LOC_NONE {
             .None
+        } else if l.kind == ra.LOC_GP_SPILL || l.kind == ra.LOC_FP_SPILL || l.kind == ra.LOC_PAIR_SPILL || l.kind == ra.LOC_VEC_SPILL {
+            .Spill
+        } else {
+            .Reg
         }
         plan.locs.push(ValLoc {
             cls: cls,
@@ -284,6 +295,7 @@ fn arm64_plan_from_ra_into(out: &mut ra.RegAllocOut, plan: &mut RegAllocPlan) {
     plan.used_callee_gp = replace(&mut out.used_callee_gp, [])
     plan.used_callee_fp = replace(&mut out.used_callee_fp, [])
     plan.spill_count = out.spill_word_count
+    plan.has_vec_regs = out.vec_regs_assigned > 0
     plan.live_starts = replace(&mut out.live_starts, [])
     plan.live_ends = replace(&mut out.live_ends, [])
     plan.crosses_call = replace(&mut out.crosses_call, [])
@@ -430,6 +442,32 @@ fn emit_str_fp_off(buf: &mut a64.ArmBuf, is_f64: bool, vt: i32, base: i32, off: 
     }
     emit_add_imm_any(&mut buf, a64.X17, base, off)
     a64.str_fp(&mut buf, is_f64, vt, a64.X17, 0)
+}
+
+fn emit_ldr_q_off(buf: &mut a64.ArmBuf, vt: i32, base: i32, off: i64) {
+    if off >= 0 && off <= 65520 && (off % 16) == 0 {
+        a64.ldr_q(&mut buf, vt, base, i32(off))
+        return
+    }
+    if off >= -256 && off <= 255 {
+        a64.ldur_q(&mut buf, vt, base, i32(off))
+        return
+    }
+    emit_add_imm_any(&mut buf, a64.X17, base, off)
+    a64.ldr_q(&mut buf, vt, a64.X17, 0)
+}
+
+fn emit_str_q_off(buf: &mut a64.ArmBuf, vt: i32, base: i32, off: i64) {
+    if off >= 0 && off <= 65520 && (off % 16) == 0 {
+        a64.str_q(&mut buf, vt, base, i32(off))
+        return
+    }
+    if off >= -256 && off <= 255 {
+        a64.stur_q(&mut buf, vt, base, i32(off))
+        return
+    }
+    emit_add_imm_any(&mut buf, a64.X17, base, off)
+    a64.str_q(&mut buf, vt, a64.X17, 0)
 }
 
 // Inline small/medium memory copy (dst_reg, src_reg untouched; uses x16, x17, q16, q17) for size <= 128
@@ -3618,6 +3656,36 @@ fn emit_frame_str_fp(fc: &mut FnCodegen, is_f64: bool, vt: i32, neg_off: i64) {
     emit_frame_str_fp_raw(&mut fc.buf, fc.frame_bytes, fc.allow_sp_frame, is_f64, vt, neg_off)
 }
 
+fn emit_frame_ldr_q_raw(buf: &mut a64.ArmBuf, frame_bytes: i32, allow_sp: bool, vt: i32, neg_off: i64) {
+    if allow_sp && frame_bytes > 0 {
+        sp_off := i64(frame_bytes) - neg_off
+        if sp_off >= 0 && sp_off <= 65520 && (sp_off % 16) == 0 {
+            a64.ldr_q(&mut buf, vt, a64.SP, i32(sp_off))
+            return
+        }
+    }
+    emit_ldr_q_off(&mut buf, vt, a64.FP, -neg_off)
+}
+
+fn emit_frame_str_q_raw(buf: &mut a64.ArmBuf, frame_bytes: i32, allow_sp: bool, vt: i32, neg_off: i64) {
+    if allow_sp && frame_bytes > 0 {
+        sp_off := i64(frame_bytes) - neg_off
+        if sp_off >= 0 && sp_off <= 65520 && (sp_off % 16) == 0 {
+            a64.str_q(&mut buf, vt, a64.SP, i32(sp_off))
+            return
+        }
+    }
+    emit_str_q_off(&mut buf, vt, a64.FP, -neg_off)
+}
+
+fn emit_frame_ldr_q(fc: &mut FnCodegen, vt: i32, neg_off: i64) {
+    emit_frame_ldr_q_raw(&mut fc.buf, fc.frame_bytes, fc.allow_sp_frame, vt, neg_off)
+}
+
+fn emit_frame_str_q(fc: &mut FnCodegen, vt: i32, neg_off: i64) {
+    emit_frame_str_q_raw(&mut fc.buf, fc.frame_bytes, fc.allow_sp_frame, vt, neg_off)
+}
+
 // Materialize GP SsaVal `v` into physical GP register `dst` (or return its already-assigned GP reg if `prefer_reg < 0`).
 fn load_gp_val(fc: &mut FnCodegen, v: i32, scratch: i32) -> i32 {
     loc := fc.plan.locs[v]
@@ -3718,6 +3786,50 @@ fn commit_fp_dst(fc: &mut FnCodegen, v: i32, reg: i32) {
     }
 }
 
+// Materialize 128-bit Vec128 SsaVal `v` into NEON Q reg (returns its reg or loads into `scratch`).
+fn load_vec_val(fc: &mut FnCodegen, v: i32, scratch: i32) -> i32 {
+    loc := fc.plan.locs[v]
+    if loc.kind == .Reg { return loc.reg_lo }
+    if loc.kind == .Spill {
+        emit_frame_ldr_q(&mut fc, scratch, i64(loc.spill_off))
+        return scratch
+    }
+    a64.movi_2d_zero(&mut fc.buf, scratch)
+    scratch
+}
+
+fn load_vec_into(fc: &mut FnCodegen, v: i32, dst: i32) {
+    loc := fc.plan.locs[v]
+    if loc.kind == .Reg {
+        if dst != loc.reg_lo { a64.mov_v16b(&mut fc.buf, dst, loc.reg_lo) }
+    } else if loc.kind == .Spill {
+        emit_frame_ldr_q(&mut fc, dst, i64(loc.spill_off))
+    } else {
+        a64.movi_2d_zero(&mut fc.buf, dst)
+    }
+}
+
+fn store_vec_val(fc: &mut FnCodegen, v: i32, src: i32) {
+    if v < 0 { return }
+    loc := fc.plan.locs[v]
+    if loc.kind == .Reg {
+        if loc.reg_lo != src { a64.mov_v16b(&mut fc.buf, loc.reg_lo, src) }
+    } else if loc.kind == .Spill {
+        emit_frame_str_q(&mut fc, src, i64(loc.spill_off))
+    }
+}
+
+fn dst_vec_reg(fc: &FnCodegen, v: i32, scratch: i32) -> i32 {
+    if v >= 0 && fc.plan.locs[v].kind == .Reg { return fc.plan.locs[v].reg_lo }
+    scratch
+}
+
+fn commit_vec_dst(fc: &mut FnCodegen, v: i32, reg: i32) {
+    if v >= 0 && fc.plan.locs[v].kind == .Spill {
+        emit_frame_str_q(&mut fc, reg, i64(fc.plan.locs[v].spill_off))
+    }
+}
+
 // Materialize 2-word Fat SsaVal `v` into (ptr_dst, len_dst) GP registers.
 fn load_fat_into(fc: &mut FnCodegen, v: i32, ptr_dst: i32, len_dst: i32) {
     loc := fc.plan.locs[v]
@@ -3796,6 +3908,7 @@ struct ScalarMove {
     dst_is_reg: bool,
     dst_loc: i32,
     is_f64: bool,
+    is_vec: bool,
     done: bool,
 }
 
@@ -3813,6 +3926,19 @@ fn emit_one_gp_move(buf: &mut a64.ArmBuf, frame_bytes: i32, allow_sp: bool, mv: 
 }
 
 fn emit_one_fp_move(buf: &mut a64.ArmBuf, frame_bytes: i32, allow_sp: bool, mv: ScalarMove) {
+    if mv.is_vec {
+        if mv.src_is_reg && mv.dst_is_reg {
+            if mv.dst_loc != mv.src_loc { a64.mov_v16b(&mut buf, mv.dst_loc, mv.src_loc) }
+        } else if mv.src_is_reg && !mv.dst_is_reg {
+            emit_frame_str_q_raw(&mut buf, frame_bytes, allow_sp, mv.src_loc, i64(mv.dst_loc))
+        } else if !mv.src_is_reg && mv.dst_is_reg {
+            emit_frame_ldr_q_raw(&mut buf, frame_bytes, allow_sp, mv.dst_loc, i64(mv.src_loc))
+        } else {
+            emit_frame_ldr_q_raw(&mut buf, frame_bytes, allow_sp, 16, i64(mv.src_loc))
+            emit_frame_str_q_raw(&mut buf, frame_bytes, allow_sp, 16, i64(mv.dst_loc))
+        }
+        return
+    }
     if mv.src_is_reg && mv.dst_is_reg {
         if mv.dst_loc != mv.src_loc { a64.fmov_reg(&mut buf, mv.is_f64, mv.dst_loc, mv.src_loc) }
     } else if mv.src_is_reg && !mv.dst_is_reg {
@@ -3871,10 +3997,11 @@ fn run_parallel_moves(buf: &mut a64.ArmBuf, frame_bytes: i32, allow_sp: bool, mo
             d_r := moves[pick].dst_is_reg
             d_l := moves[pick].dst_loc
             mv_f64 := moves[pick].is_f64
+            mv_vec := moves[pick].is_vec
             save_mv := ScalarMove {
                 src_is_reg: d_r, src_loc: d_l,
                 dst_is_reg: true, dst_loc: scratch,
-                is_f64: mv_f64, done: false,
+                is_f64: mv_f64, is_vec: mv_vec, done: false,
             }
             if is_fp { emit_one_fp_move(&mut buf, frame_bytes, allow_sp, save_mv) }
             else { emit_one_gp_move(&mut buf, frame_bytes, allow_sp, save_mv) }
@@ -3907,7 +4034,7 @@ fn edge_copies_are_noop(fc: &FnCodegen, f: &ssa.SsaFunc, target_bb: i32, arg_sta
         sl := fc.plan.locs[src_v]
         dl := fc.plan.locs[dst_v]
         if dl.cls == .Void || dl.kind == .None { continue }
-        if dl.cls != .Gp && dl.cls != .Fp { return false }
+        if dl.cls != .Gp && dl.cls != .Fp && dl.cls != .Vec128 { return false }
         if sl.kind != dl.kind { return false }
         if sl.kind == .Reg {
             if sl.reg_lo != dl.reg_lo { return false }
@@ -3968,16 +4095,18 @@ fn emit_edge_copies(fc: &mut FnCodegen, types: &ht.SealedTypeTable, f: &ssa.SsaF
                     dst_is_reg: dl.kind == .Reg,
                     dst_loc: if dl.kind == .Reg { dl.reg_lo } else { dl.spill_off },
                     is_f64: false,
+                    is_vec: false,
                     done: false,
                 })
             }
-        } else if dl.cls == .Fp {
+        } else if dl.cls == .Fp || dl.cls == .Vec128 {
             fp_moves.push(ScalarMove {
                 src_is_reg: sl.kind == .Reg,
                 src_loc: if sl.kind == .Reg { sl.reg_lo } else { sl.spill_off },
                 dst_is_reg: dl.kind == .Reg,
                 dst_loc: if dl.kind == .Reg { dl.reg_lo } else { dl.spill_off },
                 is_f64: dl.is_f64,
+                is_vec: dl.cls == .Vec128,
                 done: false,
             })
         } else if dl.cls == .Fat {
@@ -3987,6 +4116,7 @@ fn emit_edge_copies(fc: &mut FnCodegen, types: &ht.SealedTypeTable, f: &ssa.SsaF
                 dst_is_reg: dl.kind == .Reg,
                 dst_loc: if dl.kind == .Reg { dl.reg_lo } else { dl.spill_off },
                 is_f64: false,
+                is_vec: false,
                 done: false,
             })
             gp_moves.push(ScalarMove {
@@ -3995,6 +4125,7 @@ fn emit_edge_copies(fc: &mut FnCodegen, types: &ht.SealedTypeTable, f: &ssa.SsaF
                 dst_is_reg: dl.kind == .Reg,
                 dst_loc: if dl.kind == .Reg { dl.reg_hi } else { dl.spill_off - 8 },
                 is_f64: false,
+                is_vec: false,
                 done: false,
             })
         } else if dl.cls == .Agg {
@@ -4215,6 +4346,12 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
     if k == .ConstInt {
         if ins.res < 0 || fc.plan.locs[ins.res].cls == .Void ||
             fc.plan.locs[ins.res].kind == .ConstInt || fc.plan.locs[ins.res].kind == .None { return }
+        if fc.plan.locs[ins.res].cls == .Vec128 {
+            vd := dst_vec_reg(&fc, ins.res, 16)
+            a64.movi_2d_zero(&mut fc.buf, vd)
+            commit_vec_dst(&mut fc, ins.res, vd)
+            return
+        }
         dst := dst_gp_reg(&fc, ins.res, a64.X0)
         imm := ssa.inst_imm(&ins)
         a64.imm(&mut fc.buf, dst, imm)
@@ -4341,6 +4478,10 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
                     } else if rcls == .Fp {
                         emit_ldr_fp_off(&mut fc.buf, is_f64_ty(&types, ins.ty), 16, a64.X16, 0)
                         store_fp_val(&mut fc, ins.res, 16)
+                    } else if rcls == .Vec128 {
+                        vd := dst_vec_reg(&fc, ins.res, 16)
+                        a64.ldr_q(&mut fc.buf, vd, a64.X16, 0)
+                        commit_vec_dst(&mut fc, ins.res, vd)
                     } else {
                         sz := type_size(&types, ins.ty)
                         w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
@@ -4404,6 +4545,9 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
         } else if cls == .Fp {
             src := load_fp_val(&mut fc, ins.op_a, 16)
             store_fp_val(&mut fc, ins.res, src)
+        } else if cls == .Vec128 {
+            src := load_vec_val(&mut fc, ins.op_a, 16)
+            store_vec_val(&mut fc, ins.res, src)
         } else if cls == .Fat {
             load_fat_into(&mut fc, ins.op_a, a64.X0, a64.X1)
             store_fat_val(&mut fc, ins.res, a64.X0, a64.X1)
@@ -4521,7 +4665,7 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
         b_is_c := is_const_int(&fc, ins.op_b)
         b_cv := if b_is_c { const_int_val(&fc, ins.op_b) } else { 0 }
         if op == hb.BINOP_ADD {
-            if b_is_c {
+            if b_is_c && fc.plan.locs[ins.op_b].kind != .Reg {
                 emit_add_imm_any(&mut fc.buf, dst, ra, b_cv)
             } else {
                 rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
@@ -4529,7 +4673,7 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             }
             emit_normalize_int(&mut fc.buf, &types, ins.ty, dst, dst)
         } else if op == hb.BINOP_SUB {
-            if b_is_c {
+            if b_is_c && fc.plan.locs[ins.op_b].kind != .Reg {
                 emit_sub_imm_any(&mut fc.buf, dst, ra, b_cv)
             } else {
                 rb := load_gp_val(&mut fc, ins.op_b, a64.X1)
@@ -4931,6 +5075,11 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             if is_slot_addr { emit_frame_ldr_fp(&mut fc, is64, vd, -off) }
             else { emit_ldr_fp_off(&mut fc.buf, is64, vd, addr, off) }
             commit_fp_dst(&mut fc, ins.res, vd)
+        } else if cls == .Vec128 {
+            vd := dst_vec_reg(&fc, ins.res, 16)
+            if is_slot_addr { emit_frame_ldr_q(&mut fc, vd, -off) }
+            else { emit_ldr_q_off(&mut fc.buf, vd, addr, off) }
+            commit_vec_dst(&mut fc, ins.res, vd)
         } else if cls == .Fat {
             if is_slot_addr {
                 emit_frame_ldr(&mut fc, a64.X1, -off, 8, false)
@@ -4968,6 +5117,10 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             vv := load_fp_val(&mut fc, ins.op_b, 16)
             if is_slot_addr { emit_frame_str_fp(&mut fc, is64, vv, -off) }
             else { emit_str_fp_off(&mut fc.buf, is64, vv, addr, off) }
+        } else if cls == .Vec128 {
+            vv := load_vec_val(&mut fc, ins.op_b, 16)
+            if is_slot_addr { emit_frame_str_q(&mut fc, vv, -off) }
+            else { emit_str_q_off(&mut fc.buf, vv, addr, off) }
         } else if cls == .Fat {
             if is_slot_addr {
                 load_fat_into(&mut fc, ins.op_b, a64.X1, a64.X2)
@@ -5150,6 +5303,13 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
                 a64.mark(&mut fc.buf, lbl_f)
                 vf := load_fp_val(&mut fc, oc, 16)
                 store_fp_val(&mut fc, ins.res, vf)
+            } else if cls == .Vec128 {
+                vt := load_vec_val(&mut fc, ins.op_b, 16)
+                store_vec_val(&mut fc, ins.res, vt)
+                a64.b(&mut fc.buf, lbl_d)
+                a64.mark(&mut fc.buf, lbl_f)
+                vf := load_vec_val(&mut fc, oc, 16)
+                store_vec_val(&mut fc, ins.res, vf)
             } else if cls == .Fat {
                 load_fat_into(&mut fc, ins.op_b, a64.X0, a64.X1)
                 store_fat_val(&mut fc, ins.res, a64.X0, a64.X1)
@@ -5266,6 +5426,9 @@ fn emit_inst(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, iid: i
             } else if ccls == .Fp {
                 vv := load_fp_val(&mut fc, cv, 16)
                 emit_str_fp_off(&mut fc.buf, is_f64_ty(&types, cty), vv, a64.X4, i64(cap_off))
+            } else if ccls == .Vec128 {
+                vv := load_vec_val(&mut fc, cv, 16)
+                emit_str_q_off(&mut fc.buf, vv, a64.X4, i64(cap_off))
             } else if ccls == .Fat {
                 load_fat_into(&mut fc, cv, a64.X5, a64.X6)
                 emit_str_off(&mut fc.buf, a64.X5, a64.X4, i64(cap_off), 8)
@@ -5467,6 +5630,10 @@ fn emit_load_typed_to_dest(fc: &mut FnCodegen, types: &ht.SealedTypeTable, rt_sy
     } else if d_cls == .Fp {
         emit_ldr_fp_off(&mut fc.buf, is_f64_ty(&types, d_ty), 16, src_ptr_reg, 0)
         store_fp_val(&mut fc, dest_v, 16)
+    } else if d_cls == .Vec128 {
+        vd := dst_vec_reg(&fc, dest_v, 16)
+        a64.ldr_q(&mut fc.buf, vd, src_ptr_reg, 0)
+        commit_vec_dst(&mut fc, dest_v, vd)
     } else if d_cls == .Fat {
         emit_ldr_off(&mut fc.buf, a64.X0, src_ptr_reg, 0, 8, false)
         emit_ldr_off(&mut fc.buf, a64.X1, src_ptr_reg, 8, 8, false)
@@ -6832,7 +6999,32 @@ fn emit_drop_resources_at(fc: &mut FnCodegen, types: &ht.SealedTypeTable, fn_sym
     }
 }
 
-fn emit_simd_arm64(fc: &mut FnCodegen, f: &ssa.SsaFunc, id: i32, a_start: i32, a_len: i32) -> bool {
+fn emit_ldr_q_val(fc: &mut FnCodegen, vt: i32, ptr_val: i32, scratch: i32) {
+    if fc.plan.locs[ptr_val].kind == .SlotAddr {
+        fp_off := slot_addr_fp_off(&fc, ptr_val)
+        if fp_off >= -256 && fp_off <= 255 {
+            a64.ldur_q(&mut fc.buf, vt, a64.FP, i32(fp_off))
+            return
+        }
+    }
+    rp := load_gp_val(&mut fc, ptr_val, scratch)
+    a64.ldr_q(&mut fc.buf, vt, rp, 0)
+}
+
+fn emit_str_q_val(fc: &mut FnCodegen, vt: i32, ptr_val: i32, scratch: i32) {
+    if fc.plan.locs[ptr_val].kind == .SlotAddr {
+        fp_off := slot_addr_fp_off(&fc, ptr_val)
+        if fp_off >= -256 && fp_off <= 255 {
+            a64.stur_q(&mut fc.buf, vt, a64.FP, i32(fp_off))
+            return
+        }
+    }
+    rp := load_gp_val(&mut fc, ptr_val, scratch)
+    a64.str_q(&mut fc.buf, vt, rp, 0)
+}
+
+fn emit_simd_arm64(fc: &mut FnCodegen, f: &ssa.SsaFunc, id: i32, a_start: i32, a_len: i32, dest_val: i32) -> bool {
+    is_vec_dst := dest_val >= 0 && fc.plan.locs[dest_val].cls == .Vec128
     op3: i64 = if id == hb.INTRINSIC_SIMD_F32X4_ADD { 0x4e20d400 }
         else if id == hb.INTRINSIC_SIMD_F32X4_SUB { 0x4ea0d400 }
         else if id == hb.INTRINSIC_SIMD_F32X4_MUL { 0x6e20dc00 }
@@ -6857,19 +7049,28 @@ fn emit_simd_arm64(fc: &mut FnCodegen, f: &ssa.SsaFunc, id: i32, a_start: i32, a
         else if id == hb.INTRINSIC_SIMD_U8X16_SAT_ADD { 0x6e200c00 }
         else if id == hb.INTRINSIC_SIMD_U8X16_SAT_SUB { 0x6e202c00 }
         else if id == hb.INTRINSIC_SIMD_U8X16_SWIZZLE { 0x4e000000 }
+        else if id == hb.INTRINSIC_SIMD_U8X16_EQ { 0x6e208c00 }
+        else if id == hb.INTRINSIC_SIMD_U8X16_GT { 0x6e203400 }
         else if id == hb.INTRINSIC_SIMD_V128_AND { 0x4e201c00 }
         else if id == hb.INTRINSIC_SIMD_V128_OR { 0x4ea01c00 }
         else if id == hb.INTRINSIC_SIMD_V128_XOR { 0x6e201c00 }
         else { 0 }
-    if op3 != 0 && a_len >= 3 {
-        load_gp_into(&mut fc, f.val_args[a_start], a64.X0)
-        load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X1)
-        load_gp_into(&mut fc, f.val_args[a_start + 2], a64.X2)
-        a64.ldr_q(&mut fc.buf, 16, a64.X1, 0)
-        a64.ldr_q(&mut fc.buf, 17, a64.X2, 0)
-        a64.neon_3same(&mut fc.buf, op3, 18, 16, 17)
-        a64.str_q(&mut fc.buf, 18, a64.X0, 0)
-        return true
+    if op3 != 0 {
+        if is_vec_dst && a_len == 2 {
+            va := load_vec_val(&mut fc, f.val_args[a_start], 16)
+            vb := load_vec_val(&mut fc, f.val_args[a_start + 1], 17)
+            vd := dst_vec_reg(&fc, dest_val, 18)
+            a64.neon_3same(&mut fc.buf, op3, vd, va, vb)
+            commit_vec_dst(&mut fc, dest_val, vd)
+            return true
+        }
+        if a_len >= 3 {
+            emit_ldr_q_val(&mut fc, 16, f.val_args[a_start + 1], a64.X1)
+            emit_ldr_q_val(&mut fc, 17, f.val_args[a_start + 2], a64.X2)
+            a64.neon_3same(&mut fc.buf, op3, 18, 16, 17)
+            emit_str_q_val(&mut fc, 18, f.val_args[a_start], a64.X0)
+            return true
+        }
     }
     op2: i64 = if id == hb.INTRINSIC_SIMD_F32X4_SQRT { 0x6ea1f800 }
         else if id == hb.INTRINSIC_SIMD_F32X4_ABS { 0x4ea0f800 }
@@ -6881,37 +7082,181 @@ fn emit_simd_arm64(fc: &mut FnCodegen, f: &ssa.SsaFunc, id: i32, a_start: i32, a
         else if id == hb.INTRINSIC_SIMD_U16X8_SWAP_BYTES { 0x4e201800 }
         else if id == hb.INTRINSIC_SIMD_V128_NOT { 0x6e205800 }
         else { 0 }
-    if op2 != 0 && a_len >= 2 {
-        load_gp_into(&mut fc, f.val_args[a_start], a64.X0)
-        load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X1)
-        a64.ldr_q(&mut fc.buf, 16, a64.X1, 0)
-        a64.neon_2misc(&mut fc.buf, op2, 18, 16)
-        a64.str_q(&mut fc.buf, 18, a64.X0, 0)
-        return true
+    if op2 != 0 {
+        if is_vec_dst && a_len == 1 {
+            va := load_vec_val(&mut fc, f.val_args[a_start], 16)
+            vd := dst_vec_reg(&fc, dest_val, 18)
+            a64.neon_2misc(&mut fc.buf, op2, vd, va)
+            commit_vec_dst(&mut fc, dest_val, vd)
+            return true
+        }
+        if a_len >= 2 {
+            emit_ldr_q_val(&mut fc, 16, f.val_args[a_start + 1], a64.X1)
+            a64.neon_2misc(&mut fc.buf, op2, 18, 16)
+            emit_str_q_val(&mut fc, 18, f.val_args[a_start], a64.X0)
+            return true
+        }
     }
-    if id == hb.INTRINSIC_SIMD_F64X2_ROUND_F32 && a_len >= 2 {
-        load_gp_into(&mut fc, f.val_args[a_start], a64.X0)
-        load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X1)
-        a64.ldr_q(&mut fc.buf, 16, a64.X1, 0)
-        a64.neon_2misc(&mut fc.buf, 0x0e616800, 16, 16)
-        a64.neon_2misc(&mut fc.buf, 0x0e617800, 18, 16)
-        a64.str_q(&mut fc.buf, 18, a64.X0, 0)
-        return true
+    if id == hb.INTRINSIC_SIMD_F64X2_ROUND_F32 {
+        if is_vec_dst && a_len == 1 {
+            va := load_vec_val(&mut fc, f.val_args[a_start], 16)
+            vd := dst_vec_reg(&fc, dest_val, 18)
+            a64.neon_2misc(&mut fc.buf, 0x0e616800, 16, va)
+            a64.neon_2misc(&mut fc.buf, 0x0e617800, vd, 16)
+            commit_vec_dst(&mut fc, dest_val, vd)
+            return true
+        }
+        if a_len >= 2 {
+            emit_ldr_q_val(&mut fc, 16, f.val_args[a_start + 1], a64.X1)
+            a64.neon_2misc(&mut fc.buf, 0x0e616800, 16, 16)
+            a64.neon_2misc(&mut fc.buf, 0x0e617800, 18, 16)
+            emit_str_q_val(&mut fc, 18, f.val_args[a_start], a64.X0)
+            return true
+        }
     }
-    if (id == hb.INTRINSIC_SIMD_F32X4_FMA || id == hb.INTRINSIC_SIMD_F64X2_FMA) && a_len >= 4 {
+    if id == hb.INTRINSIC_SIMD_F32X4_FMA || id == hb.INTRINSIC_SIMD_F64X2_FMA {
         fmla_op: i64 = if id == hb.INTRINSIC_SIMD_F64X2_FMA { 0x4e60cc00 } else { 0x4e20cc00 }
-        load_gp_into(&mut fc, f.val_args[a_start], a64.X0)
-        load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X1)
-        load_gp_into(&mut fc, f.val_args[a_start + 2], a64.X2)
-        load_gp_into(&mut fc, f.val_args[a_start + 3], a64.X3)
-        a64.ldr_q(&mut fc.buf, 16, a64.X1, 0)
-        a64.ldr_q(&mut fc.buf, 17, a64.X2, 0)
-        a64.ldr_q(&mut fc.buf, 18, a64.X3, 0)
-        a64.neon_3same(&mut fc.buf, fmla_op, 18, 16, 17)
-        a64.str_q(&mut fc.buf, 18, a64.X0, 0)
+        if is_vec_dst && a_len == 3 {
+            va := load_vec_val(&mut fc, f.val_args[a_start], 16)
+            vb := load_vec_val(&mut fc, f.val_args[a_start + 1], 17)
+            vd := dst_vec_reg(&fc, dest_val, 18)
+            acc := if vd != va && vd != vb { vd } else { 18 }
+            load_vec_into(&mut fc, f.val_args[a_start + 2], acc)
+            a64.neon_3same(&mut fc.buf, fmla_op, acc, va, vb)
+            if acc != vd { a64.mov_v16b(&mut fc.buf, vd, acc) }
+            commit_vec_dst(&mut fc, dest_val, vd)
+            return true
+        }
+        if a_len >= 4 {
+            emit_ldr_q_val(&mut fc, 16, f.val_args[a_start + 1], a64.X1)
+            emit_ldr_q_val(&mut fc, 17, f.val_args[a_start + 2], a64.X2)
+            emit_ldr_q_val(&mut fc, 18, f.val_args[a_start + 3], a64.X3)
+            a64.neon_3same(&mut fc.buf, fmla_op, 18, 16, 17)
+            emit_str_q_val(&mut fc, 18, f.val_args[a_start], a64.X0)
+            return true
+        }
+    }
+    if id == hb.INTRINSIC_SIMD_V128_LOAD {
+        if is_vec_dst && a_len == 1 {
+            vd := dst_vec_reg(&fc, dest_val, 16)
+            emit_ldr_q_val(&mut fc, vd, f.val_args[a_start], a64.X0)
+            commit_vec_dst(&mut fc, dest_val, vd)
+            return true
+        }
+        if a_len >= 2 {
+            emit_ldr_q_val(&mut fc, 16, f.val_args[a_start + 1], a64.X1)
+            emit_str_q_val(&mut fc, 16, f.val_args[a_start], a64.X0)
+            return true
+        }
+    }
+    if id == hb.INTRINSIC_SIMD_V128_STORE && a_len >= 2 {
+        vs := load_vec_val(&mut fc, f.val_args[a_start + 1], 16)
+        emit_str_q_val(&mut fc, vs, f.val_args[a_start], a64.X0)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_V128_ZERO && is_vec_dst {
+        vd := dst_vec_reg(&fc, dest_val, 16)
+        a64.movi_2d_zero(&mut fc.buf, vd)
+        commit_vec_dst(&mut fc, dest_val, vd)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_V128_BITCAST && is_vec_dst && a_len >= 1 {
+        vs := load_vec_val(&mut fc, f.val_args[a_start], 16)
+        store_vec_val(&mut fc, dest_val, vs)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_U8X16_SPLAT && is_vec_dst && a_len >= 1 {
+        rn := load_gp_val(&mut fc, f.val_args[a_start], a64.X0)
+        vd := dst_vec_reg(&fc, dest_val, 16)
+        a64.dup_16b_gp(&mut fc.buf, vd, rn)
+        commit_vec_dst(&mut fc, dest_val, vd)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_U16X8_SPLAT && is_vec_dst && a_len >= 1 {
+        rn := load_gp_val(&mut fc, f.val_args[a_start], a64.X0)
+        vd := dst_vec_reg(&fc, dest_val, 16)
+        a64.dup_8h_gp(&mut fc.buf, vd, rn)
+        commit_vec_dst(&mut fc, dest_val, vd)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_I32X4_SPLAT && is_vec_dst && a_len >= 1 {
+        rn := load_gp_val(&mut fc, f.val_args[a_start], a64.X0)
+        vd := dst_vec_reg(&fc, dest_val, 16)
+        a64.dup_4s_gp(&mut fc.buf, vd, rn)
+        commit_vec_dst(&mut fc, dest_val, vd)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_F32X4_SPLAT && is_vec_dst && a_len >= 1 {
+        vn := load_fp_val(&mut fc, f.val_args[a_start], 16)
+        vd := dst_vec_reg(&fc, dest_val, 17)
+        a64.dup_4s_elem0(&mut fc.buf, vd, vn)
+        commit_vec_dst(&mut fc, dest_val, vd)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_F64X2_SPLAT && is_vec_dst && a_len >= 1 {
+        vn := load_fp_val(&mut fc, f.val_args[a_start], 16)
+        vd := dst_vec_reg(&fc, dest_val, 17)
+        a64.dup_2d_elem0(&mut fc.buf, vd, vn)
+        commit_vec_dst(&mut fc, dest_val, vd)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_U8X16_ANY_NONZERO && a_len >= 1 && dest_val >= 0 {
+        av := f.val_args[a_start]
+        vs := if fc.plan.locs[av].cls == .Vec128 {
+            load_vec_val(&mut fc, av, 16)
+        } else {
+            emit_ldr_q_val(&mut fc, 16, av, a64.X0)
+            16
+        }
+        a64.neon_2misc(&mut fc.buf, 0x6e30a800, 18, vs) // umaxv.16b b18, v{vs}
+        dst := dst_gp_reg(&fc, dest_val, a64.X1)
+        a64.umov_b0(&mut fc.buf, dst, 18)
+        a64.cmp_imm(&mut fc.buf, false, dst, 0)
+        a64.cset(&mut fc.buf, dst, a64.CC_NE)
+        commit_gp_dst(&mut fc, dest_val, dst)
+        return true
+    }
+    if id == hb.INTRINSIC_SIMD_U8X16_MOVEMASK && a_len >= 1 && dest_val >= 0 {
+        av := f.val_args[a_start]
+        vs := if fc.plan.locs[av].cls == .Vec128 {
+            load_vec_val(&mut fc, av, 16)
+        } else {
+            emit_ldr_q_val(&mut fc, 16, av, a64.X0)
+            16
+        }
+        a64.ushr_16b_7(&mut fc.buf, 16, vs)
+        a64.imm(&mut fc.buf, a64.X1, i64(-9205322385119247871)) // 0x8040201008040201
+        a64.fmov_gp_to_d(&mut fc.buf, 17, a64.X1)
+        a64.dup_2d_elem0(&mut fc.buf, 17, 17)
+        a64.neon_3same(&mut fc.buf, 0x4e209c00, 16, 16, 17) // mul.16b
+        a64.neon_3same(&mut fc.buf, 0x4e20bc00, 16, 16, 16) // addp.16b
+        a64.neon_3same(&mut fc.buf, 0x4e20bc00, 16, 16, 16) // addp.16b
+        a64.neon_3same(&mut fc.buf, 0x4e20bc00, 16, 16, 16) // addp.16b
+        dst := dst_gp_reg(&fc, dest_val, a64.X1)
+        a64.umov_h0(&mut fc.buf, dst, 16)
+        commit_gp_dst(&mut fc, dest_val, dst)
         return true
     }
     false
+}
+
+fn is_noop_ptr_cast_arm64(types: &ht.SealedTypeTable, src_ty: i32, dst_ty: i32) -> bool {
+    if src_ty < 0 || src_ty >= types.entries.len || dst_ty < 0 || dst_ty >= types.entries.len { return false }
+    sk := types.entries[src_ty].kind
+    dk := types.entries[dst_ty].kind
+    src_ok := sk == .Usize || sk == .U64 || sk == .I64 || sk == .Isize || sk == .Ptr || sk == .RawConst || sk == .RawMut
+    dst_ok := dk == .Ptr || dk == .RawConst || dk == .RawMut
+    src_ok && dst_ok
+}
+
+fn is_gp_raw_load_id(id: i32) -> bool {
+    id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED ||
+        (id >= hb.INTRINSIC_LOAD_U64 && id <= hb.INTRINSIC_LOAD_PTR)
+}
+
+fn is_gp_raw_store_id(id: i32) -> bool {
+    id == hb.INTRINSIC_PTR_WRITE || id == hb.INTRINSIC_PTR_WRITE_UNALIGNED ||
+        (id >= hb.INTRINSIC_STORE_U64 && id <= hb.INTRINSIC_STORE_PTR)
 }
 
 fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm: &ssa.SsaTerm) {
@@ -7290,6 +7635,9 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             } else if elem_cls == .Fp {
                 vf := load_fp_val(&mut fc, vv, 16)
                 emit_str_fp_off(&mut fc.buf, is_f64_ty(&types, elem_ty), vf, a64.X5, 0)
+            } else if elem_cls == .Vec128 {
+                vvq := load_vec_val(&mut fc, vv, 16)
+                a64.str_q(&mut fc.buf, vvq, a64.X5, 0)
             } else if elem_cls == .Fat {
                 load_fat_into(&mut fc, vv, a64.X0, a64.X1)
                 emit_str_off(&mut fc.buf, a64.X0, a64.X5, 0, 8)
@@ -7351,6 +7699,9 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             } else if elem_cls == .Fp {
                 vf := load_fp_val(&mut fc, vv, 16)
                 emit_str_fp_off(&mut fc.buf, is_f64_ty(&types, elem_ty), vf, a64.X5, 0)
+            } else if elem_cls == .Vec128 {
+                vvq := load_vec_val(&mut fc, vv, 16)
+                a64.str_q(&mut fc.buf, vvq, a64.X5, 0)
             } else if elem_cls == .Fat {
                 load_fat_into(&mut fc, vv, a64.X0, a64.X1)
                 emit_str_off(&mut fc.buf, a64.X0, a64.X5, 0, 8)
@@ -7387,6 +7738,10 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 } else if elem_cls == .Fp {
                     emit_ldr_fp_off(&mut fc.buf, is_f64_ty(&types, elem_ty), 16, a64.X5, 0)
                     store_fp_val(&mut fc, tm.dest_val, 16)
+                } else if elem_cls == .Vec128 {
+                    vd := dst_vec_reg(&fc, tm.dest_val, 16)
+                    a64.ldr_q(&mut fc.buf, vd, a64.X5, 0)
+                    commit_vec_dst(&mut fc, tm.dest_val, vd)
                 } else if elem_cls == .Fat {
                     emit_ldr_off(&mut fc.buf, a64.X0, a64.X5, 0, 8, false)
                     emit_ldr_off(&mut fc.buf, a64.X1, a64.X5, 8, 8, false)
@@ -7451,6 +7806,10 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 } else if elem_cls == .Fp {
                     emit_ldr_fp_off(&mut fc.buf, is_f64_ty(&types, elem_ty), 16, a64.X5, 0)
                     store_fp_val(&mut fc, tm.dest_val, 16)
+                } else if elem_cls == .Vec128 {
+                    vd := dst_vec_reg(&fc, tm.dest_val, 16)
+                    a64.ldr_q(&mut fc.buf, vd, a64.X5, 0)
+                    commit_vec_dst(&mut fc, tm.dest_val, vd)
                 } else if elem_cls == .Fat {
                     emit_ldr_off(&mut fc.buf, a64.X0, a64.X5, 0, 8, false)
                     emit_ldr_off(&mut fc.buf, a64.X1, a64.X5, 8, 8, false)
@@ -7577,6 +7936,10 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 } else if d_cls == .Fp {
                     emit_ldr_fp_off(&mut fc.buf, is_f64_ty(&types, d_ty), 16, a64.X4, i64(poff))
                     store_fp_val(&mut fc, tm.dest_val, 16)
+                } else if d_cls == .Vec128 {
+                    vd := dst_vec_reg(&fc, tm.dest_val, 16)
+                    emit_ldr_q_off(&mut fc.buf, vd, a64.X4, i64(poff))
+                    commit_vec_dst(&mut fc, tm.dest_val, vd)
                 } else if d_cls == .Fat {
                     emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), 8, false)
                     emit_ldr_off(&mut fc.buf, a64.X1, a64.X4, i64(poff + 8), 8, false)
@@ -7624,6 +7987,14 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 a64.mark(&mut fc.buf, lbl_def)
                 load_fp_into(&mut fc, def_v, 16)
                 store_fp_val(&mut fc, tm.dest_val, 16)
+            } else if d_cls == .Vec128 {
+                vd := dst_vec_reg(&fc, tm.dest_val, 16)
+                emit_ldr_q_off(&mut fc.buf, vd, a64.X4, i64(poff))
+                commit_vec_dst(&mut fc, tm.dest_val, vd)
+                a64.b(&mut fc.buf, lbl_done)
+                a64.mark(&mut fc.buf, lbl_def)
+                load_vec_into(&mut fc, def_v, vd)
+                commit_vec_dst(&mut fc, tm.dest_val, vd)
             } else if d_cls == .Fat {
                 emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), 8, false)
                 emit_ldr_off(&mut fc.buf, a64.X1, a64.X4, i64(poff + 8), 8, false)
@@ -7686,6 +8057,14 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 a64.mark(&mut fc.buf, lbl_def)
                 a64.fmov_to_fp(&mut fc.buf, is_f64_ty(&types, d_ty), 16, a64.XZR)
                 store_fp_val(&mut fc, tm.dest_val, 16)
+            } else if d_cls == .Vec128 {
+                vd := dst_vec_reg(&fc, tm.dest_val, 16)
+                emit_ldr_q_off(&mut fc.buf, vd, a64.X4, i64(poff))
+                commit_vec_dst(&mut fc, tm.dest_val, vd)
+                a64.b(&mut fc.buf, lbl_done)
+                a64.mark(&mut fc.buf, lbl_def)
+                a64.movi_2d_zero(&mut fc.buf, vd)
+                commit_vec_dst(&mut fc, tm.dest_val, vd)
             } else if d_cls == .Fat {
                 emit_ldr_off(&mut fc.buf, a64.X0, a64.X4, i64(poff), 8, false)
                 emit_ldr_off(&mut fc.buf, a64.X1, a64.X4, i64(poff + 8), 8, false)
@@ -7958,6 +8337,15 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 load_fp_into(&mut fc, av, 16)
             }
             store_fp_val(&mut fc, tm.dest_val, 16)
+        } else if d_cls == .Vec128 {
+            vd := dst_vec_reg(&fc, tm.dest_val, 16)
+            if is_ref {
+                rp := load_gp_val(&mut fc, av, a64.X0)
+                a64.ldr_q(&mut fc.buf, vd, rp, 0)
+            } else {
+                load_vec_into(&mut fc, av, vd)
+            }
+            commit_vec_dst(&mut fc, tm.dest_val, vd)
         } else if d_cls == .Fat {
             if is_ref {
                 load_gp_into(&mut fc, av, a64.X2)
@@ -8062,42 +8450,45 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         d_ty := f.vals[tm.dest_val].ty
         if id == hb.INTRINSIC_INT_BIT_NOT {
             ra := load_gp_val(&mut fc, av, a64.X0)
-            a64.mvn(&mut fc.buf, true, a64.X1, ra)
-            emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X1, a64.X1)
-            store_gp_val(&mut fc, tm.dest_val, a64.X1)
+            dst := dst_gp_reg(&fc, tm.dest_val, a64.X1)
+            a64.mvn(&mut fc.buf, true, dst, ra)
+            emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
+            commit_gp_dst(&mut fc, tm.dest_val, dst)
             return
         }
         if id == hb.INTRINSIC_INT_CLZ {
             ra := load_gp_val(&mut fc, av, a64.X0)
+            dst := dst_gp_reg(&fc, tm.dest_val, a64.X1)
             sz := type_size(&types, f.vals[av].ty)
             if sz == 8 {
-                a64.clz(&mut fc.buf, true, a64.X1, ra)
+                a64.clz(&mut fc.buf, true, dst, ra)
             } else if sz == 4 {
-                a64.clz(&mut fc.buf, false, a64.X1, ra)
+                a64.clz(&mut fc.buf, false, dst, ra)
             } else if sz == 2 {
-                a64.uxth(&mut fc.buf, a64.X1, ra)
-                a64.clz(&mut fc.buf, false, a64.X1, a64.X1)
-                a64.sub_imm(&mut fc.buf, false, false, a64.X1, a64.X1, 16)
+                a64.uxth(&mut fc.buf, dst, ra)
+                a64.clz(&mut fc.buf, false, dst, dst)
+                a64.sub_imm(&mut fc.buf, false, false, dst, dst, 16)
             } else {
-                a64.uxtb(&mut fc.buf, a64.X1, ra)
-                a64.clz(&mut fc.buf, false, a64.X1, a64.X1)
-                a64.sub_imm(&mut fc.buf, false, false, a64.X1, a64.X1, 24)
+                a64.uxtb(&mut fc.buf, dst, ra)
+                a64.clz(&mut fc.buf, false, dst, dst)
+                a64.sub_imm(&mut fc.buf, false, false, dst, dst, 24)
             }
-            store_gp_val(&mut fc, tm.dest_val, a64.X1)
+            commit_gp_dst(&mut fc, tm.dest_val, dst)
             return
         }
         if id == hb.INTRINSIC_INT_REV_BITS {
             ra := load_gp_val(&mut fc, av, a64.X0)
+            dst := dst_gp_reg(&fc, tm.dest_val, a64.X1)
             sz := type_size(&types, f.vals[av].ty)
             if sz == 8 {
-                a64.rbit(&mut fc.buf, true, a64.X1, ra)
+                a64.rbit(&mut fc.buf, true, dst, ra)
             } else {
-                a64.rbit(&mut fc.buf, false, a64.X1, ra)
-                if sz == 2 { a64.lsr_imm(&mut fc.buf, false, a64.X1, a64.X1, 16) }
-                else if sz == 1 { a64.lsr_imm(&mut fc.buf, false, a64.X1, a64.X1, 24) }
-                emit_normalize_int(&mut fc.buf, &types, d_ty, a64.X1, a64.X1)
+                a64.rbit(&mut fc.buf, false, dst, ra)
+                if sz == 2 { a64.lsr_imm(&mut fc.buf, false, dst, dst, 16) }
+                else if sz == 1 { a64.lsr_imm(&mut fc.buf, false, dst, dst, 24) }
+                emit_normalize_int(&mut fc.buf, &types, d_ty, dst, dst)
             }
-            store_gp_val(&mut fc, tm.dest_val, a64.X1)
+            commit_gp_dst(&mut fc, tm.dest_val, dst)
             return
         }
         if id == hb.INTRINSIC_INT_CTZ {
@@ -8254,22 +8645,61 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         }
         if a_len >= 2 {
             bv := f.val_args[a_start + 1]
-            ra := load_gp_val(&mut fc, av, a64.X0)
             dst := dst_gp_reg(&fc, tm.dest_val, a64.X2)
             is_u := ssa.is_unsigned_int_ty(&types, d_ty)
+            d_sz := type_size(&types, d_ty)
+            a_is_c := is_const_int(&fc, av)
             b_is_c := is_const_int(&fc, bv)
             b_cv := if b_is_c { const_int_val(&fc, bv) } else { 0 }
             if id == hb.INTRINSIC_INT_BIT_OR {
-                rb := load_gp_val(&mut fc, bv, a64.X1)
-                a64.orr_reg(&mut fc.buf, true, dst, ra, rb)
+                mut rv := av
+                mut imm_ok := false
+                mut n_b := 0
+                mut immr := 0
+                mut imms := 0
+                if d_sz == 8 && b_is_c {
+                    (ok_l, ln, lr, ls) := a64.encode_logical_imm64(b_cv)
+                    if ok_l { imm_ok = true; n_b = ln; immr = lr; imms = ls }
+                } else if d_sz == 8 && a_is_c {
+                    (ok_l, ln, lr, ls) := a64.encode_logical_imm64(const_int_val(&fc, av))
+                    if ok_l { imm_ok = true; rv = bv; n_b = ln; immr = lr; imms = ls }
+                }
+                if imm_ok {
+                    ra := load_gp_val(&mut fc, rv, a64.X0)
+                    a64.orr_imm64(&mut fc.buf, dst, ra, n_b, immr, imms)
+                } else {
+                    ra := load_gp_val(&mut fc, av, a64.X0)
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.orr_reg(&mut fc.buf, true, dst, ra, rb)
+                }
                 commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
             if id == hb.INTRINSIC_INT_BIT_AND {
-                mb := if b_is_c { low_mask_bits(b_cv) } else { -1 }
+                mut rv := av
+                mut mask_v: i64 = b_cv
+                mut has_c := b_is_c
+                if !has_c && a_is_c {
+                    rv = bv
+                    mask_v = const_int_val(&fc, av)
+                    has_c = true
+                }
+                mb := if has_c { low_mask_bits(mask_v) } else { -1 }
                 if mb > 0 {
+                    ra := load_gp_val(&mut fc, rv, a64.X0)
                     a64.bitfield(&mut fc.buf, false, true, dst, ra, 0, mb - 1)
+                } else if d_sz == 8 && has_c {
+                    (ok_l, ln, lr, ls) := a64.encode_logical_imm64(mask_v)
+                    if ok_l {
+                        ra := load_gp_val(&mut fc, rv, a64.X0)
+                        a64.and_imm64(&mut fc.buf, dst, ra, ln, lr, ls)
+                    } else {
+                        ra := load_gp_val(&mut fc, av, a64.X0)
+                        rb := load_gp_val(&mut fc, bv, a64.X1)
+                        a64.and_reg(&mut fc.buf, true, false, dst, ra, rb)
+                    }
                 } else {
+                    ra := load_gp_val(&mut fc, av, a64.X0)
                     rb := load_gp_val(&mut fc, bv, a64.X1)
                     a64.and_reg(&mut fc.buf, true, false, dst, ra, rb)
                 }
@@ -8277,11 +8707,30 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 return
             }
             if id == hb.INTRINSIC_INT_BIT_XOR {
-                rb := load_gp_val(&mut fc, bv, a64.X1)
-                a64.eor_reg(&mut fc.buf, true, dst, ra, rb)
+                mut rv := av
+                mut imm_ok := false
+                mut n_b := 0
+                mut immr := 0
+                mut imms := 0
+                if d_sz == 8 && b_is_c {
+                    (ok_l, ln, lr, ls) := a64.encode_logical_imm64(b_cv)
+                    if ok_l { imm_ok = true; n_b = ln; immr = lr; imms = ls }
+                } else if d_sz == 8 && a_is_c {
+                    (ok_l, ln, lr, ls) := a64.encode_logical_imm64(const_int_val(&fc, av))
+                    if ok_l { imm_ok = true; rv = bv; n_b = ln; immr = lr; imms = ls }
+                }
+                if imm_ok {
+                    ra := load_gp_val(&mut fc, rv, a64.X0)
+                    a64.eor_imm64(&mut fc.buf, dst, ra, n_b, immr, imms)
+                } else {
+                    ra := load_gp_val(&mut fc, av, a64.X0)
+                    rb := load_gp_val(&mut fc, bv, a64.X1)
+                    a64.eor_reg(&mut fc.buf, true, dst, ra, rb)
+                }
                 commit_gp_dst(&mut fc, tm.dest_val, dst)
                 return
             }
+            ra := load_gp_val(&mut fc, av, a64.X0)
             if id == hb.INTRINSIC_INT_SHL {
                 wide := type_size(&types, d_ty) == 8
                 if b_is_c {
@@ -8352,7 +8801,7 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 return
             }
             if id == hb.INTRINSIC_INT_WRAPPING_ADD {
-                if b_is_c {
+                if b_is_c && fc.plan.locs[bv].kind != .Reg {
                     emit_add_imm_any(&mut fc.buf, dst, ra, b_cv)
                 } else {
                     rb := load_gp_val(&mut fc, bv, a64.X1)
@@ -8363,7 +8812,7 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                 return
             }
             if id == hb.INTRINSIC_INT_WRAPPING_SUB {
-                if b_is_c {
+                if b_is_c && fc.plan.locs[bv].kind != .Reg {
                     emit_sub_imm_any(&mut fc.buf, dst, ra, b_cv)
                 } else {
                     rb := load_gp_val(&mut fc, bv, a64.X1)
@@ -8677,6 +9126,11 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             vd := dst_fp_reg(&fc, tm.dest_val, 16)
             emit_ldr_fp_off(&mut fc.buf, is_f64_ty(&types, d_ty), vd, rp, 0)
             commit_fp_dst(&mut fc, tm.dest_val, vd)
+        } else if d_cls == .Vec128 {
+            rp := load_gp_val(&mut fc, av, a64.X4)
+            vd := dst_vec_reg(&fc, tm.dest_val, 16)
+            a64.ldr_q(&mut fc.buf, vd, rp, 0)
+            commit_vec_dst(&mut fc, tm.dest_val, vd)
         } else if d_cls == .Fat {
             rp := load_gp_val(&mut fc, av, a64.X4)
             emit_ldr_off(&mut fc.buf, a64.X0, rp, 0, 8, false)
@@ -8704,6 +9158,10 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
             rp := load_gp_val(&mut fc, pv, a64.X4)
             vf := load_fp_val(&mut fc, vv, 16)
             emit_str_fp_off(&mut fc.buf, is_f64_ty(&types, v_ty), vf, rp, 0)
+        } else if v_cls == .Vec128 {
+            rp := load_gp_val(&mut fc, pv, a64.X4)
+            vq := load_vec_val(&mut fc, vv, 16)
+            a64.str_q(&mut fc.buf, vq, rp, 0)
         } else if v_cls == .Fat {
             load_gp_into(&mut fc, pv, a64.X4)
             load_fat_into(&mut fc, vv, a64.X0, a64.X1)
@@ -8894,7 +9352,7 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         }
         return
     }
-    if emit_simd_arm64(&mut fc, &f, id, a_start, a_len) { return }
+    if emit_simd_arm64(&mut fc, &f, id, a_start, a_len, tm.dest_val) { return }
     if id == hb.INTRINSIC_SYNC_THREAD_TOKEN && tm.dest_val >= 0 {
         a64.mov(&mut fc.buf, a64.X0, a64.SP)
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
@@ -8915,6 +9373,12 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         } else if vcls == .Fp {
             load_fp_into(&mut fc, vv, 16)
             a64.fmov_from_fp(&mut fc.buf, is_f64_ty(&types, vty), a64.X0, 16)
+            store_gp_val(&mut fc, tm.dest_val, a64.X0)
+        } else if vcls == .Vec128 {
+            a64.imm(&mut fc.buf, a64.X0, 16)
+            emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[RT_ALLOC])
+            vq := load_vec_val(&mut fc, vv, 16)
+            a64.str_q(&mut fc.buf, vq, a64.X0, 0)
             store_gp_val(&mut fc, tm.dest_val, a64.X0)
         } else if vcls == .Fat {
             load_fat_into(&mut fc, vv, a64.X4, a64.X5)
@@ -8951,6 +9415,10 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         } else if dcls == .Fp {
             a64.fmov_to_fp(&mut fc.buf, is_f64_ty(&types, dty), 16, a64.X4)
             store_fp_val(&mut fc, tm.dest_val, 16)
+        } else if dcls == .Vec128 {
+            vd := dst_vec_reg(&fc, tm.dest_val, 16)
+            a64.ldr_q(&mut fc.buf, vd, a64.X4, 0)
+            commit_vec_dst(&mut fc, tm.dest_val, vd)
         } else if dcls == .Fat {
             a64.ldr(&mut fc.buf, a64.X0, a64.X4, 0, 8, false)
             a64.ldr(&mut fc.buf, a64.X1, a64.X4, 8, 8, false)
@@ -8968,7 +9436,7 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         } else { tm.sig_ty }
         icls := classify_type(&types, inner_ty)
         load_gp_into(&mut fc, f.val_args[a_start + 1], a64.X0)
-        if icls == .Agg || icls == .Fat {
+        if icls == .Agg || icls == .Fat || icls == .Vec128 {
             a64.ldr(&mut fc.buf, a64.X0, a64.X0, 0, 8, false)
         }
         store_gp_val(&mut fc, tm.dest_val, a64.X0)
@@ -9000,6 +9468,9 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
         } else if dcls == .Fp {
             load_fp_into(&mut fc, av, 16)
             store_fp_val(&mut fc, tm.dest_val, 16)
+        } else if dcls == .Vec128 {
+            vs := load_vec_val(&mut fc, av, 16)
+            store_vec_val(&mut fc, tm.dest_val, vs)
         } else if dcls == .Fat {
             load_fat_into(&mut fc, av, a64.X0, a64.X1)
             store_fat_val(&mut fc, tm.dest_val, a64.X0, a64.X1)
@@ -9101,6 +9572,10 @@ fn emit_intrinsic_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodeg
                     load_fp_into(&mut fc, av, 0)
                     a64.ldr(&mut fc.buf, a64.X6, a64.SP, 8, 8, false)
                     a64.str_fp(&mut fc.buf, ak != .F32, 0, a64.X6, 0)
+                } else if acls == .Vec128 {
+                    vq := load_vec_val(&mut fc, av, 16)
+                    a64.ldr(&mut fc.buf, a64.X6, a64.SP, 8, 8, false)
+                    a64.str_q(&mut fc.buf, vq, a64.X6, 0)
                 } else if acls == .Agg {
                     a64.mov(&mut fc.buf, a64.X6, a64.X0)
                     emit_sub_imm_any(&mut fc.buf, a64.X7, a64.FP, i64(fc.plan.locs[av].spill_off))
@@ -9544,6 +10019,12 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
                 stack_off = align_up_i32(stack_off, sz)
                 arg_kind.push(7); arg_slot.push(stack_off); stack_off += sz
             }
+        } else if cls == .Vec128 {
+            if !force_stack && fp_idx < 8 { arg_kind.push(14); arg_slot.push(fp_idx); fp_idx += 1 }
+            else {
+                stack_off = align_up_i32(stack_off, 16)
+                arg_kind.push(15); arg_slot.push(stack_off); stack_off += 16
+            }
         } else if cls == .Fat {
             if !force_stack && gp_idx + 2 <= 8 { arg_kind.push(3); arg_slot.push(gp_idx); gp_idx += 2 }
             else {
@@ -9611,7 +10092,7 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
     // Populate stack overflow args first
     for ai in 0..tm.arg_len {
         k := arg_kind[ai]
-        if k != 7 && k != 8 && k != 9 && k != 12 && k != 13 { continue }
+        if k != 7 && k != 8 && k != 9 && k != 12 && k != 13 && k != 15 { continue }
         av := f.val_args[tm.arg_start + ai]
         aty := f.vals[av].ty
         soff := i64(arg_slot[ai])
@@ -9675,6 +10156,9 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
             emit_sub_imm_any(&mut fc.buf, a64.X7, a64.FP, i64(fc.plan.locs[av].spill_off))
             emit_add_imm_any(&mut fc.buf, a64.X6, a64.SP, soff)
             emit_inline_memcpy(&mut fc.buf, a64.X6, a64.X7, sz)
+        } else if k == 15 {
+            vq := load_vec_val(&mut fc, av, 16)
+            emit_str_q_off(&mut fc.buf, vq, a64.SP, soff)
         }
     }
 
@@ -9687,7 +10171,7 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
         reg := arg_slot[ai]
         if k == 1 {
             load_gp_into(&mut fc, av, reg)
-        } else if k == 2 {
+        } else if k == 2 || k == 14 {
             sl := fc.plan.locs[av]
             fp_arg_moves.push(ScalarMove {
                 src_is_reg: sl.kind == .Reg,
@@ -9695,6 +10179,7 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
                 dst_is_reg: true,
                 dst_loc: reg,
                 is_f64: sl.is_f64,
+                is_vec: k == 14,
                 done: false,
             })
         } else if k == 3 {
@@ -9718,6 +10203,7 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
                     dst_is_reg: true,
                     dst_loc: reg + hi,
                     is_f64: is64,
+                    is_vec: false,
                     done: false,
                 })
             }
@@ -9817,6 +10303,8 @@ fn emit_abi_call(shared: &IselSharedCtx, f: &ssa.SsaFunc, fc: &mut FnCodegen, tm
             store_gp_val(&mut fc, tm.dest_val, a64.X0)
         } else if dl.cls == .Fp {
             store_fp_val(&mut fc, tm.dest_val, 0)
+        } else if dl.cls == .Vec128 {
+            store_vec_val(&mut fc, tm.dest_val, 0)
         } else if dl.cls == .Fat {
             store_fat_val(&mut fc, tm.dest_val, a64.X0, a64.X1)
         } else if dl.cls == .Agg {
@@ -10008,7 +10496,7 @@ fn can_elide_leaf_frame(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, plan: &RegA
         if ploc.cls == .Gp {
             if in_gp >= 8 { return false }
             in_gp += 1
-        } else if ploc.cls == .Fp {
+        } else if ploc.cls == .Fp || ploc.cls == .Vec128 {
             if in_fp >= 8 { return false }
             in_fp += 1
         } else if ploc.cls == .Fat {
@@ -10055,6 +10543,7 @@ fn try_emit_arm64_neon_loop(
     pred_cnt: &[]i32,
 ) -> (i32, i32) {
     _ := types
+    if fc.plan.has_vec_regs { return (-1, -1) }
     plan := arm64_neon.analyze_loop(&f, h, &pred_cnt)
     if plan.kind == arm64_neon.NEON_NONE { return (-1, -1) }
 
@@ -10203,8 +10692,9 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
     for v in 0..plan.locs.len {
         lk := plan.locs[v].kind
         if lk == .Spill {
-            sz := if plan.locs[v].cls == .Fat { 16 } else { 8 }
-            cur_off = align_up_i32(cur_off + sz, 8)
+            sz := if plan.locs[v].cls == .Fat || plan.locs[v].cls == .Vec128 { 16 } else { 8 }
+            al := if plan.locs[v].cls == .Vec128 { 16 } else { 8 }
+            cur_off = align_up_i32(cur_off + sz, al)
             plan.locs[v].spill_off = cur_off
         } else if lk == .AggHome {
             vty := f.vals[v].ty
@@ -10344,23 +10834,29 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                 }
                 in_stk_off += if darwin_cb && sz > 0 { sz } else { 8 }
             }
-        } else if ploc.cls == .Fp {
+        } else if ploc.cls == .Fp || ploc.cls == .Vec128 {
             if in_fp < 8 {
                 if ploc.kind != .None {
                     fp_in_moves.push(ScalarMove {
                         src_is_reg: true, src_loc: in_fp,
                         dst_is_reg: ploc.kind == .Reg,
                         dst_loc: if ploc.kind == .Reg { ploc.reg_lo } else { ploc.spill_off },
-                        is_f64: ploc.is_f64, done: false,
+                        is_f64: ploc.is_f64, is_vec: ploc.cls == .Vec128, done: false,
                     })
                 }
                 in_fp += 1
             } else {
-                sz := if darwin_cb && !ploc.is_f64 { 4 } else { 8 }
+                sz := if ploc.cls == .Vec128 { 16 } else if darwin_cb && !ploc.is_f64 { 4 } else { 8 }
                 in_stk_off = align_up_i32(in_stk_off, sz)
                 if ploc.kind != .None {
-                    emit_ldr_fp_off(&mut fc.buf, ploc.is_f64, 16, a64.FP, i64(16 + in_stk_off))
-                    store_fp_val(&mut fc, pv, 16)
+                    if ploc.cls == .Vec128 {
+                        vd := dst_vec_reg(&fc, pv, 16)
+                        emit_ldr_q_off(&mut fc.buf, vd, a64.FP, i64(16 + in_stk_off))
+                        commit_vec_dst(&mut fc, pv, vd)
+                    } else {
+                        emit_ldr_fp_off(&mut fc.buf, ploc.is_f64, 16, a64.FP, i64(16 + in_stk_off))
+                        store_fp_val(&mut fc, pv, 16)
+                    }
                 }
                 in_stk_off += sz
             }
@@ -10646,9 +11142,51 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
             }
         }
 
+        // Check if trailing single-use no-op 64-bit Cast(s) (usize/u64 -> ptr -> *const u8) can fuse into a raw Load/Store or V128_LOAD terminator
+        mut fused_ptr_cast_ii := -1
+        mut fused_ptr_cast_ii2 := -1
+        mut fused_ptr_src_val := -1
+        if blk.term_id >= 0 && blk.inst_len > 0 && f.terms[blk.term_id].kind == .IntrinsicCall {
+            itm := &f.terms[blk.term_id]
+            is_ld := is_gp_raw_load_id(itm.callee) && itm.arg_len >= 1 && itm.dest_val >= 0 &&
+                fc.plan.locs[itm.dest_val].cls == .Gp
+            is_st := is_gp_raw_store_id(itm.callee) && itm.arg_len >= 2 &&
+                fc.plan.locs[f.val_args[itm.arg_start + 1]].cls == .Gp &&
+                f.val_args[itm.arg_start + 1] != f.val_args[itm.arg_start]
+            is_vld := itm.callee == hb.INTRINSIC_SIMD_V128_LOAD && itm.arg_len == 1 && itm.dest_val >= 0 &&
+                fc.plan.locs[itm.dest_val].cls == .Vec128
+            if is_ld || is_st || is_vld {
+                mut cur_pv := f.val_args[itm.arg_start]
+                mut scan := blk.inst_len - 1
+                while scan >= 0 && cur_pv >= 0 && cur_pv < fc.plan.val_single_use.len && fc.plan.val_single_use[cur_pv] {
+                    siid := f.block_insts[blk.inst_start + scan]
+                    sins := &f.insts[siid]
+                    if sins.kind == .Nop || skip_inst[siid] || is_remat_only_inst(&fc, &sins) {
+                        scan -= 1
+                        continue
+                    }
+                    if sins.kind == .Cast && sins.res == cur_pv &&
+                        is_noop_ptr_cast_arm64(&types, f.vals[sins.op_a].ty, sins.ty) {
+                        if fused_ptr_cast_ii < 0 {
+                            fused_ptr_cast_ii = scan
+                            fused_ptr_src_val = sins.op_a
+                            cur_pv = sins.op_a
+                            scan -= 1
+                            continue
+                        } else if fused_ptr_cast_ii2 < 0 {
+                            fused_ptr_cast_ii2 = scan
+                            fused_ptr_src_val = sins.op_a
+                        }
+                        break
+                    }
+                    break
+                }
+            }
+        }
+
         mut ii := 0
         while ii < blk.inst_len {
-            if ii == fused_cmp_ii || ii == fused_ret_load_ii { ii += 1; continue }
+            if ii == fused_cmp_ii || ii == fused_ret_load_ii || ii == fused_ptr_cast_ii || ii == fused_ptr_cast_ii2 { ii += 1; continue }
             iid := f.block_insts[blk.inst_start + ii]
             if skip_inst[iid] { ii += 1; continue }
             ins := &f.insts[iid]
@@ -11251,10 +11789,10 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                 a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
             }
         } else if tm.kind == .IntrinsicCall {
-            // Cross-block 2-block pure IntrinsicCall fusions: ubfx, tbz/tbnz, PTR_ADD+PTR_READ/WRITE
+            // Cross-block 2-block pure IntrinsicCall fusions: ubfx, tbz/tbnz, PTR_ADD+PTR_READ/WRITE, BIT_NOT+AND/OR (bic/orn), WRAPPING_ADD+[Cast]+LOAD/STORE
             mut fused_intr := false
             if tm.dest_val >= 0 && tm.dest_val < fc.plan.val_single_use.len && fc.plan.val_single_use[tm.dest_val] &&
-                tm.arg_len >= 2 && tm.target_a > 0 && tm.target_a != bb && !skipped_bb[tm.target_a] {
+                tm.arg_len >= 1 && tm.target_a > 0 && tm.target_a != bb && !skipped_bb[tm.target_a] {
                 bb2 := tm.target_a
                 b2 := f.blocks[bb2]
                 if b2.pred_len == 1 && b2.params_len == 0 && b2.term_id >= 0 {
@@ -11266,7 +11804,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                     tm2 := &f.terms[b2.term_id]
                     b2_empty := block_has_no_real_insts(&f, &fc, &skip_inst, bb2)
                     // Fusion A: INT_SHR(x, const k) -> INT_BIT_AND(t, const low_mask) => single UBFX!
-                    if !fused_intr && tm.callee == hb.INTRINSIC_INT_SHR && b2_empty &&
+                    if !fused_intr && tm.arg_len >= 2 && tm.callee == hb.INTRINSIC_INT_SHR && b2_empty &&
                         tm2.kind == .IntrinsicCall && tm2.callee == hb.INTRINSIC_INT_BIT_AND &&
                         tm2.arg_len >= 2 && tm2.dest_val >= 0 {
                         x_v := f.val_args[tm.arg_start]
@@ -11300,7 +11838,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                         }
                     }
                     // Fusion B: INT_BIT_AND(x, 1 << bit) -> Binary(EQ/NE, t, 0) + Branch => single TBZ/TBNZ!
-                    if !fused_intr && tm.callee == hb.INTRINSIC_INT_BIT_AND &&
+                    if !fused_intr && tm.arg_len >= 2 && tm.callee == hb.INTRINSIC_INT_BIT_AND &&
                         tm2.kind == .Branch && tm2.arg_len == 0 && tm2.arg2_len == 0 &&
                         tm2.cond_val >= 0 && tm2.cond_val < fc.plan.val_single_use.len && fc.plan.val_single_use[tm2.cond_val] {
                         a0 := f.val_args[tm.arg_start]
@@ -11358,7 +11896,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                         }
                     }
                     // Fusion C: PTR_ADD/OFFSET/SUB + PTR_READ/WRITE(Gp scalar) => [base, #off] or [base, idx, lsl #s]
-                    if !fused_intr && (tm.callee == hb.INTRINSIC_PTR_ADD || tm.callee == hb.INTRINSIC_PTR_OFFSET || tm.callee == hb.INTRINSIC_PTR_SUB) &&
+                    if !fused_intr && tm.arg_len >= 2 && (tm.callee == hb.INTRINSIC_PTR_ADD || tm.callee == hb.INTRINSIC_PTR_OFFSET || tm.callee == hb.INTRINSIC_PTR_SUB) &&
                         b2_empty && tm2.kind == .IntrinsicCall {
                         is_rd := (tm2.callee == hb.INTRINSIC_PTR_READ || tm2.callee == hb.INTRINSIC_PTR_READ_UNALIGNED ||
                             (tm2.callee >= hb.INTRINSIC_LOAD_U64 && tm2.callee <= hb.INTRINSIC_LOAD_PTR)) &&
@@ -11416,9 +11954,139 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                             }
                         }
                     }
+                    // Fusion D: INT_BIT_NOT(y) -> INT_BIT_AND/OR(x, ~y) => single BIC / ORN!
+                    if !fused_intr && tm.callee == hb.INTRINSIC_INT_BIT_NOT && b2_empty &&
+                        tm2.kind == .IntrinsicCall &&
+                        (tm2.callee == hb.INTRINSIC_INT_BIT_AND || tm2.callee == hb.INTRINSIC_INT_BIT_OR) &&
+                        tm2.arg_len >= 2 && tm2.dest_val >= 0 {
+                        a2_0 := f.val_args[tm2.arg_start]
+                        a2_1 := f.val_args[tm2.arg_start + 1]
+                        mut other_v := -1
+                        if a2_0 == tm.dest_val && a2_1 != tm.dest_val { other_v = a2_1 }
+                        else if a2_1 == tm.dest_val && a2_0 != tm.dest_val { other_v = a2_0 }
+                        if other_v >= 0 {
+                            d_ty := f.vals[tm.dest_val].ty
+                            d2_ty := f.vals[tm2.dest_val].ty
+                            if d_ty == d2_ty && type_size(&types, d_ty) == 8 {
+                                rx := load_gp_val(&mut fc, other_v, a64.X0)
+                                ry := load_gp_val(&mut fc, f.val_args[tm.arg_start], a64.X1)
+                                dst := dst_gp_reg(&fc, tm2.dest_val, a64.X2)
+                                if tm2.callee == hb.INTRINSIC_INT_BIT_AND {
+                                    a64.bic_reg(&mut fc.buf, true, dst, rx, ry)
+                                } else {
+                                    a64.orn_reg(&mut fc.buf, true, dst, rx, ry)
+                                }
+                                commit_gp_dst(&mut fc, tm2.dest_val, dst)
+                                skipped_bb[bb2] = true
+                                fused_intr = true
+                                if tm2.target_a >= 0 && tm2.target_a != after_bb2_rpo_bb {
+                                    a64.b(&mut fc.buf, fc.bb_labels[tm2.target_a])
+                                }
+                            }
+                        }
+                    }
+                    // Fusion E: INT_WRAPPING_ADD/SUB(base, const) + [no-op Cast(s)] + LOAD/STORE/V128_LOAD => single ldr/str/ldr_q [base, #off]!
+                    if !fused_intr && tm.arg_len >= 2 &&
+                        (tm.callee == hb.INTRINSIC_INT_WRAPPING_ADD || tm.callee == hb.INTRINSIC_INT_WRAPPING_SUB) &&
+                        type_size(&types, f.vals[tm.dest_val].ty) == 8 && tm2.kind == .IntrinsicCall &&
+                        (is_gp_raw_load_id(tm2.callee) || is_gp_raw_store_id(tm2.callee) ||
+                         (tm2.callee == hb.INTRINSIC_SIMD_V128_LOAD && tm2.arg_len == 1)) {
+                        a0 := f.val_args[tm.arg_start]
+                        a1 := f.val_args[tm.arg_start + 1]
+                        mut base_v := -1
+                        mut off_cv: i64 = 0
+                        if is_const_int(&fc, a1) {
+                            base_v = a0
+                            c := const_int_val(&fc, a1)
+                            off_cv = if tm.callee == hb.INTRINSIC_INT_WRAPPING_SUB { -c } else { c }
+                        } else if tm.callee == hb.INTRINSIC_INT_WRAPPING_ADD && is_const_int(&fc, a0) {
+                            base_v = a1
+                            off_cv = const_int_val(&fc, a0)
+                        }
+                        if base_v >= 0 && off_cv >= -2147483648 && off_cv <= 2147483647 {
+                            mut ptr_val := tm.dest_val
+                            mut ok_b2 := true
+                            for bi in 0..b2.inst_len {
+                                ciid := f.block_insts[b2.inst_start + bi]
+                                cins := &f.insts[ciid]
+                                if cins.kind == .Nop || skip_inst[ciid] || is_remat_only_inst(&fc, &cins) { continue }
+                                if cins.kind == .Cast && cins.op_a == ptr_val &&
+                                    cins.res >= 0 && cins.res < fc.plan.val_single_use.len && fc.plan.val_single_use[cins.res] &&
+                                    is_noop_ptr_cast_arm64(&types, f.vals[cins.op_a].ty, cins.ty) {
+                                    ptr_val = cins.res
+                                    continue
+                                }
+                                ok_b2 = false
+                                break
+                            }
+                            if ok_b2 {
+                                is_vld := tm2.callee == hb.INTRINSIC_SIMD_V128_LOAD && tm2.arg_len == 1 && tm2.dest_val >= 0 &&
+                                    f.val_args[tm2.arg_start] == ptr_val && fc.plan.locs[tm2.dest_val].cls == .Vec128
+                                is_rd := is_gp_raw_load_id(tm2.callee) && tm2.arg_len >= 1 && tm2.dest_val >= 0 &&
+                                    f.val_args[tm2.arg_start] == ptr_val && fc.plan.locs[tm2.dest_val].cls == .Gp
+                                is_wr := is_gp_raw_store_id(tm2.callee) && tm2.arg_len >= 2 &&
+                                    f.val_args[tm2.arg_start] == ptr_val &&
+                                    f.val_args[tm2.arg_start + 1] != ptr_val &&
+                                    f.val_args[tm2.arg_start + 1] != tm.dest_val &&
+                                    fc.plan.locs[f.val_args[tm2.arg_start + 1]].cls == .Gp
+                                if is_vld {
+                                    rp := load_gp_val(&mut fc, base_v, a64.X4)
+                                    vd := dst_vec_reg(&fc, tm2.dest_val, 16)
+                                    emit_ldr_q_off(&mut fc.buf, vd, rp, off_cv)
+                                    commit_vec_dst(&mut fc, tm2.dest_val, vd)
+                                    skipped_bb[bb2] = true
+                                    fused_intr = true
+                                    if tm2.target_a >= 0 && tm2.target_a != after_bb2_rpo_bb {
+                                        a64.b(&mut fc.buf, fc.bb_labels[tm2.target_a])
+                                    }
+                                } else if is_rd || is_wr {
+                                    val_ty := if is_rd { f.vals[tm2.dest_val].ty } else { f.vals[f.val_args[tm2.arg_start + 1]].ty }
+                                    sz := type_size(&types, val_ty)
+                                    w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+                                    rp := load_gp_val(&mut fc, base_v, a64.X4)
+                                    if is_rd {
+                                        dst := dst_gp_reg(&fc, tm2.dest_val, a64.X0)
+                                        emit_ldr_off(&mut fc.buf, dst, rp, off_cv, w, is_signed_int_ty(&types, val_ty))
+                                        commit_gp_dst(&mut fc, tm2.dest_val, dst)
+                                    } else {
+                                        rv := load_gp_val(&mut fc, f.val_args[tm2.arg_start + 1], a64.X0)
+                                        emit_str_off(&mut fc.buf, rv, rp, off_cv, w)
+                                    }
+                                    skipped_bb[bb2] = true
+                                    fused_intr = true
+                                    if tm2.target_a >= 0 && tm2.target_a != after_bb2_rpo_bb {
+                                        a64.b(&mut fc.buf, fc.bb_labels[tm2.target_a])
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if !fused_intr {
+            if !fused_intr && fused_ptr_src_val >= 0 {
+                rp := load_gp_val(&mut fc, fused_ptr_src_val, a64.X4)
+                if tm.callee == hb.INTRINSIC_SIMD_V128_LOAD {
+                    vd := dst_vec_reg(&fc, tm.dest_val, 16)
+                    a64.ldr_q(&mut fc.buf, vd, rp, 0)
+                    commit_vec_dst(&mut fc, tm.dest_val, vd)
+                } else if is_gp_raw_load_id(tm.callee) {
+                    d_ty := f.vals[tm.dest_val].ty
+                    dst := dst_gp_reg(&fc, tm.dest_val, a64.X0)
+                    sz := type_size(&types, d_ty)
+                    w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+                    emit_ldr_off(&mut fc.buf, dst, rp, 0, w, is_signed_int_ty(&types, d_ty))
+                    commit_gp_dst(&mut fc, tm.dest_val, dst)
+                } else {
+                    vv := f.val_args[tm.arg_start + 1]
+                    sz := type_size(&types, f.vals[vv].ty)
+                    w := if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+                    rv := load_gp_val(&mut fc, vv, a64.X0)
+                    emit_str_off(&mut fc.buf, rv, rp, 0, w)
+                }
+                if tm.target_a >= 0 && tm.target_a != next_rpo_bb {
+                    a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
+                }
+            } else if !fused_intr {
                 emit_intrinsic_call(&shared, &f, &mut fc, &tm)
                 if tm.target_a >= 0 && tm.target_a != next_rpo_bb {
                     a64.b(&mut fc.buf, fc.bb_labels[tm.target_a])
@@ -11732,6 +12400,8 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
                     load_gp_into(&mut fc, tm.cond_val, a64.X0)
                 } else if ret_cls == .Fp {
                     load_fp_into(&mut fc, tm.cond_val, 0)
+                } else if ret_cls == .Vec128 {
+                    load_vec_into(&mut fc, tm.cond_val, 0)
                 } else if ret_cls == .Fat {
                     load_fat_into(&mut fc, tm.cond_val, a64.X0, a64.X1)
                 } else if ret_cls == .Agg {

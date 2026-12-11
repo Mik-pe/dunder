@@ -291,7 +291,7 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | `std.signal` | Portable signal handling for services (`Signal`: `Int`, `Pipe`, `Term`; `ignore_sigpipe`/`restore_sigpipe`, `install_shutdown_handler`, `shutdown_fd`, `shutdown_requested`, `take_shutdown_signal`, `SignalWatcher`). |
 | `std.sync` | Thread-safe coordination primitives backed by lock-free `SyncSlab` + OS futexes: bounded channels (`channel<T>`, `Sender<T>`, `Receiver<T>`, `TryRecv<T>`, `SendResult<T>`, `Select2<A, B>`, `select2`, `select2_cancel`, `select_ready`, `select_ready_cancel`), `Mutex<T>` / `@resource(dispose) MutexGuard<T>`, `Condvar`, updatable frozen snapshots (`Published<T>`, `ReadGuard<T>`), `Semaphore`/`SemaphorePermit`, `CancelToken` (connected to `std.signal`), `AtomicI64`, `AtomicU32`, `AtomicBool`, and one-time initialization (`Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, plus zero-allocation `StaticOnce`, `StaticOnceU64`, `StaticOncePtr`). |
 | `std.thread` | OS thread creation and control (`spawn_raw`, `@resource(dispose) ThreadHandle` with `join`/`detach`, `yield_now`, `sleep_ms`, `sleep_us`, `current_id`, `available_parallelism`). |
-| `std.simd` | 16-byte-aligned 128-bit SIMD vector types (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) lowering to ARM64 NEON / x86-64 SSE with scalar fallbacks on Wasm and Xtensa. |
+| `std.simd` | `@repr(C, align(16), simd)` register-resident 128-bit SIMD vector types (`V128`, `F32x4`, `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) allocated directly in ARM64 NEON `Q` registers (`q0..q7` ABI, `v19..v31` live) and x86-64 SSE, with scalar fallbacks on Wasm and Xtensa. |
 | `std.sparse` | Data-oriented sparse containers: `SparseSet<T: Storable>` (O(1) insert/replace/swap-remove with contiguous `ids()`/`values()`, `at`/`at_mut`, `get`/`get_mut`, `for_each`/`for_each_mut`, `reserve`, `clear`) and `BitSet` (packed `[]u64` words with `set`/`clear_bit`/`test`/`toggle`, `count_ones`, `next_set` word-skipping scans, `union_with`/`intersect_with`/`difference_with`, `Default`, `Eq`, `Sendable`, `Sync`). |
 | `std.vm` | Virtual memory allocation, page protection (`Prot`), and JIT W^X helpers (`alloc_rw`, `alloc_jit`, `protect`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`, `jit_write_enable`, `icache_invalidate`, `page_size`). |
 | `std.base64` | RFC 4648 Base64 and URL-safe Base64 (`encode`, `encode_no_pad`, `encode_url`, `encode_url_no_pad`, `decode`, `decode_url`, `DecodeResult`) with strict checks for padding and trailing bits. |
@@ -668,11 +668,13 @@ array element. The loop can write through the borrow and use `break` or
 
 ## Low-level system modules
 
-- **`std.simd`**: 16-byte-aligned 128-bit vectors (`V128`, `F32x4`,
+- **`std.simd`**: `@repr(C, align(16), simd)` register-resident 128-bit vectors (`V128`, `F32x4`,
   `F64x2`, `I32x4`, `U32x4`, `U16x8`, `U8x16`) with arithmetic, FMA,
   square root, min/max, `round_to_f32()`, byte swaps, saturating byte operations,
-  and `swizzle` (hardware NEON on ARM64, SSE on x86-64, scalar fallback on Wasm
-  and Xtensa).
+  `swizzle`, `load_unaligned`/`store_unaligned`, and `U8x16` search primitives
+  (`eq`, `gt`, bitwise ops, `any_nonzero`, `movemask`) allocated in hardware
+  NEON `Q` registers on ARM64, SSE on x86-64, and scalar fallback on Wasm and
+  Xtensa.
 - **`std.vm`**: virtual memory and JIT memory management (`Prot`, `alloc_rw`,
   `alloc_jit`, `protect`, `protect_rw`, `protect_rx`, `protect_rwx`, `free`,
   `jit_write_enable`, `icache_invalidate`, `page_size`).

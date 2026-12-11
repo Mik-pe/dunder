@@ -1,5 +1,51 @@
 # Distributing Dunder
 
+## Dunder 2.5
+
+### 2.5.0
+
+`2.5.0` adds first-class **register-resident 128-bit SIMD** (`@repr(simd)` +
+`REPR_VEC128` NEON `Q`-register allocation and AAPCS64 `q0..q7` ABI), expands
+`std.simd` to value-based register-to-register intrinsics with `U8x16` search
+primitives, and introduces zero-compile-overhead ARM64 codegen optimizations
+while maintaining full self-host compilation speed (~255 ms on ~170k LOC):
+
+- **First-class 128-bit SIMD register allocation & `@repr(simd)` (`hir_*.ddr`, `ssa_opt.ddr`, `regalloc.ddr`, `arm64_enc.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`)**:
+  - Added `@repr(..., simd)` (`TF_SIMD128`) for 16-byte-aligned 128-bit SIMD
+    struct types, promoted to SSA values by `mem2reg` on ARM64 with zero
+    stack slots or redundant copies.
+  - Added the `REPR_VEC128` register class (`LOC_VEC_REG` / `LOC_VEC_SPILL`) to
+    linear-scan register allocation with 13 dedicated 128-bit ARM64 NEON `Q`
+    registers (`v19..v31`; `v16..v18` reserved as scratch), full AAPCS64
+    `q0..q7` parameter passing, 16-byte-aligned stack overflow arguments, `q0`
+    return values, 16-byte call-crossing spills, parallel edge copies, and full
+    support in `Select`, `[]T`, `Option<T>`, `Result<T, E>`, `Closure`, and
+    `task scope`.
+  - Added ARM64 NEON `dup.{16b,8h,4s,2d}` register-splat encodings and value-based
+    SIMD intrinsics (`__simd_v128_zero`, `__simd_*_splat`, `__simd_v128_store`,
+    `__simd_v128_bitcast`, plus value-mode overloads for all arithmetic, FMA,
+    bitwise, comparison, swizzle, and search intrinsics) with full x86-64 SSE
+    and Wasm/Xtensa compatibility.
+- **Value-based `std.simd` & `U8x16` search primitives (`stdlib/simd.ddr`)**:
+  - Marked all 7 `std.simd` vector types (`V128`, `F32x4`, `F64x2`, `I32x4`,
+    `U32x4`, `U16x8`, `U8x16`) as `@repr(C, align(16), simd)` and lowered all
+    operations to direct value-based register-to-register NEON/SSE instructions.
+  - Added `load_unaligned`, `store_unaligned`, `to_v128`/`from_v128`, `zero`,
+    and `splat` across vector types, plus `U8x16` byte-scanning primitives
+    (`eq`, `gt`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `any_nonzero`,
+    `movemask`) achieving ~59 GB/s in pure-Dunder 32-byte/iteration NEON loops
+    on Apple Silicon.
+- **Zero-compile-overhead ARM64 codegen optimizations (`arm64_enc.ddr`, `arm64_isel.ddr`, `regalloc.ddr`, `ssa_opt.ddr`)**:
+  - Added ARM64 64-bit logical bitmask immediate encoding (`and`/`orr`/`eor`
+    with repeating bitmasks), `bic`/`orn` instruction fusion (Fusion D),
+    cross-block `[base, #offset]` addressing fusion including scaled 16-byte
+    `ldr q`/`str q` loads/stores (Fusion E), chained no-op pointer-cast fusion,
+    loop-hoisted 64-bit integer constants kept in registers across `ADD`/`SUB`,
+    and `u8`/`u16` range-based bounds-check elimination.
+  - Preserved zero compile-time regression on non-SIMD code via `any_vec`
+    fast-path guards and `REPR_GP`-first hot-path dispatch (~255 ms full
+    self-host native build vs ~256 ms in `2.4.0`).
+
 ## Dunder 2.4
 
 ### 2.4.0
