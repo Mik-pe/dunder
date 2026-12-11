@@ -1,4 +1,4 @@
-# Dunder Standard Library, Prelude & `sys` Reference (2.5.0)
+# Dunder Standard Library, Prelude & `sys` Reference (2.5.1)
 
 ## Prelude (available everywhere without `import`)
 

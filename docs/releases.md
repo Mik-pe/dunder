@@ -2,6 +2,47 @@
 
 ## Dunder 2.5
 
+### 2.5.1
+
+`2.5.1` replaces the legacy general-heap bump rewind used by lexical `region`
+blocks with **isolated dynamic-hybrid scratch regions** across all targets
+(ARM64, x86-64 Linux/Windows, Wasm32/WASI, and Xtensa), fixes `@no_alloc` and
+native/WASI trap parity gaps, and expands coverage-guided differential fuzzing
+with zero compile-time regression:
+
+- **Dynamic-hybrid lexical scratch regions (`ssa_runtime.ddr`, `ssa_expand.ddr`, `ssa_ir.ddr`, `hir_resolve.ddr`, `mir_build.ddr`)**:
+  - `region scratch { ... }` (uncapped) dynamically grows via isolated scratch
+    chunks (4 KiB initial / 16 KiB growth chunks hitting the per-thread
+    freelist, or dedicated `mmap`/`munmap` for oversized single allocations)
+    and frees all chunks on block exit, `return`, `break`, or `continue`.
+  - `region scratch(byte_count) { ... }` (capped) enforces `byte_count` as a
+    strict byte budget and traps with status `109` on negative capacity,
+    negative allocation count, `count * stride` overflow (`> 1 GiB`), or
+    exceeding the remaining byte budget (`region r(0)` allows `r.alloc(0)` and
+    traps `109` on non-empty allocations).
+  - Decoupled region lifetimes from the general heap (`X19`/`X20` on ARM64,
+    `R15` on Win64, `$hp` on Wasm), eliminating use-after-rewind corruption of
+    escaped heap clones/strings and fixing large-`mmap` / Linux x86-64 scratch
+    leaks.
+  - Fixed nested cross-region handle attribution in `mir_build.ddr` (so
+    `outer.alloc(...)` inside an inner region charges `outer`'s budget and
+    lifetime) and removed the spurious 0-length `.Slice` guard allocation.
+  - Kept `mut a: []T = scratch.alloc(n)` typed as a zero-copy `RegionSlice<T>`
+    in `hir_expr.ddr`/`hir_subst.ddr` (avoiding redundant array headers/copies
+    across backends while preserving `view_copy` escape checks).
+- **`@no_alloc` & native/WASI trap parity (`hir_lower.ddr`, `wasm_isel.ddr`)**:
+  - Rejected `region` blocks inside `@no_alloc` functions with `E5005`.
+  - Updated Wasm `emit_rt_alloc_body` and `arr.reserve` to invoke
+    `fn_rt_trap(109)` and `TaskScopeEnter` to validate `cap >= 1` (`112`) for
+    consistent exit codes between native and `wasm32-wasi`.
+- **Verification & fuzzing (`tests/suites/test_regions.ddr`, `tools/fuzz/gen.ddr`, `tools/fuzz/corpus.ddr`)**:
+  - Added end-to-end native (`--mir=on`/`--mir=off`, `--verify-ssa`) and live
+    WASI contract tests plus coverage-guided grammar/differential fuzzing for
+    capped/uncapped/nested regions, escaped heap clones, bounded allocators,
+    and trap modes `13..19`.
+  - Zero compile-time regression on `selfhost/main.ddr` (once-per-program
+    `__RegionState` lookup and demand-driven runtime synthesis).
+
 ### 2.5.0
 
 `2.5.0` adds first-class **register-resident 128-bit SIMD** (`@repr(simd)` +
