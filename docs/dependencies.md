@@ -253,6 +253,46 @@ dunder update --workspace
 dunder clean
 ```
 
+## Named binaries (`[bins]`)
+
+A package that provides multiple CLI tools or executables—or a binary-suite
+package without a primary library/program `root`—declares named entry points
+under `[bins]` in `dunder.toml`:
+
+```toml
+name = "repo-tools"
+version = "0.1.0"
+default_bin = "check"
+test_root = "tests/suite.ddr"
+
+[bins]
+check = "src/check.ddr"
+fmt-all = "src/fmt_all.ddr"
+```
+
+- **Optional `root`:** When `[bins]` contains at least one entry, top-level
+  `root` may be omitted (`dunder build` and `dunder check` operate on all
+  declared `[bins]`, and a library `root` alongside `[bins]` is type- and
+  borrow-checked during `dunder build` while each `[bins]` entry produces an
+  executable). Note that packages imported as `[dependencies]` must still
+  declare `root`.
+- **Listing and selecting:** Run `dunder --list-bins` to print sorted binary
+  names from the nearest manifest (or across all members of a virtual
+  workspace). Pass `--bin <name>` (or `--bin=<name>`) to `dunder build`,
+  `dunder run`, `dunder check`, or `dunder install`.
+- **Running and installing:** Set `default_bin = "<name>"` to pick the binary
+  for bare `dunder run` or `dunder install` (when `default_bin` is omitted and
+  there is a single `[bins]` entry without `root`, that entry is chosen
+  automatically; otherwise `--bin <name>` is required).
+- **Output paths:** Without `-o`, each binary is written to
+  `build/<target>/<name>` (or `<workspace>/build/<target>/<name>` inside a
+  workspace, with `.wasm`/`.exe`/`.app` applied as usual), never under
+  `examples/`.
+- **Workspace `--bin` resolution:** From a virtual workspace root, `dunder run
+  --bin <name>` (as well as `build`, `check`, and `install`) automatically
+  resolves the member declaring `<name>` when unique, or prompts for
+  `-p <package>` if multiple members declare the same binary name.
+
 ## Runnable examples
 
 Run `dunder --list-examples` to display one name per line. The command starts

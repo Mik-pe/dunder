@@ -1,4 +1,4 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.5.1)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.6.0)
 
 ## Project manifest (`dunder.toml`)
 
@@ -6,12 +6,17 @@
 name = "myapp"
 version = "0.1.0"
 kind = "bin"                    # "bin" (default) | "staticlib" | "dylib"
-root = "src/main.ddr"
+root = "src/main.ddr"           # optional when [bins] is non-empty
+default_bin = "myapp"           # default binary for bare `dunder run` / `install`
 test_root = "tests/suite.ddr"
 
 [dependencies]
 utils = { path = "../utils", capabilities = ["filesystem"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.5.1", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.6.0", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+
+[bins]
+myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`
+worker = "src/worker.ddr"
 
 [examples]
 demo = "examples/demo.ddr"      # `dunder run --example demo -- arg1 arg2`
@@ -53,14 +58,14 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 
 ## CLI commands & flags
 
-- **Check**: `dunder check [file.ddr | --example name] [--workspace | -p <pkg>] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--profile-compiler] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
+- **Check**: `dunder check [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--profile-compiler] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`), omitting `<stdlib/*>` bindings by default (`--include-stdlib` opts in; `--diagnostics-only` emits only diagnostics and status).
   - `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase timings and top-20 per-function SSA timings/code sizes on stderr.
 - **Test**: `dunder test [file.ddr | --all [dir]] [--workspace | -p <pkg>] [-f|--filter <pat>] [--affected] [--isolate] [--verify-ssa] [--fuzz-cov] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
 - **Build & run**:
-  - `dunder build [file.ddr | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
-  - `dunder run [file.ddr | --example name] [-p <pkg>] [options] [-- program-args...]`
-  - `dunder install [file.ddr | --example name] [--dir D | --prefix D] [-L|--lib-dir D] [--link P] [--no-stage]`
+  - `dunder build [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
+  - `dunder run [file.ddr | --bin name | --example name] [-p <pkg>] [options] [-- program-args...]`
+  - `dunder install [file.ddr | --bin name | --example name] [--dir D | --prefix D] [-L|--lib-dir D] [--link P] [--no-stage]`
 - **Project & tools**:
   - `dunder init [name] [--lib]`
   - `dunder fmt [--check | --stdout] [--workspace | -p <pkg>] [path...]`
@@ -73,6 +78,7 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 - **Discovery & help**:
   - `dunder --version`
   - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, `esp32`)
+  - `dunder --list-bins`
   - `dunder --list-examples`
   - `dunder explain <CODE>` / `dunder explain --list`
   - `dunder --skill [topic | --list | --all | --write [dir]]`

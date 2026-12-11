@@ -1,5 +1,30 @@
 # Distributing Dunder
 
+## Dunder 2.6
+
+### 2.6.0
+
+`2.6.0` adds first-class **named binaries (`[bins]` & `default_bin`)** to
+`dunder.toml` and the CLI (`--bin`, `--list-bins`) with multi-binary builds,
+checks, and virtual workspace `--bin` resolution, alongside compiler SIMD,
+ABI, and `task scope` correctness fixes:
+
+- **Named binaries in `dunder.toml`, CLI, LSP & shell completion (`manifest.ddr`, `cli.ddr`, `driver.ddr`, `dependencies.ddr`, `lsp.ddr`, `shim.ddr`, `tests/suites/test_bins.ddr`)**:
+  - Added `[bins]` table and top-level `default_bin` to `dunder.toml`, making
+    `root` optional when `[bins]` is non-empty (dependencies imported via
+    `[dependencies]` still require `root`).
+  - Added `--bin <name>` / `--bin=<name>` to `build`, `run`, `check`, and
+    `install`, plus top-level `dunder --list-bins` and zsh tab completion in
+    `dunder shim zsh`.
+  - Updated `dunder build` and `dunder check` (including `--tests` and
+    `--workspace`) to build/check every entry in `[bins]` (plus `root`,
+    allowing source-only library `root`s alongside `[bins]`) into
+    `build/<target>/<name>`, and enabled `dunder run/build/check/install --bin
+    <name>` directly from virtual `[workspace]` roots.
+- **SIMD, ABI, `task scope` & fuzzing fixes (`arm64_isel.ddr`, `x86_isel.ddr`, `regalloc.ddr`, `stdlib/simd.ddr`, `tools/fuzz/`)**:
+  - Fixed four fuzz-discovered SIMD, ABI, and `task scope` bugs and expanded
+    coverage-guided fuzzer grammar and differential targets.
+
 ## Dunder 2.5
 
 ### 2.5.1
