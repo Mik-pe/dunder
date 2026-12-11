@@ -153,6 +153,35 @@ pub fn is_sret_return(types: &ht.SealedTypeTable, ret_ty: i32, is_win64: bool) -
     classify_repr(&types, ret_ty, is_win64) == REPR_MEM
 }
 
+// Calling-convention class of a task worker argument after spawn coercions: auto-borrowed values become
+// pointers (REPR_GP), and arrays/strings or references to fat views become fat (ptr, len) pairs.
+fn spawn_arg_class(types: &ht.SealedTypeTable, fn_pstart: i32, fn_pcnt: i32, p_idx: i32, aty: i32, is_win64: bool) -> i32 {
+    ak := types.entries[aty].kind
+    if fn_pstart >= 0 && p_idx < fn_pcnt {
+        pty := types.params[fn_pstart + p_idx].ty
+        if pty >= 0 && pty < types.entries.len {
+            pk := types.entries[pty].kind
+            in_ak := if ak == .Ref || ak == .MutRef { types.entries[types.entries[aty].inner_a].kind } else { .Error }
+            if (pk == .Ref || pk == .MutRef) && ak != .Ref && ak != .MutRef &&
+                ak != .Array && ak != .String && ht.find_map_inst(&types, aty) < 0 {
+                return REPR_GP
+            }
+            if (pk == .FatSlice || pk == .RegionSlice) &&
+                (ak == .Array || in_ak == .Array || in_ak == .FatSlice || in_ak == .RegionSlice) {
+                return REPR_PAIR
+            }
+            if pk == .FatStr && (ak == .String || in_ak == .String || in_ak == .FatStr) { return REPR_PAIR }
+        }
+    }
+    classify_repr(&types, aty, is_win64)
+}
+
+// Loads the destination base for a spawned worker argument into SCRATCH_A: the TaskNode, or its stack-args buffer.
+fn emit_spawn_arg_base(b: &mut x64.X86Buf, loc_off: i32, to_stack: bool) {
+    x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
+    if to_stack { x64.mov_load(&mut b, SCRATCH_A, SCRATCH_A, 200, 8, false) }
+}
+
 fn is_f64_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
     ty >= 0 && ty < types.entries.len && types.entries[ty].kind == .F64
 }
@@ -3759,9 +3788,9 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
         x64.test_rr(&mut pt, true, x64.RBX, x64.RBX)
         _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
-        x64.mov_load(&mut pt, x64.R14, x64.R12, 136, 8, false) // ws_arg_idx
-        x64.cmp_ri(&mut pt, true, x64.R14, 0)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_L, pt_nows)
+        x64.mov_load(&mut pt, x64.R14, x64.R12, 136, 8, false) // ws_arg_idx (-1 none, >= 0 GP slot, <= -2 stack word)
+        x64.cmp_ri(&mut pt, true, x64.R14, -1)
+        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
         x64.mov_load(&mut pt, x64.R8, x64.RBX, 32, 8, false)   // ws_slots
         x64.mov_load(&mut pt, x64.R9, x64.RBX, 40, 8, false)   // ws_count
         x64.test_rr(&mut pt, true, x64.R8, x64.R8)
@@ -3816,7 +3845,17 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         // Acquired slot rdi!
         x64.mov_rr(&mut pt, true, x64.R13, x64.RDI)
         x64.mov_load(&mut pt, SCRATCH_A, x64.RDI, 8, 8, false) // ws_ptr
+        pt_ws_stk := x64.label(&mut pt)
+        x64.cmp_ri(&mut pt, true, x64.R14, 0)
+        _ := x64.jcc_lbl(&mut pt, x64.CC_L, pt_ws_stk)
         x64.mov_store_sib(&mut pt, x64.R12, x64.R14, 8, 24, SCRATCH_A, 8)
+        _ := x64.jmp_lbl(&mut pt, pt_nows)
+        // Workspace pointer overflowed the GP argument registers: store it into stack word (-2 - idx)
+        x64.mark(&mut pt, pt_ws_stk)
+        x64.mov_imm(&mut pt, true, SCRATCH_B, -2)
+        x64.sub_rr(&mut pt, true, SCRATCH_B, x64.R14)
+        x64.mov_load(&mut pt, x64.RDI, x64.R12, 200, 8, false) // stack_args_ptr
+        x64.mov_store_sib(&mut pt, x64.RDI, SCRATCH_B, 8, 0, SCRATCH_A, 8)
         _ := x64.jmp_lbl(&mut pt, pt_nows)
         x64.mark(&mut pt, pt_next)
         x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
@@ -3841,11 +3880,15 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
         x64.add_ri(&mut pt, true, x64.RDX, 8)
         _ := x64.jmp_lbl(&mut pt, pt_stklp)
         x64.mark(&mut pt, pt_nostk)
-        // Load FP args xmm0..xmm3 from [node + 160..184]
+        // Load FP args xmm0..xmm3 from [node + 160..184] and xmm4..xmm7 from [node + 224..248]
         x64.movs_load(&mut pt, true, x64.XMM0, x64.R12, 160)
         x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 168)
         x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 176)
         x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 184)
+        x64.movs_load(&mut pt, true, x64.XMM4, x64.R12, 224)
+        x64.movs_load(&mut pt, true, x64.XMM5, x64.R12, 232)
+        x64.movs_load(&mut pt, true, x64.XMM6, x64.R12, 240)
+        x64.movs_load(&mut pt, true, x64.XMM7, x64.R12, 248)
         // Check sret_buf ([node + 104]): on SysV x86_64, sret shifts GP args by 1!
         x64.mov_load(&mut pt, x64.RAX, x64.R12, 104, 8, false)
         pt_no_sret := x64.label(&mut pt)
@@ -11896,14 +11939,14 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
         // + 16B locals [rsp+48]=node, [rsp+56]=tmp => 64B (16B aligned).
         loc_off := if ctx.is_win64 { 48 } else { 0 }
         frame_pad := if ctx.is_win64 { 64 } else { 16 }
-        // Allocate 224-byte TaskNode ([200]=stack_args_ptr, [208]=stack_args_bytes)
-        x64.mov_imm(&mut b, true, ta0, 224)
+        // Allocate 256-byte TaskNode ([200]=stack_args_ptr, [208]=stack_args_bytes, [224..255]=SysV xmm4..xmm7 args)
+        x64.mov_imm(&mut b, true, ta0, 256)
         ac_n := x64.call_lbl(&mut b, -1)
         relocs.push(PendingReloc { local_off: ac_n, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
         x64.sub_ri(&mut b, true, x64.RSP, i64(frame_pad))
         x64.mov_store(&mut b, x64.RSP, loc_off, x64.RAX, 8) // [rsp+loc_off] = node
         x64.mov_rr(&mut b, true, ta0, x64.RAX)
-        x64.mov_imm(&mut b, true, ta1, 224)
+        x64.mov_imm(&mut b, true, ta1, 256)
         zc_n := x64.call_lbl(&mut b, -1)
         relocs.push(PendingReloc { local_off: zc_n, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_ZERO]), addend: 0 })
         x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false) // node
@@ -11922,30 +11965,40 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
         x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
         x64.mov_store(&mut b, SCRATCH_A, 16, SCRATCH_B, 8)
 
-        // Pre-compute SysV stack-passed REPR_MEM total bytes (on Win64, REPR_MEM args are heap-boxed in unified slots)
+        // SysV argument placement mirrors a direct call: GP args fill rdi..r9 (rsi..r9 after an sret pointer),
+        // FP args fill xmm0..xmm7, a pair that no longer fits goes to the stack whole, and REPR_MEM always
+        // goes to the stack. Stack words keep argument order in the stack_args_ptr buffer.
+        mut spawn_sret := false
+        if fn_ty >= 0 && fn_ty < types.entries.len &&
+            (types.entries[fn_ty].kind == .FnPtr || types.entries[fn_ty].kind == .ClosureEnv) {
+            spawn_sret = is_sret_return(&types, ht.callable_ret(&types, fn_ty), ctx.is_win64)
+        } else if tm.dest_val >= 0 {
+            t_ty0 := f.vals[tm.dest_val].ty
+            if types.entries[t_ty0].kind == .Task { spawn_sret = is_sret_return(&types, types.entries[t_ty0].inner_a, ctx.is_win64) }
+        }
+        sret_gp := if !ctx.is_win64 && spawn_sret { 1 } else { 0 }
+        gp_limit := x64.SYSV_GP_ARG_COUNT - sret_gp
         mut total_stk_bytes := 0
+        mut extras_stk_off := 0
         if !ctx.is_win64 {
+            mut sim_gp := 0
+            mut sim_fp := 0
             for ai in 2..a_len {
-                av := f.val_args[a_start + ai]
-                aty := f.vals[av].ty
-                ak := types.entries[aty].kind
-                arepr := classify_repr(&types, aty, ctx.is_win64)
-                p_idx := ai - 2
-                mut want_ref := false
-                if fn_pstart >= 0 && p_idx < fn_pcnt {
-                    pty := types.params[fn_pstart + p_idx].ty
-                    if pty >= 0 && pty < types.entries.len {
-                        pk := types.entries[pty].kind
-                        if (pk == .Ref || pk == .MutRef) && ak != .Ref && ak != .MutRef &&
-                            ak != .Array && ak != .String && ht.find_map_inst(&types, aty) < 0 {
-                            want_ref = true
-                        }
-                    }
-                }
-                if !want_ref && arepr == REPR_MEM {
+                aty := f.vals[f.val_args[a_start + ai]].ty
+                cls := spawn_arg_class(&types, fn_pstart, fn_pcnt, ai - 2, aty, false)
+                if cls == REPR_FP {
+                    if sim_fp < x64.SYSV_XMM_ARG_COUNT { sim_fp += 1 } else { total_stk_bytes += 8 }
+                } else if cls == REPR_PAIR {
+                    if sim_gp + 2 <= gp_limit { sim_gp += 2 } else { total_stk_bytes += 16 }
+                } else if cls == REPR_MEM {
                     total_stk_bytes += align_up_i32(types.entries[aty].size, 8)
+                } else if cls == REPR_GP {
+                    if sim_gp < gp_limit { sim_gp += 1 } else { total_stk_bytes += 8 }
                 }
             }
+            // Reserve two trailing words for workspace/shared pointers that may overflow the GP registers.
+            extras_stk_off = total_stk_bytes
+            if sim_gp + 2 > gp_limit { total_stk_bytes += 16 }
             if total_stk_bytes > 0 {
                 aligned_stk := align_up_i32(total_stk_bytes, 16)
                 x64.mov_imm(&mut b, true, ta0, i64(aligned_stk))
@@ -11958,7 +12011,9 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             }
         }
 
-        // Store explicit worker args into [node + 24 + w_slot*8] (GP/Win64 unified), [node + 160 + fp_slot*8] (SysV FP), or stack_args_ptr (SysV REPR_MEM)
+        // Store explicit worker args. Win64: unified slots [node + 24 + w_slot*8] (REPR_MEM heap-boxed).
+        // SysV: GP register slots [node + 24 + w_slot*8], XMM slots [node + 160 + i*8] (xmm0..3) and
+        // [node + 224 + (i-4)*8] (xmm4..7), and every overflowing or REPR_MEM arg into stack_args_ptr.
         mut w_slot := 0
         mut fp_slot := 0
         mut stk_off := 0
@@ -11967,7 +12022,7 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             aty := f.vals[av].ty
             ak := types.entries[aty].kind
             arepr := classify_repr(&types, aty, ctx.is_win64)
-            if (ctx.is_win64 || arepr != REPR_FP) && w_slot >= 8 { continue }
+            if ctx.is_win64 && w_slot >= 8 { continue }
             p_idx := ai - 2
             mut param_is_move := false
             mut want_ref := false
@@ -12000,23 +12055,27 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
                     }
                 }
             }
+            cls := spawn_arg_class(&types, fn_pstart, fn_pcnt, p_idx, aty, ctx.is_win64)
+            to_stack := !ctx.is_win64 && ((cls == REPR_GP && w_slot >= gp_limit) ||
+                (cls == REPR_PAIR && w_slot + 2 > gp_limit) || (cls == REPR_FP && fp_slot >= x64.SYSV_XMM_ARG_COUNT))
+            dst_off := if to_stack { stk_off } else { 24 + w_slot * 8 }
+            words := if cls == REPR_PAIR { 2 } else { 1 }
+            pair_hi := !ctx.is_win64 || w_slot + 1 < 8
             if want_fat_from_arr || want_fat_from_str {
                 // x86_isel Array & String: ptr points to data[0], [ptr - 8] == len
                 _ := load_gp_val_into(&mut b, &ra, av, x64.RAX)
                 if want_fat_deref { x64.mov_load(&mut b, x64.RAX, x64.RAX, 0, 8, false) }
                 x64.mov_load(&mut b, SCRATCH_B, x64.RAX, -8, 8, false)
-                x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-                x64.mov_store(&mut b, SCRATCH_A, 24 + w_slot * 8, x64.RAX, 8)
-                if w_slot + 1 < 8 { x64.mov_store(&mut b, SCRATCH_A, 24 + (w_slot + 1) * 8, SCRATCH_B, 8) }
-                w_slot += 2
+                emit_spawn_arg_base(&mut b, loc_off, to_stack)
+                x64.mov_store(&mut b, SCRATCH_A, dst_off, x64.RAX, 8)
+                if pair_hi { x64.mov_store(&mut b, SCRATCH_A, dst_off + 8, SCRATCH_B, 8) }
             } else if want_fat_from_ref_fat {
                 _ := load_gp_val_into(&mut b, &ra, av, SCRATCH_A)
                 x64.mov_load(&mut b, x64.RAX, SCRATCH_A, 0, 8, false)
                 x64.mov_load(&mut b, SCRATCH_B, SCRATCH_A, 8, 8, false)
-                x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-                x64.mov_store(&mut b, SCRATCH_A, 24 + w_slot * 8, x64.RAX, 8)
-                if w_slot + 1 < 8 { x64.mov_store(&mut b, SCRATCH_A, 24 + (w_slot + 1) * 8, SCRATCH_B, 8) }
-                w_slot += 2
+                emit_spawn_arg_base(&mut b, loc_off, to_stack)
+                x64.mov_store(&mut b, SCRATCH_A, dst_off, x64.RAX, 8)
+                if pair_hi { x64.mov_store(&mut b, SCRATCH_A, dst_off + 8, SCRATCH_B, 8) }
             } else if want_ref {
                 asz := types.entries[aty].size
                 alloc_sz := if asz > 0 { align_up_i32(asz, 8) } else { 8 }
@@ -12045,20 +12104,17 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
                     mc_b := x64.call_lbl(&mut b, -1)
                     relocs.push(PendingReloc { local_off: mc_b, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_COPY]), addend: 0 })
                 }
-                x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
                 x64.mov_load(&mut b, SCRATCH_B, x64.RSP, loc_off + 8, 8, false)
-                x64.mov_store(&mut b, SCRATCH_A, 24 + w_slot * 8, SCRATCH_B, 8)
-                w_slot += 1
+                emit_spawn_arg_base(&mut b, loc_off, to_stack)
+                x64.mov_store(&mut b, SCRATCH_A, dst_off, SCRATCH_B, 8)
             } else if arepr == REPR_FP {
-                if ctx.is_win64 {
-                    _ := load_fp_val_into(&mut b, &ra, av, is_f64_ty(&types, aty), FP_SCRATCH_A)
-                    x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-                    x64.movs_store(&mut b, true, SCRATCH_A, 24 + w_slot * 8, FP_SCRATCH_A)
-                    w_slot += 1
-                } else if fp_slot < 4 {
-                    _ := load_fp_val_into(&mut b, &ra, av, is_f64_ty(&types, aty), FP_SCRATCH_A)
-                    x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-                    x64.movs_store(&mut b, true, SCRATCH_A, 160 + fp_slot * 8, FP_SCRATCH_A)
+                _ := load_fp_val_into(&mut b, &ra, av, is_f64_ty(&types, aty), FP_SCRATCH_A)
+                emit_spawn_arg_base(&mut b, loc_off, to_stack)
+                if ctx.is_win64 || to_stack {
+                    x64.movs_store(&mut b, true, SCRATCH_A, dst_off, FP_SCRATCH_A)
+                } else {
+                    fp_off := if fp_slot < 4 { 160 + fp_slot * 8 } else { 224 + (fp_slot - 4) * 8 }
+                    x64.movs_store(&mut b, true, SCRATCH_A, fp_off, FP_SCRATCH_A)
                     fp_slot += 1
                 }
             } else if arepr == REPR_GP {
@@ -12070,9 +12126,8 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
                     relocs.push(PendingReloc { local_off: cl_c, kind: .X86Rel32, target: .Runtime(ctx.clone_syms[aty]), addend: 0 })
                     x64.mov_load(&mut b, SCRATCH_B, x64.RSP, loc_off + 8, 8, false)
                 }
-                x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-                x64.mov_store(&mut b, SCRATCH_A, 24 + w_slot * 8, SCRATCH_B, 8)
-                w_slot += 1
+                emit_spawn_arg_base(&mut b, loc_off, to_stack)
+                x64.mov_store(&mut b, SCRATCH_A, dst_off, SCRATCH_B, 8)
             } else if arepr == REPR_PAIR {
                 load_pair_halves(&mut b, &ra, av, x64.RAX, SCRATCH_B)
                 if !param_is_move && aty >= 0 && aty < ctx.clone_syms.len && ctx.clone_syms[aty] >= 0 {
@@ -12088,10 +12143,9 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
                     x64.mov_load(&mut b, SCRATCH_B, x64.RSP, p_off + 8, 8, false)
                     x64.add_ri(&mut b, true, x64.RSP, i64(p_pad))
                 }
-                x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-                x64.mov_store(&mut b, SCRATCH_A, 24 + w_slot * 8, x64.RAX, 8)
-                if w_slot + 1 < 8 { x64.mov_store(&mut b, SCRATCH_A, 24 + (w_slot + 1) * 8, SCRATCH_B, 8) }
-                w_slot += 2
+                emit_spawn_arg_base(&mut b, loc_off, to_stack)
+                x64.mov_store(&mut b, SCRATCH_A, dst_off, x64.RAX, 8)
+                if pair_hi { x64.mov_store(&mut b, SCRATCH_A, dst_off + 8, SCRATCH_B, 8) }
             } else if arepr == REPR_MEM {
                 asz := types.entries[aty].size
                 if ctx.is_win64 {
@@ -12130,7 +12184,12 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
                     }
                     stk_off += align_up_i32(asz, 8)
                 }
+                continue
+            } else {
+                continue
             }
+            if cls == REPR_FP && !ctx.is_win64 && !to_stack { continue }
+            if to_stack { stk_off += words * 8 } else { w_slot += words }
         }
 
         // Attach scope_hdr, optional workspace arg slot, and optional shared arg
@@ -12144,14 +12203,32 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false) // node
             x64.mov_store(&mut b, SCRATCH_A, 128, x64.RCX, 8)           // node.scope_hdr
             x64.mov_imm(&mut b, true, x64.RDX, i64(w_slot))             // dynamic next_slot
+            slot_limit := if ctx.is_win64 { 8 } else { gp_limit }
+            if !ctx.is_win64 { x64.mov_imm(&mut b, true, x64.RSI, i64(extras_stk_off / 8)) } // next overflow stack word
             // Workspace slot?
             x64.mov_load(&mut b, SCRATCH_B, x64.RCX, 40, 8, false) // ws_count
             lbl_no_ws := x64.label(&mut b)
             x64.test_rr(&mut b, true, SCRATCH_B, SCRATCH_B)
             _ := x64.jcc_lbl(&mut b, x64.CC_E, lbl_no_ws)
-            x64.cmp_ri(&mut b, true, x64.RDX, 8)
-            _ := x64.jcc_lbl(&mut b, x64.CC_AE, lbl_no_ws)
+            lbl_ws_ticket := x64.label(&mut b)
+            if ctx.is_win64 {
+                x64.cmp_ri(&mut b, true, x64.RDX, i64(slot_limit))
+                _ := x64.jcc_lbl(&mut b, x64.CC_AE, lbl_no_ws)
+            } else {
+                // GP registers exhausted: mark the stack word as (-2 - word) for the trampoline
+                lbl_ws_reg := x64.label(&mut b)
+                x64.cmp_ri(&mut b, true, x64.RDX, i64(slot_limit))
+                _ := x64.jcc_lbl(&mut b, x64.CC_B, lbl_ws_reg)
+                x64.mov_imm(&mut b, true, x64.RAX, -2)
+                x64.sub_rr(&mut b, true, x64.RAX, x64.RSI)
+                x64.mov_store(&mut b, SCRATCH_A, 136, x64.RAX, 8)      // node.ws_arg_idx (stack)
+                x64.add_ri(&mut b, true, x64.RSI, 1)
+                x64.sub_ri(&mut b, true, x64.RDX, 1)                   // undo the register-slot advance below
+                _ := x64.jmp_lbl(&mut b, lbl_ws_ticket)
+                x64.mark(&mut b, lbl_ws_reg)
+            }
             x64.mov_store(&mut b, SCRATCH_A, 136, x64.RDX, 8)      // node.ws_arg_idx
+            x64.mark(&mut b, lbl_ws_ticket)
             x64.mov_load(&mut b, x64.RAX, x64.RCX, 48, 8, false)   // next_ticket
             x64.mov_store(&mut b, SCRATCH_A, 144, x64.RAX, 8)      // node.ticket
             x64.add_ri(&mut b, true, x64.RAX, 1)
@@ -12162,9 +12239,19 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             x64.mov_load(&mut b, SCRATCH_B, x64.RCX, 24, 8, false) // has_shared
             x64.test_rr(&mut b, true, SCRATCH_B, SCRATCH_B)
             _ := x64.jcc_lbl(&mut b, x64.CC_E, lbl_no_sh)
-            x64.cmp_ri(&mut b, true, x64.RDX, 8)
-            _ := x64.jcc_lbl(&mut b, x64.CC_AE, lbl_no_sh)
             x64.mov_load(&mut b, x64.RAX, x64.RCX, 16, 8, false)   // shared_val
+            if ctx.is_win64 {
+                x64.cmp_ri(&mut b, true, x64.RDX, i64(slot_limit))
+                _ := x64.jcc_lbl(&mut b, x64.CC_AE, lbl_no_sh)
+            } else {
+                lbl_sh_reg := x64.label(&mut b)
+                x64.cmp_ri(&mut b, true, x64.RDX, i64(slot_limit))
+                _ := x64.jcc_lbl(&mut b, x64.CC_B, lbl_sh_reg)
+                x64.mov_load(&mut b, SCRATCH_B, SCRATCH_A, 200, 8, false) // stack_args_ptr
+                x64.mov_store_sib(&mut b, SCRATCH_B, x64.RSI, 8, 0, x64.RAX, 8)
+                _ := x64.jmp_lbl(&mut b, lbl_no_sh)
+                x64.mark(&mut b, lbl_sh_reg)
+            }
             x64.mov_store_sib(&mut b, SCRATCH_A, x64.RDX, 8, 24, x64.RAX, 8)
             x64.mark(&mut b, lbl_no_sh)
         }
