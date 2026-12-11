@@ -2,6 +2,34 @@
 
 ## Dunder 2.6
 
+### 2.6.2
+
+`2.6.2` makes LSP navigation for enums and same-module items semantic instead
+of purely textual:
+
+- **Enum variant navigation (`lsp.ddr`)**:
+  - The language server now records enum literal and variant pattern sites
+    from HIR typing, so contextual `.Variant` shorthand (`return .Ok(.Never)`,
+    `m: cfg.Mode = .Never`), qualified variants (`Mode.Never`,
+    `cfg.Mode.Never`, `Self.Circle(r)`), and `match` / `if .X(v) :=` patterns
+    resolve to their declaration for go-to-definition, hover, and references.
+  - Hover on a variant shows `Enum.Variant` (with payload types, e.g.
+    `Shape.Square(f64)`) instead of `Enum::Variant`.
+  - When a file cannot be type-checked, go-to-definition on `.Variant` falls
+    back to a uniquely named enum variant, and qualified `Type.member` lookups
+    fall back to the qualifier name.
+- **References from same-module uses (`lsp.ddr`)**:
+  - Find-references now starts from same-module calls and type annotations,
+    not only from declarations and cross-module uses.
+  - Results include same-module type annotations, `impl` targets, and enum
+    names that qualify variants in expressions and patterns; locally shadowed
+    identifiers are skipped, and qualified ranges such as `cfg.Mode` are
+    narrowed to the referenced name.
+- **Verification (`tests/suites/test_lsp_and_dwarf.ddr`)**:
+  - Added an end-to-end LSP probe covering variant shorthand definition and
+    hover, variant references across expressions and patterns, enum type
+    references, and same-module function references.
+
 ### 2.6.1
 
 `2.6.1` fixes three additional backend soundness bugs uncovered by adversarial
