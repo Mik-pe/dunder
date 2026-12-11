@@ -2,6 +2,33 @@
 
 ## Dunder 2.6
 
+### 2.6.1
+
+`2.6.1` fixes three additional backend soundness bugs uncovered by adversarial
+and differential fuzzing across ARM64, x86-64, and Wasm32/WASI:
+
+- **ARM64 `task scope` stack-overflow worker arguments (`arm64_isel.ddr`)**:
+  - Extended `TaskNode` (`368 B`) and `__dunder_rt_pthread_trampoline` with a
+    16-byte-aligned stack-argument buffer so workers taking `>8` GP args, `>8`
+    FP/SIMD args, `7 GP + 16B struct/fat slice`, or `workspace`/`shared`
+    pointers overflowing past `x7` follow AAPCS64 stack passing instead of
+    dropping arguments.
+- **`task scope` `&arr`/`&string` slice coercion (`arm64_isel.ddr`, `x86_isel.ddr`)**:
+  - Fixed `INTRINSIC_TASK_SPAWN` on both ARM64 and x86-64 to dereference
+    `&[]T`, `&string`, and borrowed fat-slice references when coercing arguments
+    into `&[]T` / `&str` worker parameters (previously passed the raw pointer
+    with `len = 0`).
+- **Array `.truncate(n)` `@resource(dispose)` cleanup & Wasm32 bounds parity (`arm64_isel.ddr`, `x86_isel.ddr`, `wasm_isel.ddr`)**:
+  - Fixed `INTRINSIC_ARR_TRUNCATE` on ARM64 and x86-64 to run element
+    destructors for truncated elements `[new_len .. old_len]` (matching Wasm32)
+    and registered `INTRINSIC_ARR_TRUNCATE` in ARM64 drop-helper collection.
+  - Fixed Wasm32 `INTRINSIC_ARR_TRUNCATE` to trap `103` on negative lengths,
+    matching native ARM64 and x86-64.
+- **Verification & fuzzing (`tests/suites/test_simd_vm_threads.ddr`, `tools/fuzz/gen.ddr`)**:
+  - Added regression tests covering all three fixes plus expanded `diff` /
+    `diff-wasm` fuzzing (`crashes=0` across 59k+ multi-target iterations;
+    `96/96` self-host suites passing).
+
 ### 2.6.0
 
 `2.6.0` adds first-class **named binaries (`[bins]` & `default_bin`)** to

@@ -1,6 +1,6 @@
 # Next Steps for Dunder
 
-This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.6.0`. Shipped milestones and release notes live in [Releases](releases.md).
+This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.6.1`. Shipped milestones and release notes live in [Releases](releases.md).
 
 ## Incremental compilation expansion
 

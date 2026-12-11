@@ -5,7 +5,7 @@ description: Write, review, and debug Dunder (.ddr) programs. Use for Dunder 2.0
 
 # Dunder
 
-Dunder is a statically typed, compiled systems and application language with the `.ddr` file extension. Check the installed compiler version with `dunder --version` (this guide targets **2.6.0**) and inspect nearby `.ddr` files and `dunder.toml` to match local project conventions and capabilities.
+Dunder is a statically typed, compiled systems and application language with the `.ddr` file extension. Check the installed compiler version with `dunder --version` (this guide targets **2.6.1**) and inspect nearby `.ddr` files and `dunder.toml` to match local project conventions and capabilities.
 
 ## Agent workflow
 
@@ -102,6 +102,6 @@ Run `dunder --skill <topic>` to read any reference guide offline directly from t
 
 Use `dunder --skill --list` to list topics, `dunder --skill --all` to print the entire skill and all references together, or `dunder --skill --write [dir]` to write `SKILL.md` and `references/` to disk (defaults to `.agents/skills/dunder`).
 
-## Upstream documentation (v2.6.0)
+## Upstream documentation (v2.6.1)
 
-[Syntax](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/syntax.md) · [Ownership](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/memory.md) · [Standard library](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/standard.md) · [Tasks](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/tasks.md) · [FFI](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/ffi.md) · [Dependencies](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/dependencies.md) · [Diagnostics](https://github.com/Mik-pe/dunder/blob/v2.6.0/docs/diagnostics.md)
+[Syntax](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/syntax.md) · [Ownership](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/memory.md) · [Standard library](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/standard.md) · [Tasks](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/tasks.md) · [FFI](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/ffi.md) · [Dependencies](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/dependencies.md) · [Diagnostics](https://github.com/Mik-pe/dunder/blob/v2.6.1/docs/diagnostics.md)
