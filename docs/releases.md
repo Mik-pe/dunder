@@ -2,6 +2,25 @@
 
 ## Dunder 2.6
 
+### 2.6.4
+
+`2.6.4` adds general, overflow-safe loop and 32-bit codegen optimizations across SSA, ARM64, and x86-64 with unchanged self-host compile times, and fixes two x86-64 soundness bugs uncovered by live differential fuzzing:
+
+- **Loop-carried shift-register forwarding, subtracted-index BCE & associative `min`/`max` tree-height reduction (`ssa_opt.ddr`)**:
+  - Extended `pass_check_elision_with_dom_scratch` with positive (`>= 1`) value tracking, dominating `OverflowCheck` deduplication, safe `x - c` / `x ± 0` check elision, and `base - 1 < lim` bounds-check elision.
+  - Generalized `pass_loop_bce_version` to counted loops starting at any constant `K >= 0`, promoted `a[i - 1]` loads fed by `a[i] = ...` or `a[i]` into loop-carried SSA block parameters guarded by runtime bounds and pointer-distance alias checks, and removed `DomTree` recomputation overhead via a zero-allocation single-block loop pre-filter.
+  - Added `reassoc_loop_carried_minmax` to reassociate chained integer `min`/`max` `Select` trees so loop-carried recurrence operands enter at the outermost `Select`, cutting critical-path latency without altering evaluation or overflow-check order.
+- **ARM64 32-bit `i32` codegen & `Select` fusion (`arm64_isel.ddr`)**:
+  - Added `Binary(CMP) + Select` → `cmp + cset/csel` peephole fusion.
+  - Added worker-scratch-reused `needs_sext64` analysis so `TY_I32` `ADD`/`SUB`, `Select`, and comparisons use 32-bit `w`-register instructions (`adds w`, `cmp w`, `cbz w`, `csel w`) and omit redundant `sxtw` whenever no 64-bit consumer reads the value.
+- **x86-64 codegen & fuzz-discovered soundness fixes (`x86_isel.ddr`)**:
+  - Added `Binary(CMP) + Select` → `cmp + setcc/cmovcc` fusion (with zero-`mov` operand-coalesced `cmovcc` when the destination already holds either branch), non-negative counted `i32` IV recognition to drop redundant `movslq` in SIB indexing, and `Binary(ADD/SUB, idx, c) + IndexAddr + Load/Store` SIB displacement folding.
+  - Fixed `INTRINSIC_ARR_PUSH`, `INTRINSIC_ARR_TRY_PUSH`, `INTRINSIC_ARR_POP`, `INTRINSIC_ARR_REMOVE`, `INTRINSIC_PTR_READ`, and `Load`/`Store` for 9–15-byte `REPR_PAIR` and odd-sized (3/5/6/7-byte) structs to store and load exact byte widths instead of over-writing or over-reading 16 bytes across page boundaries.
+  - Fixed `INTRINSIC_ARR_TRUNCATE` and `INTRINSIC_ARR_REMOVE` to sign-extend 32-bit `i32` lengths/indices via `load_idx64_into` before 64-bit bounds comparisons so ALU-computed negative `i32` lengths reliably trap `103`.
+- **Verification & fuzzing (`tests/ssa_units.ddr`, `tests/suites/test_phase1_ergonomics.ddr`, `tools/fuzz/gen.ddr`)**:
+  - Added SSA and runtime regression tests covering shift-register loop carry, `min`/`max` reassociation, signed negative `i32` arithmetic/casts/indexing, 6B/12B/14B struct arrays, and ALU-computed negative `arr.truncate`.
+  - Expanded coverage-guided fuzzer grammar (`--fuzz-cov`) and verified `crashes=0` across 23,800 ARM64 multi-target iterations (`lexer`, `parser`, `fmt`, `frontend`, `ssa`, `stdlib`, `diff`, `diff-wasm`) and 1,500 live x86-64 Linux `diff`/`ssa` iterations.
+
 ### 2.6.3
 
 `2.6.3` fixes x86-64 SysV `task scope` worker argument passing:
