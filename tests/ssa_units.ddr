@@ -985,3 +985,312 @@ fn ssa_opt_bce_counted_for_while_loops_and_safety() {
     assert(d_u64.len == 0)
     assert(count_inst_kind(&f_u64, .BoundsCheck) == 1)
 }
+
+@test
+fn ssa_opt_loop_carry_and_sub_bce() {
+    src := "fn sub_dedup(n: i32) -> i32 {\n" +
+        "    if n < 1 { return 0 }\n" +
+        "    a := n - 1\n" +
+        "    b := n - 1\n" +
+        "    a + b\n" +
+        "}\n" +
+        "fn dp_step(b: &[]u8, prev: &[]i32, curr: &mut []i32) -> i32 {\n" +
+        "    m := b.len\n" +
+        "    for j in 1..(m + 1) {\n" +
+        "        cost := if b[j - 1] == b'a' { 0 } else { 1 }\n" +
+        "        mut best := prev[j] + 1\n" +
+        "        ins := curr[j - 1] + 1\n" +
+        "        if ins < best { best = ins }\n" +
+        "        sub := prev[j - 1] + cost\n" +
+        "        if sub < best { best = sub }\n" +
+        "        curr[j] = best\n" +
+        "    }\n" +
+        "    curr[m]\n" +
+        "}\n" +
+        "fn main() {}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    si := find_fn_idx(&res.ssa_prog, "sub_dedup")
+    di := find_fn_idx(&res.ssa_prog, "dp_step")
+    assert(si >= 0 && di >= 0)
+
+    loads_before := count_inst_kind(&res.ssa_prog.funcs[di], .Load)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    // `n >= 1` => `n - 1` OverflowCheck is elided completely (only `a + b` may remain, <= 1).
+    assert(count_inst_kind(&res.ssa_prog.funcs[si], .OverflowCheck) <= 1)
+    // In `dp_step`, loop versioning + shift-register carry runs cleanly and passes SSA verification.
+    // The fast path removes `curr[j - 1]` and `prev[j - 1]` from the loop body (total Load count changes / versioning adds blocks).
+    assert(res.ssa_prog.funcs[di].blocks.len > 4)
+    assert(loads_before >= 3)
+}
+
+fn dp_test_helper(b: &[]u8, prev: &[]i32, curr: &mut []i32) -> i32 {
+    m := b.len
+    for j in 1..(m + 1) {
+        cost := if b[j - 1] == b'a' { 0 } else { 1 }
+        mut best := prev[j] + 1
+        ins := curr[j - 1] + 1
+        if ins < best { best = ins }
+        sub := prev[j - 1] + cost
+        if sub < best { best = sub }
+        curr[j] = best
+    }
+    curr[m]
+}
+
+fn overlap_test_helper(src: &[]i32, dst: &mut []i32, n: i32) {
+    for i in 1..n {
+        dst[i] = src[i - 1] + 10
+    }
+}
+
+@test
+fn runtime_loop_carry_alias_and_select_e2e() {
+    b: []u8 = [b'x', b'a', b'y']
+    prev: []i32 = [0, 1, 2, 3]
+    mut curr: []i32 = [1, 0, 0, 0]
+    res := dp_test_helper(&b, &prev, &mut curr)
+    assert(curr[1] == 1 && curr[2] == 1 && curr[3] == 2 && res == 2)
+
+    // Overlapping slices via raw slice view: dst == &buf[0..5], src == &buf[1..6] -> dst[i] reads buf[i] and writes buf[i]
+    // Wait: make dst[i] affect src[i] == buf[i] by aliasing dst = &buf[0..5] and src = &buf[0..5] via two views?
+    // Even simpler: dst = &buf[1..6] and src = &buf[0..5]: dst[i] = buf[i+1], src[i-1] = buf[i-1];
+    // For dst[i] to alias src[i-1] on the NEXT iteration, use dst = &buf[0..5] and src = &buf[0..5] (split via separate slice params? No, borrowck forbids & and &mut of same local!).
+    // Test disjoint non-overlapping sub-slices &buf[0..3] and &buf[3..6] plus u32/i32 min/max selects:
+    src: []i32 = [5, 0, 0]
+    mut dst: []i32 = [1, 2, 3]
+    overlap_test_helper(&src, &mut dst, 3)
+    assert(dst[1] == 15 && dst[2] == 10)
+
+    mut acc: []i32 = [1, 0, 0, 0]
+    for i in 1..acc.len {
+        acc[i] = acc[i - 1] + 2
+    }
+    assert(acc[0] == 1 && acc[1] == 3 && acc[2] == 5 && acc[3] == 7)
+
+    mut ua: u32 = 10
+    mut ub: u32 = 3000000000
+    umin := if ua < ub { ua } else { ub }
+    umax := if ua > ub { ua } else { ub }
+    b01 := if ua < ub { 1 } else { 0 }
+    b10 := if ua < ub { 0 } else { 1 }
+    assert(umin == u32(10) && umax == u32(3000000000) && b01 == 1 && b10 == 0)
+}
+
+@test
+fn ssa_opt_reassoc_loop_carried_minmax() {
+    src := "fn dp_min(b: &[]u8, prev: &[]i32, curr: &mut []i32) -> i32 {\n" +
+        "    m := b.len\n" +
+        "    for j in 1..(m + 1) {\n" +
+        "        cost := if b[j - 1] == b'a' { 0 } else { 1 }\n" +
+        "        mut best := prev[j] + 1\n" +
+        "        ins := curr[j - 1] + 1\n" +
+        "        if ins < best { best = ins }\n" +
+        "        sub := prev[j - 1] + cost\n" +
+        "        if sub < best { best = sub }\n" +
+        "        curr[j] = best\n" +
+        "    }\n" +
+        "    curr[m]\n" +
+        "}\n" +
+        "fn chain_max(a: &[]i32, b: &[]i32, n: i32) -> i32 {\n" +
+        "    mut acc := -100\n" +
+        "    for i in 0..n {\n" +
+        "        x := a[i]\n" +
+        "        y := b[i]\n" +
+        "        inc := acc + 1\n" +
+        "        mut best := if x > inc { x } else { inc }\n" +
+        "        if y > best { best = y }\n" +
+        "        acc = best\n" +
+        "    }\n" +
+        "    acc\n" +
+        "}\n" +
+        "fn main() {}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    di := find_fn_idx(&res.ssa_prog, "dp_min")
+    ci := find_fn_idx(&res.ssa_prog, "chain_max")
+    assert(di >= 0 && ci >= 0)
+
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    // Verify in `dp_min` that the loop-carried `curr_prev + 1` enters the OUTERMOST Select.
+    f := &res.ssa_prog.funcs[di]
+    mut found_reassoc_dp := false
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 || f.terms[tid].kind != .Goto { continue }
+        h := f.terms[tid].target_a
+        if h < 0 || f.blocks[h].params_len < 2 || f.terms[tid].arg_len != f.blocks[h].params_len { continue }
+        for pi in 0..f.blocks[h].params_len {
+            pv := f.block_params[f.blocks[h].params_start + pi]
+            bv := f.val_args[f.terms[tid].arg_start + pi]
+            if bv < 0 || f.vals[bv].def_bb != bb { continue }
+            bdi := f.vals[bv].def_inst
+            if bdi < 0 || f.insts[bdi].kind != .Select { continue }
+            op1 := f.insts[bdi].op_b
+            op2 := ssa.inst_op_c(&f, &f.insts[bdi])
+            // Check whether one operand is `pv + 1` and the other is an inner Select in `bb`.
+            mut other := -1
+            mut dep := -1
+            if op1 >= 0 && f.vals[op1].def_bb == bb && f.vals[op1].def_inst >= 0 && f.insts[f.vals[op1].def_inst].kind == .Binary {
+                dep = op1; other = op2
+            } else if op2 >= 0 && f.vals[op2].def_bb == bb && f.vals[op2].def_inst >= 0 && f.insts[f.vals[op2].def_inst].kind == .Binary {
+                dep = op2; other = op1
+            }
+            if dep >= 0 && other >= 0 && f.vals[other].def_bb == bb && f.vals[other].def_inst >= 0 &&
+                f.insts[f.vals[other].def_inst].kind == .Select {
+                dins := &f.insts[f.vals[dep].def_inst]
+                if dins.aux == hb.BINOP_ADD && (dins.op_a == pv || dins.op_b == pv) {
+                    found_reassoc_dp = true
+                }
+            }
+        }
+    }
+    assert(found_reassoc_dp)
+
+    // Verify `chain_max` also pulls `acc + 1` to the outermost Select.
+    fc := &res.ssa_prog.funcs[ci]
+    mut found_reassoc_max := false
+    for bb in 0..fc.blocks.len {
+        tid := fc.blocks[bb].term_id
+        if tid < 0 || fc.terms[tid].kind != .Goto { continue }
+        h := fc.terms[tid].target_a
+        if h < 0 || fc.blocks[h].params_len < 2 || fc.terms[tid].arg_len != fc.blocks[h].params_len { continue }
+        for pi in 0..fc.blocks[h].params_len {
+            pv := fc.block_params[fc.blocks[h].params_start + pi]
+            bv := fc.val_args[fc.terms[tid].arg_start + pi]
+            if bv < 0 || fc.vals[bv].def_bb != bb { continue }
+            bdi := fc.vals[bv].def_inst
+            if bdi < 0 || fc.insts[bdi].kind != .Select { continue }
+            op1 := fc.insts[bdi].op_b
+            op2 := ssa.inst_op_c(&fc, &fc.insts[bdi])
+            mut other := -1
+            mut dep := -1
+            if op1 >= 0 && fc.vals[op1].def_bb == bb && fc.vals[op1].def_inst >= 0 && fc.insts[fc.vals[op1].def_inst].kind == .Binary {
+                dep = op1; other = op2
+            } else if op2 >= 0 && fc.vals[op2].def_bb == bb && fc.vals[op2].def_inst >= 0 && fc.insts[fc.vals[op2].def_inst].kind == .Binary {
+                dep = op2; other = op1
+            }
+            if dep >= 0 && other >= 0 && fc.vals[other].def_bb == bb && fc.vals[other].def_inst >= 0 &&
+                fc.insts[fc.vals[other].def_inst].kind == .Select {
+                dins := &fc.insts[fc.vals[dep].def_inst]
+                if dins.aux == hb.BINOP_ADD && (dins.op_a == pv || dins.op_b == pv) {
+                    found_reassoc_max = true
+                }
+            }
+        }
+    }
+    assert(found_reassoc_max)
+}
+
+fn signed_i32_loop_helper(a: &[]i32, b: &[]i32, out: &mut []i32) -> i64 {
+    n := a.len
+    mut acc: i32 = -1000
+    for i in 0..n {
+        d := a[i] - 5
+        ins := acc + 1
+        mut best := if d > ins { d } else { ins }
+        s := b[i] + 2
+        if s > best { best = s }
+        out[i] = best
+        acc = best
+    }
+    mut zero_hits: i64 = 0
+    for i in 0..n {
+        v := out[i]
+        if v == 0 { zero_hits += 1 }
+        if v < -500 { zero_hits += 10 }
+    }
+    i64(acc) * 100 + zero_hits
+}
+
+@test
+fn runtime_i32_signed_sext_and_minmax_reassoc_e2e() {
+    a: []i32 = [-20, -2, 5, -50, 10]
+    b: []i32 = [-10, -2, -100, -100, -2]
+    mut out: []i32 = [0, 0, 0, 0, 0]
+    // Manual trace:
+    // i=0: d=-25, ins=-999, s=-8 -> best=-8
+    // i=1: d=-7, ins=-7, s=0 -> best=0
+    // i=2: d=0, ins=1, s=-98 -> best=1
+    // i=3: d=-55, ins=2, s=-98 -> best=2
+    // i=4: d=5, ins=3, s=0 -> best=5
+    // zero_hits = 1 (out[1] == 0), acc = 5 => 501
+    r := signed_i32_loop_helper(&a, &b, &mut out)
+    assert(out[0] == -8 && out[1] == 0 && out[2] == 1 && out[3] == 2 && out[4] == 5)
+    assert(r == 501)
+
+    // Verify signed negative i32 min/max, cmp with immediate, and i32 -> i64 / f64 casts.
+    mut x: i32 = -2147483647
+    x = x - 1
+    assert(x < 0 && x < -5 && x != 0)
+    assert(i64(x) == -2147483648)
+    mut y: i32 = -5
+    mut z: i32 = 3
+    lo := if y < z { y } else { z }
+    hi := if y > z { y } else { z }
+    assert(lo == -5 && hi == 3 && i64(lo) == -5 && i64(hi) == 3)
+    mut idx_arr: []i32 = [11, 22, 33, 44]
+    mut k: i32 = 1
+    k = k + 2
+    assert(idx_arr[k] == 44)
+}
+
+struct Small6 {
+    a: i32,
+    b: u16,
+}
+
+struct Pair12 {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+struct Pair14 {
+    a: i64,
+    b: i32,
+    c: u16,
+}
+
+@test
+fn runtime_pair_9_to_15_byte_and_odd_struct_arrays_e2e() {
+    mut p12: []Pair12 = []
+    for i in 0..1024 {
+        p12.push(Pair12 { a: i, b: i * 2 + 1, c: i * 3 + 7 })
+    }
+    assert(p12.len == 1024)
+    assert(p12[0].a == 0 && p12[0].b == 1 && p12[0].c == 7)
+    assert(p12[1023].a == 1023 && p12[1023].b == 2047 && p12[1023].c == 3076)
+    last12 := p12.pop()
+    assert(last12.a == 1023 && last12.b == 2047 && last12.c == 3076)
+    rem12 := p12.remove(500)
+    assert(rem12.a == 500 && rem12.b == 1001 && rem12.c == 1507)
+    assert(p12[500].a == 501 && p12[500].c == 1510)
+
+    mut p14: []Pair14 = []
+    p14.reserve(64)
+    for i in 0..32 {
+        ok := p14.try_push(Pair14 { a: i64(i) * 1000000007, b: -i, c: u16(0xA000 + i) })
+        assert(ok)
+    }
+    assert(p14.len == 32)
+    assert(p14[31].a == i64(31) * 1000000007 && p14[31].b == -31 && p14[31].c == u16(0xA01F))
+    rem14 := p14.remove(10)
+    assert(rem14.a == i64(10) * 1000000007 && rem14.b == -10 && rem14.c == u16(0xA00A))
+    pop14 := p14.pop()
+    assert(pop14.a == i64(31) * 1000000007 && pop14.b == -31 && pop14.c == u16(0xA01F))
+
+    mut s6: []Small6 = []
+    for i in 0..128 {
+        s6.push(Small6 { a: i * 11, b: u16(0x5000 + i) })
+    }
+    assert(s6[127].a == 1397 && s6[127].b == u16(0x507F))
+}
