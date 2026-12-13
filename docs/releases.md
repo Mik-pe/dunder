@@ -2,6 +2,21 @@
 
 ## Dunder 2.6
 
+### 2.6.6
+
+`2.6.6` closes ownership, pattern-matching, closure inference, and constant-evaluation gaps across the frontend/HIR/MIR2 pipeline while adding spill-slot reuse, vectorized integer `min`/`max` reductions, alias-aware GVN stack-slot forwarding, and zero-libc standard library fast paths:
+
+- **Ownership, pattern matching & ergonomics (`mir_drop_elab.ddr`, `mir_escape.ddr`, `hir_body.ddr`, `hir_expr.ddr`, `hir_builtins.ddr`, `hir_resolve.ddr`, `mir_build.ddr`, `parser.ddr`)**:
+  - Generalized partial-move drop elaboration to track field drop flags recursively across arbitrary struct and tuple nesting depths.
+  - Added inclusive/exclusive integer range patterns (`HirPatKind.Range`), strict literal pattern type-checking, sound recursive tuple exhaustiveness (`tuple_matrix_covers`), and 256-bit `u8`/`i8` exhaustiveness checks.
+  - Added closure parameter and return type inference from call contexts, type annotations, and `Option`/`Result`/slice/map combinators.
+  - Added constant evaluation of integer bitwise, shift, and wrapping methods (including fixed-array lengths in `eval_ast_const_i64_em`), struct-field or-patterns, recursive destructuring with `..` in `:=` and `for`, and tightened raw-pointer escape checks for composite return types and `&mut ptr` out-parameters.
+- **Compiler, register allocator, SIMD & stdlib optimizations (`ssa_opt.ddr`, `ssa_fragments.ddr`, `arm64_isel.ddr`, `regalloc.ddr`, `loop_vec.ddr`, `arm64_neon.ddr`, `x86_sse.ddr`, `stdlib/{text,json,hash}.ddr`)**:
+  - Eliminated the `O(nb²)` scan in `pass_loop_addr_lsr` via `ssa.ensure_preds` and reused `OptStageCScratch` and per-worker ISel scratch across parallel and serial fragment compilation.
+  - Added liveness-based spill-slot reuse (`alloc_spill_slot`) and extended dying-operand coalescing hints to `REPR_FP` and `REPR_VEC128`.
+  - Added vectorized `i32`/`u32` `min`/`max` reductions (for both `if`-based `Select` loops and `.min()`/`.max()`) on ARM64 NEON and `i32` on x86-64 SSE2, plus alias-aware stack-slot forwarding in GVN for non-escaped stack slots.
+  - Optimized `std.text` (`find`, `replace`, `ascii_case`, `split`, `Lines::advance` with pure zero-libc `find_byte_fast` and bulk `bytes.extend_range`), `std.json` (`write_str` chunked copy, `skip_ws`), and `std.hash` (`Hasher::write_str`).
+
 ### 2.6.5
 
 `2.6.5` adds general integer elementwise, reduction, and 4-lane loop-carried SLP auto-vectorization across ARM64 NEON and x86-64 SSE2, broad SSA/regalloc/backend codegen improvements, and LSP inlay hints, while keeping clean parallel self-host builds at ~0.27 s:
