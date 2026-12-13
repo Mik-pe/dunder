@@ -550,9 +550,7 @@ fn arm64_has_neon_loop(f: &ssa.SsaFunc) -> bool {
     if f.blocks.len < 3 { return false }
     mut has_cand := false
     for bbi in 1..f.blocks.len {
-        bl := f.blocks[bbi]
-        if bl.params_len >= 1 && bl.params_len <= 2 && bl.term_id >= 0 &&
-            f.terms[bl.term_id].kind == .Branch && f.terms[bl.term_id].arg_len == 0 {
+        if arm64_neon.is_vec_candidate_header(&f, bbi) {
             has_cand = true
             break
         }
@@ -581,8 +579,7 @@ fn arm64_has_neon_loop(f: &ssa.SsaFunc) -> bool {
         }
     }
     for h in 1..f.blocks.len {
-        bl := f.blocks[h]
-        if bl.params_len >= 1 && bl.params_len <= 2 && pred_cnt[h] >= 2 {
+        if arm64_neon.is_vec_candidate_header(&f, h) && pred_cnt[h] >= 2 {
             np := arm64_neon.analyze_loop(&f, h, &pred_cnt)
             if np.kind != arm64_neon.NEON_NONE { return true }
         }
@@ -11185,6 +11182,42 @@ fn can_elide_leaf_frame(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, plan: &RegA
 // ARM64 NEON Loop Auto-Vectorizer Bridge (delegates to `arm64_neon.ddr`)
 // =========================================================================
 
+fn load_neon_broadcast_scalar(fc: &mut FnCodegen, f: &ssa.SsaFunc, sv: i32, elem_ty: i32, is_f64: bool, dst_vreg: i32) {
+    di := if sv >= 0 && sv < f.vals.len { f.vals[sv].def_inst } else { -1 }
+    if elem_ty < 0 {
+        // FP elemwise / AoS
+        if di >= 0 && f.insts[di].kind == .ConstFloat {
+            a64.imm(&mut fc.buf, a64.X16, ssa.inst_imm(&f.insts[di]))
+            if is_f64 { a64.dup_2d_gp(&mut fc.buf, dst_vreg, a64.X16) }
+            else { a64.dup_4s_gp(&mut fc.buf, dst_vreg, a64.X16) }
+            return
+        }
+        vs := load_fp_val(&mut fc, sv, dst_vreg)
+        if is_f64 { a64.dup_2d_elem0(&mut fc.buf, dst_vreg, vs) }
+        else { a64.dup_4s_elem0(&mut fc.buf, dst_vreg, vs) }
+        return
+    }
+    if elem_ty == ht.TY_F32 {
+        if di >= 0 && f.insts[di].kind == .ConstFloat {
+            a64.imm(&mut fc.buf, a64.X16, ssa.inst_imm(&f.insts[di]))
+            a64.dup_4s_gp(&mut fc.buf, dst_vreg, a64.X16)
+            return
+        }
+        vs := load_fp_val(&mut fc, sv, dst_vreg)
+        a64.dup_4s_elem0(&mut fc.buf, dst_vreg, vs)
+        return
+    }
+    if di >= 0 && f.insts[di].kind == .ConstInt {
+        a64.imm(&mut fc.buf, a64.X16, ssa.inst_imm(&f.insts[di]))
+    } else {
+        load_gp_into(&mut fc, sv, a64.X16)
+    }
+    if elem_ty == ht.TY_U8 || elem_ty == ht.TY_I8 { a64.dup_16b_gp(&mut fc.buf, dst_vreg, a64.X16) }
+    else if elem_ty == ht.TY_U16 || elem_ty == ht.TY_I16 { a64.dup_8h_gp(&mut fc.buf, dst_vreg, a64.X16) }
+    else if elem_ty == ht.TY_U32 || elem_ty == ht.TY_I32 { a64.dup_4s_gp(&mut fc.buf, dst_vreg, a64.X16) }
+    else { a64.dup_2d_gp(&mut fc.buf, dst_vreg, a64.X16) }
+}
+
 fn try_emit_arm64_neon_loop(
     fc: &mut FnCodegen,
     types: &ht.SealedTypeTable,
@@ -11200,6 +11233,10 @@ fn try_emit_arm64_neon_loop(
     lbl_scalar := a64.label(&mut fc.buf)
     load_gp_into(&mut fc, plan.idx_v, a64.X0)
     load_gp_into(&mut fc, plan.lim_v, a64.X1)
+    if plan.idx_ty == ht.TY_I32 {
+        a64.sxtw(&mut fc.buf, a64.X0, a64.X0)
+        a64.sxtw(&mut fc.buf, a64.X1, a64.X1)
+    }
 
     if plan.kind == arm64_neon.NEON_I64_SUM {
         load_gp_into(&mut fc, plan.sum_base_v, a64.X2)
@@ -11212,19 +11249,65 @@ fn try_emit_arm64_neon_loop(
         return (lbl_scalar, plan.body)
     }
 
+    if plan.kind == arm64_neon.NEON_SLP_LOOP {
+        a64.sub_reg(&mut fc.buf, true, true, a64.X8, a64.X1, a64.X0) // rem = lim - idx
+        a64.b_cond(&mut fc.buf, a64.CC_VS, lbl_scalar)
+        a64.cmp_imm(&mut fc.buf, true, a64.X8, 2)
+        a64.b_cond(&mut fc.buf, a64.CC_LT, lbl_scalar)
+        is_fp := plan.elem_ty == ht.TY_F32
+        for p in 0..plan.slp_n_packs {
+            for k in 0..4 {
+                sv := plan.slp_params[p * 4 + k]
+                if is_fp {
+                    vf := load_fp_val(&mut fc, sv, 31)
+                    a64.fmov_from_fp(&mut fc.buf, false, a64.X16, vf)
+                    a64.ins_s_gp(&mut fc.buf, 16 + p, k, a64.X16)
+                } else {
+                    load_gp_into(&mut fc, sv, a64.X16)
+                    a64.ins_s_gp(&mut fc.buf, 16 + p, k, a64.X16)
+                }
+            }
+        }
+        for si in 0..plan.scalars.len {
+            load_neon_broadcast_scalar(&mut fc, &f, plan.scalars[si], plan.elem_ty, false, 28 + si)
+        }
+        arm64_neon.emit_slp_loop_body(&mut fc.buf, &plan)
+        for p in 0..plan.slp_n_packs {
+            for k in 0..4 {
+                sv := plan.slp_params[p * 4 + k]
+                a64.umov_s(&mut fc.buf, a64.X16, 16 + p, k)
+                if is_fp {
+                    a64.fmov_to_fp(&mut fc.buf, false, 31, a64.X16)
+                    store_fp_val(&mut fc, sv, 31)
+                } else {
+                    if plan.elem_ty == ht.TY_I32 { a64.sxtw(&mut fc.buf, a64.X16, a64.X16) }
+                    store_gp_val(&mut fc, sv, a64.X16)
+                }
+            }
+        }
+        if plan.idx_ty == ht.TY_I32 { a64.sxtw(&mut fc.buf, a64.X0, a64.X0) }
+        store_gp_val(&mut fc, plan.idx_v, a64.X0)
+        a64.mark(&mut fc.buf, lbl_scalar)
+        return (lbl_scalar, plan.body)
+    }
+
     for bi in 0..plan.bases.len {
         load_gp_into(&mut fc, plan.bases[bi], a64.X2 + bi)
     }
     for si in 0..plan.scalars.len {
-        vs := load_fp_val(&mut fc, plan.scalars[si], 28 + si)
-        if plan.is_f64 { a64.dup_2d_elem0(&mut fc.buf, 28 + si, vs) }
-        else { a64.dup_4s_elem0(&mut fc.buf, 28 + si, vs) }
+        load_neon_broadcast_scalar(&mut fc, &f, plan.scalars[si], plan.elem_ty, plan.is_f64, 28 + si)
     }
 
     if plan.kind == arm64_neon.NEON_FP_ELEMWISE {
         arm64_neon.emit_fp_elemwise_body(&mut fc.buf, &plan, lbl_scalar)
     } else if plan.kind == arm64_neon.NEON_FP_AOS_STRIDED {
         arm64_neon.emit_fp_aos_body(&mut fc.buf, &plan, lbl_scalar)
+    } else if plan.kind == arm64_neon.NEON_INT_ELEMWISE {
+        arm64_neon.emit_int_elemwise_body(&mut fc.buf, &plan, lbl_scalar)
+    } else if plan.kind == arm64_neon.NEON_INT_REDUCTION {
+        load_gp_into(&mut fc, plan.acc_v, a64.X6)
+        arm64_neon.emit_int_reduction_body(&mut fc.buf, &plan, lbl_scalar)
+        store_gp_val(&mut fc, plan.acc_v, a64.X6)
     } else {
         return (-1, -1)
     }
@@ -11768,9 +11851,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
     mut has_vec_cand := false
     if !emit_debug && allow_neon && f.blocks.len >= 3 {
         for bbi in 1..f.blocks.len {
-            bl := f.blocks[bbi]
-            if bl.params_len >= 1 && bl.params_len <= 2 && bl.term_id >= 0 &&
-                f.terms[bl.term_id].kind == .Branch && f.terms[bl.term_id].arg_len == 0 {
+            if arm64_neon.is_vec_candidate_header(&f, bbi) {
                 has_vec_cand = true
                 break
             }
@@ -11813,7 +11894,7 @@ fn emit_single_func_with_scratch(shared: &IselSharedCtx, f: &ssa.SsaFunc, emit_d
         blk := f.blocks[bb]
 
         // Auto-vectorize canonical counted loops (f32/f64 elementwise & i64 sum reduction) with ARM64 NEON.
-        if has_vec_cand && blk.params_len >= 1 && blk.params_len <= 2 && pred_cnt[bb] >= 2 {
+        if has_vec_cand && arm64_neon.is_vec_candidate_header(&f, bb) && pred_cnt[bb] >= 2 {
             (sc_lbl, vec_body) := try_emit_arm64_neon_loop(&mut fc, &types, &f, bb, &pred_cnt)
             if sc_lbl >= 0 && vec_body >= 0 && vec_body < scalar_back_lbl.len {
                 scalar_back_lbl[vec_body] = sc_lbl

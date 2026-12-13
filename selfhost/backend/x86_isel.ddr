@@ -13009,6 +13009,67 @@ fn emit_x86_switch_bsearch(b: &mut x64.X86Buf, wide: bool, cr: i32, vals: &[]i64
 // x86-64 SSE2 Loop Auto-Vectorizer Bridge (delegates to `x86_sse.ddr`)
 // =========================================================================
 
+fn stage_sse_scalar_to_rsp(
+    b: &mut x64.X86Buf,
+    f: &ssa.SsaFunc,
+    ra: &RegAllocResult,
+    sv: i32,
+    elem_ty: i32,
+    is_f64: bool,
+    rsp_off: i32,
+) {
+    di := if sv >= 0 && sv < f.vals.len { f.vals[sv].def_inst } else { -1 }
+    if elem_ty < 0 {
+        if di >= 0 && f.insts[di].kind == .ConstFloat {
+            x64.mov_imm(&mut b, is_f64, SCRATCH_A, ssa.inst_imm(&f.insts[di]))
+            x64.mov_store(&mut b, x64.RSP, rsp_off, SCRATCH_A, if is_f64 { 8 } else { 4 })
+            return
+        }
+        _ := load_fp_val_into(&mut b, &ra, sv, is_f64, FP_SCRATCH_A)
+        x64.movs_store(&mut b, is_f64, x64.RSP, rsp_off, FP_SCRATCH_A)
+        return
+    }
+    if elem_ty == ht.TY_F32 {
+        if di >= 0 && f.insts[di].kind == .ConstFloat {
+            x64.mov_imm(&mut b, false, SCRATCH_A, ssa.inst_imm(&f.insts[di]))
+            x64.mov_store(&mut b, x64.RSP, rsp_off, SCRATCH_A, 4)
+            return
+        }
+        _ := load_fp_val_into(&mut b, &ra, sv, false, FP_SCRATCH_A)
+        x64.movs_store(&mut b, false, x64.RSP, rsp_off, FP_SCRATCH_A)
+        return
+    }
+    if di >= 0 && f.insts[di].kind == .ConstInt {
+        x64.mov_imm(&mut b, true, SCRATCH_A, ssa.inst_imm(&f.insts[di]))
+    } else {
+        _ := load_gp_val_into(&mut b, &ra, sv, SCRATCH_A)
+    }
+    x64.mov_store(&mut b, x64.RSP, rsp_off, SCRATCH_A, 8)
+}
+
+fn load_sse_broadcast_int_from_rsp(b: &mut x64.X86Buf, elem_ty: i32, dst_xmm: i32, rsp_off: i32) {
+    if elem_ty == ht.TY_F32 {
+        x64.movs_load(&mut b, false, dst_xmm, x64.RSP, rsp_off)
+        x64.shufps_rri(&mut b, false, dst_xmm, dst_xmm, 0)
+        return
+    }
+    if elem_ty == ht.TY_U64 || elem_ty == ht.TY_I64 {
+        x64.mov_load(&mut b, SCRATCH_A, x64.RSP, rsp_off, 8, false)
+        x64.mov_gp_to_xmm(&mut b, true, dst_xmm, SCRATCH_A)
+        x64.punpcklqdq_rr(&mut b, dst_xmm, dst_xmm)
+    } else {
+        x64.mov_load(&mut b, SCRATCH_A, x64.RSP, rsp_off, 4, false)
+        x64.mov_gp_to_xmm(&mut b, false, dst_xmm, SCRATCH_A)
+        if elem_ty == ht.TY_U8 || elem_ty == ht.TY_I8 {
+            x64.sse_packed_rr(&mut b, true, 0x60, dst_xmm, dst_xmm) // punpcklbw
+            x64.sse_packed_rr(&mut b, true, 0x61, dst_xmm, dst_xmm) // punpcklwd
+        } else if elem_ty == ht.TY_U16 || elem_ty == ht.TY_I16 {
+            x64.sse_packed_rr(&mut b, true, 0x61, dst_xmm, dst_xmm) // punpcklwd
+        }
+        x64.pshufd_rri(&mut b, dst_xmm, dst_xmm, 0)
+    }
+}
+
 fn try_emit_x86_sse_loop(
     b: &mut x64.X86Buf,
     ctx: &IselSharedCtx,
@@ -13052,26 +13113,29 @@ fn try_emit_x86_sse_loop(
     if plan.kind == x86_sse.SSE_I64_SUM {
         for gi in 0..7 { cand_gps.push(x86_sse.gp_work_reg(gi)) }
         max_xmm = 11 // XMM0..XMM10
-    } else if plan.kind == x86_sse.SSE_FP_ELEMWISE {
+    } else if plan.kind == x86_sse.SSE_FP_ELEMWISE || plan.kind == x86_sse.SSE_INT_ELEMWISE {
         for bi in 0..plan.bases.len { cand_gps.push(x86_sse.gp_work_reg(bi)) }
         cand_gps.push(x86_sse.W6)
         cand_gps.push(x86_sse.W7)
-        max_xmm = if plan.scalars.len > 0 {
-            if 12 + plan.scalars.len > 15 { 16 } else { 15 }
-        } else {
-            12
-        }
+        max_xmm = if plan.scalars.len > 0 { 12 + plan.scalars.len } else { 12 }
+    } else if plan.kind == x86_sse.SSE_INT_REDUCTION {
+        for bi in 0..plan.bases.len { cand_gps.push(x86_sse.gp_work_reg(bi)) }
+        cand_gps.push(x86_sse.W5)
+        cand_gps.push(x86_sse.W6)
+        cand_gps.push(x86_sse.W7)
+        max_xmm = if plan.scalars.len > 0 { 12 + plan.scalars.len } else { 11 }
+    } else if plan.kind == x86_sse.SSE_SLP_LOOP {
+        cand_gps.push(x86_sse.W6)
+        cand_gps.push(x86_sse.W7)
+        max_xmm = if plan.scalars.len > 0 { 13 + plan.scalars.len } else { 13 }
     } else {
         // Shape 3: AoS strided (uses W0, W6, W7)
         cand_gps.push(x86_sse.W0)
         cand_gps.push(x86_sse.W6)
         cand_gps.push(x86_sse.W7)
-        max_xmm = if plan.scalars.len > 0 {
-            if 12 + plan.scalars.len > 15 { 16 } else { 15 }
-        } else {
-            12
-        }
+        max_xmm = if plan.scalars.len > 0 { 12 + plan.scalars.len } else { 12 }
     }
+    if max_xmm > 16 { max_xmm = 16 }
     mut save_gps: []i32 = []
     for gi in 0..cand_gps.len {
         r := cand_gps[gi]
@@ -13088,8 +13152,9 @@ fn try_emit_x86_sse_loop(
     }
 
     gp_off := save_xmms.len * 16
-    in_off := gp_off + save_gps.len * 8
-    total_sub := align_up_i32(in_off + 96, 16)
+    in_off := align_up_i32(gp_off + save_gps.len * 8, 16)
+    stage_bytes := if plan.kind == x86_sse.SSE_SLP_LOOP { 144 } else { 112 }
+    total_sub := align_up_i32(in_off + stage_bytes, 16)
 
     // 1. Allocate stack save area (16-byte aligned) and save live working XMM + GP regs
     x64.sub_ri(&mut b, true, x64.RSP, i64(total_sub))
@@ -13130,14 +13195,65 @@ fn try_emit_x86_sse_loop(
         // Store updated idx & acc
         x64.mov_store(&mut b, x64.RSP, in_off + 0, x86_sse.W0, 8)
         x64.mov_store(&mut b, x64.RSP, in_off + 24, x86_sse.W3, 8)
+    } else if plan.kind == x86_sse.SSE_SLP_LOOP {
+        is_fp := plan.elem_ty == ht.TY_F32
+        if is_fp {
+            for p in 0..plan.slp_n_packs {
+                for k in 0..4 {
+                    sv := plan.slp_params[p * 4 + k]
+                    slot_off := in_off + 16 + p * 16 + k * 4
+                    _ := load_fp_val_into(&mut b, &ra, sv, false, FP_SCRATCH_A)
+                    x64.movs_store(&mut b, false, x64.RSP, slot_off, FP_SCRATCH_A)
+                }
+            }
+        } else {
+            // Zero-STLF in-register GP -> XMM packing (all save_xmms already saved; original GPs intact!)
+            for p in 0..plan.slp_n_packs {
+                _ := load_gp_val_into(&mut b, &ra, plan.slp_params[p * 4 + 0], SCRATCH_A)
+                x64.mov_rr(&mut b, false, SCRATCH_A, SCRATCH_A) // zero-extend low 32 bits
+                _ := load_gp_val_into(&mut b, &ra, plan.slp_params[p * 4 + 1], SCRATCH_B)
+                x64.shl_imm(&mut b, true, SCRATCH_B, 32)
+                x64.or_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+                x64.mov_gp_to_xmm(&mut b, true, p, SCRATCH_A)
+
+                _ := load_gp_val_into(&mut b, &ra, plan.slp_params[p * 4 + 2], SCRATCH_A)
+                x64.mov_rr(&mut b, false, SCRATCH_A, SCRATCH_A)
+                _ := load_gp_val_into(&mut b, &ra, plan.slp_params[p * 4 + 3], SCRATCH_B)
+                x64.shl_imm(&mut b, true, SCRATCH_B, 32)
+                x64.or_rr(&mut b, true, SCRATCH_A, SCRATCH_B)
+                x64.mov_gp_to_xmm(&mut b, true, x64.XMM11, SCRATCH_A)
+                x64.punpcklqdq_rr(&mut b, p, x64.XMM11)
+            }
+        }
+        for si in 0..plan.scalars.len {
+            stage_sse_scalar_to_rsp(&mut b, &f, &ra, plan.scalars[si], plan.elem_ty, false, in_off + 112 + si * 8)
+        }
+        x64.mov_load(&mut b, x86_sse.W7, x64.RSP, in_off + 0, 8, false)
+        x64.mov_load(&mut b, x86_sse.W6, x64.RSP, in_off + 8, 8, false)
+        if is_fp {
+            for p in 0..plan.slp_n_packs {
+                x64.movdqu_load(&mut b, p, x64.RSP, in_off + 16 + p * 16)
+            }
+        }
+        for si in 0..plan.scalars.len {
+            load_sse_broadcast_int_from_rsp(&mut b, plan.elem_ty, 13 + si, in_off + 112 + si * 8)
+        }
+        x86_sse.emit_slp_loop_sse_body(&mut b, &plan)
+        x64.mov_store(&mut b, x64.RSP, in_off + 0, x86_sse.W7, 8)
+        for p in 0..plan.slp_n_packs {
+            x64.movdqu_store(&mut b, x64.RSP, in_off + 16 + p * 16, p)
+        }
     } else {
         for bi in 0..plan.bases.len {
             _ := load_gp_val_into(&mut b, &ra, plan.bases[bi], SCRATCH_A)
             x64.mov_store(&mut b, x64.RSP, in_off + 16 + bi * 8, SCRATCH_A, 8)
         }
         for si in 0..plan.scalars.len {
-            _ := load_fp_val_into(&mut b, &ra, plan.scalars[si], plan.is_f64, FP_SCRATCH_A)
-            x64.movs_store(&mut b, plan.is_f64, x64.RSP, in_off + 64 + si * 8, FP_SCRATCH_A)
+            stage_sse_scalar_to_rsp(&mut b, &f, &ra, plan.scalars[si], plan.elem_ty, plan.is_f64, in_off + 64 + si * 8)
+        }
+        if plan.kind == x86_sse.SSE_INT_REDUCTION {
+            _ := load_gp_val_into(&mut b, &ra, plan.acc_v, SCRATCH_A)
+            x64.mov_store(&mut b, x64.RSP, in_off + 96, SCRATCH_A, 8)
         }
 
         // Load fixed working regs
@@ -13174,6 +13290,20 @@ fn try_emit_x86_sse_loop(
             }
             x86_sse.emit_fp_elemwise_sse_loop(&mut b, &plan)
             x64.mark(&mut b, lbl_fp_done)
+        } else if plan.kind == x86_sse.SSE_INT_ELEMWISE {
+            lbl_ie_done := x64.label(&mut b)
+            for si in 0..plan.scalars.len {
+                load_sse_broadcast_int_from_rsp(&mut b, plan.elem_ty, 12 + si, in_off + 64 + si * 8)
+            }
+            x86_sse.emit_int_elemwise_sse_body(&mut b, &plan, lbl_ie_done)
+            x64.mark(&mut b, lbl_ie_done)
+        } else if plan.kind == x86_sse.SSE_INT_REDUCTION {
+            x64.mov_load(&mut b, x86_sse.W5, x64.RSP, in_off + 96, 8, false)
+            for si in 0..plan.scalars.len {
+                load_sse_broadcast_int_from_rsp(&mut b, plan.elem_ty, 12 + si, in_off + 64 + si * 8)
+            }
+            x86_sse.emit_int_reduction_sse_body(&mut b, &plan)
+            x64.mov_store(&mut b, x64.RSP, in_off + 96, x86_sse.W5, 8)
         } else {
             lbl_aos_done := x64.label(&mut b)
             lbl_sse_aos := x64.label(&mut b)
@@ -13206,23 +13336,41 @@ fn try_emit_x86_sse_loop(
         x64.mov_store(&mut b, x64.RSP, in_off + 0, x86_sse.W7, 8)
     }
 
-    // 3. Restore all saved XMM & GP regs, fetch outputs into SCRATCH_A/B, release stack save area
+    // 3. Restore all saved XMM & GP regs, commit staged SLP outputs before releasing RSP
     for si in 0..save_xmms.len {
         x64.movdqu_load(&mut b, save_xmms[si], x64.RSP, si * 16)
     }
     for gi in 0..save_gps.len {
         x64.mov_load(&mut b, save_gps[gi], x64.RSP, gp_off + gi * 8, 8, false)
     }
+    if plan.kind == x86_sse.SSE_SLP_LOOP {
+        is_fp := plan.elem_ty == ht.TY_F32
+        for p in 0..plan.slp_n_packs {
+            for k in 0..4 {
+                sv := plan.slp_params[p * 4 + k]
+                slot_off := in_off + 16 + p * 16 + k * 4
+                if is_fp {
+                    x64.movs_load(&mut b, false, FP_SCRATCH_A, x64.RSP, slot_off)
+                    store_fp_val_from(&mut b, &ra, sv, false, FP_SCRATCH_A)
+                } else {
+                    x64.mov_load(&mut b, SCRATCH_A, x64.RSP, slot_off, 4, plan.elem_ty == ht.TY_I32)
+                    store_gp_val_from(&mut b, &ra, sv, SCRATCH_A)
+                }
+            }
+        }
+    }
     x64.mov_load(&mut b, SCRATCH_A, x64.RSP, in_off + 0, 8, false)
     if plan.kind == x86_sse.SSE_I64_SUM {
         x64.mov_load(&mut b, SCRATCH_B, x64.RSP, in_off + 24, 8, false)
+    } else if plan.kind == x86_sse.SSE_INT_REDUCTION {
+        x64.mov_load(&mut b, SCRATCH_B, x64.RSP, in_off + 96, 8, false)
     }
     x64.add_ri(&mut b, true, x64.RSP, i64(total_sub))
 
-    // 4. Commit updated idx (and acc for Shape 1) into SSA locations, then fall into scalar tail!
+    // 4. Commit updated idx (and acc for reduction shapes) into SSA locations, then fall into scalar tail!
     if plan.idx_ty == ht.TY_I32 { x64.movsxd_rr(&mut b, SCRATCH_A, SCRATCH_A) }
     store_gp_val_from(&mut b, &ra, plan.idx_v, SCRATCH_A)
-    if plan.kind == x86_sse.SSE_I64_SUM {
+    if plan.kind == x86_sse.SSE_I64_SUM || plan.kind == x86_sse.SSE_INT_REDUCTION {
         store_gp_val_from(&mut b, &ra, plan.acc_v, SCRATCH_B)
     }
     x64.mark(&mut b, lbl_scalar)
@@ -13331,9 +13479,7 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     mut has_vec_cand := false
     if !emit_debug && f.blocks.len >= 3 {
         for bbi in 1..f.blocks.len {
-            bl := f.blocks[bbi]
-            if bl.params_len >= 1 && bl.params_len <= 2 && bl.term_id >= 0 &&
-                f.terms[bl.term_id].kind == .Branch && f.terms[bl.term_id].arg_len == 0 {
+            if x86_sse.is_vec_candidate_header(&f, bbi) {
                 has_vec_cand = true
                 break
             }
@@ -13605,7 +13751,7 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
 
         blk := f.blocks[bb]
         // Auto-vectorize canonical counted loops (i64 sum, f32/f64 elementwise, AoS strided) with SSE2!
-        if has_vec_cand && blk.params_len >= 1 && blk.params_len <= 2 && pred_cnt[bb] >= 2 {
+        if has_vec_cand && x86_sse.is_vec_candidate_header(&f, bb) && pred_cnt[bb] >= 2 {
             (sc_lbl, vec_body) := try_emit_x86_sse_loop(&mut b, &ctx, &mut globals, &f, &ra, bb, &pred_cnt)
             if sc_lbl >= 0 && vec_body >= 0 && vec_body < scalar_back_lbl.len {
                 scalar_back_lbl[vec_body] = sc_lbl
