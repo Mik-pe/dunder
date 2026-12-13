@@ -15,6 +15,8 @@ import ..selfhost.ssa.ssa_ir as ssa
 import ..selfhost.ssa.ssa_verify as ssa_verify
 import ..selfhost.ssa.ssa_lower as ssa_lower
 import ..selfhost.ssa.ssa_opt as ssa_opt
+import ..selfhost.backend.regalloc as ra
+import ..selfhost.backend.arm64_isel as arm64_isel
 
 struct PipelineResult {
     ok: bool,
@@ -1631,4 +1633,204 @@ fn ssa_opt_wave2_rodata_cse_partial_unroll_store4_and_bce_coalesce() {
     got := w2_store_le_be_and_coalesce_kernel(&sample, u32(0x04030201), u32(0x01020304))
     // out = [1, 2, 3, 4, 1, 2, 3, 4]; sum(sample) = 10; out terms = (1 + 4 + 12 + 32) + (16 + 64 + 192 + 512) = 49 + 784 = 833 -> 843
     assert(got == u32(843))
+}
+
+@test
+fn ssa_opt_u64_masked_limb_elision_and_licm_budget() {
+    src := "@inline(never) fn poly_limb_step(a: u64, b: u64, n: i32) -> u64 {\n" +
+        "    mut h0: u64 = 0\n" +
+        "    mut h1: u64 = 0\n" +
+        "    r0 := a.bit_and(0x03ffffff)\n" +
+        "    r1 := b.shr(26).bit_and(0x03ffff03)\n" +
+        "    s1 := r1 * 5\n" +
+        "    mut i := 0\n" +
+        "    while i < n {\n" +
+        "        d0 := h0 * r0 + h1 * s1\n" +
+        "        c := d0.shr(26)\n" +
+        "        h0 = d0.bit_and(0x03ffffff)\n" +
+        "        h1 = (h1 * r0 + c).bit_and(0x03ffffff)\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    h0 + h1\n" +
+        "}\n" +
+        "@inline(never) fn unchecked_mul_must_keep(a: u64, b: u64) -> u64 {\n" +
+        "    a * b\n" +
+        "}\n" +
+        "@inline(never) fn high_pressure_loop(p: &[u64; 8], n: i32) -> u64 {\n" +
+        "    mut s0: u64 = 0; mut s1: u64 = 1; mut s2: u64 = 2; mut s3: u64 = 3\n" +
+        "    mut s4: u64 = 4; mut s5: u64 = 5; mut s6: u64 = 6; mut s7: u64 = 7\n" +
+        "    mut i := 0\n" +
+        "    while i < n {\n" +
+        "        s0 = s0.wrapping_add(p[1])\n" +
+        "        s1 = s1.wrapping_add(p[2])\n" +
+        "        s2 = s2.wrapping_add(p[3])\n" +
+        "        s3 = s3.wrapping_add(p[4])\n" +
+        "        s4 = s4.wrapping_add(p[5])\n" +
+        "        s5 = s5.wrapping_add(p[6])\n" +
+        "        s6 = s6.wrapping_add(p[7])\n" +
+        "        s7 = s7.wrapping_add(s0)\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3).wrapping_add(s4).wrapping_add(s5).wrapping_add(s6).wrapping_add(s7)\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    p: [u64; 8] = [u64(1), 2, 3, 4, 5, 6, 7, 8]\n" +
+        "    _ := poly_limb_step(u64(123456), u64(789012).shl(26), 4)\n" +
+        "    _ := unchecked_mul_must_keep(u64(3), u64(5))\n" +
+        "    _ := high_pressure_loop(&p, 3)\n" +
+        "}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    pi := find_fn_idx(&res.ssa_prog, "poly_limb_step")
+    ui := find_fn_idx(&res.ssa_prog, "unchecked_mul_must_keep")
+    hi := find_fn_idx(&res.ssa_prog, "high_pressure_loop")
+    assert(pi >= 0 && ui >= 0 && hi >= 0)
+
+    // Bounded 26-bit limb multiplies & shifts elide all u64 OverflowChecks, while unbounded u64 * u64 keeps its check
+    assert(count_inst_kind(&res.ssa_prog.funcs[pi], .OverflowCheck) == 0)
+    assert(count_inst_kind(&res.ssa_prog.funcs[ui], .OverflowCheck) >= 1)
+
+    // High-pressure loop (9 header block params) must not hoist extra scalar Loads into preheader bb1
+    hf := &res.ssa_prog.funcs[hi]
+    mut loop_loads := 0
+    for bb in 0..hf.blocks.len {
+        if hf.blocks[bb].params_len == 0 && bb != 0 {
+            is0 := hf.blocks[bb].inst_start
+            in0 := hf.blocks[bb].inst_len
+            for ii in 0..in0 {
+                if hf.insts[hf.block_insts[is0 + ii]].kind == .Load { loop_loads += 1 }
+            }
+        }
+    }
+    assert(loop_loads >= 7)
+}
+
+@test
+fn regalloc_spill_slot_reuse_and_fp_coalescing() {
+    src := "@inline(never) fn bump(x: i64) -> i64 { x + 1 }\n" +
+        "@inline(never) fn sink(x: i64) -> i64 { x * 3 }\n" +
+        "@inline(never) fn seq_spills(n: i64) -> i64 {\n" +
+        "    a0 := bump(n + 1); a1 := bump(n + 2); a2 := bump(n + 3); a3 := bump(n + 4)\n" +
+        "    a4 := bump(n + 5); a5 := bump(n + 6); a6 := bump(n + 7); a7 := bump(n + 8)\n" +
+        "    a8 := bump(n + 9); a9 := bump(n + 10); a10 := bump(n + 11); a11 := bump(n + 12)\n" +
+        "    sa := sink(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)\n" +
+        "    b0 := bump(sa + 1); b1 := bump(sa + 2); b2 := bump(sa + 3); b3 := bump(sa + 4)\n" +
+        "    b4 := bump(sa + 5); b5 := bump(sa + 6); b6 := bump(sa + 7); b7 := bump(sa + 8)\n" +
+        "    b8 := bump(sa + 9); b9 := bump(sa + 10); b10 := bump(sa + 11); b11 := bump(sa + 12)\n" +
+        "    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11\n" +
+        "}\n" +
+        "@inline(never) fn fp_chain(a: f64, b: f64) -> f64 {\n" +
+        "    t0 := a * 1.5\n" +
+        "    t1 := t0 + 2.5\n" +
+        "    t2 := t1 * b\n" +
+        "    t3 := t2 - 0.25\n" +
+        "    t3\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    _ := seq_spills(10)\n" +
+        "    _ := fp_chain(2.0, 3.0)\n" +
+        "}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    si := find_fn_idx(&res.ssa_prog, "seq_spills")
+    fi := find_fn_idx(&res.ssa_prog, "fp_chain")
+    assert(si >= 0 && fi >= 0)
+
+    cfg := arm64_isel.arm64_ra_config()
+    mut sc := ra.new_scratch()
+    mut out := ra.new_out()
+    ra.allocate_registers_into(&cfg, &res.hir.types, &res.ssa_prog.funcs[si], &mut sc, &mut out)
+    // Two disjoint 12-way pressure phases must spill multiple values while reusing spill slots.
+    assert(out.spills_assigned >= 8)
+    assert(out.spill_slot_bytes.len > 0 && out.spill_slot_bytes.len < out.spills_assigned)
+    // No two simultaneously live spilled values may share a spill_idx.
+    n_vals := out.locs.len
+    for u in 0..n_vals {
+        uk := out.locs[u].kind
+        if uk == ra.LOC_GP_SPILL || uk == ra.LOC_FP_SPILL || uk == ra.LOC_PAIR_SPILL || uk == ra.LOC_VEC_SPILL {
+            for w in (u + 1)..n_vals {
+                wk := out.locs[w].kind
+                if wk == ra.LOC_GP_SPILL || wk == ra.LOC_FP_SPILL || wk == ra.LOC_PAIR_SPILL || wk == ra.LOC_VEC_SPILL {
+                    overlap := out.live_starts[u] <= out.live_ends[w] && out.live_starts[w] <= out.live_ends[u]
+                    if overlap {
+                        assert(out.locs[u].spill_idx != out.locs[w].spill_idx)
+                    }
+                }
+            }
+        }
+    }
+
+    // Dying FP operand coalescing: result of Binary reuses dying FP op_a register.
+    mut fout := ra.new_out()
+    ff := &res.ssa_prog.funcs[fi]
+    ra.allocate_registers_into(&cfg, &res.hir.types, ff, &mut sc, &mut fout)
+    mut fp_coalesced := 0
+    for iid in 0..ff.insts.len {
+        ins := &ff.insts[iid]
+        if ins.kind == .Binary && ins.res >= 0 && ins.op_a >= 0 &&
+            fout.locs[ins.res].kind == ra.LOC_FP_REG && fout.locs[ins.op_a].kind == ra.LOC_FP_REG &&
+            fout.live_ends[ins.op_a] <= fout.live_starts[ins.res] &&
+            fout.locs[ins.res].reg == fout.locs[ins.op_a].reg {
+            fp_coalesced += 1
+        }
+    }
+    assert(fp_coalesced >= 1)
+}
+
+@test
+fn ssa_opt_gvn_non_escaped_slot_forwarding() {
+    src := "@inline(never) fn side_effect(k: i64) -> i64 { k * 7 }\n" +
+        "@inline(never) fn side_effect_ptr(p: &mut i64) { p = 99 }\n" +
+        "@inline(never) fn non_escaped(n: i64) -> i64 {\n" +
+        "    x := n + 1\n" +
+        "    a := side_effect(2)\n" +
+        "    x + a\n" +
+        "}\n" +
+        "@inline(never) fn escaped(n: i64) -> i64 {\n" +
+        "    mut y := n + 1\n" +
+        "    side_effect_ptr(&mut y)\n" +
+        "    y + 2\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    _ := non_escaped(5)\n" +
+        "    _ := escaped(5)\n" +
+        "}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    ni := find_fn_idx(&res.ssa_prog, "non_escaped")
+    ei := find_fn_idx(&res.ssa_prog, "escaped")
+    assert(ni >= 0 && ei >= 0)
+
+    nf := &mut res.ssa_prog.funcs[ni]
+    loads_before_n := count_inst_kind(nf, .Load)
+    ssa.ensure_preds(nf)
+    assert(ssa_opt.pass_gvn_const_fold(&res.hir.types, nf))
+    assert(count_inst_kind(nf, .Load) < loads_before_n)
+    assert(count_inst_kind(nf, .Load) == 0)
+
+    ef := &mut res.ssa_prog.funcs[ei]
+    ssa.ensure_preds(ef)
+    _ := ssa_opt.pass_gvn_const_fold(&res.hir.types, ef)
+    assert(count_inst_kind(ef, .Load) >= 1)
+    // Verify the post-call block in `escaped` still retains its Load of the escaped slot.
+    mut post_call_loads := 0
+    for bb in 1..ef.blocks.len {
+        is0 := ef.blocks[bb].inst_start
+        in0 := ef.blocks[bb].inst_len
+        for ii in 0..in0 {
+            if ef.insts[ef.block_insts[is0 + ii]].kind == .Load { post_call_loads += 1 }
+        }
+    }
+    assert(post_call_loads >= 1)
 }
