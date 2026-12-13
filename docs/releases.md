@@ -2,6 +2,11 @@
 
 ## Dunder 2.6
 
+### 2.6.7
+
+- Fixed an x86-64 codegen bug in `selfhost/backend/x86_isel.ddr` where the `Load + Binary` memory-operand fusion matched `string` values (`size == 8`, `REPR_GP`) and lowered `string + string` concatenation into an integer `add` instruction instead of calling `__dunder_str_concat`.
+- Added regression coverage (`x86_load_binary_fusion_never_fuses_string_concat`) in `tests/x86_isel_units.ddr`.
+
 ### 2.6.6
 
 `2.6.6` closes ownership, pattern-matching, closure inference, and constant-evaluation gaps across the frontend/HIR/MIR2 pipeline while adding spill-slot reuse, vectorized integer `min`/`max` reductions, alias-aware GVN stack-slot forwarding, and zero-libc standard library fast paths:

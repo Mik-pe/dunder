@@ -1,4 +1,4 @@
-# Dunder Concurrency (`task scope`, `std.sync`) & FFI Reference (2.6.6)
+# Dunder Concurrency (`task scope`, `std.sync`) & FFI Reference (2.6.7)
 
 ## Structured concurrency (`task scope`)
 
