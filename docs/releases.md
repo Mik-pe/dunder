@@ -2,6 +2,21 @@
 
 ## Dunder 2.6
 
+### 2.6.5
+
+`2.6.5` adds general integer elementwise, reduction, and 4-lane loop-carried SLP auto-vectorization across ARM64 NEON and x86-64 SSE2, broad SSA/regalloc/backend codegen improvements, and LSP inlay hints, while keeping clean parallel self-host builds at ~0.27 s:
+
+- **General integer elementwise, reduction & 4-lane loop-carried SLP auto-vectorization (`loop_vec.ddr`, `arm64_neon.ddr`, `x86_sse.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`, `arm64_enc.ddr`, `x86_enc.ddr`)**:
+  - Extended `loop_vec.ddr` with three general target-independent shapes: contiguous integer elementwise loops (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64` arithmetic, bitwise, shift, rotate, and `min`/`max` with runtime alias checks), contiguous `u32`/`i32`/`u64`/`i64` reductions (`wrapping_add`, `and`, `or`, `xor` over arbitrary elementwise DAGs such as dot products and XOR checksums), and general 4-lane loop-carried SLP (`u32`/`i32`/`f32`, 4..24 state variables) with DAG level-order pack discovery, recent-pack lane alignment, shuffle caching, and cycle-safe parallel backedge moves.
+  - Added ARM64 NEON emitters (`rev32.8h`, `rev64.4s`, `ext.16b`, `addv.4s`, `shl`/`ushr`/`sshr`/`usra`, `smin`/`umin`/`smax`/`umax`, `mul.8h`/`4s`) and baseline x86-64 SSE2 emitters (`pshuflw`/`pshufhw`, `pshufd`, `pmullw`, `pmuludq` 32-bit multiply, `pcmpgtd` `i32` min/max, zero-STLF in-register GP→XMM packing) with target-aware SLP cost models.
+  - Added transitive relational bounds-check facts (`a <= b`) in `ssa_opt.ddr` (`elide_walk` / `bce_bound_implies`) so guards such as `if b.len < n { return }` directly elide inner-loop `b[i]` bounds checks without loop versioning.
+- **SSA, register allocation & backend codegen (`ssa_opt.ddr`, `regalloc.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`, `stdlib/sha256.ddr`)**:
+  - Promoted straight-line wrapping/rotate/min/max integer intrinsics (`BINOP_ROT_L/R`, `BINOP_MIN/MAX`, `wrapping_add/sub/mul`) into first-class SSA `Binary` instructions with `.rodata` GVN folding, 4-byte LE/BE store combining, max-offset `BoundsCheck` coalescing, and architecture-tuned partial loop unrolling.
+  - Added simple-loop lifetime-hole (`dormant_gp`) reuse and spill-density eviction in `regalloc.ddr`, ARM64 pair-parallel `.2s` AoS NEON (`ldp d`/`str d`), `add_ext_uxtw` / `adds+cset` idioms, and leaf `R15` allocation on x86-64, while removing ~1,850 lines of dead code.
+  - Fixed an ARM64 `X7` scratch clobber on stack-passed `Agg > 16` parameters.
+- **LSP inlay hints (`selfhost/driver/lsp.ddr`, `tests/suites/test_lsp_and_dwarf.ddr`)**:
+  - Added `textDocument/inlayHint` support for inferred binding types, closure parameter types, and call-site parameter names.
+
 ### 2.6.4
 
 `2.6.4` adds general, overflow-safe loop and 32-bit codegen optimizations across SSA, ARM64, and x86-64 with unchanged self-host compile times, and fixes two x86-64 soundness bugs uncovered by live differential fuzzing:
