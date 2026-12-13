@@ -20,9 +20,9 @@ import ..ssa.ssa_ir as ssa
 import arm64_enc as a64
 import loop_vec as lv
 
-pub const NEON_NONE: i32           = lv.VEC_NONE
-pub const NEON_I64_SUM: i32        = lv.VEC_I64_SUM
-pub const NEON_FP_ELEMWISE: i32    = lv.VEC_FP_ELEMWISE
+pub const NEON_NONE: i32 = lv.VEC_NONE
+pub const NEON_I64_SUM: i32 = lv.VEC_I64_SUM
+pub const NEON_FP_ELEMWISE: i32 = lv.VEC_FP_ELEMWISE
 pub const NEON_FP_AOS_STRIDED: i32 = lv.VEC_FP_AOS_STRIDED
 
 pub struct NeonLoopPlan {
@@ -37,8 +37,11 @@ pub struct NeonLoopPlan {
     checked_sum: bool,
     // Shapes 2 & 3 (f32/f64 elementwise & AoS strided)
     is_f64: bool,
-    n_fields: i32,     // 2 or 4 for NEON_FP_AOS_STRIDED
-    unroll_aos: bool,  // true when Shape 3 fits 2x unrolling in V16..V27
+    n_fields: i32, // 2 or 4 for NEON_FP_AOS_STRIDED
+    unroll_aos: bool, // true when Shape 3 fits 2x unrolling in V16..V27
+    aos_pair_f32: bool, // true when 4-field f32 AoS uses fast 4x ldp.d / .2s / str.d pair-parallel path
+    pair_lo_written: bool,
+    pair_hi_written: bool,
     bases: []i32,
     base_written: []bool,
     scalars: []i32,
@@ -58,6 +61,9 @@ fn empty_plan() -> NeonLoopPlan {
         is_f64: false,
         n_fields: 0,
         unroll_aos: false,
+        aos_pair_f32: false,
+        pair_lo_written: false,
+        pair_hi_written: false,
         bases: [],
         base_written: [],
         scalars: [],
@@ -96,8 +102,32 @@ pub fn analyze_loop(f: &ssa.SsaFunc, h: i32, pred_cnt: &[]i32) -> NeonLoopPlan {
         p.vops = move vops
         return p
     }
-    // Shape 3: AoS strided (try 2x unroll first, then 1x)
+    // Shape 3: AoS strided
     nf := lp.n_fields
+    // Fast 4x pair-parallel path for symmetric 4-field f32 AoS structs (e.g. Point { x, y, dx, dy }):
+    // uses ldp d + .2s NEON + partial str d/stp d (zero ld4/st4 deinterleave overhead, half write traffic!)
+    if nf == 4 && !lp.is_f64 {
+        (ok_pair, lo_wr, hi_wr, pair_vops) := lv.detect_f32_4field_pair_ops(&lp, 16, 18, 1)
+        if ok_pair {
+            mut p := empty_plan()
+            p.kind = NEON_FP_AOS_STRIDED
+            p.body = lp.body
+            p.idx_v = lp.idx_v
+            p.lim_v = lp.lim_v
+            p.idx_ty = lp.idx_ty
+            p.is_f64 = false
+            p.n_fields = 4
+            p.aos_pair_f32 = true
+            p.pair_lo_written = lo_wr
+            p.pair_hi_written = hi_wr
+            p.bases = move lp.bases
+            p.base_written = move lp.base_written
+            p.scalars = move lp.scalars
+            p.vops = move pair_vops
+            return p
+        }
+    }
+    // General ld2/st2 or ld4/st4 path (try 2x unroll first, then 1x)
     temp_start_2x := if nf == 4 { 24 } else { 20 }
     temp_cnt_2x := if nf == 4 { 2 } else { 4 }
     (ok_2x, vops_2x) := lv.alloc_vec_ops(&lp.raw_kind, &lp.raw_base, &lp.raw_a, &lp.raw_b, &lp.raw_res, &lp.scalars, 16, temp_start_2x, temp_cnt_2x, true, nf)
@@ -287,9 +317,125 @@ fn aos_remap_vreg(r: i32, half: i32, n_fields: i32) -> i32 {
     r + temp_delta
 }
 
-// Emit Shape 3 body (AoS ld2/st2 or ld4/st4): expects X0=idx, X1=lim, X2=base, V28..=broadcast scalars;
+fn aos_pair4_remap(r: i32, k: i32) -> i32 {
+    if r < 0 { return 28 + (-r - 1) }
+    if r == 16 { return 16 + k * 2 }
+    if r == 17 { return 17 + k * 2 }
+    24 + k
+}
+
+fn vreg_used_after_aos(vops: &[]lv.VecOp, start_oi: i32, reg: i32) -> bool {
+    for j in start_oi..vops.len {
+        op := vops[j]
+        if op.a_vreg == reg || op.b_vreg == reg { return true }
+        if op.dst_vreg == reg && op.kind != 2 { return false }
+    }
+    false
+}
+
+fn emit_fp_aos_pair_f32_body(buf: &mut a64.ArmBuf, plan: &NeonLoopPlan, lbl_scalar: i32) {
+    // 4 structs (64 bytes) per iteration using ldp d + .2s NEON + str d (or stp d)
+    lbl_vloop := a64.label(&mut buf)
+    a64.sub_reg(&mut buf, true, false, a64.X8, a64.X1, a64.X0) // rem = lim - idx
+    a64.cmp_imm(&mut buf, true, a64.X8, 4)
+    a64.b_cond(&mut buf, a64.CC_LT, lbl_scalar)
+
+    a64.lsr_imm(&mut buf, true, a64.X1, a64.X8, 2) // iters = rem / 4 >= 1
+    a64.add_reg_lsl(&mut buf, true, a64.X2, a64.X2, a64.X0, 4) // ptr = base + idx * 16
+    a64.add_reg_lsl(&mut buf, true, a64.X0, a64.X0, a64.X1, 2) // idx += iters * 4
+
+    op_add2s: i64 = 0x0e20d400
+    op_sub2s: i64 = 0x0ea0d400
+    op_mul2s: i64 = 0x2e20dc00
+    op_div2s: i64 = 0x2e20fc00
+    op_neg2s: i64 = 0x2ea0f800
+    op_mov8b: i64 = 0x0ea01c00
+
+    a64.mark(&mut buf, lbl_vloop)
+    a64.ldp_d_off(&mut buf, 16, 17, a64.X2, 0)
+    a64.ldp_d_off(&mut buf, 18, 19, a64.X2, 16)
+    a64.ldp_d_off(&mut buf, 20, 21, a64.X2, 32)
+    a64.ldp_d_off(&mut buf, 22, 23, a64.X2, 48)
+
+    mut oi := 0
+    while oi < plan.vops.len {
+        op := plan.vops[oi]
+        if op.kind == 1 {
+            if op.dst_vreg != 16 + op.base_idx {
+                for k in 0..4 {
+                    dk := aos_pair4_remap(op.dst_vreg, k)
+                    sk := aos_pair4_remap(16 + op.base_idx, k)
+                    a64.neon_3same(&mut buf, op_mov8b, dk, sk, sk)
+                }
+            }
+            oi += 1
+            continue
+        }
+        if op.kind == 2 {
+            for k in 0..4 {
+                ak := aos_pair4_remap(op.a_vreg, k)
+                dk := aos_pair4_remap(op.dst_vreg, k)
+                if ak != dk { a64.neon_3same(&mut buf, op_mov8b, dk, ak, ak) }
+            }
+            oi += 1
+            continue
+        }
+        // Check ALU directly followed by Store committing temp `op.dst_vreg` into field reg (eliminates mov!)
+        mut dst_logic := op.dst_vreg
+        mut skip_next := false
+        if oi + 1 < plan.vops.len && plan.vops[oi + 1].kind == 2 &&
+            plan.vops[oi + 1].a_vreg == op.dst_vreg &&
+            !vreg_used_after_aos(&plan.vops, oi + 2, op.dst_vreg) {
+            dst_logic = plan.vops[oi + 1].dst_vreg
+            skip_next = true
+        }
+        if op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 7 {
+            opc := if op.kind == 3 { op_add2s } else if op.kind == 4 { op_sub2s } else if op.kind == 5 { op_mul2s } else { op_div2s }
+            for k in 0..4 {
+                ak := aos_pair4_remap(op.a_vreg, k)
+                bk := aos_pair4_remap(op.b_vreg, k)
+                dk := aos_pair4_remap(dst_logic, k)
+                a64.neon_3same(&mut buf, opc, dk, ak, bk)
+            }
+        } else if op.kind == 6 {
+            for k in 0..4 {
+                ak := aos_pair4_remap(op.a_vreg, k)
+                dk := aos_pair4_remap(dst_logic, k)
+                a64.neon_2misc(&mut buf, op_neg2s, dk, ak)
+            }
+        }
+        oi += if skip_next { 2 } else { 1 }
+    }
+
+    if plan.pair_lo_written && plan.pair_hi_written {
+        a64.stp_d_off(&mut buf, 16, 17, a64.X2, 0)
+        a64.stp_d_off(&mut buf, 18, 19, a64.X2, 16)
+        a64.stp_d_off(&mut buf, 20, 21, a64.X2, 32)
+        a64.stp_d_off(&mut buf, 22, 23, a64.X2, 48)
+    } else if plan.pair_lo_written {
+        a64.str_fp(&mut buf, true, 16, a64.X2, 0)
+        a64.str_fp(&mut buf, true, 18, a64.X2, 16)
+        a64.str_fp(&mut buf, true, 20, a64.X2, 32)
+        a64.str_fp(&mut buf, true, 22, a64.X2, 48)
+    } else if plan.pair_hi_written {
+        a64.str_fp(&mut buf, true, 17, a64.X2, 8)
+        a64.str_fp(&mut buf, true, 19, a64.X2, 24)
+        a64.str_fp(&mut buf, true, 21, a64.X2, 40)
+        a64.str_fp(&mut buf, true, 23, a64.X2, 56)
+    }
+
+    a64.add_imm(&mut buf, true, false, a64.X2, a64.X2, 64)
+    a64.sub_imm(&mut buf, true, true, a64.X1, a64.X1, 1)
+    a64.b_cond(&mut buf, a64.CC_NE, lbl_vloop)
+}
+
+// Emit Shape 3 body (AoS ld2/st2 or ld4/st4, or fast pair-parallel .2s): expects X0=idx, X1=lim, X2=base, V28..=broadcast scalars;
 // branches to `lbl_scalar` if rem < elems_per_iter, else updates X0=new_idx and falls through.
 pub fn emit_fp_aos_body(buf: &mut a64.ArmBuf, plan: &NeonLoopPlan, lbl_scalar: i32) {
+    if plan.aos_pair_f32 {
+        emit_fp_aos_pair_f32_body(&mut buf, &plan, lbl_scalar)
+        return
+    }
     is_f64 := plan.is_f64
     nf := plan.n_fields
     lanes_sh := if is_f64 { 1 } else { 2 } // 2 f64 or 4 f32 per 128-bit vector
