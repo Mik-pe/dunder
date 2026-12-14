@@ -2,6 +2,17 @@
 
 ## Dunder 2.6
 
+### 2.6.8
+
+- **`ptr` builtin methods (`selfhost/hir/hir_builtins.ddr`)**: Fixed an ICE (`trap 103`) when calling methods on opaque `ptr` values by handling `BuiltinReceiverKind.Ptr` in `plan_builtin_method` (allowing byte/pointer arithmetic, `.addr()`, `.is_null()`, and `.cast()`, while cleanly rejecting typed `.read()` / `.write()` / `.read_unaligned()` / `.write_unaligned()` diagnostics).
+- **Integer `.clamp()`, value-range elision & `abs()` (`selfhost/mir2/mir_build.ddr`, `selfhost/ssa/ssa_opt.ddr`)**:
+  - Lowered integer `.clamp(lo, hi)` directly to straight-line `BINOP_MAX` + `BINOP_MIN` in MIR2 instead of a trapped `IntrinsicCall`.
+  - Expanded SSA value-range analysis (`bce_val_lo_hi`, `bce_max_nonneg_const`) across `MIN`/`MAX`/`ASHR`/`SHR`/`DIV`/`MOD`/`CLZ`/`CTZ`/`Cast`/`Select`, enabling narrowing integer cast-trap elision (e.g. `u8(x.clamp(0, 255))`), range-derived bounds-check elision, and branchless `BINOP_MAX(v, 0 - v)` lowering of overflow-free integer `.abs()`.
+- **8-byte load/store combining, LICM & loop field promotion (`selfhost/ssa/ssa_opt.ddr`)**:
+  - Extended byte-OR load combining and adjacent byte-store combining to 8-byte `u64`/`i64` little-endian and big-endian sequences (`Load(u64)` / `Store(u64)` + `UNOP_SWAP_BYTES`).
+  - Improved scalar/container field LICM across non-aliasing stores, tightened `bce_bound_implies` Case 4a for hoisted `Array` handle loads, and added `pass_loop_field_promote` to register-promote loop-carried `&mut Struct` / local stack-slot scalar fields with sound exit and early-return writeback.
+- **Regression & runtime tests (`tests/hir_units.ddr`, `tests/ssa_units.ddr`)**: Added coverage for `ptr` byte arithmetic and error diagnostics, `.clamp()` / value-range / safe `abs()` lowering and execution, 8-byte LE/BE load/store combining, and loop field promotion across zero-iteration, early `break`, and early `return` paths.
+
 ### 2.6.7
 
 - Fixed an x86-64 codegen bug in `selfhost/backend/x86_isel.ddr` where the `Load + Binary` memory-operand fusion matched `string` values (`size == 8`, `REPR_GP`) and lowered `string + string` concatenation into an integer `add` instruction instead of calling `__dunder_str_concat`.

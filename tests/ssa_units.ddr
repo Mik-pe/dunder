@@ -1834,3 +1834,311 @@ fn ssa_opt_gvn_non_escaped_slot_forwarding() {
     }
     assert(post_call_loads >= 1)
 }
+
+@test
+fn ssa_opt_clamp_range_and_abs_elision() {
+    src := "@inline(never) fn clamp_to_u8(x: i32) -> u8 { u8(x.clamp(0, 255)) }\n" +
+        "@inline(never) fn clamp_lut(x: i32, lut: &[u8; 256]) -> u8 {\n" +
+        "    idx := x.clamp(0, 255)\n" +
+        "    lut[idx]\n" +
+        "}\n" +
+        "@inline(never) fn safe_diff_abs(a: u8, b: u8) -> i32 {\n" +
+        "    d := i32(a) - i32(b)\n" +
+        "    d.abs()\n" +
+        "}\n" +
+        "@inline(never) fn safe_clz_abs(x: u32) -> i32 {\n" +
+        "    clz := x.leading_zeros()\n" +
+        "    clz.abs()\n" +
+        "}\n" +
+        "@inline(never) fn safe_ashr_abs(x: i32) -> i32 {\n" +
+        "    s := x.ashr(4)\n" +
+        "    s.abs()\n" +
+        "}\n" +
+        "@inline(never) fn unbounded_abs(x: i32) -> i32 { x.abs() }\n" +
+        "fn main() {\n" +
+        "    lut: [u8; 256] = [u8(7); 256]\n" +
+        "    _ := clamp_to_u8(300)\n" +
+        "    _ := clamp_lut(10, &lut)\n" +
+        "    _ := safe_diff_abs(u8(5), u8(200))\n" +
+        "    _ := safe_clz_abs(u32(16))\n" +
+        "    _ := safe_ashr_abs(-100)\n" +
+        "    _ := unbounded_abs(-5)\n" +
+        "}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    // 1. clamp -> BINOP_MAX + BINOP_MIN (no INTRINSIC_INT_CLAMP), u8 cast check elided
+    ci := find_fn_idx(&res.ssa_prog, "clamp_to_u8")
+    assert(ci >= 0)
+    cf := &res.ssa_prog.funcs[ci]
+    mut clamp_intr := 0
+    mut bin_min := 0
+    mut bin_max := 0
+    mut unchecked_cast := 0
+    mut checked_cast := 0
+    for bb in 0..cf.blocks.len {
+        tid := cf.blocks[bb].term_id
+        if tid >= 0 && cf.terms[tid].kind == .IntrinsicCall && cf.terms[tid].callee == hb.INTRINSIC_INT_CLAMP {
+            clamp_intr += 1
+        }
+        is0 := cf.blocks[bb].inst_start
+        in0 := cf.blocks[bb].inst_len
+        for ii in 0..in0 {
+            ins := &cf.insts[cf.block_insts[is0 + ii]]
+            if ins.kind == .Binary && ins.aux == hb.BINOP_MIN { bin_min += 1 }
+            if ins.kind == .Binary && ins.aux == hb.BINOP_MAX { bin_max += 1 }
+            if ins.kind == .Cast {
+                if ins.aux == 1 { unchecked_cast += 1 } else { checked_cast += 1 }
+            }
+        }
+    }
+    assert(clamp_intr == 0 && bin_min >= 1 && bin_max >= 1)
+    assert(checked_cast == 0 && unchecked_cast >= 1)
+
+    // 2. [u8; 256] indexed by x.clamp(0, 255) has 0 BoundsCheck
+    li := find_fn_idx(&res.ssa_prog, "clamp_lut")
+    assert(li >= 0)
+    assert(count_inst_kind(&res.ssa_prog.funcs[li], .BoundsCheck) == 0)
+
+    // 3. Range-proven overflow-free abs() lowers without INTRINSIC_MATH_ABS; unbounded keeps it
+    for nm in ["safe_diff_abs", "safe_clz_abs", "safe_ashr_abs"] {
+        fi := find_fn_idx(&res.ssa_prog, nm)
+        assert(fi >= 0)
+        ff := &res.ssa_prog.funcs[fi]
+        mut abs_calls := 0
+        for bb in 0..ff.blocks.len {
+            tid := ff.blocks[bb].term_id
+            if tid >= 0 && ff.terms[tid].kind == .IntrinsicCall && ff.terms[tid].callee == hb.INTRINSIC_MATH_ABS {
+                abs_calls += 1
+            }
+        }
+        assert(abs_calls == 0)
+    }
+    ui := find_fn_idx(&res.ssa_prog, "unbounded_abs")
+    assert(ui >= 0)
+    uf := &res.ssa_prog.funcs[ui]
+    mut ub_abs_calls := 0
+    for bb in 0..uf.blocks.len {
+        tid := uf.blocks[bb].term_id
+        if tid >= 0 && uf.terms[tid].kind == .IntrinsicCall && uf.terms[tid].callee == hb.INTRINSIC_MATH_ABS {
+            ub_abs_calls += 1
+        }
+    }
+    assert(ub_abs_calls == 1)
+
+    // Runtime execution checks (including lo > hi clamp semantics)
+    assert(i32(-50).clamp(0, 255) == 0)
+    assert(i32(300).clamp(0, 255) == 255)
+    assert(i32(42).clamp(0, 255) == 42)
+    assert(i32(5).clamp(100, 10) == 10)
+    assert(u8(i32(512).clamp(0, 255)) == u8(255))
+    assert(u8(i32(-17).clamp(0, 255)) == u8(0))
+    assert((i32(u8(12)) - i32(u8(200))).abs() == 188)
+}
+
+@test
+fn ssa_opt_8byte_load_store_combine_and_e2e() {
+    src := "@inline(never) fn load_le8(b: &[u8; 8]) -> u64 {\n" +
+        "    u64(b[0])\n" +
+        "        .bit_or(u64(b[1]).shl(8))\n" +
+        "        .bit_or(u64(b[2]).shl(16))\n" +
+        "        .bit_or(u64(b[3]).shl(24))\n" +
+        "        .bit_or(u64(b[4]).shl(32))\n" +
+        "        .bit_or(u64(b[5]).shl(40))\n" +
+        "        .bit_or(u64(b[6]).shl(48))\n" +
+        "        .bit_or(u64(b[7]).shl(56))\n" +
+        "}\n" +
+        "@inline(never) fn load_be8(b: &[u8; 8]) -> u64 {\n" +
+        "    u64(b[0]).shl(56)\n" +
+        "        .bit_or(u64(b[1]).shl(48))\n" +
+        "        .bit_or(u64(b[2]).shl(40))\n" +
+        "        .bit_or(u64(b[3]).shl(32))\n" +
+        "        .bit_or(u64(b[4]).shl(24))\n" +
+        "        .bit_or(u64(b[5]).shl(16))\n" +
+        "        .bit_or(u64(b[6]).shl(8))\n" +
+        "        .bit_or(u64(b[7]))\n" +
+        "}\n" +
+        "@inline(never) fn store_le8(out: &mut [u8; 8], v: u64) {\n" +
+        "    out[0] = u8(v.bit_and(u64(255)))\n" +
+        "    out[1] = u8(v.shr(8).bit_and(u64(255)))\n" +
+        "    out[2] = u8(v.shr(16).bit_and(u64(255)))\n" +
+        "    out[3] = u8(v.shr(24).bit_and(u64(255)))\n" +
+        "    out[4] = u8(v.shr(32).bit_and(u64(255)))\n" +
+        "    out[5] = u8(v.shr(40).bit_and(u64(255)))\n" +
+        "    out[6] = u8(v.shr(48).bit_and(u64(255)))\n" +
+        "    out[7] = u8(v.shr(56))\n" +
+        "}\n" +
+        "@inline(never) fn store_be8(out: &mut [u8; 8], v: u64) {\n" +
+        "    out[0] = u8(v.shr(56))\n" +
+        "    out[1] = u8(v.shr(48).bit_and(u64(255)))\n" +
+        "    out[2] = u8(v.shr(40).bit_and(u64(255)))\n" +
+        "    out[3] = u8(v.shr(32).bit_and(u64(255)))\n" +
+        "    out[4] = u8(v.shr(24).bit_and(u64(255)))\n" +
+        "    out[5] = u8(v.shr(16).bit_and(u64(255)))\n" +
+        "    out[6] = u8(v.shr(8).bit_and(u64(255)))\n" +
+        "    out[7] = u8(v.bit_and(u64(255)))\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    mut buf: [u8; 8] = [u8(0); 8]\n" +
+        "    store_le8(&mut buf, u64(0x0102030405060708))\n" +
+        "    _ := load_le8(&buf)\n" +
+        "    store_be8(&mut buf, u64(0x1122334455667788))\n" +
+        "    _ := load_be8(&buf)\n" +
+        "}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    lle := &res.ssa_prog.funcs[find_fn_idx(&res.ssa_prog, "load_le8")]
+    lbe := &res.ssa_prog.funcs[find_fn_idx(&res.ssa_prog, "load_be8")]
+    sle := &res.ssa_prog.funcs[find_fn_idx(&res.ssa_prog, "store_le8")]
+    sbe := &res.ssa_prog.funcs[find_fn_idx(&res.ssa_prog, "store_be8")]
+
+    assert(count_inst_kind(lle, .Load) == 1)
+    assert(count_inst_kind(lbe, .Load) == 1)
+    assert(count_inst_kind(sle, .Store) == 1)
+    assert(count_inst_kind(sbe, .Store) == 1)
+
+    mut saw_le_ld_u64 := false
+    for iid in 0..lle.insts.len {
+        if lle.insts[iid].kind == .Load && lle.insts[iid].ty == ht.TY_U64 { saw_le_ld_u64 = true }
+    }
+    assert(saw_le_ld_u64)
+
+    mut saw_be_swap := false
+    for iid in 0..lbe.insts.len {
+        if lbe.insts[iid].kind == .Unary && lbe.insts[iid].aux == hb.UNOP_SWAP_BYTES { saw_be_swap = true }
+    }
+    assert(saw_be_swap)
+
+    mut saw_be_st_u64 := false
+    mut saw_be_st_swap := false
+    for iid in 0..sbe.insts.len {
+        if sbe.insts[iid].kind == .Store && sbe.insts[iid].ty == ht.TY_U64 { saw_be_st_u64 = true }
+        if sbe.insts[iid].kind == .Unary && sbe.insts[iid].aux == hb.UNOP_SWAP_BYTES { saw_be_st_swap = true }
+    }
+    assert(saw_be_st_u64 && saw_be_st_swap)
+
+    // Runtime roundtrip execution
+    mut rt_buf: [u8; 8] = [u8(0); 8]
+    val: u64 = u64(0x1122334455667788)
+    rt_buf[0] = u8(val.bit_and(u64(255)))
+    rt_buf[1] = u8(val.shr(8).bit_and(u64(255)))
+    rt_buf[2] = u8(val.shr(16).bit_and(u64(255)))
+    rt_buf[3] = u8(val.shr(24).bit_and(u64(255)))
+    rt_buf[4] = u8(val.shr(32).bit_and(u64(255)))
+    rt_buf[5] = u8(val.shr(40).bit_and(u64(255)))
+    rt_buf[6] = u8(val.shr(48).bit_and(u64(255)))
+    rt_buf[7] = u8(val.shr(56))
+    got_le := u64(rt_buf[0])
+        .bit_or(u64(rt_buf[1]).shl(8))
+        .bit_or(u64(rt_buf[2]).shl(16))
+        .bit_or(u64(rt_buf[3]).shl(24))
+        .bit_or(u64(rt_buf[4]).shl(32))
+        .bit_or(u64(rt_buf[5]).shl(40))
+        .bit_or(u64(rt_buf[6]).shl(48))
+        .bit_or(u64(rt_buf[7]).shl(56))
+    assert(got_le == val)
+
+    rt_buf[0] = u8(val.shr(56))
+    rt_buf[1] = u8(val.shr(48).bit_and(u64(255)))
+    rt_buf[2] = u8(val.shr(40).bit_and(u64(255)))
+    rt_buf[3] = u8(val.shr(32).bit_and(u64(255)))
+    rt_buf[4] = u8(val.shr(24).bit_and(u64(255)))
+    rt_buf[5] = u8(val.shr(16).bit_and(u64(255)))
+    rt_buf[6] = u8(val.shr(8).bit_and(u64(255)))
+    rt_buf[7] = u8(val.bit_and(u64(255)))
+    got_be := u64(rt_buf[0]).shl(56)
+        .bit_or(u64(rt_buf[1]).shl(48))
+        .bit_or(u64(rt_buf[2]).shl(40))
+        .bit_or(u64(rt_buf[3]).shl(32))
+        .bit_or(u64(rt_buf[4]).shl(24))
+        .bit_or(u64(rt_buf[5]).shl(16))
+        .bit_or(u64(rt_buf[6]).shl(8))
+        .bit_or(u64(rt_buf[7]))
+    assert(got_be == val)
+}
+
+struct LoopFieldState {
+    acc: i64,
+    lim: i64,
+    hits: i32,
+}
+
+@inline(never)
+fn run_loop_field_cases(st: &mut LoopFieldState, n: i64, early_ret_at: i64, break_at: i64) -> i64 {
+    for i in 0..n {
+        st.acc += i * 2
+        st.hits += 1
+        if i == early_ret_at { return st.acc }
+        if i == break_at { break }
+    }
+    st.acc
+}
+
+@test
+fn ssa_opt_loop_field_promote_and_e2e() {
+    src := "struct Accum { total: i64, step: i64, n: i32 }\n" +
+        "@inline(never) fn sum_mut_field(s: &mut Accum, k: i32) {\n" +
+        "    mut i := 0\n" +
+        "    while i < k {\n" +
+        "        s.total += s.step\n" +
+        "        s.n += 1\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    mut a := Accum { total: 10, step: 3, n: 0 }\n" +
+        "    sum_mut_field(&mut a, 5)\n" +
+        "}\n"
+
+    mut res := compile_to_ssa(src)
+    assert(res.ok)
+    mut diags: []diag.Diagnostic = []
+    assert(ssa_opt.optimize_program(&res.hir.types, &mut res.ssa_prog, true, &mut diags))
+    assert(diags.len == 0)
+
+    fi := find_fn_idx(&res.ssa_prog, "sum_mut_field")
+    assert(fi >= 0)
+    ff := &res.ssa_prog.funcs[fi]
+    // All struct field reads/writes inside the loop header+body should be promoted to SSA phis (0 Loads/Stores in backedge blocks)
+    mut non_entry_non_exit_mem := 0
+    for bb in 1..ff.blocks.len {
+        tid := ff.blocks[bb].term_id
+        // Loop header (Branch) or backedge (Goto back to header): should contain 0 Loads/Stores
+        is_loop_blk := tid >= 0 && ((ff.terms[tid].kind == .Goto && ff.terms[tid].target_a <= bb) || ff.terms[tid].kind == .Branch)
+        if is_loop_blk {
+            is0 := ff.blocks[bb].inst_start
+            in0 := ff.blocks[bb].inst_len
+            for ii in 0..in0 {
+                ik := ff.insts[ff.block_insts[is0 + ii]].kind
+                if ik == .Load || ik == .Store { non_entry_non_exit_mem += 1 }
+            }
+        }
+    }
+    assert(non_entry_non_exit_mem == 0)
+
+    // Runtime correctness: 0 iterations, normal exit, early break, early return
+    mut st0 := LoopFieldState { acc: 100, lim: 5, hits: 7 }
+    assert(run_loop_field_cases(&mut st0, 0, -1, -1) == 100)
+    assert(st0.acc == 100 && st0.hits == 7)
+
+    mut st1 := LoopFieldState { acc: 10, lim: 5, hits: 0 }
+    assert(run_loop_field_cases(&mut st1, 4, -1, -1) == 22)
+    assert(st1.acc == 22 && st1.hits == 4)
+
+    mut st2 := LoopFieldState { acc: 1, lim: 5, hits: 2 }
+    assert(run_loop_field_cases(&mut st2, 10, -1, 2) == 7)
+    assert(st2.acc == 7 && st2.hits == 5)
+
+    mut st3 := LoopFieldState { acc: 5, lim: 5, hits: 1 }
+    assert(run_loop_field_cases(&mut st3, 10, 3, -1) == 17)
+    assert(st3.acc == 17 && st3.hits == 5)
+}
