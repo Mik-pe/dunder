@@ -1,0 +1,849 @@
+capability process, filesystem, stdio
+
+import .harness as harness
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.path as path
+import std.process as process
+import std.sha256 as sha256
+import std.text as text
+import sys
+
+struct RegCtx {
+    compiler: string,
+    work: string,
+    dunder_home: string,
+    git_config: string,
+    jobs: string,
+}
+
+fn path_exists(p: string) -> bool {
+    sys.metadata(p).ok || fs.is_symlink(p)
+}
+
+fn write_file(file_path: string, content: string) -> bool {
+    dir := path.dirname(file_path)
+    if dir.len > 0 && dir != "." {
+        if !fs.mkdir_all(dir).ok {
+            return harness.fail("mkdir_all failed for " + dir)
+        }
+    }
+    if !sys.write_text(file_path, content).ok {
+        return harness.fail("write_text failed for " + file_path)
+    }
+    true
+}
+
+fn read_text_req(file_path: string, out: &mut string) -> bool {
+    r := sys.read_text(file_path)
+    if !r.ok {
+        return harness.fail("cannot read " + file_path + ": " + sys.error_message(r.error))
+    }
+    out = r.value
+    true
+}
+
+fn run_dunder_env(ctx: &RegCtx, cwd: string, move args: []string, extra_keys: &[]string, extra_vals: &[]string, expected_code: i32, out_res: &mut process.Output) -> bool {
+    mut cmd := process.Command::new(ctx.compiler.clone(), move args)
+    if cwd.len > 0 { cmd.set_cwd(cwd.clone()) }
+    cmd.set_env("DUNDER_HOME", ctx.dunder_home.clone())
+    cmd.unset_env("DUNDER_REGISTRY_DEFAULT")
+    cmd.unset_env("DUNDER_TOKEN")
+    cmd.set_env("GIT_CONFIG_NOSYSTEM", "1")
+    cmd.set_env("GIT_CONFIG_GLOBAL", ctx.git_config.clone())
+    cmd.set_env("GIT_TERMINAL_PROMPT", "0")
+    cmd.set_env("GIT_ALLOW_PROTOCOL", "file")
+    for i in 0..extra_keys.len {
+        cmd.set_env(extra_keys[i].clone(), extra_vals[i].clone())
+    }
+    cmd.set_timeout(90000)
+    res := cmd.exec()
+    if !res.ok || res.timed_out || res.signal != 0 || res.code != expected_code {
+        return harness.fail(f"dunder in '{cwd}' exited {res.code} (signal {res.signal}, timed_out={res.timed_out}), expected {expected_code}\nstdout: {res.stdout_text()}\nstderr: {res.stderr_text()}")
+    }
+    out_res = res
+    true
+}
+
+fn run_dunder(ctx: &RegCtx, cwd: string, move args: []string, expected_code: i32, out_res: &mut process.Output) -> bool {
+    empty: []string = []
+    run_dunder_env(ctx, cwd, move args, &empty, &empty, expected_code, &mut out_res)
+}
+
+fn run_git(ctx: &RegCtx, cwd: string, move args: []string, out_res: &mut process.Output) -> bool {
+    mut full_args: []string = ["-c", "protocol.file.allow=always"]
+    for a in move args { full_args.push(move a) }
+    mut cmd := process.Command::new("git", move full_args)
+    if cwd.len > 0 { cmd.set_cwd(cwd.clone()) }
+    cmd.set_env("GIT_CONFIG_NOSYSTEM", "1")
+    cmd.set_env("GIT_CONFIG_GLOBAL", ctx.git_config.clone())
+    cmd.set_env("GIT_TERMINAL_PROMPT", "0")
+    cmd.set_env("GIT_ALLOW_PROTOCOL", "file")
+    cmd.set_timeout(90000)
+    res := cmd.exec()
+    if !res.ok || res.timed_out || res.signal != 0 || res.code != 0 {
+        return harness.fail(f"git exited {res.code}\nstdout: {res.stdout_text()}\nstderr: {res.stderr_text()}")
+    }
+    out_res = res
+    true
+}
+
+fn assert_contains(haystack: string, needle: string, label: string) -> bool {
+    if !text.contains(haystack, needle) {
+        return harness.fail(f"{label}: expected to find '{needle}' in:\n{haystack}")
+    }
+    true
+}
+
+fn assert_not_contains(haystack: string, needle: string, label: string) -> bool {
+    if text.contains(haystack, needle) {
+        return harness.fail(f"{label}: did not expect to find '{needle}' in:\n{haystack}")
+    }
+    true
+}
+
+fn write_pkg(dir: string, name: string, version: string, extra_toml: string, lib_src: string) -> bool {
+    mut toml := f"name = {json.quote(name)}\nversion = {json.quote(version)}\nroot = \"src/lib.ddr\"\n"
+    if extra_toml.len > 0 {
+        toml += extra_toml
+    }
+    write_file(dir + "/dunder.toml", toml) && write_file(dir + "/src/lib.ddr", lib_src)
+}
+
+fn publish_pkg(ctx: &RegCtx, dir: string, reg_url: string) -> bool {
+    mut out := harness.empty_output()
+    keys: []string = ["DUNDER_REGISTRY_DEFAULT"]
+    vals: []string = [reg_url.clone()]
+    run_dunder_env(ctx, dir, ["publish"], &keys, &vals, 0, &mut out)
+}
+
+fn publish_scoped_file_pkg(ctx: &RegCtx, store_dir: string, dir: string, scoped_name: string, short_name: string, version: string, lib_src: string) -> bool {
+    if !write_pkg(dir, short_name, version, "", lib_src) { return false }
+    tar_path := f"{store_dir}/packages/{scoped_name}/{version}.tar.gz"
+    if !fs.mkdir_all(path.dirname(tar_path)).ok {
+        return harness.fail("mkdir_all failed for scoped tarball")
+    }
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, dir, ["pack", "-o", tar_path.clone()], 0, &mut out) { return false }
+    sha := harness.sha256_file_hex(tar_path)
+    idx_path := f"{store_dir}/index/{sparse_index_rel(scoped_name)}"
+    mut existing := ""
+    if path_exists(idx_path) {
+        if !read_text_req(idx_path, &mut existing) { return false }
+    }
+    line := f"{{\"name\":{json.quote(scoped_name.clone())},\"vers\":{json.quote(version.clone())},\"deps\":[],\"cksum\":{json.quote(sha)},\"yanked\":false}}\n"
+    write_file(idx_path, existing + line)
+}
+
+fn run_built_bin(bin_path: string, cwd: string, expected_stdout: string, label: string) -> bool {
+    mut out := harness.empty_output()
+    if !harness.run_checked_timeout(bin_path, [], cwd, 0, false, 60000, &mut out) {
+        return false
+    }
+    harness.stdout_is(&out, expected_stdout, label)
+}
+
+fn sha256_text_hex(s: string) -> string {
+    raw := bytes.from_text(s)
+    dig := sha256.digest_bytes(&raw)
+    bytes.hex_u8(&dig)
+}
+
+fn sparse_index_rel(pkg_name: string) -> string {
+    if pkg_name.len == 0 { return "" }
+    if pkg_name[0] == b'@' { return pkg_name + ".ndjson" }
+    if pkg_name.len == 1 { return "1/" + pkg_name + ".ndjson" }
+    if pkg_name.len == 2 { return "2/" + pkg_name + ".ndjson" }
+    if pkg_name.len == 3 { return f"3/{pkg_name[0..1]}/{pkg_name}.ndjson" }
+    f"{pkg_name[0..2]}/{pkg_name[2..4]}/{pkg_name}.ndjson"
+}
+
+// Scenario 1: dunder store init <dir>
+fn test_store_init(ctx: &RegCtx, store_dir: string) -> bool {
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, ctx.work, ["store", "init", store_dir.clone()], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "initialized registry store", "store init stdout") { return false }
+    if !sys.metadata(store_dir + "/config.json").is_file {
+        return harness.fail("store init missing config.json")
+    }
+    if !sys.metadata(store_dir + "/index").is_dir {
+        return harness.fail("store init missing index/")
+    }
+    if !sys.metadata(store_dir + "/packages").is_dir {
+        return harness.fail("store init missing packages/")
+    }
+    mut cfg_raw := ""
+    if !read_text_req(store_dir + "/config.json", &mut cfg_raw) { return false }
+    doc := json.Doc::parse_text(cfg_raw)
+    if !doc.ok || doc.get_str(doc.root, "dl").is_none() || doc.get_str(doc.root, "api").is_none() {
+        return harness.fail("store config.json invalid: " + cfg_raw)
+    }
+    true
+}
+
+// Scenario 2: dunder pack determinism and validation rejections
+fn test_pack(ctx: &RegCtx) -> bool {
+    pack_dir := ctx.work + "/pack_pkg"
+    if !write_pkg(pack_dir, "pack_ok", "0.1.0", "", "pub fn id(x: i32) -> i32 { x }\n") { return false }
+
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, pack_dir, ["pack"], 0, &mut out) { return false }
+    tar_a := pack_dir + "/build/package/pack_ok-0.1.0.tar.gz"
+    if !sys.metadata(tar_a).is_file { return harness.fail("dunder pack did not create default archive") }
+
+    tar_b := ctx.work + "/pack_copy.tar.gz"
+    if !run_dunder(ctx, pack_dir, ["pack", "-o", tar_b.clone()], 0, &mut out) { return false }
+    if !sys.metadata(tar_b).is_file { return harness.fail("dunder pack -o did not create archive") }
+
+    raw_a := sys.read_u8(tar_a)
+    raw_b := sys.read_u8(tar_b)
+    if !raw_a.ok || !raw_b.ok || !bytes.equal(&raw_a.value, &raw_b.value) {
+        return harness.fail("dunder pack is not deterministic")
+    }
+    if harness.sha256_file_hex(tar_a) != harness.sha256_file_hex(tar_b) {
+        return harness.fail("dunder pack sha256 mismatch")
+    }
+
+    // Reject missing version
+    no_ver := ctx.work + "/pack_no_ver"
+    if !write_file(no_ver + "/dunder.toml", "name = \"no_ver\"\nroot = \"src/lib.ddr\"\n") ||
+        !write_file(no_ver + "/src/lib.ddr", "pub fn f() {}\n") {
+        return false
+    }
+    if !run_dunder(ctx, no_ver, ["pack"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "version", "pack missing version") { return false }
+
+    // Reject invalid package name
+    bad_name := ctx.work + "/pack_bad_name"
+    if !write_pkg(bad_name, "BadName", "0.1.0", "", "pub fn f() {}\n") { return false }
+    if !run_dunder(ctx, bad_name, ["pack"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "invalid registry package name", "pack invalid name") { return false }
+
+    // Reject path dependency
+    path_dep := ctx.work + "/pack_path_dep"
+    if !write_pkg(path_dep, "path_dep_pkg", "0.1.0", "\n[dependencies]\nloc = \"../loc\"\n", "pub fn f() {}\n") { return false }
+    if !run_dunder(ctx, path_dep, ["pack"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "not allowed when publishing", "pack path dep") { return false }
+
+    // Reject git dependency
+    git_dep := ctx.work + "/pack_git_dep"
+    if !write_pkg(git_dep, "git_dep_pkg", "0.1.0", "\n[dependencies]\ng = { git = \"file:///tmp/repo\" }\n", "pub fn f() {}\n") { return false }
+    if !run_dunder(ctx, git_dep, ["pack"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "not allowed when publishing", "pack git dep") { return false }
+
+    true
+}
+
+// Scenario 3: dunder publish to file:// store + duplicate rejection
+fn test_file_publish(ctx: &RegCtx, store_url: string) -> bool {
+    versions: [](string, i32) = [("1.0.0", 100), ("1.2.0", 120), ("1.3.0", 130), ("2.0.0", 200)]
+    mut out := harness.empty_output()
+    for pair in &versions {
+        v := pair.0.clone()
+        val := pair.1
+        pkg_dir := ctx.work + "/pub_math_" + v
+        extra := f"\n[registries]\nlocal = {json.quote(store_url.clone())}\n"
+        if !write_pkg(pkg_dir, "math", v, extra, f"pub fn ver() -> i32 {{ {val} }}\n") { return false }
+        if !run_dunder(ctx, pkg_dir, ["publish", "--registry", "local"], 0, &mut out) { return false }
+        if !assert_contains(out.stdout_text(), f"published math {v}", "publish stdout") { return false }
+    }
+
+    // Reject duplicate version publish
+    dup_dir := ctx.work + "/pub_math_2.0.0"
+    if !run_dunder(ctx, dup_dir, ["publish", "--registry", "local"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "conflict:", "duplicate publish") { return false }
+
+    // Search in file:// store
+    if !run_dunder(ctx, dup_dir, ["search", "--registry", "local", "math"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "math = \"2.0.0\" (4 versions)", "file store search") { return false }
+    true
+}
+
+// Scenario 4: Consumer with [registries] + version shorthand and table form + lockfile v2 + --locked + --offline
+fn test_consumer_shorthand_and_table(ctx: &RegCtx, store_url: string) -> bool {
+    mut out := harness.empty_output()
+
+    // 4a. Shorthand: math = "^1.2" -> 1.3.0
+    app_a := ctx.work + "/app_shorthand"
+    toml_a := f"name = \"app_shorthand\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\nmath = \"^1.2\"\n"
+    if !write_file(app_a + "/dunder.toml", toml_a) ||
+        !write_file(app_a + "/src/main.ddr", "import math\nfn main() { print(math.ver()) }\n") {
+        return false
+    }
+    bin_a := app_a + "/app_bin"
+    if !run_dunder(ctx, app_a, ["build", "--jobs", ctx.jobs.clone(), "-o", bin_a.clone()], 0, &mut out) { return false }
+    if !run_built_bin(bin_a, app_a, "130\n", "app_shorthand build") { return false }
+    if !run_dunder(ctx, app_a, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "130\n", "app_shorthand run") { return false }
+
+    mut lock_a := ""
+    if !read_text_req(app_a + "/dunder.lock", &mut lock_a) { return false }
+    if !text.starts_with(lock_a, "version = 2\n") ||
+        !assert_contains(lock_a, "[[package]]", "lock v2 package header") ||
+        !assert_contains(lock_a, "name = \"math\"", "lock v2 name") ||
+        !assert_contains(lock_a, "version = \"1.3.0\"", "lock v2 version") ||
+        !assert_contains(lock_a, "checksum = ", "lock v2 checksum") {
+        return false
+    }
+
+    if !run_dunder(ctx, app_a, ["build", "--locked", "--jobs", ctx.jobs.clone(), "-o", app_a + "/bin_locked"], 0, &mut out) { return false }
+    if !run_dunder(ctx, app_a, ["run", "--offline", "--locked", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "130\n", "app_shorthand offline locked") { return false }
+
+    // 4b. Table form: { version = "~1.2.0", registry = "local" } -> 1.2.0
+    app_b := ctx.work + "/app_table"
+    toml_b := f"name = \"app_table\"\nroot = \"src/main.ddr\"\n\n[registries]\nlocal = {json.quote(store_url.clone())}\n\n[dependencies]\nmath = {{ version = \"~1.2.0\", registry = \"local\" }}\n"
+    if !write_file(app_b + "/dunder.toml", toml_b) ||
+        !write_file(app_b + "/src/main.ddr", "import math\nfn main() { print(math.ver()) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, app_b, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "120\n", "app_table run") { return false }
+    mut lock_b := ""
+    if !read_text_req(app_b + "/dunder.lock", &mut lock_b) { return false }
+    if !text.starts_with(lock_b, "version = 2\n") || !assert_contains(lock_b, "version = \"1.2.0\"", "app_table lock") { return false }
+    if !run_dunder(ctx, app_b, ["build", "--offline", "--locked", "--jobs", ctx.jobs.clone(), "-o", app_b + "/bin_off"], 0, &mut out) { return false }
+    if !run_built_bin(app_b + "/bin_off", app_b, "120\n", "app_table offline locked") { return false }
+
+    true
+}
+
+// Scenario 5: Transitive registry deps (same-major unification + parallel major coexistence)
+fn test_transitive_unification_and_coexistence(ctx: &RegCtx, store_url: string) -> bool {
+    lib_a := ctx.work + "/pub_lib_a"
+    if !write_pkg(lib_a, "lib_a", "1.0.0", "\n[dependencies]\nmath = \"^1.2\"\n",
+        "import math\npub fn a_val() -> i32 { math.ver() + 1 }\n") { return false }
+    if !publish_pkg(ctx, lib_a, store_url) { return false }
+
+    lib_b := ctx.work + "/pub_lib_b"
+    if !write_pkg(lib_b, "lib_b", "1.0.0", "\n[dependencies]\nmath = \"^2.0\"\n",
+        "import math\npub fn b_val() -> i32 { math.ver() + 2 }\n") { return false }
+    if !publish_pkg(ctx, lib_b, store_url) { return false }
+
+    app := ctx.work + "/app_trans"
+    toml := f"name = \"app_trans\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\nmath = \"^1.0\"\nlib_a = \"^1.0\"\nlib_b = \"^1.0\"\n"
+    if !write_file(app + "/dunder.toml", toml) ||
+        !write_file(app + "/src/main.ddr", "import math\nimport lib_a\nimport lib_b\nfn main() { print(f\"{math.ver()},{lib_a.a_val()},{lib_b.b_val()}\") }\n") {
+        return false
+    }
+
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, app, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "130,131,202\n", "transitive unification + coexistence") { return false }
+
+    mut lock_txt := ""
+    if !read_text_req(app + "/dunder.lock", &mut lock_txt) { return false }
+    if !assert_contains(lock_txt, "name = \"math\"\nversion = \"1.3.0\"", "lock has unified math 1.3.0") ||
+        !assert_contains(lock_txt, "name = \"math\"\nversion = \"2.0.0\"", "lock has coexisting math 2.0.0") ||
+        !assert_not_contains(lock_txt, "name = \"math\"\nversion = \"1.0.0\"", "lock does not have math 1.0.0") ||
+        !assert_not_contains(lock_txt, "name = \"math\"\nversion = \"1.2.0\"", "lock does not have math 1.2.0") {
+        return false
+    }
+    true
+}
+
+// Scenario 6: Scoped package @acme/util and hyphenated package pretty-fmt
+fn test_scoped_and_hyphenated_packages(ctx: &RegCtx, store_dir: string, store_url: string) -> bool {
+    util_dir := ctx.work + "/pub_acme_util"
+    if !publish_scoped_file_pkg(ctx, store_dir, util_dir, "@acme/util", "util", "0.3.0", "pub fn tag() -> string { \"acme-util\" }\n") {
+        return false
+    }
+
+    fmt_dir := ctx.work + "/pub_pretty_fmt"
+    if !write_pkg(fmt_dir, "pretty-fmt", "0.4.0", "", "pub fn wrap(s: string) -> string { \"[\" + s + \"]\" }\n") { return false }
+    if !publish_pkg(ctx, fmt_dir, store_url) { return false }
+
+    app := ctx.work + "/app_pkg_alias"
+    toml := f"name = \"app_pkg_alias\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\nutil = {{ version = \"^0.3\", package = \"@acme/util\" }}\npretty_fmt = {{ version = \"^0.4\", package = \"pretty-fmt\" }}\n"
+    if !write_file(app + "/dunder.toml", toml) ||
+        !write_file(app + "/src/main.ddr", "import util\nimport pretty_fmt\nfn main() { print(pretty_fmt.wrap(util.tag())) }\n") {
+        return false
+    }
+
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, app, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "[acme-util]\n", "scoped + hyphenated package run") { return false }
+
+    mut lock_txt := ""
+    if !read_text_req(app + "/dunder.lock", &mut lock_txt) { return false }
+    if !assert_contains(lock_txt, "name = \"@acme/util\"", "lock has @acme/util") ||
+        !assert_contains(lock_txt, "name = \"pretty-fmt\"", "lock has pretty-fmt") {
+        return false
+    }
+    true
+}
+
+// Scenario 7: dunder yank and dunder yank --undo
+fn test_yank_and_undo(ctx: &RegCtx, store_url: string) -> bool {
+    p100 := ctx.work + "/pub_yank_100"
+    p110 := ctx.work + "/pub_yank_110"
+    if !write_pkg(p100, "yankable", "1.0.0", "", "pub fn ver() -> i32 { 100 }\n") { return false }
+    if !write_pkg(p110, "yankable", "1.1.0", "", "pub fn ver() -> i32 { 110 }\n") { return false }
+    if !publish_pkg(ctx, p100, store_url) { return false }
+    if !publish_pkg(ctx, p110, store_url) { return false }
+
+    locked_app := ctx.work + "/app_yank_locked"
+    locked_toml := f"name = \"app_yank_locked\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\nyankable = \"^1.0\"\n"
+    if !write_file(locked_app + "/dunder.toml", locked_toml) ||
+        !write_file(locked_app + "/src/main.ddr", "import yankable\nfn main() { print(yankable.ver()) }\n") {
+        return false
+    }
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, locked_app, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "110\n", "pre-yank locked app") { return false }
+
+    // Yank 1.1.0
+    if !run_dunder(ctx, locked_app, ["yank", "yankable@1.1.0"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "yanked yankable 1.1.0", "yank stdout") { return false }
+
+    // Existing lockfile still builds and runs 1.1.0
+    if !run_dunder(ctx, locked_app, ["run", "--locked", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "110\n", "yanked version still builds via lockfile") { return false }
+
+    // Fresh resolution pinning =1.1.0 is blocked
+    fresh_exact := ctx.work + "/app_yank_fresh_exact"
+    exact_toml := f"name = \"app_yank_fresh_exact\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\nyankable = \"=1.1.0\"\n"
+    if !write_file(fresh_exact + "/dunder.toml", exact_toml) ||
+        !write_file(fresh_exact + "/src/main.ddr", "import yankable\nfn main() { print(yankable.ver()) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, fresh_exact, ["build", "--jobs", ctx.jobs.clone()], 2, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "no matching version found", "yanked fresh exact blocked") { return false }
+
+    // Fresh resolution with ^1.0 falls back to unyanked 1.0.0
+    fresh_caret := ctx.work + "/app_yank_fresh_caret"
+    if !write_file(fresh_caret + "/dunder.toml", locked_toml) ||
+        !write_file(fresh_caret + "/src/main.ddr", "import yankable\nfn main() { print(yankable.ver()) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, fresh_caret, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "100\n", "yanked fresh caret selects 1.0.0") { return false }
+
+    // Undo yank restores 1.1.0
+    if !run_dunder(ctx, locked_app, ["yank", "yankable@1.1.0", "--undo"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "unyanked yankable 1.1.0", "yank --undo stdout") { return false }
+    if !run_dunder(ctx, fresh_exact, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "110\n", "unyanked fresh exact succeeds") { return false }
+
+    true
+}
+
+// Scenario 8: dunder update advances dunder.lock from 1.2.0 to 1.3.0
+fn test_update_command(ctx: &RegCtx, store_url: string) -> bool {
+    p120 := ctx.work + "/pub_upd_120"
+    if !write_pkg(p120, "updatable", "1.2.0", "", "pub fn ver() -> i32 { 120 }\n") { return false }
+    if !publish_pkg(ctx, p120, store_url) { return false }
+
+    app := ctx.work + "/app_update"
+    toml := f"name = \"app_update\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\nupdatable = \"^1.2\"\n"
+    if !write_file(app + "/dunder.toml", toml) ||
+        !write_file(app + "/src/main.ddr", "import updatable\nfn main() { print(updatable.ver()) }\n") {
+        return false
+    }
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, app, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "120\n", "initial updatable 1.2.0") { return false }
+
+    // Publish 1.3.0
+    p130 := ctx.work + "/pub_upd_130"
+    if !write_pkg(p130, "updatable", "1.3.0", "", "pub fn ver() -> i32 { 130 }\n") { return false }
+    if !publish_pkg(ctx, p130, store_url) { return false }
+
+    // Without update, lock stays at 1.2.0
+    if !run_dunder(ctx, app, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "120\n", "still pinned at 1.2.0 before update") { return false }
+
+    // Note: in a single-package manifest without --workspace, dunder update needs a workspace or package?
+    // Wait: let's check cli.ddr/driver.ddr! Let's run `dunder update` and verify lock updates.
+    if !run_dunder(ctx, app, ["update"], 0, &mut out) { return false }
+    mut lock_txt := ""
+    if !read_text_req(app + "/dunder.lock", &mut lock_txt) { return false }
+    if !assert_contains(lock_txt, "version = \"1.3.0\"", "lock updated to 1.3.0") ||
+        !assert_not_contains(lock_txt, "version = \"1.2.0\"", "lock no longer has 1.2.0") {
+        return false
+    }
+    if !run_dunder(ctx, app, ["run", "--locked", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "130\n", "after update runs 1.3.0") { return false }
+
+    true
+}
+
+// Scenario 9: Capability grants and native_libs enforcement on registry dependencies
+fn test_capabilities_and_native_libs(ctx: &RegCtx, store_url: string) -> bool {
+    cap_fs := ctx.work + "/pub_cap_fs"
+    if !write_pkg(cap_fs, "cap_fs", "1.0.0", "",
+        "capability filesystem\nimport sys\npub fn is_dir(p: string) -> bool { sys.metadata(p).is_dir }\n") {
+        return false
+    }
+    if !publish_pkg(ctx, cap_fs, store_url) { return false }
+
+    cap_native := ctx.work + "/pub_cap_native"
+    if !write_pkg(cap_native, "cap_native", "1.0.0", "",
+        "capability unsafe\n@link(\"c\")\nextern \"C\" {\n    @link_name(\"abs\")\n    fn c_abs(x: i32) -> i32\n}\npub fn pos(x: i32) -> i32 {\n    unsafe { c_abs(x) }\n}\n") {
+        return false
+    }
+    if !publish_pkg(ctx, cap_native, store_url) { return false }
+
+    mut out := harness.empty_output()
+
+    // 9a: filesystem capability denied without grant
+    fs_deny := ctx.work + "/app_cap_fs_deny"
+    if !write_file(fs_deny + "/dunder.toml", f"name = \"app_fs_deny\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\ncap_fs = \"^1.0\"\n") ||
+        !write_file(fs_deny + "/src/main.ddr", "import cap_fs\nfn main() { print(cap_fs.is_dir(\".\")) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, fs_deny, ["check", "--agent", "--jobs", ctx.jobs.clone()], 1, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "E5002", "registry dep capability E5002") ||
+        !assert_contains(out.stdout_text(), "requests capability 'filesystem'", "registry dep capability message") {
+        return false
+    }
+
+    // 9b: filesystem capability allowed with grant
+    fs_allow := ctx.work + "/app_cap_fs_allow"
+    if !write_file(fs_allow + "/dunder.toml", f"name = \"app_fs_allow\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\ncap_fs = {{ version = \"^1.0\", capabilities = [\"filesystem\"] }}\n") ||
+        !write_file(fs_allow + "/src/main.ddr", "import cap_fs\nfn main() { print(cap_fs.is_dir(\".\")) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, fs_allow, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "true\n", "registry dep filesystem granted") { return false }
+
+    // 9c: native_libs denied without allowlist
+    nl_deny := ctx.work + "/app_nlib_deny"
+    if !write_file(nl_deny + "/dunder.toml", f"name = \"app_nl_deny\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\ncap_native = {{ version = \"^1.0\", capabilities = [\"unsafe\"] }}\n") ||
+        !write_file(nl_deny + "/src/main.ddr", "import cap_native\nfn main() { print(cap_native.pos(-42)) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, nl_deny, ["check", "--agent", "--jobs", ctx.jobs.clone()], 1, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "E5003", "registry dep native_libs E5003") ||
+        !assert_contains(out.stdout_text(), "not allowed in native_libs", "registry dep native_libs message") {
+        return false
+    }
+
+    // 9d: native_libs allowed with grant
+    nl_allow := ctx.work + "/app_nlib_allow"
+    if !write_file(nl_allow + "/dunder.toml", f"name = \"app_nl_allow\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n\n[dependencies]\ncap_native = {{ version = \"^1.0\", capabilities = [\"unsafe\"], native_libs = [\"c\"] }}\n") ||
+        !write_file(nl_allow + "/src/main.ddr", "import cap_native\nfn main() { print(cap_native.pos(-42)) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, nl_allow, ["run", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "42\n", "registry dep native_libs granted") { return false }
+
+    true
+}
+
+// Scenario 10: dunder add edits dunder.toml + updates dunder.lock + rolls back on failure
+fn test_dunder_add_and_rollback(ctx: &RegCtx, store_url: string) -> bool {
+    app := ctx.work + "/app_add"
+    init_toml := f"name = \"app_add\"\nroot = \"src/main.ddr\"\n\n[registries]\ndefault = {json.quote(store_url.clone())}\n"
+    if !write_file(app + "/dunder.toml", init_toml) ||
+        !write_file(app + "/src/main.ddr", "fn main() { print(\"base\") }\n") {
+        return false
+    }
+
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, app, ["add", "math@^1.2"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "added math (math ^1.2)", "add math stdout") { return false }
+
+    if !run_dunder(ctx, app, ["add", "@acme/util", "--as", "acme_util"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "added acme_util (@acme/util ^0.3.0)", "add @acme/util stdout") { return false }
+
+    mut toml_after := ""
+    mut lock_after := ""
+    if !read_text_req(app + "/dunder.toml", &mut toml_after) { return false }
+    if !read_text_req(app + "/dunder.lock", &mut lock_after) { return false }
+    if !assert_contains(toml_after, "math = \"^1.2\"", "add edited dunder.toml math") ||
+        !assert_contains(toml_after, "acme_util = { version = \"^0.3.0\", package = \"@acme/util\" }", "add edited dunder.toml acme_util") ||
+        !assert_contains(lock_after, "name = \"math\"", "add updated lock math") ||
+        !assert_contains(lock_after, "name = \"@acme/util\"", "add updated lock @acme/util") {
+        return false
+    }
+
+    // Rollback on failure
+    if !run_dunder(ctx, app, ["add", "missing_pkg@^1.0"], 1, &mut out) { return false }
+    mut toml_rollback := ""
+    mut lock_rollback := ""
+    if !read_text_req(app + "/dunder.toml", &mut toml_rollback) { return false }
+    if !read_text_req(app + "/dunder.lock", &mut lock_rollback) { return false }
+    if toml_rollback != toml_after {
+        return harness.fail("dunder add did not roll back dunder.toml on failure")
+    }
+    if lock_rollback != lock_after {
+        return harness.fail("dunder add modified dunder.lock on failure")
+    }
+
+    // Build and run using the added dependencies
+    if !write_file(app + "/src/main.ddr", "import math\nimport acme_util\nfn main() { print(f\"{acme_util.tag()}:{math.ver()}\") }\n") {
+        return false
+    }
+    if !run_dunder(ctx, app, ["run", "--locked", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "acme-util:130\n", "app_add run") { return false }
+
+    true
+}
+
+// Scenario 11: Live custom HTTP store (store serve, login, publish, search, build/run, ETag, offline, yank, SHA-256 tamper)
+fn test_live_http_store(ctx: &RegCtx) -> bool {
+    http_store := ctx.work + "/http_store"
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, ctx.work, ["store", "init", http_store.clone()], 0, &mut out) { return false }
+
+    mut srv_cmd := process.Command::new(ctx.compiler.clone(), [
+        "store", "serve",
+        "--dir", http_store.clone(),
+        "--addr", "127.0.0.1:0",
+        "--token", "secret",
+        ])
+    srv_cmd.set_env("DUNDER_HOME", ctx.dunder_home.clone())
+    srv_cmd.set_stdio(.Null, .Pipe, .Pipe)
+    mut srv := match srv_cmd.spawn() {
+        .Ok(c) => c,
+        .Err(e) => return harness.fail("failed to spawn store serve: " + e.message()),
+    }
+    defer {
+        _ := srv.kill()
+        _ := srv.wait(5000)
+    }
+
+    line := match srv.read_stdout_line(10000) {
+        .Ok(.Some(l)) => l,
+        .Ok(.None) => return harness.fail("store serve exited before printing listening line"),
+        .Err(e) => return harness.fail("failed reading store serve stdout line: " + e.message()),
+    }
+    prefix := "listening on "
+    if !text.starts_with(line, prefix + "http://127.0.0.1:") {
+        return harness.fail("unexpected store serve listening line: " + line)
+    }
+    store_url := line[prefix.len..line.len]
+
+    // dunder login --registry custom --token secret
+    if !run_dunder(ctx, ctx.work, ["login", "--registry", "custom", "--token", "secret"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "saved credentials for registry 'custom'", "login stdout") { return false }
+    cred_path := ctx.dunder_home + "/credentials.toml"
+    cred_meta := sys.metadata(cred_path)
+    if !cred_meta.is_file { return harness.fail("login did not create credentials.toml") }
+    if !target_is("windows") && cred_meta.mode.bit_and(511) != 384 {
+        return harness.fail(f"credentials.toml permissions {cred_meta.mode.bit_and(511)} != 0600")
+    }
+    mut cred_txt := ""
+    if !read_text_req(cred_path, &mut cred_txt) { return false }
+    if !assert_contains(cred_txt, "[registries.custom]", "credentials.toml section") ||
+        !assert_contains(cred_txt, "token = \"secret\"", "credentials.toml token") {
+        return false
+    }
+
+    // Configure custom registry in DUNDER_HOME/config.toml so ambient commands work
+    if !write_file(ctx.dunder_home + "/config.toml", f"[registries]\ncustom = {json.quote(store_url.clone())}\n") {
+        return false
+    }
+
+    // Prepare package to publish over HTTP
+    http_pkg := ctx.work + "/http_pkg"
+    if !write_pkg(http_pkg, "http_pkg", "1.0.0", "", "pub fn val() -> i32 { 777 }\n") { return false }
+
+    // Missing token (isolated empty DUNDER_HOME without credentials.toml) fails
+    empty_home := ctx.work + "/empty-dunder-home"
+    if !fs.mkdir_all(empty_home).ok { return harness.fail("cannot create empty-dunder-home") }
+    missing_tok_keys: []string = ["DUNDER_HOME", "DUNDER_REGISTRIES_CUSTOM_INDEX"]
+    missing_tok_vals: []string = [empty_home, store_url.clone()]
+    if !run_dunder_env(ctx, http_pkg, ["publish", "--registry", "custom"], &missing_tok_keys, &missing_tok_vals, 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "missing or invalid registry authentication token", "missing token publish") { return false }
+
+    // Wrong token fails with 401
+    if !run_dunder(ctx, http_pkg, ["publish", "--registry", "custom", "--token", "wrong"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "401", "wrong token publish") { return false }
+
+    // Valid token (via credentials.toml written by dunder login) succeeds
+    if !run_dunder(ctx, http_pkg, ["publish", "--registry", "custom"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "published http_pkg 1.0.0", "valid HTTP publish") { return false }
+
+    // Duplicate publish fails with 409
+    if !run_dunder(ctx, http_pkg, ["publish", "--registry", "custom"], 1, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "409", "duplicate HTTP publish") { return false }
+
+    // dunder search --registry custom
+    if !run_dunder(ctx, ctx.work, ["search", "--registry", "custom", "http_pkg"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "http_pkg = \"1.0.0\" (1 versions)", "HTTP search") { return false }
+
+    // Consumer builds and runs against live HTTP store
+    http_app := ctx.work + "/http_app"
+    app_toml := f"name = \"http_app\"\nroot = \"src/main.ddr\"\n\n[registries]\ncustom = {json.quote(store_url.clone())}\n\n[dependencies]\nhttp_pkg = {{ version = \"^1.0\", registry = \"custom\" }}\n"
+    if !write_file(http_app + "/dunder.toml", app_toml) ||
+        !write_file(http_app + "/src/main.ddr", "import http_pkg\nfn main() { print(http_pkg.val()) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, http_app, ["build", "--jobs", ctx.jobs.clone(), "-o", http_app + "/bin_live"], 0, &mut out) { return false }
+    if !run_built_bin(http_app + "/bin_live", http_app, "777\n", "HTTP consumer live build") { return false }
+
+    // Verify ETag cache & cached tarball exist
+    reg_hash := sha256_text_hex(store_url)
+    etag_path := ctx.dunder_home + "/registry/index/" + reg_hash + "/" + sparse_index_rel("http_pkg") + ".etag"
+    if !sys.metadata(etag_path).is_file {
+        return harness.fail("expected ETag cache file at " + etag_path)
+    }
+    mut etag_val := ""
+    if !read_text_req(etag_path, &mut etag_val) { return false }
+    if text.trim(etag_val) == "" { return harness.fail("ETag cache file is empty") }
+
+    cached_tar := ctx.dunder_home + "/registry/cache/" + reg_hash + "/http_pkg/1.0.0.tar.gz"
+    extracted_dir := ctx.dunder_home + "/registry/src/" + reg_hash + "/http_pkg/1.0.0"
+    if !sys.metadata(cached_tar).is_file || !sys.metadata(extracted_dir).is_dir {
+        return harness.fail("expected cached tarball and extracted source dir for http_pkg")
+    }
+
+    // dunder yank over HTTP with auth token
+    if !run_dunder(ctx, ctx.work, ["yank", "http_pkg@1.0.0", "--registry", "custom", "--token", "secret"], 0, &mut out) { return false }
+    if !assert_contains(out.stdout_text(), "yanked http_pkg 1.0.0", "HTTP yank") { return false }
+
+    // Fresh resolution against live store now fails because 1.0.0 is yanked
+    fresh_yanked := ctx.work + "/http_app_fresh_yanked"
+    if !write_file(fresh_yanked + "/dunder.toml", app_toml) ||
+        !write_file(fresh_yanked + "/src/main.ddr", "import http_pkg\nfn main() { print(http_pkg.val()) }\n") {
+        return false
+    }
+    if !run_dunder(ctx, fresh_yanked, ["build", "--jobs", ctx.jobs.clone()], 2, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "no matching version found", "HTTP yanked fresh build rejected") { return false }
+
+    // Stop the HTTP store serve child process!
+    _ := srv.kill()
+    _ := srv.wait(5000)
+
+    // Existing consumer STILL builds and runs --offline --locked after store server is stopped!
+    if !run_dunder(ctx, http_app, ["build", "--offline", "--locked", "--jobs", ctx.jobs.clone(), "-o", http_app + "/bin_offline"], 0, &mut out) { return false }
+    if !run_built_bin(http_app + "/bin_offline", http_app, "777\n", "HTTP consumer offline after server stop") { return false }
+    if !run_dunder(ctx, http_app, ["run", "--offline", "--locked", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "777\n", "HTTP consumer run offline locked") { return false }
+
+    // Tamper cached tarball and remove extracted source dir -> SHA-256 mismatch rejected on re-extraction!
+    if !fs.remove_all(extracted_dir).ok {
+        return harness.fail("failed removing extracted_dir for tamper test")
+    }
+    if !write_file(cached_tar, "tampered-tarball-bytes") { return false }
+    if !run_dunder(ctx, http_app, ["build", "--offline", "--locked", "--jobs", ctx.jobs.clone(), "-o", http_app + "/bin_tamper"], 2, &mut out) { return false }
+    if !assert_contains(out.stderr_text(), "SHA-256 mismatch", "tampered cached tarball rejected") { return false }
+
+    true
+}
+
+// Scenario 12: Virtual [workspace] + [registries] with mixed Git + registry deps sharing one dunder.lock v2
+fn test_virtual_workspace_mixed_deps(ctx: &RegCtx) -> bool {
+    ws_store := ctx.work + "/ws_store"
+    mut out := harness.empty_output()
+    if !run_dunder(ctx, ctx.work, ["store", "init", ws_store.clone()], 0, &mut out) { return false }
+    ws_store_url := "file://" + ws_store
+
+    m120 := ctx.work + "/ws_pub_math_120"
+    u030 := ctx.work + "/ws_pub_util_030"
+    if !write_pkg(m120, "math", "1.2.0", "", "pub fn ver() -> i32 { 120 }\n") { return false }
+    if !publish_pkg(ctx, m120, ws_store_url) { return false }
+    if !publish_scoped_file_pkg(ctx, ws_store, u030, "@acme/util", "util", "0.3.0", "pub fn tag() -> string { \"ws-util\" }\n") {
+        return false
+    }
+
+    // Create local bare git repo for git_greet
+    git_author := ctx.work + "/git_greet_author"
+    git_origin := ctx.work + "/git_greet.git"
+    if !write_file(git_author + "/dunder.toml", "name = \"git_greet\"\nroot = \"src/lib.ddr\"\n") ||
+        !write_file(git_author + "/src/lib.ddr", "pub fn hello() -> string { \"hi-from-git\" }\n") {
+        return false
+    }
+    if !run_git(ctx, ctx.work, ["init", "--initial-branch=main", git_author.clone()], &mut out) { return false }
+    if !run_git(ctx, ctx.work, ["-C", git_author.clone(), "add", "--all"], &mut out) { return false }
+    if !run_git(ctx, ctx.work, ["-C", git_author.clone(), "commit", "--quiet", "-m", "initial"], &mut out) { return false }
+    if !run_git(ctx, ctx.work, ["clone", "--bare", git_author.clone(), git_origin.clone()], &mut out) { return false }
+    git_url := "file://" + git_origin
+
+    ws := ctx.work + "/ws"
+    ws_toml := f"[workspace]\nmembers = [\"apps/*\"]\n\n[registries]\ndefault = {json.quote(ws_store_url.clone())}\n"
+    alpha := ws + "/apps/alpha"
+    beta := ws + "/apps/beta"
+    if !write_file(ws + "/dunder.toml", ws_toml) ||
+        !write_file(alpha + "/dunder.toml", f"name = \"alpha\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nmath = \"^1.2\"\ngit_greet = {{ git = {json.quote(git_url.clone())}, branch = \"main\" }}\n") ||
+        !write_file(alpha + "/src/main.ddr", "import math\nimport git_greet\nfn main() { print(f\"{git_greet.hello()}:{math.ver()}\") }\n") ||
+        !write_file(beta + "/dunder.toml", "name = \"beta\"\nroot = \"src/lib.ddr\"\n\n[dependencies]\nutil = { version = \"^0.3\", package = \"@acme/util\" }\n") ||
+        !write_file(beta + "/src/lib.ddr", "import util\npub fn label() -> string { \"beta-\" + util.tag() }\n") {
+        return false
+    }
+
+    if !run_dunder(ctx, ws, ["check", "--workspace", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !run_dunder(ctx, ws, ["build", "--workspace", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+
+    if path_exists(alpha + "/dunder.lock") || path_exists(beta + "/dunder.lock") {
+        return harness.fail("workspace members should share workspace root dunder.lock, not create member lockfiles")
+    }
+    mut ws_lock := ""
+    if !read_text_req(ws + "/dunder.lock", &mut ws_lock) { return false }
+    if !text.starts_with(ws_lock, "version = 2\n") ||
+        !assert_contains(ws_lock, "[[git]]", "workspace lock has [[git]]") ||
+        !assert_contains(ws_lock, "[[package]]", "workspace lock has [[package]]") ||
+        !assert_contains(ws_lock, "name = \"math\"", "workspace lock has math") ||
+        !assert_contains(ws_lock, "version = \"1.2.0\"", "workspace lock has math 1.2.0") ||
+        !assert_contains(ws_lock, "name = \"@acme/util\"", "workspace lock has @acme/util") {
+        return false
+    }
+
+    if !run_dunder(ctx, ws, ["run", "-p", "alpha", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "hi-from-git:120\n", "workspace member alpha run") { return false }
+
+    // Publish math 1.3.0 and run dunder update --workspace
+    m130 := ctx.work + "/ws_pub_math_130"
+    if !write_pkg(m130, "math", "1.3.0", "", "pub fn ver() -> i32 { 130 }\n") { return false }
+    if !publish_pkg(ctx, m130, ws_store_url) { return false }
+
+    if !run_dunder(ctx, ws, ["update", "--workspace"], 0, &mut out) { return false }
+    mut ws_lock_upd := ""
+    if !read_text_req(ws + "/dunder.lock", &mut ws_lock_upd) { return false }
+    if !assert_contains(ws_lock_upd, "[[git]]", "workspace updated lock retains [[git]]") ||
+        !assert_contains(ws_lock_upd, "name = \"@acme/util\"", "workspace updated lock retains @acme/util") ||
+        !assert_contains(ws_lock_upd, "version = \"1.3.0\"", "workspace updated lock advances math to 1.3.0") ||
+        !assert_not_contains(ws_lock_upd, "version = \"1.2.0\"", "workspace updated lock removes math 1.2.0") {
+        return false
+    }
+
+    if !run_dunder(ctx, ws, ["run", "-p", "alpha", "--locked", "--offline", "--jobs", ctx.jobs.clone()], 0, &mut out) { return false }
+    if !harness.stdout_is(&out, "hi-from-git:130\n", "workspace member alpha after update") { return false }
+
+    true
+}
+
+fn main() -> i32 {
+    cli := harness.parse_cli()
+    if !cli.ok { _ := sys.eprint(cli.error); return 2 }
+    if cli.extra_args.len > 0 { _ := sys.eprint("unexpected argument: " + cli.extra_args[0]); return 2 }
+
+    tmp := fs.temp_dir("dunder-registry-e2e-")
+    if !tmp.ok { _ := sys.eprint("temp_dir failed"); return 1 }
+    work_rp := fs.realpath(tmp.value)
+    work := if work_rp.ok { work_rp.value } else { tmp.value }
+    defer { _ := fs.remove_all(work) }
+
+    git_cfg := work + "/isolated-git-config"
+    if !write_file(git_cfg, "[user]\nname = Dunder Test\nemail = test@example.invalid\n") { return 1 }
+
+    ctx := RegCtx {
+        compiler: cli.compiler,
+        work: work.clone(),
+        dunder_home: work + "/dunder-home",
+        git_config: git_cfg,
+        jobs: process.env("DUNDER_CHILD_JOBS").unwrap_or("2"),
+    }
+
+    store_dir := ctx.work + "/file_store"
+    store_url := "file://" + store_dir
+
+    if !test_store_init(&ctx, store_dir) { return 1 }
+    if !test_pack(&ctx) { return 1 }
+    if !test_file_publish(&ctx, store_url) { return 1 }
+    if !test_consumer_shorthand_and_table(&ctx, store_url) { return 1 }
+    if !test_transitive_unification_and_coexistence(&ctx, store_url) { return 1 }
+    if !test_scoped_and_hyphenated_packages(&ctx, store_dir, store_url) { return 1 }
+    if !test_yank_and_undo(&ctx, store_url) { return 1 }
+    if !test_update_command(&ctx, store_url) { return 1 }
+    if !test_capabilities_and_native_libs(&ctx, store_url) { return 1 }
+    if !test_dunder_add_and_rollback(&ctx, store_url) { return 1 }
+    if !test_live_http_store(&ctx) { return 1 }
+    if !test_virtual_workspace_mixed_deps(&ctx) { return 1 }
+
+    print("PASS registry E2E suite (12 scenarios)")
+    0
+}

@@ -1,0 +1,1399 @@
+capability filesystem, process, stdio
+
+import cache_io
+import cli
+import dependencies
+import json_compat as jcompat
+import manifest
+import paths
+import registry
+import semver
+import stderr
+import store_server
+import tar
+import std.fs as fs
+import std.io as io
+import std.json as json
+import std.process as proc
+import std.text as text
+import sys
+
+fn fail(msg: string) -> i32 {
+    _ := stderr.eprint(msg)
+    1
+}
+
+fn fail_usage(msg: string) -> i32 {
+    _ := stderr.eprint(msg)
+    2
+}
+
+fn take_flag_value(arg: string, name: string, idx: &mut i32) -> Result<string, string> {
+    if arg == name {
+        next := idx + 1
+        if next >= sys.arg_count() {
+            return .Err(name + " requires a value")
+        }
+        idx = next
+        return .Ok(sys.arg(next))
+    }
+    prefix := name + "="
+    if text.starts_with(arg, prefix) {
+        return .Ok(arg[prefix.len..arg.len])
+    }
+    .Err("invalid flag: " + arg)
+}
+
+fn is_flag_or_eq(arg: string, name: string) -> bool {
+    arg == name || text.starts_with(arg, name + "=")
+}
+
+fn list_has(items: &[]string, target: string) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
+fn valid_cap_name(name: string) -> bool {
+    name == "filesystem" || name == "network" || name == "process" || name == "stdio" || name == "unsafe"
+}
+
+fn decode_cap_mask(mask: i32) -> []string {
+    mut out: []string = []
+    if mask.bit_and(1) != 0 { out.push("filesystem") }
+    if mask.bit_and(2) != 0 { out.push("network") }
+    if mask.bit_and(4) != 0 { out.push("process") }
+    if mask.bit_and(8) != 0 { out.push("stdio") }
+    if mask.bit_and(16) != 0 { out.push("unsafe") }
+    out
+}
+
+fn split_pkg_req_spec(spec: string) -> Result<(string, string, bool), string> {
+    if spec == "" { return .Err("missing package specification") }
+    mut split_at := -1
+    for i in 1..spec.len {
+        if spec[i] == 64 {
+            split_at = i
+            break
+        }
+    }
+    if split_at < 0 {
+        return .Ok((spec.clone(), "", false))
+    }
+    pkg := spec[0..split_at]
+    req := spec[split_at + 1..spec.len]
+    if req == "" {
+        return .Err("empty version requirement after '@' in '" + spec + "'")
+    }
+    .Ok((pkg, req, true))
+}
+
+fn split_pkg_exact_version(spec: string) -> Result<(string, string), string> {
+    if spec == "" { return .Err("missing package@version specification") }
+    mut split_at := -1
+    for i in 1..spec.len {
+        if spec[i] == 64 { split_at = i }
+    }
+    if split_at <= 0 || split_at + 1 >= spec.len {
+        return .Err("expected <pkg>@<version>, got '" + spec + "'")
+    }
+    pkg := spec[0..split_at]
+    vers := spec[split_at + 1..spec.len]
+    .Ok((pkg, vers))
+}
+
+fn default_import_key(pkg_name: string) -> string {
+    if pkg_name.len > 0 && pkg_name[0] == 64 {
+        for i in 1..pkg_name.len {
+            if pkg_name[i] == 47 && i + 1 < pkg_name.len {
+                return pkg_name[i + 1..pkg_name.len]
+            }
+        }
+    }
+    pkg_name.clone()
+}
+
+fn load_project_registry_config(pkg_dir: string, ws_dir: string, pkg_parsed: &manifest.Manifest) -> Result<(string, registry.RegistryConfig), string> {
+    project_root := if ws_dir != "" { ws_dir.clone() } else { pkg_dir.clone() }
+    home_dir := registry.resolve_home_dir(project_root)
+    mut ws_names: []string = []
+    mut ws_urls: []string = []
+    if ws_dir != "" && (pkg_dir == "" || !sys.same_file(ws_dir, pkg_dir)) {
+        ws_toml := dependencies.path_in(ws_dir, "dunder.toml")
+        if sys.metadata(ws_toml).is_file {
+            ws_parsed := manifest.parse(ws_toml, false)
+            if !ws_parsed.ok { return .Err(ws_parsed.error) }
+            ws_names = ws_parsed.registry_names
+            ws_urls = ws_parsed.registry_urls
+        }
+    }
+    mut cfg := registry.load_config(home_dir.clone(), &ws_names, &ws_urls)?
+    registry.merge_manifest_registries(&mut cfg, &pkg_parsed.registry_names, &pkg_parsed.registry_urls)
+    .Ok((home_dir, cfg))
+}
+
+fn load_ambient_registry_config(start_dir: string) -> Result<(string, registry.RegistryConfig), string> {
+    pkg_dir := dependencies.find_manifest_dir(start_dir)
+    ws_dir := dependencies.find_workspace_dir(start_dir)
+    mut pkg_parsed := manifest.empty()
+    if pkg_dir != "" {
+        toml_path := dependencies.path_in(pkg_dir, "dunder.toml")
+        pkg_parsed = manifest.parse(toml_path, false)
+        if !pkg_parsed.ok { return .Err(pkg_parsed.error) }
+    }
+    load_project_registry_config(pkg_dir, ws_dir, &pkg_parsed)
+}
+
+fn toml_quote_list(items: &[]string) -> string {
+    mut out := "["
+    for i in 0..items.len {
+        if i > 0 { out = out + ", " }
+        out = out + json.quote(items[i])
+    }
+    out + "]"
+}
+
+fn format_dep_entry(import_key: string, pkg_name: string, req: string, reg_name: string, caps: &[]string, native_libs: &[]string) -> string {
+    is_default_reg := reg_name == "" || reg_name == "default"
+    if is_default_reg && import_key == pkg_name && caps.len == 0 && native_libs.len == 0 {
+        return import_key + " = " + json.quote(req)
+    }
+    mut parts: []string = []
+    parts.push("version = " + json.quote(req))
+    if import_key != pkg_name {
+        parts.push("package = " + json.quote(pkg_name))
+    }
+    if !is_default_reg {
+        parts.push("registry = " + json.quote(reg_name))
+    }
+    if caps.len > 0 {
+        parts.push("capabilities = " + toml_quote_list(caps))
+    }
+    if native_libs.len > 0 {
+        parts.push("native_libs = " + toml_quote_list(native_libs))
+    }
+    mut body := ""
+    for i in 0..parts.len {
+        if i > 0 { body = body + ", " }
+        body = body + parts[i]
+    }
+    import_key + " = { " + body + " }"
+}
+
+fn strip_toml_comment_part(line: string, in_multi: i32) -> string {
+    if in_multi != 0 { return "" }
+    mut quote := 0
+    mut i := 0
+    while i < line.len {
+        b := i32(line[i])
+        if quote == 0 {
+            if b == 35 { return text.trim(line[0..i]) }
+            if (b == 34 || b == 39) && i + 2 < line.len && i32(line[i + 1]) == b && i32(line[i + 2]) == b {
+                return text.trim(line)
+            }
+            if b == 34 || b == 39 { quote = b }
+        } else if b == quote {
+            quote = 0
+        } else if quote == 34 && b == 92 {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    text.trim(line)
+}
+
+fn advance_toml_state(line: string, in_multi: &mut i32, brace_depth: &mut i32, bracket_depth: &mut i32) {
+    mut quote := 0
+    mut i := 0
+    while i < line.len {
+        b := i32(line[i])
+        if in_multi != 0 {
+            if b == in_multi && i + 2 < line.len && i32(line[i + 1]) == in_multi && i32(line[i + 2]) == in_multi {
+                in_multi = 0
+                i += 3
+                continue
+            }
+            if in_multi == 34 && b == 92 {
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if quote == 0 {
+            if b == 35 { break }
+            if (b == 34 || b == 39) && i + 2 < line.len && i32(line[i + 1]) == b && i32(line[i + 2]) == b {
+                in_multi = b
+                i += 3
+                continue
+            }
+            if b == 34 || b == 39 {
+                quote = b
+            } else if b == 123 {
+                brace_depth += 1
+            } else if b == 125 && brace_depth > 0 {
+                brace_depth -= 1
+            } else if b == 91 {
+                bracket_depth += 1
+            } else if b == 93 && bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+        } else if b == quote {
+            quote = 0
+        } else if quote == 34 && b == 92 {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+}
+
+fn parse_toml_assign_key(trimmed: string) -> (string, i32) {
+    if trimmed == "" { return ("", -1) }
+    mut pos := 0
+    mut key := ""
+    first := i32(trimmed[0])
+    if first == 34 || first == 39 {
+        pos = 1
+        mut buf: []u8 = []
+        while pos < trimmed.len && i32(trimmed[pos]) != first {
+            if first == 34 && trimmed[pos] == 92 && pos + 1 < trimmed.len { pos += 1 }
+            buf.push(trimmed[pos])
+            pos += 1
+        }
+        if pos >= trimmed.len { return ("", -1) }
+        pos += 1
+        key = sys.decode_u8(&buf).value
+    } else {
+        while pos < trimmed.len {
+            b := trimmed[pos]
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos == 0 { return ("", -1) }
+        key = trimmed[0..pos]
+    }
+    while pos < trimmed.len && (trimmed[pos] == 32 || trimmed[pos] == 9) { pos += 1 }
+    if pos >= trimmed.len || trimmed[pos] != 61 { return ("", -1) }
+    (key, pos + 1)
+}
+
+fn parse_toml_section_name(trimmed: string) -> (bool, string) {
+    if trimmed.len < 3 || trimmed[0] != 91 || trimmed[trimmed.len - 1] != 93 {
+        return (false, "")
+    }
+    if trimmed.len >= 4 && trimmed[1] == 91 && trimmed[trimmed.len - 2] == 93 {
+        return (true, text.trim(trimmed[2..trimmed.len - 2]))
+    }
+    (true, text.trim(trimmed[1..trimmed.len - 1]))
+}
+
+fn edit_manifest_add_dep(source: string, dep_key: string, dep_line: string) -> string {
+    eol := if text.contains(source, "\r\n") { "\r\n" } else { "\n" }
+    mut raw_lines := text.split(source, "\n")
+    had_trailing_nl := source.len > 0 && source[source.len - 1] == 10
+    if had_trailing_nl && raw_lines.len > 0 {
+        _ := raw_lines.pop()
+    }
+    mut lines: []string = []
+    for raw in &raw_lines {
+        if raw.len > 0 && raw[raw.len - 1] == 13 {
+            lines.push(raw[0..raw.len - 1])
+        } else {
+            lines.push(raw.clone())
+        }
+    }
+
+    mut in_multi := 0
+    mut brace_depth := 0
+    mut bracket_depth := 0
+    mut in_deps := false
+    mut deps_header_idx := -1
+    mut last_dep_content_idx := -1
+    mut replace_start := -1
+    mut replace_end := -1
+
+    for idx in 0..lines.len {
+        line := lines[idx].clone()
+        if replace_start >= 0 && replace_end < 0 {
+            advance_toml_state(line, &mut in_multi, &mut brace_depth, &mut bracket_depth)
+            if in_multi == 0 && brace_depth == 0 && bracket_depth == 0 {
+                replace_end = idx
+            }
+            continue
+        }
+        at_top := in_multi == 0 && brace_depth == 0 && bracket_depth == 0
+        code := strip_toml_comment_part(line, in_multi)
+        if at_top {
+            (is_sec, sec_name) := parse_toml_section_name(code)
+            if is_sec {
+                if sec_name == "dependencies" {
+                    in_deps = true
+                    if deps_header_idx < 0 { deps_header_idx = idx }
+                    last_dep_content_idx = idx
+                } else {
+                    in_deps = false
+                }
+                continue
+            }
+            if in_deps && code != "" {
+                last_dep_content_idx = idx
+                (k, eq_after) := parse_toml_assign_key(code)
+                if k == dep_key && eq_after >= 0 {
+                    replace_start = idx
+                    advance_toml_state(line, &mut in_multi, &mut brace_depth, &mut bracket_depth)
+                    if in_multi == 0 && brace_depth == 0 && bracket_depth == 0 {
+                        replace_end = idx
+                    }
+                    continue
+                }
+            }
+        } else if in_deps {
+            last_dep_content_idx = idx
+        }
+        advance_toml_state(line, &mut in_multi, &mut brace_depth, &mut bracket_depth)
+    }
+
+    if replace_start >= 0 && replace_end < 0 {
+        replace_end = lines.len - 1
+    }
+
+    mut out: []string = []
+    if replace_start >= 0 {
+        for idx in 0..lines.len {
+            if idx == replace_start {
+                out.push(dep_line.clone())
+            } else if idx < replace_start || idx > replace_end {
+                out.push(lines[idx].clone())
+            }
+        }
+    } else if deps_header_idx >= 0 {
+        for idx in 0..lines.len {
+            out.push(lines[idx].clone())
+            if idx == last_dep_content_idx {
+                out.push(dep_line.clone())
+            }
+        }
+    } else {
+        for idx in 0..lines.len {
+            out.push(lines[idx].clone())
+        }
+        if out.len > 0 && out[out.len - 1] != "" {
+            out.push("")
+        }
+        out.push("[dependencies]")
+        out.push(dep_line.clone())
+    }
+
+    mut joined := ""
+    for i in 0..out.len {
+        if i > 0 { joined = joined + eol }
+        joined = joined + out[i]
+    }
+    joined + eol
+}
+
+fn validate_publishable_manifest(start_dir: string) -> Result<(string, manifest.Manifest), string> {
+    dir := dependencies.find_manifest_dir(start_dir)
+    if dir == "" {
+        return .Err("no dunder.toml found in current directory or ancestors")
+    }
+    toml_path := dependencies.path_in(dir, "dunder.toml")
+    parsed := manifest.parse(toml_path, true)
+    if !parsed.ok {
+        return .Err(parsed.error)
+    }
+    if parsed.is_virtual_workspace {
+        return .Err(toml_path + ": cannot pack or publish a virtual workspace manifest")
+    }
+    if !semver.valid_registry_pkg_name(parsed.name) {
+        return .Err(toml_path + ": invalid registry package name '" + parsed.name + "'")
+    }
+    if parsed.version == "" {
+        return .Err(toml_path + ": package manifest requires 'version'")
+    }
+    if semver.parse_version(parsed.version).is_err() {
+        return .Err(toml_path + ": invalid SemVer version '" + parsed.version + "'")
+    }
+    if parsed.root == "" {
+        return .Err(toml_path + ": package manifest requires 'root'")
+    }
+    ver_err := manifest.check_dunder_version(toml_path, &parsed, cli.compiler_version())
+    if ver_err != "" {
+        return .Err(ver_err)
+    }
+    for i in 0..parsed.dep_names.len {
+        if parsed.dep_versions[i] == "" {
+            return .Err(toml_path + ": dependency '" + parsed.dep_names[i] + "' uses path or git, which is not allowed when publishing")
+        }
+    }
+    .Ok((dir, parsed))
+}
+
+fn build_publish_meta_json(parsed: &manifest.Manifest, cksum: string, target_reg_url: string, cfg: &registry.RegistryConfig) -> Result<string, string> {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("name"); w.string(parsed.name)
+    w.key("vers"); w.string(parsed.version)
+    w.key("deps"); w.array()
+    norm_target := registry.normalize_url(target_reg_url)
+    for i in 0..parsed.dep_names.len {
+        dep_name := parsed.dep_names[i].clone()
+        dep_pkg := if parsed.dep_packages[i] != "" { parsed.dep_packages[i].clone() } else { dep_name.clone() }
+        mut dep_reg := ""
+        if parsed.dep_registries[i] != "" {
+            resolved_dep_reg := registry.resolve_registry_url(cfg, parsed.dep_registries[i])?
+            if registry.normalize_url(resolved_dep_reg) != norm_target {
+                dep_reg = resolved_dep_reg
+            }
+        }
+        caps := decode_cap_mask(parsed.dep_caps[i])
+        nlibs := manifest.dep_native_libs_for(parsed, i)
+
+        w.object()
+        w.key("name"); w.string(dep_name)
+        w.key("package"); w.string(dep_pkg)
+        w.key("req"); w.string(parsed.dep_versions[i])
+        w.key("registry"); w.string(dep_reg)
+        w.key("capabilities"); w.array()
+        for cap in &caps { w.string(cap) }
+        w.end()
+        w.key("native_libs"); w.array()
+        for lib in &nlibs { w.string(lib) }
+        w.end()
+        w.end()
+    }
+    w.end()
+    w.key("cksum"); w.string(cksum)
+    w.key("yanked"); w.boolean(false)
+    mut dunder_req := ""
+    if parsed.dunder != "" {
+        match semver.parse_min_version(parsed.dunder) {
+            .Ok(v) => { dunder_req = ">=" + semver.format_version(&v) },
+            .Err(e) => return .Err("invalid minimum dunder version '" + parsed.dunder + "': " + e),
+        }
+    }
+    w.key("dunder"); w.string(dunder_req)
+    w.end()
+    finished := jcompat.writer_finish(&w)
+    if !finished.ok { return .Err("failed to encode package metadata JSON") }
+    .Ok(finished.value)
+}
+
+fn format_search_lines(raw_json: string) -> Result<[]string, string> {
+    doc := json.Doc::parse_text(raw_json)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return .Err("invalid search response JSON")
+    }
+    pkgs := doc.field(doc.root, "packages")
+    if pkgs < 0 || doc.kind(pkgs) != .Array {
+        return .Err("search response missing 'packages' array")
+    }
+    mut lines: []string = []
+    count := doc.count(pkgs)
+    for i in 0..count {
+        item := doc.at(pkgs, i)
+        if doc.kind(item) != .Object { continue }
+        name := jcompat.get_str(&doc, item, "name")
+        vers := jcompat.get_str(&doc, item, "version")
+        cnt := jcompat.get_i64(&doc, item, "versions")
+        if !name.ok || !vers.ok || !cnt.ok { continue }
+        lines.push(f"{name.value} = \"{vers.value}\" ({cnt.value} versions)")
+    }
+    .Ok(lines)
+}
+
+pub fn run_add(host: i32) -> i32 {
+    mut spec := ""
+    mut reg_name := ""
+    mut alias := ""
+    mut caps: []string = []
+    mut native_libs: []string = []
+    mut offline := false
+    mut locked := false
+
+    mut i := 2
+    while i < sys.arg_count() {
+        arg := sys.arg(i)
+        if arg == "-h" || arg == "--help" {
+            print("usage: dunder add <pkg>[@<req>] [--registry <name>] [--as <alias>] [--cap <cap>]... [--native-lib <lib>]... [--offline] [--locked]")
+            return 0
+        } else if is_flag_or_eq(arg, "--registry") {
+            if reg_name != "" { return fail_usage("duplicate --registry option") }
+            val := match take_flag_value(arg, "--registry", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if !manifest.valid_registry_name(val) {
+                return fail_usage("invalid registry name: " + val)
+            }
+            reg_name = val
+        } else if is_flag_or_eq(arg, "--as") {
+            if alias != "" { return fail_usage("duplicate --as option") }
+            val := match take_flag_value(arg, "--as", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--as requires a non-empty alias") }
+            alias = val
+        } else if is_flag_or_eq(arg, "--cap") {
+            val := match take_flag_value(arg, "--cap", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if !valid_cap_name(val) {
+                return fail_usage("unknown capability: " + val)
+            }
+            if !list_has(&caps, val) { caps.push(move val) }
+        } else if is_flag_or_eq(arg, "--native-lib") {
+            val := match take_flag_value(arg, "--native-lib", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if !manifest.valid_native_lib_key(val) {
+                return fail_usage("invalid native library name: " + val)
+            }
+            if !list_has(&native_libs, val) { native_libs.push(move val) }
+        } else if arg == "--offline" {
+            offline = true
+        } else if arg == "--locked" {
+            locked = true
+        } else if text.starts_with(arg, "-") {
+            return fail_usage("unknown add option: " + arg)
+        } else if spec == "" {
+            spec = arg
+        } else {
+            return fail_usage("unexpected argument for add: " + arg)
+        }
+        i += 1
+    }
+
+    if spec == "" {
+        return fail_usage("usage: dunder add <pkg>[@<req>] [--registry <name>] [--as <alias>] [--cap <cap>]... [--native-lib <lib>]... [--offline] [--locked]")
+    }
+
+    (pkg_name, parsed_req, has_req) := match split_pkg_req_spec(spec) {
+        .Ok(parts) => parts,
+        .Err(e) => return fail_usage(e),
+    }
+    if !semver.valid_registry_pkg_name(pkg_name) {
+        return fail("invalid registry package name: " + pkg_name)
+    }
+
+    import_key := if alias != "" { alias.clone() } else { default_import_key(pkg_name) }
+    if !manifest.valid_dep_name(import_key) {
+        return fail("invalid dependency import name '" + import_key + "' (use --as <alias>)")
+    }
+
+    dir := dependencies.find_manifest_dir(".")
+    if dir == "" {
+        return fail("no dunder.toml found in current directory or ancestors")
+    }
+    toml_path := dependencies.path_in(dir, "dunder.toml")
+    parsed := manifest.parse(toml_path, true)
+    if !parsed.ok {
+        return fail(parsed.error)
+    }
+    if parsed.is_virtual_workspace {
+        return fail(toml_path + ": cannot add dependencies to a virtual workspace manifest")
+    }
+    ver_err := manifest.check_dunder_version(toml_path, &parsed, cli.compiler_version())
+    if ver_err != "" {
+        return fail(ver_err)
+    }
+
+    ws_dir := dependencies.find_workspace_dir(dir)
+    mut req := parsed_req.clone()
+    if !has_req {
+        (home_dir, cfg) := match load_project_registry_config(dir, ws_dir, &parsed) {
+            .Ok(c) => c,
+            .Err(e) => return fail(e),
+        }
+        target_reg := if reg_name != "" { reg_name.clone() } else { "default" }
+        reg_url := match registry.resolve_registry_url(&cfg, target_reg) {
+            .Ok(u) => u,
+            .Err(e) => return fail(e),
+        }
+        reg_cache_dir := paths.join(home_dir, "registry")
+        _ := match registry.fetch_config_json(reg_url, reg_cache_dir, offline, host) {
+            .Ok(ep) => ep,
+            .Err(e) => return fail(e),
+        }
+        entries := match registry.fetch_index_entries(reg_url, pkg_name, reg_cache_dir, offline, !offline, host) {
+            .Ok(es) => es,
+            .Err(e) => return fail(e),
+        }
+        star_req := semver.parse_req("*").unwrap()
+        latest := match registry.resolve_version(&entries, &star_req, cli.compiler_version(), "") {
+            .Ok(v) => v,
+            .Err(e) => return fail(e),
+        }
+        req = "^" + latest.vers
+    } else {
+        match semver.parse_req(req) {
+            .Ok(_) => {},
+            .Err(e) => return fail("invalid version requirement '" + req + "': " + e),
+        }
+    }
+
+    orig_read := sys.read_text(toml_path)
+    if !orig_read.ok {
+        return fail("cannot read " + toml_path + ": " + sys.error_message(orig_read.error))
+    }
+    orig_toml := orig_read.value
+    dep_line := format_dep_entry(import_key, pkg_name, req, reg_name, &caps, &native_libs)
+    updated_toml := edit_manifest_add_dep(orig_toml, import_key, dep_line)
+
+    write_st := sys.write_text(toml_path, updated_toml)
+    if !write_st.ok {
+        return fail("cannot write " + toml_path + ": " + sys.error_message(write_st.error))
+    }
+
+    reparsed := manifest.parse(toml_path, true)
+    if !reparsed.ok {
+        _ := sys.write_text(toml_path, orig_toml)
+        return fail(reparsed.error)
+    }
+
+    lock_root := if ws_dir != "" { ws_dir.clone() } else { dir.clone() }
+    graph := dependencies.resolve_with_lock_root(dir, lock_root, ws_dir != "", toml_path, &reparsed, offline, locked, false, host, cli.compiler_version())
+    if !graph.ok {
+        _ := sys.write_text(toml_path, orig_toml)
+        return fail(graph.error)
+    }
+
+    print("added " + import_key + " (" + pkg_name + " " + req + ")")
+    0
+}
+
+pub fn run_pack(host: i32) -> i32 {
+    mut out_path := ""
+    mut i := 2
+    while i < sys.arg_count() {
+        arg := sys.arg(i)
+        if arg == "-h" || arg == "--help" {
+            print("usage: dunder pack [-o <path>]")
+            return 0
+        } else if is_flag_or_eq(arg, "-o") {
+            if out_path != "" { return fail_usage("duplicate -o option") }
+            val := match take_flag_value(arg, "-o", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("-o requires a path") }
+            out_path = val
+        } else if text.starts_with(arg, "-") {
+            return fail_usage("unknown pack option: " + arg)
+        } else {
+            return fail_usage("unexpected argument for pack: " + arg)
+        }
+        i += 1
+    }
+
+    (dir, parsed) := match validate_publishable_manifest(".") {
+        .Ok(res) => res,
+        .Err(e) => return fail(e),
+    }
+
+    pkg_key := semver.safe_cache_pkg_key(parsed.name)
+    prefix := pkg_key + "-" + parsed.version
+    entries := match tar.collect_package_entries(dir, prefix.clone()) {
+        .Ok(es) => es,
+        .Err(e) => return fail(e),
+    }
+
+    target_path := if out_path != "" {
+        out_path.clone()
+    } else {
+        paths.join(dir, "build/package/" + prefix + ".tar.gz")
+    }
+
+    sha := match tar.pack_tar_gz(&entries, target_path.clone(), host) {
+        .Ok(h) => h,
+        .Err(e) => return fail(e),
+    }
+    info := sys.metadata(target_path)
+    size_str := if info.ok { info.size.str() } else { "0" }
+    print("packed " + target_path + " (" + size_str + " bytes)")
+    print("sha256: " + sha)
+    0
+}
+
+pub fn run_publish(host: i32) -> i32 {
+    mut reg_arg := ""
+    mut token_arg := ""
+    mut dry_run := false
+    mut i := 2
+    while i < sys.arg_count() {
+        arg := sys.arg(i)
+        if arg == "-h" || arg == "--help" {
+            print("usage: dunder publish [--registry <name>] [--token <tok>] [--dry-run]")
+            return 0
+        } else if is_flag_or_eq(arg, "--registry") {
+            if reg_arg != "" { return fail_usage("duplicate --registry option") }
+            val := match take_flag_value(arg, "--registry", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--registry requires a value") }
+            reg_arg = val
+        } else if is_flag_or_eq(arg, "--token") {
+            if token_arg != "" { return fail_usage("duplicate --token option") }
+            val := match take_flag_value(arg, "--token", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--token requires a non-empty token") }
+            token_arg = val
+        } else if arg == "--dry-run" {
+            dry_run = true
+        } else if text.starts_with(arg, "-") {
+            return fail_usage("unknown publish option: " + arg)
+        } else {
+            return fail_usage("unexpected argument for publish: " + arg)
+        }
+        i += 1
+    }
+
+    (dir, parsed) := match validate_publishable_manifest(".") {
+        .Ok(res) => res,
+        .Err(e) => return fail(e),
+    }
+
+    ws_dir := dependencies.find_workspace_dir(dir)
+    (home_dir, cfg) := match load_project_registry_config(dir, ws_dir, &parsed) {
+        .Ok(res) => res,
+        .Err(e) => return fail(e),
+    }
+
+    target_reg := if reg_arg != "" { reg_arg.clone() } else { "default" }
+    reg_url := match registry.resolve_registry_url(&cfg, target_reg) {
+        .Ok(u) => u,
+        .Err(e) => return fail(e),
+    }
+
+    tmp_res := fs.temp_dir("dunder-publish-")
+    if !tmp_res.ok {
+        return fail("cannot create temporary directory: " + sys.error_message(tmp_res.error))
+    }
+    tmp_dir := tmp_res.value
+    defer { _ := fs.remove_all(tmp_dir) }
+
+    pkg_key := semver.safe_cache_pkg_key(parsed.name)
+    prefix := pkg_key + "-" + parsed.version
+    tar_path := paths.join(tmp_dir, prefix + ".tar.gz")
+    entries := match tar.collect_package_entries(dir, prefix) {
+        .Ok(es) => es,
+        .Err(e) => return fail(e),
+    }
+    _ := match tar.pack_tar_gz(&entries, tar_path.clone(), host) {
+        .Ok(h) => h,
+        .Err(e) => return fail(e),
+    }
+    tar_read := sys.read_u8(tar_path)
+    if !tar_read.ok {
+        return fail("cannot read packed archive: " + sys.error_message(tar_read.error))
+    }
+    tarball := tar_read.value
+    cksum := cache_io.binary_hash(&tarball)
+
+    meta_json := match build_publish_meta_json(&parsed, cksum, reg_url, &cfg) {
+        .Ok(m) => m,
+        .Err(e) => return fail(e),
+    }
+
+    if dry_run {
+        print("dry-run: " + parsed.name + " " + parsed.version + " (" + tarball.len.str() + " bytes) -> " + reg_url)
+        print("sha256: " + cksum)
+        print(meta_json)
+        return 0
+    }
+
+    if text.starts_with(reg_url, "file://") {
+        store_dir := match registry.file_url_to_path(reg_url) {
+            .Ok(p) => p,
+            .Err(e) => return fail(e),
+        }
+        match store_server.publish_to_dir(store_dir, parsed.name, parsed.version, meta_json, &tarball, host) {
+            .Ok(_) => {},
+            .Err(e) => return fail(e),
+        }
+    } else {
+        reg_cache_dir := paths.join(home_dir, "registry")
+        ep := match registry.fetch_config_json(reg_url, reg_cache_dir, false, host) {
+            .Ok(res) => res,
+            .Err(e) => return fail(e),
+        }
+        api_url := if ep.api != "" { ep.api.clone() } else { reg_url.clone() }
+        token := if token_arg != "" { token_arg.clone() } else { registry.resolve_registry_token(&cfg, target_reg) }
+        frame := registry.build_publish_frame(meta_json, &tarball)
+        match registry.http_put_package(api_url, parsed.name, parsed.version, token, &frame, host) {
+            .Ok(_) => {},
+            .Err(e) => return fail(e),
+        }
+    }
+
+    print("published " + parsed.name + " " + parsed.version + " to " + reg_url)
+    0
+}
+
+pub fn run_yank(host: i32) -> i32 {
+    mut spec := ""
+    mut undo := false
+    mut reg_arg := ""
+    mut token_arg := ""
+
+    mut i := 2
+    while i < sys.arg_count() {
+        arg := sys.arg(i)
+        if arg == "-h" || arg == "--help" {
+            print("usage: dunder yank <pkg>@<version> [--undo] [--registry <name>] [--token <tok>]")
+            return 0
+        } else if arg == "--undo" {
+            undo = true
+        } else if is_flag_or_eq(arg, "--registry") {
+            if reg_arg != "" { return fail_usage("duplicate --registry option") }
+            val := match take_flag_value(arg, "--registry", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--registry requires a value") }
+            reg_arg = val
+        } else if is_flag_or_eq(arg, "--token") {
+            if token_arg != "" { return fail_usage("duplicate --token option") }
+            val := match take_flag_value(arg, "--token", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--token requires a non-empty token") }
+            token_arg = val
+        } else if text.starts_with(arg, "-") {
+            return fail_usage("unknown yank option: " + arg)
+        } else if spec == "" {
+            spec = arg
+        } else {
+            return fail_usage("unexpected argument for yank: " + arg)
+        }
+        i += 1
+    }
+
+    if spec == "" {
+        return fail_usage("usage: dunder yank <pkg>@<version> [--undo] [--registry <name>] [--token <tok>]")
+    }
+    (pkg, vers) := match split_pkg_exact_version(spec) {
+        .Ok(parts) => parts,
+        .Err(e) => return fail_usage(e),
+    }
+    if !semver.valid_registry_pkg_name(pkg) {
+        return fail("invalid registry package name: " + pkg)
+    }
+    if semver.parse_version(vers).is_err() {
+        return fail("invalid package version: " + vers)
+    }
+
+    (home_dir, cfg) := match load_ambient_registry_config(".") {
+        .Ok(res) => res,
+        .Err(e) => return fail(e),
+    }
+    target_reg := if reg_arg != "" { reg_arg.clone() } else { "default" }
+    reg_url := match registry.resolve_registry_url(&cfg, target_reg) {
+        .Ok(u) => u,
+        .Err(e) => return fail(e),
+    }
+
+    yanked := !undo
+    if text.starts_with(reg_url, "file://") {
+        store_dir := match registry.file_url_to_path(reg_url) {
+            .Ok(p) => p,
+            .Err(e) => return fail(e),
+        }
+        match store_server.yank_in_dir(store_dir, pkg, vers, yanked, host) {
+            .Ok(_) => {},
+            .Err(e) => return fail(e),
+        }
+    } else {
+        reg_cache_dir := paths.join(home_dir, "registry")
+        ep := match registry.fetch_config_json(reg_url, reg_cache_dir, false, host) {
+            .Ok(res) => res,
+            .Err(e) => return fail(e),
+        }
+        api_url := if ep.api != "" { ep.api.clone() } else { reg_url.clone() }
+        token := if token_arg != "" { token_arg.clone() } else { registry.resolve_registry_token(&cfg, target_reg) }
+        match registry.http_post_yank(api_url, pkg, vers, yanked, token, host) {
+            .Ok(_) => {},
+            .Err(e) => return fail(e),
+        }
+    }
+
+    action := if undo { "unyanked" } else { "yanked" }
+    print(action + " " + pkg + " " + vers)
+    0
+}
+
+pub fn run_login(host: i32) -> i32 {
+    _ := host
+    mut reg_arg := ""
+    mut token_arg := ""
+    mut has_token_flag := false
+
+    mut i := 2
+    while i < sys.arg_count() {
+        arg := sys.arg(i)
+        if arg == "-h" || arg == "--help" {
+            print("usage: dunder login [--registry <name>] [--token <tok>]")
+            return 0
+        } else if is_flag_or_eq(arg, "--registry") {
+            if reg_arg != "" { return fail_usage("duplicate --registry option") }
+            val := match take_flag_value(arg, "--registry", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--registry requires a value") }
+            reg_arg = val
+        } else if is_flag_or_eq(arg, "--token") {
+            if has_token_flag { return fail_usage("duplicate --token option") }
+            val := match take_flag_value(arg, "--token", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            token_arg = val
+            has_token_flag = true
+        } else if text.starts_with(arg, "-") {
+            return fail_usage("unknown login option: " + arg)
+        } else {
+            return fail_usage("unexpected argument for login: " + arg)
+        }
+        i += 1
+    }
+
+    reg_name := if reg_arg != "" { reg_arg.clone() } else { "default" }
+    if !manifest.valid_registry_name(reg_name) {
+        return fail_usage("invalid registry name: " + reg_name)
+    }
+
+    mut token := ""
+    if has_token_flag {
+        token = text.trim(token_arg)
+    } else {
+        env_tok := text.trim(proc.env_or("DUNDER_TOKEN", ""))
+        if env_tok != "" {
+            token = env_tok
+        } else {
+            _ := stderr.write_stdout("token for " + reg_name + ": ")
+            mut reader := io.BufReader<io.Stdin>::new(io.stdin())
+            match reader.read_line() {
+                .Ok(.Data(line)) => { token = text.trim(line) },
+                .Ok(.Eof) => { token = "" },
+                .Err(err) => return fail("cannot read token from stdin: " + err.message()),
+            }
+        }
+    }
+
+    if token == "" {
+        return fail("registry token must not be empty")
+    }
+
+    home_dir := registry.resolve_home_dir(".")
+    match registry.save_credential(home_dir, reg_name, token) {
+        .Ok(_) => {},
+        .Err(e) => return fail(e),
+    }
+    print("saved credentials for registry '" + reg_name + "'")
+    0
+}
+
+pub fn run_search(host: i32) -> i32 {
+    mut query := ""
+    mut has_query := false
+    mut reg_arg := ""
+
+    mut i := 2
+    while i < sys.arg_count() {
+        arg := sys.arg(i)
+        if arg == "-h" || arg == "--help" {
+            print("usage: dunder search [query] [--registry <name>]")
+            return 0
+        } else if is_flag_or_eq(arg, "--registry") {
+            if reg_arg != "" { return fail_usage("duplicate --registry option") }
+            val := match take_flag_value(arg, "--registry", &mut i) {
+                .Ok(v) => v,
+                .Err(e) => return fail_usage(e),
+            }
+            if val == "" { return fail_usage("--registry requires a value") }
+            reg_arg = val
+        } else if text.starts_with(arg, "-") {
+            return fail_usage("unknown search option: " + arg)
+        } else if !has_query {
+            query = arg
+            has_query = true
+        } else {
+            return fail_usage("unexpected argument for search: " + arg)
+        }
+        i += 1
+    }
+
+    (home_dir, cfg) := match load_ambient_registry_config(".") {
+        .Ok(res) => res,
+        .Err(e) => return fail(e),
+    }
+    target_reg := if reg_arg != "" { reg_arg.clone() } else { "default" }
+    reg_url := match registry.resolve_registry_url(&cfg, target_reg) {
+        .Ok(u) => u,
+        .Err(e) => return fail(e),
+    }
+
+    raw_json := if text.starts_with(reg_url, "file://") {
+        store_dir := match registry.file_url_to_path(reg_url) {
+            .Ok(p) => p,
+            .Err(e) => return fail(e),
+        }
+        match store_server.search_in_dir(store_dir, query) {
+            .Ok(res) => res,
+            .Err(e) => return fail(e),
+        }
+    } else {
+        reg_cache_dir := paths.join(home_dir, "registry")
+        ep := match registry.fetch_config_json(reg_url, reg_cache_dir, false, host) {
+            .Ok(res) => res,
+            .Err(e) => return fail(e),
+        }
+        api_url := if ep.api != "" { ep.api.clone() } else { reg_url.clone() }
+        match registry.http_search(api_url, query, host) {
+            .Ok(res) => res,
+            .Err(e) => return fail(e),
+        }
+    }
+
+    lines := match format_search_lines(raw_json) {
+        .Ok(ls) => ls,
+        .Err(e) => return fail(e),
+    }
+    if lines.len == 0 {
+        print("no packages found")
+        return 0
+    }
+    for line in &lines {
+        print(line)
+    }
+    0
+}
+
+fn print_store_usage() {
+    print("usage: dunder store <init|serve> ...")
+    print("  dunder store init <dir> [--public-url <url>]")
+    print("  dunder store serve --dir <dir> [--addr <host:port>] [--token <tok>] [--public-url <url>] [--read-only]")
+}
+
+pub fn run_store(host: i32) -> i32 {
+    if sys.arg_count() < 3 {
+        _ := stderr.eprint("usage: dunder store <init|serve> ...")
+        return 2
+    }
+    sub := sys.arg(2)
+    if sub == "-h" || sub == "--help" {
+        print_store_usage()
+        return 0
+    }
+    if sub == "init" {
+        mut dir := ""
+        mut public_url := ""
+        mut has_public_url := false
+        mut i := 3
+        while i < sys.arg_count() {
+            arg := sys.arg(i)
+            if arg == "-h" || arg == "--help" {
+                print("usage: dunder store init <dir> [--public-url <url>]")
+                return 0
+            } else if is_flag_or_eq(arg, "--public-url") {
+                if has_public_url { return fail_usage("duplicate --public-url option") }
+                val := match take_flag_value(arg, "--public-url", &mut i) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_usage(e),
+                }
+                public_url = val
+                has_public_url = true
+            } else if text.starts_with(arg, "-") {
+                return fail_usage("unknown store init option: " + arg)
+            } else if dir == "" {
+                dir = arg
+            } else {
+                return fail_usage("unexpected argument for store init: " + arg)
+            }
+            i += 1
+        }
+        if dir == "" {
+            return fail_usage("usage: dunder store init <dir> [--public-url <url>]")
+        }
+        match store_server.init_store_dir(dir, public_url) {
+            .Ok(_) => {
+                print("initialized registry store in " + dir)
+                return 0
+            },
+            .Err(e) => return fail(e),
+        }
+    }
+    if sub == "serve" {
+        mut dir := ""
+        mut addr := ""
+        mut token := ""
+        mut public_url := ""
+        mut has_addr := false
+        mut has_token := false
+        mut has_public_url := false
+        mut read_only := false
+        mut i := 3
+        while i < sys.arg_count() {
+            arg := sys.arg(i)
+            if arg == "-h" || arg == "--help" {
+                print("usage: dunder store serve --dir <dir> [--addr <host:port>] [--token <tok>] [--public-url <url>] [--read-only]")
+                return 0
+            } else if is_flag_or_eq(arg, "--dir") {
+                if dir != "" { return fail_usage("duplicate --dir option") }
+                val := match take_flag_value(arg, "--dir", &mut i) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_usage(e),
+                }
+                if val == "" { return fail_usage("--dir requires a directory path") }
+                dir = val
+            } else if is_flag_or_eq(arg, "--addr") {
+                if has_addr { return fail_usage("duplicate --addr option") }
+                val := match take_flag_value(arg, "--addr", &mut i) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_usage(e),
+                }
+                addr = val
+                has_addr = true
+            } else if is_flag_or_eq(arg, "--token") {
+                if has_token { return fail_usage("duplicate --token option") }
+                val := match take_flag_value(arg, "--token", &mut i) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_usage(e),
+                }
+                token = val
+                has_token = true
+            } else if is_flag_or_eq(arg, "--public-url") {
+                if has_public_url { return fail_usage("duplicate --public-url option") }
+                val := match take_flag_value(arg, "--public-url", &mut i) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_usage(e),
+                }
+                public_url = val
+                has_public_url = true
+            } else if arg == "--read-only" {
+                read_only = true
+            } else if text.starts_with(arg, "-") {
+                return fail_usage("unknown store serve option: " + arg)
+            } else {
+                return fail_usage("unexpected argument for store serve: " + arg)
+            }
+            i += 1
+        }
+        if dir == "" {
+            return fail_usage("store serve requires --dir <dir>")
+        }
+        return store_server.serve(dir, addr, token, public_url, read_only, host)
+    }
+    fail_usage("unknown store subcommand: " + sub)
+}
+
+// ---- tests ---------------------------------------------------------------------------------
+
+fn test_host_platform() -> i32 {
+    if target_is("macos") { 0 } else if target_is("linux") { 1 } else { 2 }
+}
+
+fn make_cli_test_tmp(prefix: string) -> string {
+    res := fs.temp_dir(prefix)
+    assert(res.ok)
+    res.value
+}
+
+@test fn spec_parsing_handles_scoped_and_flat_packages() {
+    (p1, r1, h1) := split_pkg_req_spec("math").unwrap()
+    assert(p1 == "math" && r1 == "" && !h1)
+
+    (p2, r2, h2) := split_pkg_req_spec("math@^1.2").unwrap()
+    assert(p2 == "math" && r2 == "^1.2" && h2)
+
+    (p3, r3, h3) := split_pkg_req_spec("@org/pkg").unwrap()
+    assert(p3 == "@org/pkg" && r3 == "" && !h3)
+
+    (p4, r4, h4) := split_pkg_req_spec("@org/pkg@^1.2").unwrap()
+    assert(p4 == "@org/pkg" && r4 == "^1.2" && h4)
+
+    assert(split_pkg_req_spec("").is_err())
+    assert(split_pkg_req_spec("math@").is_err())
+    assert(split_pkg_req_spec("@org/pkg@").is_err())
+
+    (yp1, yv1) := split_pkg_exact_version("math@1.2.3").unwrap()
+    assert(yp1 == "math" && yv1 == "1.2.3")
+    (yp2, yv2) := split_pkg_exact_version("@org/pkg@0.4.0-rc.1").unwrap()
+    assert(yp2 == "@org/pkg" && yv2 == "0.4.0-rc.1")
+    assert(split_pkg_exact_version("@org/pkg").is_err())
+    assert(split_pkg_exact_version("math").is_err())
+    assert(split_pkg_exact_version("math@").is_err())
+
+    assert(default_import_key("math") == "math")
+    assert(default_import_key("@org/pkg") == "pkg")
+}
+
+@test fn format_and_edit_manifest_dependencies() {
+    empty_list: []string = []
+    assert(format_dep_entry("math", "math", "^1.2", "", &empty_list, &empty_list) == "math = \"^1.2\"")
+    assert(format_dep_entry("math", "math", "^1.2", "default", &empty_list, &empty_list) == "math = \"^1.2\"")
+
+    caps: []string = ["filesystem", "stdio"]
+    nlibs: []string = ["sqlite3"]
+    assert(format_dep_entry("my_pkg", "@org/pkg", "^0.5", "corp", &caps, &nlibs) ==
+        "my_pkg = { version = \"^0.5\", package = \"@org/pkg\", registry = \"corp\", capabilities = [\"filesystem\", \"stdio\"], native_libs = [\"sqlite3\"] }")
+
+    // Append new [dependencies] section at EOF.
+    base := "name = \"app\"\nversion = \"0.1.0\"\nroot = \"src/main.ddr\"\n"
+    added_eof := edit_manifest_add_dep(base, "math", "math = \"^1.2\"")
+    assert(added_eof == "name = \"app\"\nversion = \"0.1.0\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nmath = \"^1.2\"\n")
+
+    // Insert into existing [dependencies] before following sections.
+    with_sec := "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nfoo = \"1.0.0\"\n\n[examples]\ndemo = \"examples/demo.ddr\"\n"
+    inserted := edit_manifest_add_dep(with_sec, "math", "math = \"^1.2\"")
+    assert(inserted == "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nfoo = \"1.0.0\"\nmath = \"^1.2\"\n\n[examples]\ndemo = \"examples/demo.ddr\"\n")
+
+    // Replace existing single-line or multi-line entry under [dependencies].
+    replaced := edit_manifest_add_dep(inserted, "foo", "foo = { version = \"^2.0\", capabilities = [\"stdio\"] }")
+    assert(replaced == "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nfoo = { version = \"^2.0\", capabilities = [\"stdio\"] }\nmath = \"^1.2\"\n\n[examples]\ndemo = \"examples/demo.ddr\"\n")
+
+    multiline := "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nfoo = {\n    version = \"1.0.0\",\n    capabilities = [\"stdio\"],\n}\nbar = \"0.1.0\"\n"
+    replaced_multi := edit_manifest_add_dep(multiline, "foo", "foo = \"^1.1\"")
+    assert(replaced_multi == "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nfoo = \"^1.1\"\nbar = \"0.1.0\"\n")
+
+    // Re-parse verifies the edited manifest is valid TOML/Dunder manifest.
+    m := manifest.parse_text("dunder.toml", replaced, true)
+    assert(m.ok && m.dep_names.len == 2 && m.dep_names[0] == "foo" && m.dep_versions[0] == "^2.0" && m.dep_caps[0] == 8)
+}
+
+@test fn pack_publish_yank_and_search_helpers_work_with_file_store() {
+    host := test_host_platform()
+    tmp := make_cli_test_tmp("dunder-reg-cli-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+
+    store_dir := paths.join(tmp.clone(), "store")
+    assert(store_server.init_store_dir(store_dir.clone(), "").is_ok())
+
+    pkg_dir := paths.join(tmp.clone(), "pkg")
+    assert(fs.mkdir_all(paths.join(pkg_dir.clone(), "src")).ok)
+    assert(sys.write_text(paths.join(pkg_dir.clone(), "dunder.toml"),
+        "name = \"demo_lib\"\nversion = \"0.2.0\"\nroot = \"src/lib.ddr\"\n\n[dependencies]\nhelper = { version = \"^1.0\", package = \"@acme/helper\", capabilities = [\"filesystem\", \"network\"], native_libs = [\"z\"] }\n").ok)
+    assert(sys.write_text(paths.join(pkg_dir.clone(), "src/lib.ddr"), "pub fn id(x: i32) -> i32 { x }\n").ok)
+
+    (vdir, parsed) := validate_publishable_manifest(pkg_dir.clone()).unwrap()
+    assert(sys.same_file(vdir, pkg_dir))
+    assert(parsed.name == "demo_lib" && parsed.version == "0.2.0")
+
+    pkg_key := semver.safe_cache_pkg_key(parsed.name)
+    prefix := pkg_key + "-" + parsed.version
+    entries := tar.collect_package_entries(vdir, prefix.clone()).unwrap()
+    tar_path := paths.join(tmp.clone(), prefix + ".tar.gz")
+    sha := tar.pack_tar_gz(&entries, tar_path.clone(), host).unwrap()
+    tarball := sys.read_u8(tar_path).value
+
+    cfg := registry.empty_config("")
+    meta := build_publish_meta_json(&parsed, sha, "file://" + store_dir, &cfg).unwrap()
+    doc := json.Doc::parse_text(meta)
+    assert(doc.ok && jcompat.get_str(&doc, doc.root, "name").value == "demo_lib")
+    assert(jcompat.get_str(&doc, doc.root, "vers").value == "0.2.0")
+    deps_node := doc.field(doc.root, "deps")
+    assert(doc.count(deps_node) == 1)
+    d0 := doc.at(deps_node, 0)
+    assert(jcompat.get_str(&doc, d0, "name").value == "helper")
+    assert(jcompat.get_str(&doc, d0, "package").value == "@acme/helper")
+    assert(jcompat.get_str(&doc, d0, "req").value == "^1.0")
+    assert(jcompat.get_str(&doc, d0, "registry").value == "")
+    caps_node := doc.field(d0, "capabilities")
+    assert(doc.count(caps_node) == 2 && jcompat.as_str(&doc, doc.at(caps_node, 0)).value == "filesystem" && jcompat.as_str(&doc, doc.at(caps_node, 1)).value == "network")
+    nlibs_node := doc.field(d0, "native_libs")
+    assert(doc.count(nlibs_node) == 1 && jcompat.as_str(&doc, doc.at(nlibs_node, 0)).value == "z")
+
+    assert(store_server.publish_to_dir(store_dir.clone(), parsed.name, parsed.version, meta, &tarball, host).is_ok())
+
+    found_json := store_server.search_in_dir(store_dir.clone(), "demo").unwrap()
+    lines := format_search_lines(found_json).unwrap()
+    assert(lines.len == 1 && lines[0] == "demo_lib = \"0.2.0\" (1 versions)")
+
+    assert(store_server.yank_in_dir(store_dir.clone(), "demo_lib", "0.2.0", true, host).is_ok())
+    yanked_json := store_server.search_in_dir(store_dir.clone(), "demo").unwrap()
+    assert(format_search_lines(yanked_json).unwrap().len == 0)
+
+    assert(store_server.yank_in_dir(store_dir.clone(), "demo_lib", "0.2.0", false, host).is_ok())
+    unyanked_json := store_server.search_in_dir(store_dir, "demo").unwrap()
+    assert(format_search_lines(unyanked_json).unwrap().len == 1)
+
+    // Path/git dependencies are rejected by validate_publishable_manifest.
+    bad_dir := paths.join(tmp.clone(), "bad_pkg")
+    assert(fs.mkdir_all(paths.join(bad_dir.clone(), "src")).ok)
+    assert(sys.write_text(paths.join(bad_dir.clone(), "dunder.toml"),
+        "name = \"bad_lib\"\nversion = \"0.1.0\"\nroot = \"src/lib.ddr\"\n\n[dependencies]\nlocal = \"../local\"\n").ok)
+    assert(sys.write_text(paths.join(bad_dir.clone(), "src/lib.ddr"), "pub fn f() {}\n").ok)
+    assert(validate_publishable_manifest(bad_dir).is_err())
+}
+
+@test fn workspace_registry_merging_and_cross_registry_metadata() {
+    tmp := make_cli_test_tmp("dunder-reg-ws-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+
+    ws_dir := paths.join(tmp.clone(), "ws")
+    member_dir := paths.join(ws_dir.clone(), "app")
+    assert(fs.mkdir_all(paths.join(member_dir.clone(), "src")).ok)
+    assert(sys.write_text(paths.join(ws_dir.clone(), "dunder.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\n[registries]\ndefault = \"https://ws-default.example.test/\"\ncorp = \"https://ws-corp.example.test/\"\n").ok)
+    assert(sys.write_text(paths.join(member_dir.clone(), "dunder.toml"),
+        "name = \"app\"\nversion = \"1.0.0\"\nroot = \"src/main.ddr\"\n\n[registries]\ncorp = \"https://pkg-corp.example.test/\"\n\n[dependencies]\na = { version = \"^1.0\", registry = \"default\" }\nb = { version = \"^2.0\", registry = \"corp\" }\n").ok)
+    assert(sys.write_text(paths.join(member_dir.clone(), "src/main.ddr"), "pub fn main() {}\n").ok)
+
+    // Load ambient config from member dir: inherits workspace `default` and package-overrides `corp`.
+    (_, cfg) := load_ambient_registry_config(member_dir.clone()).unwrap()
+    assert(registry.resolve_registry_url(&cfg, "default").unwrap() == "https://ws-default.example.test")
+    assert(registry.resolve_registry_url(&cfg, "corp").unwrap() == "https://pkg-corp.example.test")
+
+    // Publishing to `default` leaves `a`'s registry empty (same registry) and sets `b`'s registry URL.
+    parsed := manifest.parse(paths.join(member_dir, "dunder.toml"), true)
+    assert(parsed.ok)
+    meta := build_publish_meta_json(&parsed, "0000000000000000000000000000000000000000000000000000000000000000", "https://ws-default.example.test", &cfg).unwrap()
+    doc := json.Doc::parse_text(meta)
+    assert(doc.ok)
+    deps_node := doc.field(doc.root, "deps")
+    assert(doc.count(deps_node) == 2)
+    assert(jcompat.get_str(&doc, doc.at(deps_node, 0), "registry").value == "")
+    assert(jcompat.get_str(&doc, doc.at(deps_node, 1), "registry").value == "https://pkg-corp.example.test")
+
+    // Empty [dependencies] section & trailing comments in edit_manifest_add_dep.
+    empty_deps := "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\n# comment\n\n[examples]\ndemo = \"examples/demo.ddr\"\n"
+    inserted_empty := edit_manifest_add_dep(empty_deps, "math", "math = \"^1.0\"")
+    assert(inserted_empty == "name = \"app\"\nroot = \"src/main.ddr\"\n\n[dependencies]\nmath = \"^1.0\"\n# comment\n\n[examples]\ndemo = \"examples/demo.ddr\"\n")
+    assert(manifest.parse_text("dunder.toml", inserted_empty, true).ok)
+
+    // Search formatting handles empty list and invalid JSON.
+    assert(format_search_lines("{\"packages\":[]}").unwrap().len == 0)
+    assert(format_search_lines("not json").is_err())
+
+    // Package `dunder` minimum version populates `dunder` index metadata and is enforced by validate_publishable_manifest.
+    min_ok_dir := paths.join(tmp.clone(), "min_ok")
+    assert(fs.mkdir_all(paths.join(min_ok_dir.clone(), "src")).ok)
+    assert(sys.write_text(paths.join(min_ok_dir.clone(), "dunder.toml"),
+        "name = \"min_ok\"\nversion = \"0.1.0\"\ndunder = \"2.6\"\nroot = \"src/lib.ddr\"\n").ok)
+    assert(sys.write_text(paths.join(min_ok_dir.clone(), "src/lib.ddr"), "pub fn ok() -> i32 { 1 }\n").ok)
+    (_, min_ok_parsed) := validate_publishable_manifest(min_ok_dir).unwrap()
+    min_meta := build_publish_meta_json(&min_ok_parsed, "0000000000000000000000000000000000000000000000000000000000000000", "https://ws-default.example.test", &cfg).unwrap()
+    min_doc := json.Doc::parse_text(min_meta)
+    assert(min_doc.ok && jcompat.get_str(&min_doc, min_doc.root, "dunder").value == ">=2.6.0")
+
+    min_bad_dir := paths.join(tmp.clone(), "min_bad")
+    assert(fs.mkdir_all(paths.join(min_bad_dir.clone(), "src")).ok)
+    assert(sys.write_text(paths.join(min_bad_dir.clone(), "dunder.toml"),
+        "name = \"min_bad\"\nversion = \"0.1.0\"\ndunder = \"99.0\"\nroot = \"src/lib.ddr\"\n").ok)
+    assert(sys.write_text(paths.join(min_bad_dir.clone(), "src/lib.ddr"), "pub fn ok() -> i32 { 1 }\n").ok)
+    assert(text.contains(validate_publishable_manifest(min_bad_dir).unwrap_err(), "requires Dunder 99.0 or newer"))
+}

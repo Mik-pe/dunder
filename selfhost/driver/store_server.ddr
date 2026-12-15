@@ -1,0 +1,1567 @@
+capability filesystem, network, process, stdio
+
+import cache_io
+import json_compat as jcompat
+import paths
+import process as runner
+import semver
+import stderr
+import tar
+import std.array as array
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.net as net
+import std.parse as parse
+import std.text as text
+import sys
+
+// Pure-Dunder package store: a sparse NDJSON index plus verified tarballs on
+// disk, and the HTTP/1.1 registry server that serves them and accepts publishes.
+// Secrets are compared with a constant-time byte loop (`constant_time_eq`) rather
+// than `std.crypto`, so the server never needs `libcrypto` to be loaded.
+
+const MAX_HEADER_BYTES: i32 = 32768
+const MAX_BODY_BYTES: i64 = 67108864
+const MAX_META_BYTES: i64 = 1048576
+const MAX_EXPANDED_BYTES: i64 = 67108864
+const MAX_ARCHIVE_FILES: i32 = 4096
+const MAX_QUERY_BYTES: i32 = 256
+const IO_TIMEOUT_MS: i64 = 30000
+const LOCK_TIMEOUT_MS: i64 = 30000
+const READ_CHUNK: i32 = 16384
+const MODE_READABLE: u32 = 420
+const MANIFEST: string = "dunder.toml"
+const JSON_TYPE: string = "application/json"
+const NDJSON_TYPE: string = "application/x-ndjson"
+const GZIP_TYPE: string = "application/gzip"
+const DL_TEMPLATE: string = "/packages/{name}/{version}.tar.gz"
+
+struct StoreServer {
+    store_dir: string,
+    token: string,
+    public_url: string,
+    read_only: bool,
+    platform: i32,
+}
+
+// One parsed request head. `status` is 0 once parsed, -1 when the connection should
+// close without a reply, and otherwise the HTTP status to answer with.
+pub struct HttpRequest {
+    ok: bool,
+    status: i32,
+    method: string,
+    target: string,
+    path: string, // percent-decoded path without the query string
+    query: string, // raw query string without the leading '?'
+    header_end: i32, // offset of the first body byte
+    content_length: i64,
+    names: []string,
+    values: []string,
+}
+
+struct Response {
+    status: i32,
+    content_type: string,
+    etag: string,
+    body: []u8,
+}
+
+struct PackageTarget { name: string, vers: string }
+struct PublishFrame { meta: string, tarball: []u8 }
+struct SearchItem { name: string, version: string, versions: i32 }
+
+// ---- store directory -------------------------------------------------------------------
+
+fn bytes_text(raw: &[]u8) -> string {
+    decoded := sys.decode_u8(raw)
+    if !decoded.ok { return "" }
+    decoded.value
+}
+
+fn file_name(path: string) -> string {
+    mut i := path.len - 1
+    while i >= 0 {
+        if path[i] == 47 { return path[(i + 1)..path.len] }
+        i -= 1
+    }
+    path.clone()
+}
+
+// Writes `data` through a sibling temporary file so readers never observe a partial file.
+fn write_atomic(path: string, data: &[]u8) -> Result<(), sys.IoError> {
+    parent := paths.parent(path)
+    made := fs.mkdir_all(parent)
+    if !made.ok { return .Err(sys.IoError::from_code(made.error)) }
+    mut tmp := fs.temp_file(parent, "." + file_name(path) + ".tmp-")?
+    defer { _ := tmp.close() }
+    tmp.write_all(data)?
+    _ := tmp.set_permissions(MODE_READABLE)
+    tmp.persist(path)
+}
+
+fn path_exists(path: string) -> bool { sys.metadata(path).ok || fs.is_symlink(path) }
+fn path_is_dir(path: string) -> bool { sys.metadata(path).is_dir }
+fn path_is_file(path: string) -> bool { sys.metadata(path).is_file }
+
+fn ensure_lock_file(store_dir: string) -> Result<string, string> {
+    lock := paths.join(store_dir, ".lock")
+    if fs.is_symlink(lock) { return .Err("the store lock file must not be a symbolic link: " + lock) }
+    if !path_exists(lock.clone()) {
+        created := sys.write_text(lock, "")
+        if !created.ok && !path_exists(lock.clone()) {
+            return .Err("cannot create the store lock file " + lock + ": " + sys.error_message(created.error))
+        }
+    }
+    .Ok(lock)
+}
+
+fn acquire_store_lock(store_dir: string, platform: i32) -> Result<i32, string> {
+    lock := match ensure_lock_file(store_dir) { .Ok(l) => l, .Err(e) => return .Err(e) }
+    fd := runner.acquire_file_lock(lock, LOCK_TIMEOUT_MS, platform)
+    if fd < 0 { return .Err("timed out waiting for the store lock " + lock) }
+    .Ok(fd)
+}
+
+fn config_body(dl: string, api: string) -> string {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("dl"); w.string(dl)
+    w.key("api"); w.string(api)
+    w.end()
+    jcompat.writer_finish(&w).value
+}
+
+fn config_json(public_url: string) -> string {
+    mut base := public_url.clone()
+    while base.len > 0 && base[base.len - 1] == 47 { base = base[0..(base.len - 1)] }
+    if base == "" { return config_body(DL_TEMPLATE[1..DL_TEMPLATE.len], ".") }
+    config_body(base + DL_TEMPLATE, base.clone())
+}
+
+pub fn init_store_dir(dir: string, public_url: string) -> Result<(), string> {
+    if dir == "" { return .Err("empty store directory") }
+    for sub in ["index", "packages"] {
+        made := fs.mkdir_all(paths.join(dir, sub))
+        if !made.ok { return .Err("cannot create " + paths.join(dir, sub) + ": " + sys.error_message(made.error)) }
+    }
+    match ensure_lock_file(dir) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    match write_atomic(paths.join(dir, "config.json"), bytes.from_text(config_json(public_url))) {
+        .Err(e) => .Err("cannot write config.json: " + e.message()),
+        .Ok(_) => .Ok,
+    }
+}
+
+fn json_string(doc: &json.Doc, node: i32, key: string) -> string {
+    got := jcompat.get_str(doc, node, key)
+    if got.ok { got.value } else { "" }
+}
+
+fn json_bool(doc: &json.Doc, node: i32, key: string) -> bool {
+    match doc.get_bool(node, key) { .Some(v) => v, .None => false }
+}
+
+fn validate_index_path(pkg_name: string) -> Result<string, string> {
+    sparse := semver.sparse_index_rel_path(pkg_name)
+    if sparse == "" || paths.is_absolute(sparse) || !safe_rel_path(sparse) {
+        return .Err("invalid index path for package: " + pkg_name)
+    }
+    .Ok(sparse)
+}
+
+// Index of the `dunder.toml` entry, honouring the single top-level directory that
+// `tar.unpack_tar_gz` strips on install, or -1 when the package layout is invalid.
+fn manifest_entry(entries: &[]tar.ArchiveEntry) -> i32 {
+    if entries.len == 0 { return -1 }
+    mut root_len := -1
+    for i in 0..entries[0].path.len {
+        if entries[0].path[i] == 47 { root_len = i + 1; break }
+    }
+    if root_len > 0 {
+        root := entries[0].path[0..root_len]
+        mut shared := true
+        for entry in entries {
+            if !text.starts_with(entry.path, root) { shared = false; break }
+        }
+        if shared {
+            for i in 0..entries.len {
+                if entries[i].path == root + MANIFEST { return i }
+            }
+        }
+    }
+    for i in 0..entries.len {
+        if entries[i].path == MANIFEST { return i }
+    }
+    -1
+}
+
+fn verify_tarball(tarball: &[]u8, platform: i32) -> Result<(), string> {
+    if tarball.len == 0 { return .Err("tarball is empty") }
+    raw := match tar.gzip_decompress(tarball, MAX_EXPANDED_BYTES, platform) {
+        .Err(e) => return .Err("tarball is not a valid gzip stream: " + e),
+        .Ok(r) => r,
+    }
+    entries := match tar.decode_tar(&raw, MAX_EXPANDED_BYTES, MAX_ARCHIVE_FILES) {
+        .Err(e) => return .Err("tarball is not a valid tar archive: " + e),
+        .Ok(es) => es,
+    }
+    if manifest_entry(&entries) < 0 {
+        return .Err("tarball must contain " + MANIFEST + " at its root or inside a single top-level directory")
+    }
+    .Ok
+}
+
+// Copies one JSON node into `out` as compact JSON; numbers keep their original spelling.
+fn write_json_value(out: &mut []u8, doc: &json.Doc, node: i32) -> bool {
+    kind := doc.kind(node)
+    if kind == .Object {
+        out.push(b'{')
+        mut first := true
+        for (key, value) in doc.members(node) {
+            if !first { out.push(b',') }
+            first = false
+            bytes.append_utf8(&mut out, json.quote(key))
+            out.push(b':')
+            if !write_json_value(&mut out, doc, value) { return false }
+        }
+        out.push(b'}')
+        return true
+    }
+    if kind == .Array {
+        out.push(b'[')
+        mut first := true
+        for value in doc.children(node) {
+            if !first { out.push(b',') }
+            first = false
+            if !write_json_value(&mut out, doc, value) { return false }
+        }
+        out.push(b']')
+        return true
+    }
+    if kind == .String {
+        match doc.as_str(node) {
+            .Some(s) => bytes.append_utf8(&mut out, json.quote(s)),
+            .None => return false,
+        }
+        return true
+    }
+    if kind == .Number {
+        raw := doc.raw_span(node)
+        if raw == "" { return false }
+        bytes.append_utf8(&mut out, raw)
+        return true
+    }
+    if kind == .Bool {
+        match doc.as_bool(node) {
+            .Some(flag) => bytes.append_utf8(&mut out, if flag { "true" } else { "false" }),
+            .None => return false,
+        }
+        return true
+    }
+    if kind == .Null {
+        bytes.append_utf8(&mut out, "null")
+        return true
+    }
+    false
+}
+
+// Rewrites `doc` as one compact JSON line (whatever its original spacing) with an
+// explicit trailing `yanked` flag, so every index record normalizes to `yanked:false`.
+fn canonical_index_line(doc: &json.Doc, root: i32, yanked: bool) -> string {
+    mut out: []u8 = []
+    out.push(b'{')
+    mut first := true
+    for (key, value) in doc.members(root) {
+        if key == "yanked" { continue }
+        if !first { out.push(b',') }
+        first = false
+        bytes.append_utf8(&mut out, json.quote(key))
+        out.push(b':')
+        if !write_json_value(&mut out, doc, value) { return "" }
+    }
+    if !first { out.push(b',') }
+    bytes.append_utf8(&mut out, "\"yanked\":")
+    bytes.append_utf8(&mut out, if yanked { "true" } else { "false" })
+    out.push(b'}')
+    bytes_text(&out)
+}
+
+fn index_has_version(data: &[]u8, vers: string) -> bool {
+    for line in text.split(bytes_text(data), "\n") {
+        entry := text.trim(line)
+        if entry == "" { continue }
+        doc := json.Doc::parse_text(entry)
+        if doc.ok && json_string(&doc, doc.root, "vers") == vers { return true }
+    }
+    false
+}
+
+pub fn publish_to_dir(store_dir: string, pkg_name: string, vers: string, meta_json: string, tarball: &[]u8, platform: i32) -> Result<(), string> {
+    if store_dir == "" { return .Err("empty store directory") }
+    if !semver.valid_registry_pkg_name(pkg_name) { return .Err("invalid package name: " + pkg_name) }
+    match semver.parse_version(vers) {
+        .Err(e) => return .Err("invalid version " + vers + ": " + e),
+        .Ok(_) => {},
+    }
+    doc := json.Doc::parse_text(meta_json)
+    if !doc.ok { return .Err("metadata is not valid JSON: " + doc.error) }
+    root := doc.root
+    if doc.kind(root) != .Object { return .Err("metadata must be a JSON object") }
+    if json_string(&doc, root, "name") != pkg_name { return .Err("metadata name does not match the package name") }
+    if json_string(&doc, root, "vers") != vers { return .Err("metadata version does not match the requested version") }
+    cksum := text.lower(json_string(&doc, root, "cksum"))
+    if cksum == "" { return .Err("metadata is missing the cksum field") }
+    actual := cache_io.binary_hash(tarball)
+    if cksum != actual { return .Err("checksum mismatch: metadata says " + cksum + " but the tarball hashes to " + actual) }
+    match verify_tarball(tarball, platform) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    sparse := match validate_index_path(pkg_name) { .Err(e) => return .Err(e), .Ok(p) => p }
+    line := canonical_index_line(&doc, root, false)
+    if line == "" { return .Err("metadata cannot be normalized") }
+
+    lock_fd := match acquire_store_lock(store_dir, platform) { .Err(e) => return .Err(e), .Ok(fd) => fd }
+    defer { runner.release_file_lock(lock_fd) }
+
+    tar_path := paths.join(paths.join(paths.join(store_dir, "packages"), pkg_name), vers + ".tar.gz")
+    index_path := paths.join(paths.join(store_dir, "index"), sparse)
+    if path_exists(tar_path.clone()) { return .Err("conflict: " + pkg_name + " " + vers + " is already published") }
+    mut index := sys.read_u8(index_path)
+    if !index.ok && index.error != 2 { return .Err("cannot read " + index_path + ": " + sys.error_message(index.error)) }
+    if index.ok {
+        if index_has_version(&index.value, vers) { return .Err("conflict: " + pkg_name + " " + vers + " is already in the index") }
+        if index.value.len > 0 && index.value[index.value.len - 1] != 10 { index.value.push(10) }
+    }
+    match write_atomic(tar_path, tarball) {
+        .Err(e) => return .Err("cannot store " + tar_path + ": " + e.message()),
+        .Ok(_) => {},
+    }
+    bytes.append_utf8(&mut index.value, line + "\n")
+    match write_atomic(index_path, &index.value) {
+        .Err(e) => {
+            _ := sys.remove_file(tar_path)
+            return .Err("cannot update " + index_path + ": " + e.message())
+        },
+        .Ok(_) => {},
+    }
+    .Ok
+}
+
+pub fn yank_in_dir(store_dir: string, pkg_name: string, vers: string, yanked: bool, platform: i32) -> Result<(), string> {
+    if store_dir == "" { return .Err("empty store directory") }
+    if !semver.valid_registry_pkg_name(pkg_name) { return .Err("invalid package name: " + pkg_name) }
+    match semver.parse_version(vers) {
+        .Err(e) => return .Err("invalid version " + vers + ": " + e),
+        .Ok(_) => {},
+    }
+    sparse := match validate_index_path(pkg_name) { .Err(e) => return .Err(e), .Ok(p) => p }
+    index_path := paths.join(paths.join(store_dir, "index"), sparse)
+    lock_fd := match acquire_store_lock(store_dir, platform) { .Err(e) => return .Err(e), .Ok(fd) => fd }
+    defer { runner.release_file_lock(lock_fd) }
+
+    data := sys.read_u8(index_path)
+    if !data.ok { return .Err("not found: " + pkg_name + " " + vers) }
+    mut out: []u8 = []
+    mut found := false
+    for line in text.split(bytes_text(&data.value), "\n") {
+        entry := text.trim(line)
+        if entry == "" { continue }
+        mut replacement := line.clone()
+        doc := json.Doc::parse_text(entry)
+        if doc.ok && json_string(&doc, doc.root, "vers") == vers {
+            replacement = canonical_index_line(&doc, doc.root, yanked)
+            if replacement == "" { return .Err("cannot rewrite the index entry for " + pkg_name + " " + vers) }
+            found = true
+        }
+        bytes.append_utf8(&mut out, replacement + "\n")
+    }
+    if !found { return .Err("not found: " + pkg_name + " " + vers) }
+    match write_atomic(index_path, &out) {
+        .Err(e) => return .Err("cannot update " + index_path + ": " + e.message()),
+        .Ok(_) => {},
+    }
+    .Ok
+}
+
+fn compare_versions(a: string, b: string) -> i32 {
+    va := match semver.parse_version(a) { .Ok(v) => v, .Err(_) => return -1 }
+    vb := match semver.parse_version(b) { .Ok(v) => v, .Err(_) => return 1 }
+    semver.cmp_version(&va, &vb)
+}
+
+fn normalized_version(raw: string) -> string {
+    match semver.parse_version(raw) { .Ok(v) => semver.format_version(&v), .Err(_) => raw.clone() }
+}
+
+// Name, highest non-yanked version, and version count of one index file, or
+// `.None` when it holds no usable release.
+fn summarize_index(data: &[]u8, fallback: string) -> Option<SearchItem> {
+    mut name := ""
+    mut best := ""
+    mut count := 0
+    for line in text.split(bytes_text(data), "\n") {
+        entry := text.trim(line)
+        if entry == "" { continue }
+        doc := json.Doc::parse_text(entry)
+        if !doc.ok || doc.kind(doc.root) != .Object { continue }
+        match doc.get_str(doc.root, "vers") {
+            .None => continue,
+            .Some(v) => {
+                if name == "" { name = json_string(&doc, doc.root, "name") }
+                count += 1
+                if !json_bool(&doc, doc.root, "yanked") && compare_versions(v, best) > 0 { best = v.clone() }
+            },
+        }
+    }
+    if count == 0 || best == "" { return .None }
+    if name == "" { name = paths.stem(file_name(fallback)) }
+    .Some(SearchItem { name: move name, version: normalized_version(best), versions: count })
+}
+
+fn compare_search_items(a: &SearchItem, b: &SearchItem) -> Ordering { a.name.cmp(b.name) }
+
+// Collects every `.ndjson` index file below `dir`; symbolic links are never followed.
+fn collect_index_files(dir: string, out: &mut []string) {
+    listed := match fs.list_dir(dir) { .Ok(names) => names, .Err(_) => return }
+    for name in listed {
+        full := paths.join(dir, name)
+        if fs.is_symlink(full) { continue }
+        if path_is_dir(full.clone()) { collect_index_files(full, &mut out); continue }
+        if path_is_file(full.clone()) && text.ends_with(name, ".ndjson") { out.push(move full) }
+    }
+}
+
+pub fn search_in_dir(store_dir: string, query: string) -> Result<string, string> {
+    if store_dir == "" { return .Err("empty store directory") }
+    mut files: []string = []
+    root := paths.join(store_dir, "index")
+    if path_is_dir(root.clone()) { collect_index_files(root, &mut files) }
+    array.sort<string>(&mut files)
+    mut items: []SearchItem = []
+    lower_query := text.lower(query)
+    for file in &files {
+        data := sys.read_u8(file.clone())
+        if !data.ok { continue }
+        match summarize_index(&data.value, file.clone()) {
+            .None => {},
+            .Some(item) => {
+                if query == "" || text.contains(text.lower(item.name), lower_query) { items.push(move item) }
+            },
+        }
+    }
+    array.sort_by<SearchItem>(&mut items, compare_search_items)
+    mut w := json.Writer::new()
+    w.object()
+    w.key("packages"); w.array()
+    for item in &items {
+        w.object()
+        w.key("name"); w.string(item.name)
+        w.key("version"); w.string(item.version)
+        w.key("versions"); w.integer(i64(item.versions))
+        w.end()
+    }
+    w.end()
+    w.end()
+    finished := jcompat.writer_finish(&w)
+    if !finished.ok { return .Err("cannot encode the search results") }
+    .Ok(finished.value)
+}
+
+// ---- request helpers ---------------------------------------------------------------------
+
+fn hex_value(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return i32(b) - 48 }
+    if b >= 97 && b <= 102 { return i32(b) - 87 }
+    if b >= 65 && b <= 70 { return i32(b) - 55 }
+    -1
+}
+
+// Decodes `%XX` escapes (and optionally `+` -> space for form query strings);
+// malformed escapes are passed through unchanged.
+fn percent_decode(raw: string, plus_as_space: bool) -> string {
+    mut out: []u8 = []
+    out.reserve(raw.len)
+    mut i := 0
+    while i < raw.len {
+        b := raw[i]
+        if b == 37 && i + 2 < raw.len {
+            hi := hex_value(raw[i + 1])
+            lo := hex_value(raw[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push(u8(hi * 16 + lo))
+                i += 3
+                continue
+            }
+        }
+        if plus_as_space && b == 43 { out.push(u8(32)) } else { out.push(b) }
+        i += 1
+    }
+    bytes_text(&out)
+}
+
+fn url_decode(raw: string) -> string { percent_decode(raw, true) }
+
+fn query_param(query: string, name: string) -> string {
+    for pair in text.split(query, "&") {
+        if pair == "" { continue }
+        eq := match text.find(pair, "=") { .Some(p) => p, .None => pair.len }
+        if url_decode(pair[0..eq]) != name { continue }
+        if eq >= pair.len { return "" }
+        return url_decode(pair[(eq + 1)..pair.len])
+    }
+    ""
+}
+
+// HTTP methods are case-sensitive and conventionally uppercase (`M-SEARCH`, `PROPFIND`, ...).
+fn is_method(name: string) -> bool {
+    if name.len == 0 { return false }
+    for b in name.bytes() {
+        if (b >= 65 && b <= 90) || b == 45 { continue }
+        return false
+    }
+    true
+}
+
+fn is_token(name: string) -> bool {
+    if name.len == 0 { return false }
+    for b in name.bytes() {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { continue }
+        if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 ||
+            b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126 { continue }
+        return false
+    }
+    true
+}
+
+// Parses an unsigned decimal Content-Length: -1 when `raw` is not a run of digits, and
+// the i64 maximum when `parse.integer` reports an overflow (so the body cap rejects it).
+fn parse_decimal(raw: string) -> i64 {
+    if raw.len == 0 { return -1 }
+    for b in raw.bytes() {
+        if b < 48 || b > 57 { return -1 }
+    }
+    parsed := parse.integer(raw)
+    if !parsed.ok { return 9223372036854775807 }
+    parsed.value
+}
+
+// Rejects anything but a clean relative path: no `..`/`.`/empty segments, leading
+// slash, backslash, colon, or control and whitespace bytes.
+fn safe_rel_path(rel: string) -> bool {
+    if rel.len == 0 || rel[0] == 47 { return false }
+    for b in rel.bytes() {
+        if b <= 32 || b == 127 || b == 92 { return false }
+    }
+    for segment in text.split(rel, "/") {
+        if segment == "" || segment == "." || segment == ".." || text.contains(segment, ":") { return false }
+    }
+    true
+}
+
+// True when any component of `rel` below `root` is a symbolic link.
+fn path_has_symlink(root: string, rel: string) -> bool {
+    mut current := root.clone()
+    for segment in text.split(rel, "/") {
+        current = paths.join(current, segment)
+        if fs.is_symlink(current) { return true }
+    }
+    false
+}
+
+// Splits `<name>/<version>`, accepting both `foo/1.0.0` and `@org/foo/1.0.0`.
+fn split_package_target(rest: string) -> Option<PackageTarget> {
+    mut slash := -1
+    for i in 0..rest.len {
+        if rest[i] == 47 { slash = i }
+    }
+    if slash <= 0 || slash == rest.len - 1 { return .None }
+    name := rest[0..slash]
+    vers := rest[(slash + 1)..rest.len]
+    if !semver.valid_registry_pkg_name(name) || text.contains(vers, "/") { return .None }
+    .Some(PackageTarget { name: move name, vers: move vers })
+}
+
+fn slice_copy(src: &[]u8, start: i32, end: i32) -> []u8 {
+    mut out: []u8 = []
+    bytes.extend_range(&mut out, &src, start, end)
+    out
+}
+
+// Splits the publish frame `[u32 big-endian meta length][meta JSON][tar.gz]`.
+fn split_publish_frame(body: &[]u8) -> Result<PublishFrame, string> {
+    if body.len < 5 { return .Err("publish frame is truncated") }
+    meta_len := bytes.u32_be(&body, 0)
+    if meta_len <= 0 || meta_len > MAX_META_BYTES { return .Err("publish frame has an invalid metadata length") }
+    end := 4 + i32(meta_len)
+    if end >= body.len { return .Err("publish frame is missing the tarball") }
+    meta := sys.decode_u8(&body[4..end])
+    if !meta.ok { return .Err("publish metadata must be valid UTF-8") }
+    .Ok(PublishFrame { meta: meta.value, tarball: slice_copy(body, end, body.len) })
+}
+
+fn constant_time_eq(a: string, b: string) -> bool {
+    if a.len != b.len { return false }
+    mut diff := 0
+    for i in 0..a.len { diff = diff.bit_or(i32(a[i]).bit_xor(i32(b[i]))) }
+    diff == 0
+}
+
+// Extracts the credential from `Bearer <token>`; the scheme is case-insensitive.
+fn bearer_token(authorization: string) -> string {
+    if authorization.len < 7 || text.lower(authorization[0..6]) != "bearer" { return "" }
+    rest := authorization[6..authorization.len]
+    mut i := 0
+    while i < rest.len && (rest[i] == 32 || rest[i] == 9) { i += 1 }
+    rest[i..rest.len]
+}
+
+fn etag_matches(if_none_match: string, digest: string) -> bool {
+    candidate := text.trim(if_none_match)
+    if candidate == "" { return false }
+    if candidate == "*" { return true }
+    for part in text.split(candidate, ",") {
+        mut tag := text.trim(part)
+        if text.starts_with(tag, "W/") { tag = tag[2..tag.len] }
+        if tag.len >= 2 && tag[0] == 34 && tag[tag.len - 1] == 34 { tag = tag[1..(tag.len - 1)] }
+        if tag != "" && constant_time_eq(tag, digest) { return true }
+    }
+    false
+}
+
+fn failed_request(status: i32) -> HttpRequest {
+    HttpRequest {
+        ok: false, status: status, method: "", target: "", path: "", query: "", header_end: 0,
+        content_length: 0, names: [], values: []
+    }
+}
+
+fn strip_cr(line: string) -> string {
+    if text.ends_with(line, "\r") { return line[0..(line.len - 1)] }
+    line.clone()
+}
+
+fn split_request_line(line: string, req: &mut HttpRequest) -> bool {
+    first := match text.find(line, " ") { .Some(p) => p, .None => return false }
+    rest := line[(first + 1)..line.len]
+    second := match text.find(rest, " ") { .Some(p) => p, .None => return false }
+    req.method = line[0..first]
+    req.target = rest[0..second]
+    version := rest[(second + 1)..rest.len]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { return false }
+    is_method(req.method) && req.target.len > 0
+}
+
+// Offset just past the blank line that ends the head; CRLF and bare LF endings
+// are both accepted. Returns -1 while the head is incomplete.
+fn find_header_end(buf: &[]u8) -> i32 {
+    mut i := 1
+    while i < buf.len {
+        if buf[i] == 10 {
+            if buf[i - 1] == 10 { return i + 1 }
+            if buf[i - 1] == 13 && i >= 2 && buf[i - 2] == 10 { return i + 1 }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn parse_request(buf: &[]u8) -> HttpRequest {
+    end := find_header_end(buf)
+    if end < 0 {
+        if buf.len > MAX_HEADER_BYTES { return failed_request(413) }
+        return failed_request(400)
+    }
+    if end > MAX_HEADER_BYTES { return failed_request(413) }
+    mut req := failed_request(400)
+    lines := text.split(bytes_text(&buf[0..end]), "\n")
+    if lines.len < 2 { return req }
+    if !split_request_line(strip_cr(lines[0]), &mut req) { return req }
+    mut seen_length := false
+    for i in 1..lines.len {
+        line := strip_cr(lines[i])
+        if line == "" { break }
+        colon := match text.find(line, ":") { .Some(c) => c, .None => return req }
+        name := line[0..colon]
+        if !is_token(name) { return req }
+        value := text.trim(line[(colon + 1)..line.len])
+        lower := text.lower(name)
+        if lower == "content-length" {
+            if seen_length { return req }
+            seen_length = true
+            length := parse_decimal(value)
+            if length < 0 { return req }
+            if length > MAX_BODY_BYTES { return failed_request(413) }
+            req.content_length = length
+        } else if lower == "transfer-encoding" {
+            return req
+        }
+        req.names.push(move name)
+        req.values.push(move value)
+    }
+    mut target := req.target.clone()
+    if target[0] != 47 { return req }
+    for b in target.bytes() {
+        if b < 33 || b > 126 { return req }
+    }
+    match text.find(target, "#") {
+        .Some(h) => { target = target[0..h] },
+        .None => {},
+    }
+    match text.find(target, "?") {
+        .Some(q) => { req.path = target[0..q]; req.query = target[(q + 1)..target.len] },
+        .None => { req.path = target },
+    }
+    decoded := percent_decode(req.path, false)
+    req.path = decoded
+    req.ok = true
+    req.status = 0
+    req.header_end = end
+    req
+}
+
+fn header(req: &HttpRequest, name: string) -> string {
+    want := text.lower(name)
+    for i in 0..req.names.len {
+        if text.lower(req.names[i]) == want { return req.values[i].clone() }
+    }
+    ""
+}
+
+// ---- HTTP server ---------------------------------------------------------------------------
+
+fn reason_phrase(status: i32) -> string {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 408 { return "Request Timeout" }
+    if status == 409 { return "Conflict" }
+    if status == 413 { return "Payload Too Large" }
+    if status == 500 { return "Internal Server Error" }
+    "Error"
+}
+
+fn text_response(status: i32, content_type: string, body: string) -> Response {
+    Response { status: status, content_type: content_type.clone(), etag: "", body: bytes.from_text(body) }
+}
+
+fn error_response(status: i32, message: string) -> Response {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("error"); w.string(message)
+    w.end()
+    finished := jcompat.writer_finish(&w)
+    Response { status: status, content_type: JSON_TYPE, etag: "", body: bytes.from_text(finished.value) }
+}
+
+fn send_response(stream: &net.TcpStream, resp: &Response, head_only: bool) -> bool {
+    mut head: []u8 = []
+    bytes.append_utf8(&mut head, "HTTP/1.1 " + resp.status.str() + " " + reason_phrase(resp.status) + "\r\n")
+    bytes.append_utf8(&mut head, "Content-Type: " + resp.content_type + "\r\n")
+    if resp.etag != "" { bytes.append_utf8(&mut head, "ETag: \"" + resp.etag + "\"\r\n") }
+    if resp.status == 401 { bytes.append_utf8(&mut head, "WWW-Authenticate: Bearer\r\n") }
+    if resp.status != 304 { bytes.append_utf8(&mut head, "Content-Length: " + resp.body.len.str() + "\r\n") }
+    bytes.append_utf8(&mut head, "Connection: close\r\n\r\n")
+    if !stream.write_all(&head).ok { return false }
+    if head_only || resp.body.len == 0 { return true }
+    stream.write_all(&resp.body).ok
+}
+
+// Reads a complete request into `buf`: the head is capped at MAX_HEADER_BYTES and the
+// body at its declared Content-Length, which never exceeds MAX_BODY_BYTES. A client that
+// stalls past the read timeout is answered with 408; other read failures close silently.
+fn read_request(stream: &net.TcpStream, buf: &mut []u8) -> HttpRequest {
+    while find_header_end(&buf) < 0 {
+        if buf.len > MAX_HEADER_BYTES { return failed_request(413) }
+        match stream.read_append(&mut buf, READ_CHUNK) {
+            .Ok(n) => { if n == 0 { return failed_request(-1) } },
+            .Err(err) => return failed_request(if err == sys.IoError.TimedOut { 408 } else { -1 }),
+        }
+    }
+    req := parse_request(&buf)
+    if !req.ok { return req }
+    total := i64(req.header_end) + req.content_length
+    if i64(buf.len) < total && text.contains(text.lower(header(&req, "Expect")), "100-continue") {
+        _ := stream.write_all(&bytes.from_text("HTTP/1.1 100 Continue\r\n\r\n"))
+    }
+    while i64(buf.len) < total {
+        match stream.read_append(&mut buf, 65536) {
+            .Ok(n) => { if n == 0 { return failed_request(-1) } },
+            .Err(err) => return failed_request(if err == sys.IoError.TimedOut { 408 } else { -1 }),
+        }
+    }
+    req
+}
+
+// Half-closes after the last response and discards whatever the client already sent
+// (pipelined requests, bodies on GETs). Closing a socket that still holds unread bytes
+// sends a TCP reset, which can make the client lose the response it has not read yet.
+// Every read is gated by a zero-timeout poll, so this never waits on the client.
+fn finish_connection(stream: &net.TcpStream) {
+    if stream.fd() < 0 { return }
+    _ := stream.shutdown_write()
+    if !stream.set_nonblocking(true).ok { return }
+    mut pending := net.PollSet::new()
+    mut sink: []u8 = []
+    mut drained := 0
+    while drained < 1048576 {
+        pending.clear()
+        pending.add(stream.fd(), net.poll_in())
+        match pending.poll(0) {
+            .Ok(ready) => {
+                if ready == 0 { break }
+            },
+            .Err(_) => break,
+        }
+        match stream.read_append(&mut sink, READ_CHUNK) {
+            .Ok(n) => {
+                if n == 0 { break }
+                drained += i32(n)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+fn authorized(req: &HttpRequest, cfg: &StoreServer) -> bool {
+    if cfg.token == "" { return true }
+    constant_time_eq(bearer_token(header(req, "Authorization")), cfg.token)
+}
+
+fn valid_http_port(raw: string) -> bool {
+    if raw.len == 0 || raw.len > 5 { return false }
+    port := parse_decimal(raw)
+    port >= 1 && port <= 65535
+}
+
+fn valid_http_host(host: string) -> bool {
+    if host == "" { return false }
+    if host[0] == 91 {
+        close := match text.find(host, "]") { .Some(p) => p, .None => return false }
+        if close <= 1 { return false }
+        for i in 1..close {
+            b := host[i]
+            if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) || b == 58 || b == 46 {
+                continue
+            }
+            return false
+        }
+        if close + 1 == host.len { return true }
+        if host[close + 1] != 58 { return false }
+        return valid_http_port(host[(close + 2)..host.len])
+    }
+    mut colon := -1
+    for i in 0..host.len {
+        if host[i] == 58 {
+            if colon >= 0 { return false }
+            colon = i
+        }
+    }
+    name := if colon >= 0 { host[0..colon] } else { host.clone() }
+    if colon >= 0 && !valid_http_port(host[(colon + 1)..host.len]) { return false }
+    if name == "" || name[0] == 46 || name[name.len - 1] == 46 { return false }
+    for b in name.bytes() {
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+fn config_response(req: &HttpRequest, cfg: &StoreServer) -> Response {
+    if cfg.public_url != "" { return text_response(200, JSON_TYPE, config_json(cfg.public_url)) }
+    host := header(req, "Host")
+    if valid_http_host(host) { return text_response(200, JSON_TYPE, config_body("http://" + host + DL_TEMPLATE, "http://" + host)) }
+    data := sys.read_u8(paths.join(cfg.store_dir, "config.json"))
+    if data.ok { return Response { status: 200, content_type: JSON_TYPE, etag: "", body: move data.value } }
+    text_response(200, JSON_TYPE, config_json(""))
+}
+
+fn store_file_response(cfg: &StoreServer, area: string, rel: string, content_type: string, if_none_match: string) -> Response {
+    if !safe_rel_path(rel) { return error_response(404, "not found") }
+    root := paths.join(cfg.store_dir, area)
+    if path_has_symlink(root, rel) { return error_response(404, "not found") }
+    full := paths.join(root, rel)
+    if !path_is_file(full.clone()) { return error_response(404, "not found") }
+    data := sys.read_u8(full)
+    if !data.ok { return error_response(404, "not found") }
+    digest := cache_io.binary_hash(&data.value)
+    if etag_matches(if_none_match, digest) {
+        return Response { status: 304, content_type: content_type.clone(), etag: move digest, body: [] }
+    }
+    Response { status: 200, content_type: content_type.clone(), etag: move digest, body: move data.value }
+}
+
+fn publish_response(cfg: &StoreServer, name: string, vers: string, frame: PublishFrame) -> Response {
+    match publish_to_dir(cfg.store_dir, name, vers, frame.meta, &frame.tarball, cfg.platform) {
+        .Ok(_) => {
+            _ := stderr.eprint("store: published " + name + " " + vers)
+            text_response(201, JSON_TYPE, "{\"ok\":true}")
+        },
+        .Err(e) => {
+            mut status := 400
+            if text.starts_with(e, "conflict: ") { status = 409 }
+            error_response(status, e)
+        },
+    }
+}
+
+fn yank_response(cfg: &StoreServer, target: PackageTarget, yanked: bool) -> Response {
+    match yank_in_dir(cfg.store_dir, target.name, target.vers, yanked, cfg.platform) {
+        .Ok(_) => {
+            _ := stderr.eprint("store: " + (if yanked { "yanked " } else { "unyanked " }) + target.name + " " + target.vers)
+            text_response(200, JSON_TYPE, "{\"ok\":true}")
+        },
+        .Err(e) => {
+            mut status := 404
+            if !text.starts_with(e, "not found: ") { status = 400 }
+            error_response(status, e)
+        },
+    }
+}
+
+fn package_response(req: &HttpRequest, body: &[]u8, cfg: &StoreServer) -> Response {
+    rest := req.path[17..req.path.len]
+    mut yank := 0
+    mut target := rest.clone()
+    if req.method == "POST" && text.ends_with(rest, "/yank") { yank = 1; target = rest[0..(rest.len - 5)] }
+    if req.method == "POST" && text.ends_with(rest, "/unyank") { yank = -1; target = rest[0..(rest.len - 7)] }
+    if !((req.method == "PUT" && yank == 0) || (req.method == "POST" && yank != 0)) {
+        return error_response(405, "method not allowed")
+    }
+    if cfg.read_only { return error_response(403, "the store is read-only") }
+    if !authorized(req, cfg) { return error_response(401, "missing or invalid bearer token") }
+    if req.method == "PUT" {
+        match split_package_target(rest) {
+            .None => error_response(400, "expected /api/v1/packages/<name>/<version>"),
+            .Some(t) => {
+                match split_publish_frame(body) {
+                    .Err(e) => error_response(400, e),
+                    .Ok(frame) => publish_response(cfg, t.name, t.vers, frame),
+                }
+            },
+        }
+    } else if req.method == "POST" && yank != 0 {
+        match split_package_target(target) {
+            .None => error_response(400, "expected /api/v1/packages/<name>/<version>/yank"),
+            .Some(t) => yank_response(cfg, t, yank == 1),
+        }
+    } else {
+        error_response(405, "method not allowed")
+    }
+}
+
+fn route(req: &HttpRequest, body: &[]u8, cfg: &StoreServer) -> Response {
+    readable := req.method == "GET" || req.method == "HEAD"
+    if req.path == "/health" {
+        if !readable { return error_response(405, "method not allowed") }
+        return text_response(200, JSON_TYPE, "{\"ok\":true}")
+    }
+    if req.path == "/config.json" {
+        if !readable { return error_response(405, "method not allowed") }
+        return config_response(req, cfg)
+    }
+    if text.starts_with(req.path, "/index/") {
+        if !readable { return error_response(405, "method not allowed") }
+        return store_file_response(cfg, "index", req.path[7..req.path.len], NDJSON_TYPE, header(req, "If-None-Match"))
+    }
+    if text.starts_with(req.path, "/packages/") {
+        if !readable { return error_response(405, "method not allowed") }
+        return store_file_response(cfg, "packages", req.path[10..req.path.len], GZIP_TYPE, header(req, "If-None-Match"))
+    }
+    if req.path == "/api/v1/search" {
+        if !readable { return error_response(405, "method not allowed") }
+        // `query_param` already decodes `+` and `%XX`; decoding again would turn `a%2Bb` into `a b`.
+        query := query_param(req.query, "q")
+        if query.len > MAX_QUERY_BYTES { return error_response(400, "search query is too long") }
+        match search_in_dir(cfg.store_dir, query) {
+            .Ok(found) => text_response(200, JSON_TYPE, found),
+            .Err(e) => error_response(500, e),
+        }
+    } else if text.starts_with(req.path, "/api/v1/packages/") {
+        package_response(req, body, cfg)
+    } else {
+        error_response(404, "not found")
+    }
+}
+
+fn handle_connection(stream: &mut net.TcpStream, cfg: &StoreServer) {
+    _ := stream.set_nodelay(true)
+    _ := stream.set_read_timeout(IO_TIMEOUT_MS)
+    _ := stream.set_write_timeout(IO_TIMEOUT_MS)
+    mut buf: []u8 = []
+    req := read_request(stream, &mut buf)
+    if req.status == 0 {
+        resp := route(&req, &buf[req.header_end..(req.header_end + i32(req.content_length))], cfg)
+        _ := send_response(stream, &resp, req.method == "HEAD")
+    } else if req.status > 0 {
+        resp := error_response(req.status, reason_phrase(req.status))
+        _ := send_response(stream, &resp, false)
+    }
+    finish_connection(stream)
+}
+
+pub fn serve(store_dir: string, addr: string, token: string, public_url: string, read_only: bool, platform: i32) -> i32 {
+    if store_dir == "" { eprint("store: empty store directory"); return 2 }
+    runner.ignore_sigpipe()
+    if !path_is_dir(store_dir.clone()) && path_exists(store_dir.clone()) { eprint("store: not a directory: " + store_dir); return 1 }
+    if !path_exists(paths.join(store_dir, "config.json")) {
+        if read_only { eprint("store: read-only store is not initialized: " + store_dir); return 1 }
+        match init_store_dir(store_dir, public_url) {
+            .Err(e) => { eprint("store: cannot initialize " + store_dir + ": " + e); return 1 },
+            .Ok(_) => {},
+        }
+    }
+    if !path_is_dir(store_dir.clone()) { eprint("store: not a directory: " + store_dir); return 1 }
+    target := if addr == "" { "127.0.0.1:8080" } else { addr.clone() }
+    endpoint := match net.SocketAddr::parse(target) {
+        .Err(e) => { eprint("store: invalid address " + target + ": " + e); return 2 },
+        .Ok(ep) => ep,
+    }
+    mut listener := match net.TcpListener::listen_addr(endpoint, 64) {
+        .Err(e) => { eprint("store: cannot listen on " + target + ": " + e.message()); return 1 },
+        .Ok(l) => l,
+    }
+    shown := match listener.local_addr() { .Err(_) => endpoint, .Ok(a) => a }
+    host := if shown.ip.is_v6() { "[" + shown.ip.str() + "]" } else { shown.ip.str() }
+    // `print` buffers stdout; the registry URL must be visible before the first request,
+    // so write it straight to fd 1 (also unbuffered when stdout is redirected to a pipe).
+    _ := stderr.write_stdout("listening on http://" + host + ":" + shown.port.str() + "\n")
+    cfg := StoreServer {
+        store_dir: store_dir.clone(), token: token.clone(), public_url: public_url.clone(),
+        read_only: read_only, platform: platform
+    }
+    while true {
+        match listener.accept() {
+            .Ok(stream) => {
+                mut conn := stream
+                handle_connection(&mut conn, &cfg)
+                _ := conn.close()
+            },
+            .Err(err) => {
+                if err == sys.IoError.Interrupted { continue }
+                eprint("store: accept failed: " + err.message())
+                sys.sleep_ms(10)
+            },
+        }
+    }
+    0
+}
+
+// ---- tests ---------------------------------------------------------------------------------
+
+fn raw_bytes(value: string) -> []u8 { bytes.from_text(value) }
+
+fn read_text(path: string) -> string {
+    read := sys.read_text(path)
+    assert(read.ok)
+    read.value
+}
+
+fn failure(move result: Result<(), string>) -> string {
+    assert(result.is_err())
+    result.unwrap_err()
+}
+
+fn index_path(root: string, name: string) -> string {
+    paths.join(paths.join(root, "index"), semver.sparse_index_rel_path(name))
+}
+
+fn host_platform() -> i32 { if target_is("macos") { 0 } else { 1 } }
+
+fn temp_store(prefix: string) -> string {
+    temp := fs.temp_dir(prefix)
+    assert(temp.ok)
+    temp.value
+}
+
+fn sample_tarball(prefix: string, platform: i32) -> []u8 {
+    entries: []tar.ArchiveEntry = [
+        tar.ArchiveEntry { path: prefix + "dunder.toml", data: raw_bytes("name = \"demo-pkg\"\nversion = \"1.0.0\"\n"), mode: 420 },
+        tar.ArchiveEntry { path: prefix + "src/lib.ddr", data: raw_bytes("pub fn double(x: i32) -> i32 { x * 2 }\n"), mode: 420 },
+    ]
+    tar.gzip_compress(&tar.encode_tar(&entries).unwrap(), platform).unwrap()
+}
+
+fn metadata_for(name: string, vers: string, cksum: string) -> string {
+    "{\"name\":\"" + name + "\",\"vers\":\"" + vers + "\",\"cksum\":\"" + cksum + "\",\"deps\":[]}"
+}
+
+@test fn http_request_parsing_handles_headers_bodies_and_limits() {
+    raw := raw_bytes("GET /index/3/f/foo.ndjson HTTP/1.1\r\nHost: localhost:8080\r\nIf-None-Match: \"abc\"\r\n\r\n")
+    req := parse_request(&raw)
+    assert(req.ok && req.status == 0 && req.method == "GET" && req.target == "/index/3/f/foo.ndjson")
+    assert(req.path == "/index/3/f/foo.ndjson" && req.query == "" && req.content_length == 0 && req.header_end == raw.len)
+    assert(header(&req, "host") == "localhost:8080" && header(&req, "IF-NONE-MATCH") == "\"abc\"" && header(&req, "missing") == "")
+
+    post := raw_bytes("POST /api/v1/search?q=HTTP+%31&x=%2F HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhello trailing junk")
+    preq := parse_request(&post)
+    assert(preq.ok && preq.method == "POST" && preq.path == "/api/v1/search" && preq.query == "q=HTTP+%31&x=%2F")
+    assert(preq.content_length == 5 && preq.header_end == post.len - 19 && preq.names.len == 3)
+    assert(query_param(preq.query, "q") == "HTTP 1" && query_param(preq.query, "x") == "/" && query_param(preq.query, "y") == "")
+    assert(find_header_end(&post) == preq.header_end)
+
+    // Bare LF line endings, percent-encoded paths, and fragments are tolerated.
+    lf := raw_bytes("GET /a%20b/c?q=1#frag HTTP/1.0\nX-A: 1\n\nbody")
+    lfreq := parse_request(&lf)
+    assert(lfreq.ok && lfreq.path == "/a b/c" && lfreq.query == "q=1" && lfreq.header_end == lf.len - 4 && header(&lfreq, "x-a") == "1")
+    assert(find_header_end(&raw_bytes("GET / HTTP/1.1\n\n")) == 16 && find_header_end(&raw_bytes("GET / HTTP/1.1\r\n")) == -1)
+
+    // Malformed request lines, headers, and framing are rejected with 400.
+    for bad in [
+        "",
+        "\n\n",
+        "GET /x HTTP/1.1\r\n",
+        "GET /x\r\n\r\n",
+        "GET /x HTTP/2.0\r\n\r\n",
+        "GET /x HTTP/1.1 extra\r\n\r\n",
+        "get / HTTP/1.1\r\n\r\n",
+        "GET  / HTTP/1.1\r\n\r\n",
+        "GET HTTP/1.1\r\n\r\n",
+        "GET x HTTP/1.1\r\n\r\n",
+        "GET /x\x01 HTTP/1.1\r\n\r\n",
+        "GET /x HTTP/1.1\r\nBad Header: 1\r\n\r\n",
+        "GET /x HTTP/1.1\r\n:novalue\r\n\r\n",
+        "GET /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+        "GET /x HTTP/1.1\r\nContent-Length: \r\n\r\n",
+        "GET /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+        "GET /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ] {
+        parsed := parse_request(&raw_bytes(bad))
+        assert(!parsed.ok && parsed.status == 400, bad)
+    }
+    // Oversized heads and bodies answer with 413.
+    for large in ["GET /x HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n", "GET /x HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n"] {
+        assert(parse_request(&raw_bytes(large)).status == 413, large)
+    }
+    mut huge := raw_bytes("GET / HTTP/1.1\r\n")
+    for _ in 0..33000 { huge.push(b'a') }
+    assert(parse_request(&huge).status == 413)
+}
+
+@test fn url_decoding_handles_plus_percent_and_invalid_escapes() {
+    assert(url_decode("") == "" && url_decode("plain") == "plain")
+    assert(url_decode("a+b%20c%2Fd%3F") == "a b c/d?")
+    assert(url_decode("%C3%A5%F0%9F%8C%8D") == "å🌍")
+    assert(url_decode("100%25+done") == "100% done" && url_decode("%40acme/math.ndjson") == "@acme/math.ndjson")
+    assert(url_decode("%zz") == "%zz" && url_decode("%2") == "%2" && url_decode("%2G") == "%2G" && url_decode("a%") == "a%")
+    assert(url_decode("a+b") == "a b" && url_decode("+") == " ")
+    assert(percent_decode("/api/v1/packages/foo/1.0.0+build.1", false) == "/api/v1/packages/foo/1.0.0+build.1")
+    assert(percent_decode("/api/v1/packages/foo/1.0.0%2Bbuild.1", false) == "/api/v1/packages/foo/1.0.0+build.1")
+    build_req := parse_request(&raw_bytes("PUT /api/v1/packages/foo/1.0.0+build.1 HTTP/1.1\r\nContent-Length: 0\r\n\r\n"))
+    assert(build_req.ok && build_req.path == "/api/v1/packages/foo/1.0.0+build.1")
+    assert(valid_http_host("localhost:8080") && valid_http_host("store.example.com") && valid_http_host("[::1]:8080") && valid_http_host("[2001:db8::1]"))
+    for bad_host in ["", "evil.com/x#", "a@b", "bad host", "host:99999", "host:0", "host:abc", "::1:8080", "[]", ".bad", "bad."] {
+        assert(!valid_http_host(bad_host), bad_host)
+    }
+    assert(query_param("q=hello+world&x=1&y", "q") == "hello world")
+    assert(query_param("q=%C3%A5&q=second", "q") == "å")
+    assert(query_param("x=1", "q") == "" && query_param("", "q") == "" && query_param("q", "q") == "" && query_param("q=", "q") == "")
+}
+
+@test fn store_paths_reject_traversal_backslashes_and_symlinks() {
+    for good in ["fo/oo/foo.ndjson", "3/f/foo.ndjson", "@acme/math.ndjson", "foo/1.0.0.tar.gz", "@org/foo/1.0.0.tar.gz"] {
+        assert(safe_rel_path(good), good)
+    }
+    for bad in ["", "/etc/passwd", "..", "../x", "a/../b", "a/./b", "a//b", "a/", "/x", "a\\b", "C:/x", "a\x00b", "a b", "a\nb", "//etc/passwd", "a/.."] {
+        assert(!safe_rel_path(bad), bad)
+    }
+    tmp := temp_store("dunder-store-path-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    assert(fs.mkdir_all(paths.join(tmp.clone(), "real")).ok)
+    assert(fs.symlink(paths.join(tmp.clone(), "real"), paths.join(tmp.clone(), "link")).ok)
+    assert(path_has_symlink(tmp.clone(), "link/x.ndjson") && !path_has_symlink(tmp.clone(), "real/x.ndjson"))
+    assert(!path_has_symlink(tmp.clone(), "missing/x") && path_has_symlink(tmp.clone(), "link"))
+}
+
+@test fn publish_targets_frames_tokens_and_etags_split_correctly() {
+    plain := split_package_target("foo/1.0.0").unwrap()
+    assert(plain.name == "foo" && plain.vers == "1.0.0")
+    scoped := split_package_target("@org/foo/2.0.0-alpha.1+build.2").unwrap()
+    assert(scoped.name == "@org/foo" && scoped.vers == "2.0.0-alpha.1+build.2")
+    for bad in ["", "1.0.0", "/1.0.0", "foo/", "foo", "@org/1.0.0", "a/b/1.0.0", "Foo/1.0.0", "@Org/foo/1.0.0", "foo//1.0.0", "foo/1.0.0/", "@/foo/1.0.0"] {
+        assert(split_package_target(bad).is_none(), bad)
+    }
+
+    meta := "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"cksum\":\"abc\"}"
+    payload := raw_bytes("gzip-bytes")
+    mut frame: []u8 = [0, 0, 0, u8(meta.len)]
+    bytes.append_utf8(&mut frame, meta)
+    bytes.extend(&mut frame, &payload)
+    parts := split_publish_frame(&frame).unwrap()
+    assert(parts.meta == meta && bytes.equal(&parts.tarball, &payload))
+    truncated: []u8 = [0, 0, 0, 5, 65]
+    assert(split_publish_frame(&truncated).is_err())
+    empty_meta: []u8 = [0, 0, 0, 0, 1]
+    assert(split_publish_frame(&empty_meta).is_err())
+    oversized_meta: []u8 = [0, 17, 0, 0, 65]
+    assert(split_publish_frame(&oversized_meta).is_err())
+    bad_utf8: []u8 = [0, 0, 0, 2, 255, 254, 1]
+    assert(split_publish_frame(&bad_utf8).is_err())
+    no_tarball: []u8 = [0, 0, 0, 2, 123, 125]
+    assert(split_publish_frame(&no_tarball).is_err())
+    empty: []u8 = []
+    assert(split_publish_frame(&empty).is_err())
+
+    assert(bearer_token("Bearer secret-token") == "secret-token" && bearer_token("bearer   secret-token") == "secret-token")
+    assert(bearer_token("Basic abc") == "" && bearer_token("Bearer") == "" && bearer_token("Bearer ") == "" && bearer_token("") == "")
+    assert(constant_time_eq("abc", "abc") && !constant_time_eq("abc", "abd") && !constant_time_eq("abc", "abcd") && !constant_time_eq("", "a"))
+    assert(etag_matches("\"abc\"", "abc") && etag_matches("W/\"abc\"", "abc") && etag_matches("\"x\", \"abc\"", "abc") && etag_matches("*", "abc"))
+    assert(!etag_matches("\"abd\"", "abc") && !etag_matches("", "abc") && !etag_matches("W/\"ab\"", "abc"))
+    created := text_response(201, JSON_TYPE, "{\"ok\":true}")
+    assert(created.status == 201 && created.body.len == 11 && created.etag == "")
+    denied := error_response(401, "a\"b")
+    assert(denied.status == 401 && bytes_text(&denied.body) == "{\"error\":\"a\\\"b\"}" && reason_phrase(denied.status) == "Unauthorized")
+}
+
+@test fn store_init_writes_config_and_search_finds_latest_unyanked_versions() {
+    tmp := temp_store("dunder-store-init-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    assert(init_store_dir(tmp.clone(), "").is_ok())
+    assert(path_is_dir(paths.join(tmp.clone(), "index")) && path_is_dir(paths.join(tmp.clone(), "packages")))
+    assert(path_is_file(paths.join(tmp.clone(), ".lock")) && path_is_file(paths.join(tmp.clone(), "config.json")))
+    assert(read_text(paths.join(tmp.clone(), "config.json")) == "{\"dl\":\"packages/{name}/{version}.tar.gz\",\"api\":\".\"}")
+    assert(init_store_dir(tmp.clone(), "https://reg.example.test///").is_ok())
+    assert(read_text(paths.join(tmp.clone(), "config.json")) == "{\"dl\":\"https://reg.example.test/packages/{name}/{version}.tar.gz\",\"api\":\"https://reg.example.test\"}")
+    assert(config_json("http://localhost:8080") == "{\"dl\":\"http://localhost:8080/packages/{name}/{version}.tar.gz\",\"api\":\"http://localhost:8080\"}")
+    assert(init_store_dir("", "").is_err())
+    blocker := paths.join(tmp.clone(), "blocker")
+    assert(sys.write_text(blocker.clone(), "file").ok)
+    assert(init_store_dir(paths.join(blocker, "nested"), "").is_err())
+
+    assert(search_in_dir(tmp.clone(), "").unwrap() == "{\"packages\":[]}")
+    assert(search_in_dir(tmp.clone(), "nothing").unwrap() == "{\"packages\":[]}")
+    assert(search_in_dir("", "").is_err())
+    foo := index_path(tmp.clone(), "foo")
+    assert(fs.mkdir_all(paths.parent(foo)).ok)
+    assert(sys.write_text(foo, "{ \"name\" : \"foo\" , \"vers\" : \"1.0.0\" , \"cksum\" : \"a\" }\n" +
+        "{\"name\":\"foo\",\"vers\":\"1.2.0\",\"cksum\":\"b\",\"yanked\":false}\n" +
+        "{\"name\":\"foo\",\"vers\":\"2.0.0\",\"cksum\":\"c\",\"yanked\":true}\n" +
+        "{\"name\":\"foo\",\"vers\":\"1.10.0\",\"cksum\":\"d\",\"yanked\":false}\n" +
+        "\nnot json\n").ok)
+    math := index_path(tmp.clone(), "@acme/math")
+    assert(fs.mkdir_all(paths.parent(math)).ok)
+    assert(sys.write_text(math, "{\"name\":\"@acme/math\",\"vers\":\"0.1.0\",\"cksum\":\"d\"}\n" +
+        "{\"name\":\"@acme/math\",\"vers\":\"0.2.0\",\"cksum\":\"e\",\"yanked\":true}\n").ok)
+    gone := index_path(tmp.clone(), "gone")
+    assert(fs.mkdir_all(paths.parent(gone)).ok)
+    assert(sys.write_text(gone, "{\"name\":\"gone\",\"vers\":\"1.0.0\",\"cksum\":\"f\",\"yanked\":true}\n").ok)
+    // A symlinked index file is skipped rather than followed.
+    linked := index_path(tmp.clone(), "linked")
+    assert(fs.mkdir_all(paths.parent(linked)).ok && fs.symlink(foo, linked).ok)
+
+    assert(search_in_dir(tmp.clone(), "").unwrap() == "{\"packages\":[" +
+        "{\"name\":\"@acme/math\",\"version\":\"0.1.0\",\"versions\":2}," +
+        "{\"name\":\"foo\",\"version\":\"1.10.0\",\"versions\":4}]}")
+    assert(search_in_dir(tmp.clone(), "ACME").unwrap() == "{\"packages\":[{\"name\":\"@acme/math\",\"version\":\"0.1.0\",\"versions\":2}]}")
+    assert(search_in_dir(tmp.clone(), "oO").unwrap() == "{\"packages\":[{\"name\":\"foo\",\"version\":\"1.10.0\",\"versions\":4}]}")
+    assert(search_in_dir(tmp.clone(), "zzz").unwrap() == "{\"packages\":[]}")
+}
+
+@test fn publish_and_yank_keep_the_index_and_tarballs_consistent() {
+    platform := host_platform()
+    tmp := temp_store("dunder-store-publish-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    assert(init_store_dir(tmp.clone(), "").is_ok())
+
+    gz := sample_tarball("demo-pkg-1.0.0/", platform)
+    cksum := cache_io.binary_hash(&gz)
+    good := metadata_for("demo-pkg", "1.0.0", cksum)
+    assert(publish_to_dir(tmp.clone(), "demo-pkg", "1.0.0", good, &gz, platform).is_ok())
+    stored := sys.read_u8(paths.join(paths.join(tmp.clone(), "packages/demo-pkg"), "1.0.0.tar.gz"))
+    assert(stored.ok && bytes.equal(&stored.value, &gz))
+    assert(read_text(index_path(tmp.clone(), "demo-pkg")) ==
+        "{\"name\":\"demo-pkg\",\"vers\":\"1.0.0\",\"cksum\":\"" + cksum + "\",\"deps\":[],\"yanked\":false}\n")
+
+    // `dunder.toml` at the archive root is accepted too, and scoped names nest under their index directory.
+    flat := sample_tarball("", platform)
+    flat_meta := "{\n  \"name\": \"@acme/math\",\n  \"vers\": \"0.4.0\",\n  \"cksum\": \"" + cache_io.binary_hash(&flat) + "\",\n  \"yanked\": true\n}\n"
+    assert(publish_to_dir(tmp.clone(), "@acme/math", "0.4.0", flat_meta, &flat, platform).is_ok())
+    assert(path_is_file(paths.join(paths.join(tmp.clone(), "packages/@acme/math"), "0.4.0.tar.gz")))
+    assert(read_text(index_path(tmp.clone(), "@acme/math")) == "{\"name\":\"@acme/math\",\"vers\":\"0.4.0\",\"cksum\":\"" +
+        cache_io.binary_hash(&flat) + "\",\"yanked\":false}\n")
+
+    // Archives without a manifest, corrupt archives, and mismatched metadata are refused.
+    readme: []tar.ArchiveEntry = [tar.ArchiveEntry { path: "no-manifest-1.0.0/README.md", data: raw_bytes("# demo\n"), mode: 420 }]
+    readme_gz := tar.gzip_compress(&tar.encode_tar(&readme).unwrap(), platform).unwrap()
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "no-manifest", "1.0.0", metadata_for("no-manifest", "1.0.0", cache_io.binary_hash(&readme_gz)), &readme_gz, platform)), "dunder.toml"))
+    junk: []u8 = [1, 2, 3, 4]
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", metadata_for("demo-pkg", "1.1.0", cache_io.binary_hash(&junk)), &junk, platform)), "gzip"))
+    assert(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", metadata_for("demo-pkg", "1.1.0", "wrong"), &gz, platform)) ==
+        "checksum mismatch: metadata says wrong but the tarball hashes to " + cksum)
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", good, &gz, platform)), "version does not match"))
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "other-pkg", "1.1.0", good, &gz, platform)), "name does not match"))
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", "{not json", &gz, platform)), "not valid JSON"))
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", "[1]", &gz, platform)), "JSON object"))
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", "{\"name\":\"demo-pkg\",\"vers\":\"1.1.0\"}", &gz, platform)), "cksum"))
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "Bad-Name", "1.0.0", good, &gz, platform)), "invalid package name"))
+    assert(text.contains(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.0", good, &gz, platform)), "invalid version"))
+    assert(failure(publish_to_dir("", "demo-pkg", "1.0.0", good, &gz, platform)) == "empty store directory")
+
+    // Publishing the same version again conflicts, both for the tarball and the index entry.
+    assert(text.starts_with(failure(publish_to_dir(tmp.clone(), "demo-pkg", "1.0.0", good, &gz, platform)), "conflict: "))
+    assert(!path_is_file(paths.join(paths.join(tmp.clone(), "packages/demo-pkg"), "1.1.0.tar.gz")))
+
+    // A second version appends to the index while keeping the first line intact.
+    next := sample_tarball("demo-pkg-1.1.0/", platform)
+    assert(publish_to_dir(tmp.clone(), "demo-pkg", "1.1.0", metadata_for("demo-pkg", "1.1.0", cache_io.binary_hash(&next)), &next, platform).is_ok())
+    mut index := read_text(index_path(tmp.clone(), "demo-pkg"))
+    assert(text.starts_with(index, "{\"name\":\"demo-pkg\",\"vers\":\"1.0.0\",\"cksum\":\"" + cksum + "\",\"deps\":[],\"yanked\":false}\n"))
+    assert(text.ends_with(index, "{\"name\":\"demo-pkg\",\"vers\":\"1.1.0\",\"cksum\":\"" + cache_io.binary_hash(&next) + "\",\"deps\":[],\"yanked\":false}\n"))
+
+    // Yanking rewrites exactly one line and hides the release from search.
+    assert(yank_in_dir(tmp.clone(), "demo-pkg", "1.1.0", true, platform).is_ok())
+    index = read_text(index_path(tmp.clone(), "demo-pkg"))
+    assert(text.contains(index, "\"vers\":\"1.1.0\",\"cksum\":\"" + cache_io.binary_hash(&next) + "\",\"deps\":[],\"yanked\":true}\n"))
+    assert(text.ends_with(read_text(index_path(tmp.clone(), "demo-pkg")), "yanked\":true}\n"))
+    assert(search_in_dir(tmp.clone(), "demo").unwrap() == "{\"packages\":[{\"name\":\"demo-pkg\",\"version\":\"1.0.0\",\"versions\":2}]}")
+    assert(yank_in_dir(tmp.clone(), "demo-pkg", "1.0.0", true, platform).is_ok())
+    assert(search_in_dir(tmp.clone(), "demo").unwrap() == "{\"packages\":[]}")
+    assert(yank_in_dir(tmp.clone(), "demo-pkg", "1.1.0", false, platform).is_ok())
+    assert(search_in_dir(tmp.clone(), "DEMO-PKG").unwrap() == "{\"packages\":[{\"name\":\"demo-pkg\",\"version\":\"1.1.0\",\"versions\":2}]}")
+    assert(text.starts_with(failure(yank_in_dir(tmp.clone(), "demo-pkg", "9.9.9", true, platform)), "not found: "))
+    assert(text.starts_with(failure(yank_in_dir(tmp.clone(), "missing-pkg", "1.0.0", true, platform)), "not found: "))
+    assert(text.contains(failure(yank_in_dir(tmp.clone(), "demo-pkg", "1.0", true, platform)), "invalid version"))
+    assert(path_is_file(paths.join(tmp.clone(), "packages/demo-pkg/1.1.0.tar.gz")))
+}
+
+// ---- loopback HTTP round trips -----------------------------------------------------------
+
+// Encodes the wire frame `PUT /api/v1/packages/<name>/<vers>` expects.
+fn publish_frame(meta: string, tarball: &[]u8) -> []u8 {
+    mut frame: []u8 = []
+    bytes.append_be(&mut frame, i64(meta.len), 4)
+    bytes.append_utf8(&mut frame, meta)
+    bytes.extend(&mut frame, tarball)
+    frame
+}
+
+// Serves exactly one raw request on a fresh loopback connection and returns the response
+// bytes. A server that never answers fails the test after 20 s instead of hanging it.
+fn round_trip(listener: &net.TcpListener, endpoint: net.SocketAddr, cfg: &StoreServer, request: &[]u8) -> []u8 {
+    client := net.TcpStream::connect_addr(endpoint).unwrap()
+    assert(client.set_read_timeout(20000).ok)
+    assert(client.write_all(request).ok)
+    _ := client.shutdown_write()
+    mut conn := listener.accept().unwrap()
+    handle_connection(&mut conn, cfg)
+    _ := conn.close()
+    mut raw: []u8 = []
+    while true {
+        match client.read_append(&mut raw, 65536) {
+            .Ok(n) => {
+                if n == 0 { break }
+            },
+            .Err(err) => {
+                assert(err == sys.IoError.TimedOut, "loopback response was not terminated")
+                break
+            },
+        }
+    }
+    raw
+}
+
+fn head_and_body(status: i32, content_type: string, body: &[]u8) -> string {
+    "HTTP/1.1 " + status.str() + " " + reason_phrase(status) + "\r\nContent-Type: " + content_type +
+        "\r\nContent-Length: " + body.len.str() + "\r\nConnection: close\r\n\r\n" + bytes_text(body)
+}
+
+@test fn loopback_http_round_trip_serves_and_mutates_the_store() {
+    platform := host_platform()
+    tmp := temp_store("dunder-store-http-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    assert(init_store_dir(tmp.clone(), "").is_ok())
+    gz := sample_tarball("demo-pkg-1.0.0/", platform)
+    cksum := cache_io.binary_hash(&gz)
+    assert(publish_to_dir(tmp.clone(), "demo-pkg", "1.0.0", metadata_for("demo-pkg", "1.0.0", cksum), &gz, platform).is_ok())
+    index := sys.read_u8(index_path(tmp.clone(), "demo-pkg"))
+    assert(index.ok)
+    index_tag := cache_io.binary_hash(&index.value)
+    cfg := StoreServer { store_dir: tmp.clone(), token: "s3cret", public_url: "", read_only: false, platform: platform }
+
+    mut listener := net.TcpListener::listen_addr(net.SocketAddr::parse("127.0.0.1:0").unwrap(), 16).unwrap()
+    shown := listener.local_addr().unwrap()
+    assert(shown.ip.is_loopback() && shown.port > 0)
+    endpoint := net.SocketAddr::parse("127.0.0.1:" + shown.port.str()).unwrap()
+
+    // Health, HEAD (headers only), an unknown route, and a client that leaves without a request.
+    health := raw_bytes("{\"ok\":true}")
+    mut got := round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /health HTTP/1.1\r\nHost: reg.test:8080\r\n\r\n"))
+    assert(bytes_text(&got) == head_and_body(200, JSON_TYPE, &health))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("HEAD /health HTTP/1.1\r\n\r\n"))
+    assert(bytes_text(&got) == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n")
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /nope HTTP/1.1\r\n\r\n"))
+    assert(bytes_text(&got) == head_and_body(404, JSON_TYPE, &raw_bytes("{\"error\":\"not found\"}")))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("POST /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 405 Method Not Allowed\r\n"))
+    assert(round_trip(&listener, endpoint, &cfg, &raw_bytes("")).len == 0)
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("garbage\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 400 Bad Request\r\n"))
+
+    // config.json comes from a valid Host header unless a public URL is configured; invalid Host falls back to disk.
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /config.json HTTP/1.1\r\nHost: reg.test:8080\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n" + config_json("http://reg.test:8080")))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /config.json HTTP/1.1\r\nHost: evil.com/x#\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"dl\":\"packages/{name}/{version}.tar.gz\",\"api\":\".\"}"))
+
+    // Index entries carry a sha256 ETag; a matching If-None-Match (weak or quoted) yields a bodiless 304.
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /index/de/mo/demo-pkg.ndjson HTTP/1.1\r\n\r\n"))
+    assert(bytes_text(&got) == "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nETag: \"" + index_tag +
+        "\"\r\nContent-Length: " + index.value.len.str() + "\r\nConnection: close\r\n\r\n" + bytes_text(&index.value))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /index/de/mo/demo-pkg.ndjson HTTP/1.1\r\nIf-None-Match: W/\"" + index_tag + "\"\r\n\r\n"))
+    assert(bytes_text(&got) == "HTTP/1.1 304 Not Modified\r\nContent-Type: application/x-ndjson\r\nETag: \"" + index_tag + "\"\r\nConnection: close\r\n\r\n")
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /index/de/mo/demo-pkg.ndjson HTTP/1.1\r\nIf-None-Match: \"stale\"\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 200 OK\r\n"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /index/zz/missing.ndjson HTTP/1.1\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 404 Not Found\r\n"))
+
+    // Tarballs are served byte-for-byte as application/gzip.
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /packages/demo-pkg/1.0.0.tar.gz HTTP/1.1\r\n\r\n"))
+    tarball_head := raw_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nETag: \"" + cksum + "\"\r\nContent-Length: " + gz.len.str() + "\r\nConnection: close\r\n\r\n")
+    assert(got.len == tarball_head.len + gz.len)
+    assert(bytes.equal_ranges(&got, 0, tarball_head.len, &tarball_head, 0, tarball_head.len))
+    assert(bytes.equal_ranges(&got, tarball_head.len, got.len, &gz, 0, gz.len))
+
+    // Traversal, encoded dots, backslashes, and absolute paths never leave the store.
+    for bad in [
+        "/index/../config.json",
+        "/index/%2e%2e/config.json",
+        "/index/..%2Fconfig.json",
+        "/packages/..%2F..%2Fconfig.json",
+        "/packages//etc/passwd",
+        "/index/..\\config.json",
+        "/index/7/7/77/%2e%2e%2F%2e%2e%2Fconfig.json",
+    ] {
+        got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET " + bad + " HTTP/1.1\r\n\r\n"))
+        assert(text.starts_with(bytes_text(&got), "HTTP/1.1 404 Not Found\r\n"), bad)
+    }
+    assert(read_text(paths.join(tmp.clone(), "config.json")) == "{\"dl\":\"packages/{name}/{version}.tar.gz\",\"api\":\".\"}")
+
+    // Search decodes `+` and `%XX` exactly once.
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /api/v1/search?q=%44EMO%2Dpkg HTTP/1.1\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"packages\":[{\"name\":\"demo-pkg\",\"version\":\"1.0.0\",\"versions\":1}]}"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /api/v1/search?q=demo+pkg HTTP/1.1\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"packages\":[]}"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /api/v1/search?q=%2544emo-pkg HTTP/1.1\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"packages\":[]}"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /api/v1/search HTTP/1.1\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"packages\":[{\"name\":\"demo-pkg\",\"version\":\"1.0.0\",\"versions\":1}]}"))
+
+    // Publishing needs the bearer token, is refused on a read-only store, and conflicts on 409.
+    next := sample_tarball("demo-pkg-2.0.0/", platform)
+    frame := publish_frame(metadata_for("demo-pkg", "2.0.0", cache_io.binary_hash(&next)), &next)
+    mut put := raw_bytes("PUT /api/v1/packages/demo-pkg/2.0.0 HTTP/1.1\r\nHost: reg.test\r\nAuthorization: Bearer s3cret\r\nContent-Length: " + frame.len.str() + "\r\n\r\n")
+    bytes.extend(&mut put, &frame)
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("PUT /api/v1/packages/demo-pkg/2.0.0 HTTP/1.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 401 Unauthorized\r\n") && text.contains(bytes_text(&got), "WWW-Authenticate: Bearer\r\n"))
+    locked := StoreServer { store_dir: tmp.clone(), token: "s3cret", public_url: "", read_only: true, platform: platform }
+    got = round_trip(&listener, endpoint, &locked, &put)
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 403 Forbidden\r\n") && !path_is_file(paths.join(tmp.clone(), "packages/demo-pkg/2.0.0.tar.gz")))
+    got = round_trip(&listener, endpoint, &cfg, &put)
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 201 Created\r\n") && text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"ok\":true}"))
+    assert(bytes.equal(&sys.read_u8(paths.join(tmp.clone(), "packages/demo-pkg/2.0.0.tar.gz")).value, &next))
+    got = round_trip(&listener, endpoint, &cfg, &put)
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 409 Conflict\r\n") && text.contains(bytes_text(&got), "conflict: demo-pkg 2.0.0"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("PUT /api/v1/packages/demo-pkg/3.0.0 HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nContent-Length: 3\r\n\r\nabc"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 400 Bad Request\r\n") && text.contains(bytes_text(&got), "frame"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("DELETE /api/v1/packages/demo-pkg/1.0.0 HTTP/1.1\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 405 Method Not Allowed\r\n"))
+
+    // An empty token disables authentication; scoped names split on the last slash.
+    open := StoreServer { store_dir: tmp.clone(), token: "", public_url: "https://reg.example", read_only: false, platform: platform }
+    math := sample_tarball("", platform)
+    math_frame := publish_frame(metadata_for("@acme/math", "0.4.0", cache_io.binary_hash(&math)), &math)
+    mut put_math := raw_bytes("PUT /api/v1/packages/@acme/math/0.4.0 HTTP/1.1\r\nContent-Length: " + math_frame.len.str() + "\r\n\r\n")
+    bytes.extend(&mut put_math, &math_frame)
+    got = round_trip(&listener, endpoint, &open, &put_math)
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 201 Created\r\n"))
+    assert(path_is_file(paths.join(tmp.clone(), "packages/@acme/math/0.4.0.tar.gz")))
+    got = round_trip(&listener, endpoint, &open, &raw_bytes("GET /config.json HTTP/1.1\r\nHost: other\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n" + config_json("https://reg.example")))
+
+    // Yank and unyank rewrite exactly one index line.
+    got = round_trip(&listener, endpoint, &open, &raw_bytes("POST /api/v1/packages/@acme/math/0.4.0/yank HTTP/1.1\r\nContent-Length: 0\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 200 OK\r\n") && text.ends_with(read_text(index_path(tmp.clone(), "@acme/math")), "\"yanked\":true}\n"))
+    got = round_trip(&listener, endpoint, &open, &raw_bytes("POST /api/v1/packages/@acme/math/9.9.9/unyank HTTP/1.1\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 404 Not Found\r\n") && text.contains(bytes_text(&got), "not found: @acme/math 9.9.9"))
+    got = round_trip(&listener, endpoint, &open, &raw_bytes("POST /api/v1/packages/@acme/math/0.4.0/unyank HTTP/1.1\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 200 OK\r\n") && text.ends_with(read_text(index_path(tmp.clone(), "@acme/math")), "\"yanked\":false}\n"))
+    got = round_trip(&listener, endpoint, &open, &raw_bytes("PUT /api/v1/packages/@acme/math HTTP/1.1\r\nContent-Length: 0\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 400 Bad Request\r\n"))
+    got = round_trip(&listener, endpoint, &open, &raw_bytes("GET /api/v1/search?q=acme HTTP/1.1\r\n\r\n"))
+    assert(text.ends_with(bytes_text(&got), "Connection: close\r\n\r\n{\"packages\":[{\"name\":\"@acme/math\",\"version\":\"0.4.0\",\"versions\":1}]}"))
+
+    // Versions with `+build` metadata preserve `+` across HTTP publish, tarball download, and yank.
+    plus_gz := sample_tarball("demo-pkg-1.2.3+build.1/", platform)
+    plus_cksum := cache_io.binary_hash(&plus_gz)
+    plus_frame := publish_frame(metadata_for("demo-pkg", "1.2.3+build.1", plus_cksum), &plus_gz)
+    mut put_plus := raw_bytes("PUT /api/v1/packages/demo-pkg/1.2.3+build.1 HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nContent-Length: " + plus_frame.len.str() + "\r\n\r\n")
+    bytes.extend(&mut put_plus, &plus_frame)
+    got = round_trip(&listener, endpoint, &cfg, &put_plus)
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 201 Created\r\n"))
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("GET /packages/demo-pkg/1.2.3+build.1.tar.gz HTTP/1.1\r\n\r\n"))
+    plus_head := raw_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nETag: \"" + plus_cksum + "\"\r\nContent-Length: " + plus_gz.len.str() + "\r\nConnection: close\r\n\r\n")
+    assert(got.len == plus_head.len + plus_gz.len)
+    got = round_trip(&listener, endpoint, &cfg, &raw_bytes("POST /api/v1/packages/demo-pkg/1.2.3+build.1/yank HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nContent-Length: 0\r\n\r\n"))
+    assert(text.starts_with(bytes_text(&got), "HTTP/1.1 200 OK\r\n"))
+}
+
+@test fn serve_validates_arguments_before_listening() {
+    platform := host_platform()
+    tmp := temp_store("dunder-store-serve-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    assert(serve("", "127.0.0.1:0", "", "", false, platform) == 2)
+    assert(sys.write_text(paths.join(tmp.clone(), "file"), "not a directory").ok)
+    assert(serve(paths.join(tmp.clone(), "file"), "127.0.0.1:0", "", "", false, platform) == 1)
+    assert(init_store_dir(tmp.clone(), "").is_ok())
+    for bad in ["not-an-address", "127.0.0.1:notaport", "300.0.0.1:80", "127.0.0.1:99999", "[::1]", "::1:8080"] {
+        assert(serve(tmp.clone(), bad, "", "", false, platform) == 2, bad)
+    }
+    // A read-only store must already be initialized; an uninitialized one is created first.
+    assert(serve(paths.join(tmp.clone(), "fresh"), "not-an-address", "", "", true, platform) == 1)
+    assert(!path_exists(paths.join(paths.join(tmp.clone(), "fresh"), "config.json")))
+    assert(serve(paths.join(tmp.clone(), "ready"), "not-an-address", "", "http://reg.example///", false, platform) == 2)
+    assert(read_text(paths.join(paths.join(tmp.clone(), "ready"), "config.json")) ==
+        "{\"dl\":\"http://reg.example/packages/{name}/{version}.tar.gz\",\"api\":\"http://reg.example\"}")
+}
+
+@test fn content_length_parsing_and_metadata_fields_use_parse_and_jcompat() {
+    assert(parse_decimal("0") == 0 && parse_decimal("007") == 7 && parse_decimal("67108864") == 67108864)
+    for bad in ["", " 5", "5 ", "-1", "+1", "1e3", "0x10", "1,5"] {
+        assert(parse_decimal(bad) == -1, bad)
+    }
+    assert(parse_decimal("9223372036854775807") == 9223372036854775807)
+    assert(parse_decimal("9223372036854775808") == 9223372036854775807 && parse_decimal("99999999999999999999") == 9223372036854775807)
+    // Whitespace around header values is trimmed before the length is parsed.
+    padded := parse_request(&raw_bytes("POST /x HTTP/1.1\r\nContent-Length:\t 5 \r\n\r\nhello"))
+    assert(padded.ok && padded.content_length == 5)
+
+    doc := json.Doc::parse_text("{\"name\":\"demo-pkg\",\"vers\":\"1.0.0\",\"yanked\":true,\"deps\":[{\"name\":\"a\"}],\"n\":1.50e2,\"nested\":{\"k\":[null,true]}}\n")
+    assert(doc.ok)
+    assert(json_string(&doc, doc.root, "name") == "demo-pkg" && json_string(&doc, doc.root, "vers") == "1.0.0")
+    assert(json_string(&doc, doc.root, "deps") == "" && json_string(&doc, doc.root, "missing") == "")
+    assert(json_bool(&doc, doc.root, "yanked") && !json_bool(&doc, doc.root, "name") && !json_bool(&doc, doc.root, "missing"))
+    // json.Writer keeps nested values compact and on one line; numbers keep their original spelling.
+    assert(canonical_index_line(&doc, doc.root, false) ==
+        "{\"name\":\"demo-pkg\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"a\"}],\"n\":1.50e2,\"nested\":{\"k\":[null,true]},\"yanked\":false}")
+    assert(canonical_index_line(&doc, doc.root, true) ==
+        "{\"name\":\"demo-pkg\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"a\"}],\"n\":1.50e2,\"nested\":{\"k\":[null,true]},\"yanked\":true}")
+    // A search index file is only picked up when it is named `*.ndjson`.
+    tmp := temp_store("dunder-store-ndjson-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    assert(init_store_dir(tmp.clone(), "").is_ok())
+    assert(fs.mkdir_all(paths.join(paths.join(tmp.clone(), "index"), "3/f")).ok)
+    record := "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"cksum\":\"a\"}\n"
+    assert(sys.write_text(index_path(tmp.clone(), "foo"), record).ok)
+    assert(sys.write_text(paths.join(paths.join(tmp.clone(), "index"), "notes.txt"), record).ok)
+    assert(search_in_dir(tmp.clone(), "").unwrap() == "{\"packages\":[{\"name\":\"foo\",\"version\":\"1.0.0\",\"versions\":1}]}")
+}

@@ -1,0 +1,1023 @@
+capability filesystem, process
+import sys
+import cache_io
+import paths
+import bundle_fs
+import std.fs as fs
+import std.bytes as bytes
+import std.process as std_proc
+import std.text as text
+import std.array as array
+
+// Deterministic USTAR archives with strict, security-validating decoding, plus
+// gzip/tar.gz helpers for packaging and installing source packages.
+const BLOCK: i32 = 512
+const NAME_FIELD: i32 = 100
+const PREFIX_FIELD: i32 = 155
+const PREFIX_AT: i32 = 345
+const MAX_PATH_LEN: i32 = 255
+const MAX_ARCHIVE_BYTES: i64 = 67108864 // 64 MiB compressed archive cap
+const MAX_TAR_BYTES: i64 = 268435456 // 256 MiB expanded tar cap
+const MAX_FILES: i32 = 65536
+const MODE_REGULAR: i32 = 0x1a4 // 0o644
+const MODE_EXECUTABLE: i32 = 0x1ed // 0o755
+const EXEC_BITS: i32 = 0x49 // 0o111
+const GZIP_TIMEOUT_MS: i64 = 120000
+
+const TYPE_REGULAR: u8 = 48 // '0'
+const TYPE_HARDLINK: u8 = 49 // '1'
+const TYPE_SYMLINK: u8 = 50 // '2'
+const TYPE_CHARDEV: u8 = 51 // '3'
+const TYPE_BLOCKDEV: u8 = 52 // '4'
+const TYPE_DIRECTORY: u8 = 53 // '5'
+const TYPE_FIFO: u8 = 54 // '6'
+
+pub struct ArchiveEntry { path: string, data: []u8, mode: i32 }
+
+// Returns why `path` cannot be stored safely, or "" for a clean relative path.
+fn unsafe_path(path: &str) -> string {
+    if path.len == 0 { return "empty path" }
+    if path[0] == 47 { return "absolute paths are not allowed" }
+    if path[path.len - 1] == 47 { return "trailing slash" }
+    if path.len >= 2 && path[1] == 58 && is_ascii_letter(path[0]) { return "drive-letter paths are not allowed" }
+    for b in path.bytes() {
+        if b == 0 { return "NUL byte" }
+        if b == 92 { return "backslash" }
+        if b < 32 || b == 127 { return "control character" }
+    }
+    mut start := 0
+    for i in 0..path.len {
+        if path[i] == 47 {
+            reason := unsafe_segment(path, start, i)
+            if reason != "" { return reason }
+            start = i + 1
+        }
+    }
+    unsafe_segment(path, start, path.len)
+}
+
+fn unsafe_segment(path: &str, start: i32, end: i32) -> string {
+    if end == start { return "empty path segment" }
+    if end - start == 1 && path[start] == 46 { return "'.' path segment" }
+    if end - start == 2 && path[start] == 46 && path[start + 1] == 46 { return "'..' path segment" }
+    ""
+}
+
+fn is_ascii_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+// Writes `digits` zero-padded octal digits at `at`; the zeroed byte after them is the terminator.
+fn write_octal(out: &mut []u8, at: i32, digits: i32, value: i64) {
+    for i in 0..digits { out[at + i] = 48 }
+    mut rest := value
+    mut pos := at + digits - 1
+    while rest > 0 {
+        out[pos] = u8(48 + (rest % 8))
+        rest /= 8
+        pos -= 1
+    }
+}
+
+// Parses a NUL/space-terminated octal header field, rejecting GNU base-256 values.
+fn parse_octal(raw: &[]u8, start: i32, end: i32) -> Result<i64, string> {
+    if raw[start] >= 128 { return .Err("unsupported base-256 numeric field") }
+    mut value: i64 = 0
+    mut i := start
+    while i < end && (raw[i] == 32 || raw[i] == 48) { i += 1 }
+    while i < end {
+        b := raw[i]
+        if b == 0 || b == 32 { break }
+        if b < 48 || b > 55 { return .Err("invalid octal numeric field") }
+        value = value * 8 + i64(b - 48)
+        i += 1
+    }
+    while i < end {
+        if raw[i] != 0 && raw[i] != 32 { return .Err("invalid octal numeric field") }
+        i += 1
+    }
+    .Ok(value)
+}
+
+fn write_text(out: &mut []u8, at: i32, width: i32, value: &str) {
+    if value.len > width { return }
+    for i in 0..value.len { out[at + i] = value[i] }
+}
+
+// Returns the (unsigned, signed) byte sums of a header with its checksum field read as eight spaces.
+fn entry_checksum(header: &[]u8, at: i32) -> (i64, i64) {
+    mut unsigned: i64 = 0
+    mut signed: i64 = 0
+    for i in 0..BLOCK {
+        if i >= 148 && i < 156 {
+            unsigned += 32; signed += 32
+        } else {
+            b := header[at + i]
+            unsigned += i64(b)
+            if b >= 128 { signed += i64(b) - 256 } else { signed += i64(b) }
+        }
+    }
+    (unsigned, signed)
+}
+
+// Builds a 512-byte USTAR header. Paths longer than 100 bytes are split at a '/'
+// into a prefix of at most 155 bytes and a name of at most 100 bytes.
+fn build_header(path: &str, mode: i64, size: i64, typeflag: u8, link: &str) -> Result<[]u8, string> {
+    if path.len > MAX_PATH_LEN { return .Err(f"path is longer than 255 bytes: '{path}'") }
+    mut split := -1
+    if path.len > NAME_FIELD {
+        mut low := path.len - NAME_FIELD - 1
+        if low < 0 { low = 0 }
+        mut high := PREFIX_FIELD
+        if high > path.len - 2 { high = path.len - 2 }
+        mut i := low
+        while i <= high {
+            if path[i] == 47 { split = i; break }
+            i += 1
+        }
+        if split < 0 {
+            return .Err(f"path cannot be split into a 155-byte prefix and a 100-byte name: '{path}'")
+        }
+    }
+    mut out := bytes.zeroed(BLOCK)
+    write_text(&mut out, 0, NAME_FIELD, &path[split + 1..path.len])
+    if split > 0 { write_text(&mut out, PREFIX_AT, PREFIX_FIELD, &path[0..split]) }
+    write_octal(&mut out, 100, 7, mode)
+    write_octal(&mut out, 108, 7, 0) // uid
+    write_octal(&mut out, 116, 7, 0) // gid
+    write_octal(&mut out, 124, 11, size)
+    write_octal(&mut out, 136, 11, 0) // mtime
+    out[156] = typeflag
+    write_text(&mut out, 157, 100, link)
+    write_text(&mut out, 257, 6, "ustar") // followed by NUL
+    out[263] = 48 // version "00"
+    out[264] = 48
+    for i in 148..156 { out[i] = 32 }
+    (unsigned, _) := entry_checksum(&out, 0)
+    write_octal(&mut out, 148, 6, unsigned)
+    out[154] = 0
+    out[155] = 32 // six digits, NUL, space
+    .Ok(out)
+}
+
+// Only the executable bit survives a round trip: entries are either 0644 or 0755.
+fn stored_mode(mode: i32) -> i32 {
+    if mode.bit_and(EXEC_BITS) != 0 { MODE_EXECUTABLE } else { MODE_REGULAR }
+}
+
+pub fn encode_tar(entries: &[]ArchiveEntry) -> Result<[]u8, string> {
+    mut order: [](string, i32) = []
+    mut seen := Set<string>::new()
+    mut total: i64 = 2 * i64(BLOCK)
+    for i in 0..entries.len {
+        reason := unsafe_path(entries[i].path)
+        if reason != "" { return .Err("unsafe entry path '" + entries[i].path + "': " + reason) }
+        if !seen.insert(entries[i].path.clone()) { return .Err("duplicate entry path '" + entries[i].path + "'") }
+        order.push((entries[i].path.clone(), i))
+        total += i64(BLOCK) + (i64(entries[i].data.len) + i64(BLOCK) - 1) / i64(BLOCK) * i64(BLOCK)
+    }
+    if total > 2147483647 { return .Err("archive is too large") }
+    array.sort<(string, i32)>(&mut order)
+    mut out: []u8 = []
+    out.reserve(i32(total))
+    for item in move order {
+        data := &entries[item.1].data
+        header := build_header(entries[item.1].path.as_str(), i64(stored_mode(entries[item.1].mode)), i64(data.len), TYPE_REGULAR, "")?
+        bytes.extend(&mut out, &header)
+        bytes.extend(&mut out, data)
+        remainder := data.len % BLOCK
+        if remainder != 0 { bytes.pad(&mut out, BLOCK - remainder) }
+    }
+    bytes.pad(&mut out, 2 * BLOCK)
+    .Ok(out)
+}
+
+fn block_is_zero(raw: &[]u8, at: i32) -> bool {
+    for i in 0..BLOCK {
+        if raw[at + i] != 0 { return false }
+    }
+    true
+}
+
+fn field_text(raw: &[]u8, start: i32, end: i32) -> Result<string, string> {
+    mut len := end - start
+    match bytes.find_byte(raw, start, end, 0) {
+        .Some(n) => { len = n - start },
+        .None => {},
+    }
+    match bytes.decode_range(raw, start, start + len) {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err("header field at offset " + start.str() + " is not valid UTF-8"),
+    }
+}
+
+// Classifies the header format: 0 = pre-POSIX v7, 1 = POSIX ustar, 2 = GNU, -1 = unsupported.
+fn header_format(raw: &[]u8, at: i32) -> i32 {
+    magic := raw[at + 257] == 117 && raw[at + 258] == 115 && raw[at + 259] == 116 && raw[at + 260] == 97 && raw[at + 261] == 114
+    if magic {
+        if raw[at + 262] == 0 && raw[at + 263] == 48 && raw[at + 264] == 48 { return 1 }
+        if raw[at + 262] == 32 && raw[at + 263] == 32 && raw[at + 264] == 0 { return 2 }
+        return -1
+    }
+    for i in 257..265 {
+        if raw[at + i] != 0 { return -1 }
+    }
+    0
+}
+
+fn entry_kind(typeflag: u8) -> string {
+    if typeflag == TYPE_HARDLINK { return "hardlink" }
+    if typeflag == TYPE_SYMLINK { return "symlink" }
+    if typeflag == TYPE_CHARDEV { return "character device" }
+    if typeflag == TYPE_BLOCKDEV { return "block device" }
+    if typeflag == TYPE_FIFO { return "FIFO" }
+    if typeflag == 55 { return "contiguous file" }
+    if typeflag == 120 { return "pax extended header" }
+    if typeflag == 103 { return "pax global header" }
+    if typeflag == 76 { return "GNU long name" }
+    if typeflag == 75 { return "GNU long link" }
+    "'" + i32(typeflag).str() + "'"
+}
+
+// Reconstructs the entry path from the name and (for POSIX ustar) prefix fields.
+fn header_name(raw: &[]u8, at: i32, format: i32) -> Result<string, string> {
+    name := field_text(raw, at, at + NAME_FIELD)?
+    if name.len == 0 { return .Err("entry with an empty name at offset " + at.str()) }
+    if format != 1 { return .Ok(name) }
+    prefix := field_text(raw, at + PREFIX_AT, at + 500)?
+    if prefix.len == 0 { return .Ok(name) }
+    .Ok(prefix + "/" + name)
+}
+
+// Strips the conventional leading "./" and trailing "/" from a stored name; "" denotes the archive root.
+fn normalize_entry_path(name: string) -> string {
+    mut start := 0
+    while start + 1 < name.len && name[start] == 46 && name[start + 1] == 47 { start += 2 }
+    mut end := name.len
+    while end > start + 1 && name[end - 1] == 47 { end -= 1 }
+    if end - start == 1 && name[start] == 46 { return "" }
+    name[start..end]
+}
+
+// Registers every ancestor of `path` as a directory, rejecting files used as parents.
+fn claim_ancestors(path: string, files: &Set<string>, dirs: &mut Set<string>) -> string {
+    for i in 0..path.len {
+        if path[i] != 47 { continue }
+        ancestor := path[0..i]
+        if files.contains(ancestor) { return "entry is nested below the file '" + ancestor + "'" }
+        dirs.insert(move ancestor)
+    }
+    ""
+}
+
+fn claim_file(move path: string, files: &mut Set<string>, dirs: &mut Set<string>) -> string {
+    if dirs.contains(path) { return "file entry collides with a directory" }
+    reason := claim_ancestors(path, &files, &mut dirs)
+    if reason != "" { return reason }
+    if files.contains(path) { return "duplicate file path" }
+    files.insert(move path)
+    ""
+}
+
+fn claim_directory(move path: string, files: &Set<string>, dirs: &mut Set<string>) -> string {
+    if files.contains(path) { return "directory entry collides with the file '" + path + "'" }
+    reason := claim_ancestors(path, files, &mut dirs)
+    if reason != "" { return reason }
+    dirs.insert(move path)
+    ""
+}
+
+// Decodes a USTAR archive, accepting only regular files and directories. Every path is
+// validated, duplicates and file/directory conflicts are rejected, and the entry count and
+// expanded size are bounded before any data is returned.
+pub fn decode_tar(raw: &[]u8, max_total_bytes: i64, max_files: i32) -> Result<[]ArchiveEntry, string> {
+    if raw.len < 2 * BLOCK { return .Err("archive is shorter than two 512-byte blocks") }
+    if raw.len % BLOCK != 0 { return .Err("archive length is not a multiple of 512 bytes") }
+    mut out: []ArchiveEntry = []
+    mut files := Set<string>::new()
+    mut dirs := Set<string>::new()
+    mut entry_count := 0
+    mut total: i64 = 0
+    mut offset := 0
+    mut finished := false
+    while offset + BLOCK <= raw.len {
+        if block_is_zero(raw, offset) {
+            // End-of-archive marker: only zero padding may follow it.
+            for i in offset..raw.len {
+                if raw[i] != 0 { return .Err("archive has data after the end-of-archive marker") }
+            }
+            finished = true
+            break
+        }
+        stored := parse_octal(raw, offset + 148, offset + 156)?
+        (unsigned, signed) := entry_checksum(raw, offset)
+        // Historic writers recorded signed sums, so accept either form.
+        if stored != unsigned && stored != signed { return .Err("header checksum mismatch at offset " + offset.str()) }
+        format := header_format(raw, offset)
+        if format < 0 { return .Err("unsupported tar format at offset " + offset.str()) }
+        name := header_name(raw, offset, format)?
+        typeflag := raw[offset + 156]
+        mut directory := typeflag == TYPE_DIRECTORY
+        if !directory && typeflag != TYPE_REGULAR && typeflag != 0 {
+            return .Err("archive contains an unsupported " + entry_kind(typeflag) + " entry '" + name + "'")
+        }
+        size := parse_octal(raw, offset + 124, offset + 136)?
+        padded := (size + i64(BLOCK) - 1) / i64(BLOCK) * i64(BLOCK)
+        if i64(offset) + i64(BLOCK) + padded > i64(raw.len) { return .Err("archive is truncated inside '" + name + "'") }
+        // Pre-POSIX writers marked directories only by a trailing slash.
+        if name[name.len - 1] == 47 { directory = true }
+        path := normalize_entry_path(name)
+        if !directory && path == "" { return .Err("entry with an empty path at offset " + offset.str()) }
+        reason := unsafe_path(path)
+        if path != "" && reason != "" { return .Err("unsafe entry path '" + path + "': " + reason) }
+        if entry_count >= max_files { return .Err("archive holds more than " + max_files.str() + " files") }
+        entry_count += 1
+        if directory {
+            if size != 0 { return .Err("directory entry '" + path + "' has data") }
+            if path != "" {
+                claimed := claim_directory(path.clone(), &files, &mut dirs)
+                if claimed != "" { return .Err(claimed + " for '" + path + "'") }
+            }
+        } else {
+            total += size
+            if total > max_total_bytes { return .Err("archive expands beyond " + max_total_bytes.str() + " bytes") }
+            claimed := claim_file(path.clone(), &mut files, &mut dirs)
+            if claimed != "" { return .Err(claimed + " for '" + path + "'") }
+            mode := parse_octal(raw, offset + 100, offset + 108)?
+            data := (&raw[offset + BLOCK..offset + BLOCK + i32(size)]).clone()
+            out.push(ArchiveEntry { path: move path, data: data, mode: stored_mode(i32(mode)) })
+        }
+        offset += BLOCK + i32(padded)
+    }
+    if !finished { return .Err("archive is missing its end-of-archive marker") }
+    .Ok(out)
+}
+
+fn gzip_program(platform: i32) -> string {
+    // macOS ships gzip in /usr/bin; elsewhere rely on PATH lookup.
+    if platform == 0 && sys.metadata("/usr/bin/gzip").is_file { return "/usr/bin/gzip" }
+    "gzip"
+}
+
+fn run_gzip(move args: []string, input: &[]u8, max_output_bytes: i64, platform: i32) -> Result<std_proc.Output, string> {
+    program := gzip_program(platform)
+    mut cmd := std_proc.Command::new(program.clone(), move args)
+    cmd.set_stdin(input.clone())
+    cmd.max_output_bytes = max_output_bytes
+    cmd.timeout_ms = GZIP_TIMEOUT_MS
+    out := cmd.exec()
+    if out.succeeded() { return .Ok(out) }
+    if out.error == 27 { return .Err("gzip output exceeds " + max_output_bytes.str() + " bytes") }
+    if out.timed_out { return .Err("gzip timed out") }
+    if !out.ok { return .Err("cannot run " + program + ": " + sys.error_message(out.error)) }
+    mut detail := text.trim(out.stderr_text())
+    if detail == "" { detail = "gzip exited with status " + out.code.str() }
+    .Err("gzip failed: " + detail)
+}
+
+// Compresses `raw` with `gzip -cn` (no file name or timestamp, so output is reproducible).
+pub fn gzip_compress(raw: &[]u8, platform: i32) -> Result<[]u8, string> {
+    match run_gzip(["-cn"], raw, MAX_ARCHIVE_BYTES, platform) {
+        .Ok(out) => .Ok(out.stdout),
+        .Err(err) => .Err(err),
+    }
+}
+
+// Expands `gz` with `gzip -dc`, failing when the output would exceed `max_bytes` or the stream is corrupt.
+pub fn gzip_decompress(gz: &[]u8, max_bytes: i64, platform: i32) -> Result<[]u8, string> {
+    if max_bytes <= 0 { return .Err("invalid decompression limit") }
+    match run_gzip(["-dc"], gz, max_bytes, platform) {
+        .Ok(out) => .Ok(out.stdout),
+        .Err(err) => .Err(err),
+    }
+}
+
+// Writes `data` to `name` through a sibling temporary file so readers never see a partial file.
+fn write_atomic(name: string, data: &[]u8) -> Result<(), sys.IoError> {
+    mut file := fs.temp_file(paths.parent(name), "." + paths.stem(name) + "-")?
+    file.write_all(data)?
+    file.set_permissions(u32(MODE_REGULAR))?
+    file.persist(name)
+}
+
+pub fn pack_tar_gz(entries: &[]ArchiveEntry, out_path: string, platform: i32) -> Result<string, string> {
+    if out_path == "" { return .Err("empty output path") }
+    tar := encode_tar(entries)?
+    gz := gzip_compress(&tar, platform)?
+    hash := cache_io.binary_hash(&gz)
+    parent := paths.parent(out_path)
+    if parent != "." {
+        created := fs.mkdir_all(parent)
+        if !created.ok { return .Err("cannot create " + parent + ": " + sys.error_message(created.error)) }
+    }
+    match write_atomic(out_path, &gz) {
+        .Ok(_) => .Ok(hash),
+        .Err(err) => .Err("cannot write " + out_path + ": " + err.message()),
+    }
+}
+
+// Joins a validated relative `path` onto the canonical `root`, refusing to traverse symlinks.
+fn safe_join(move root: string, path: string) -> Result<string, string> {
+    mut current := root
+    mut start := 0
+    mut i := 0
+    while i <= path.len {
+        if i == path.len || path[i] == 47 {
+            segment := path[start..i]
+            if segment.len == 0 { return .Err("empty path segment in '" + path + "'") }
+            current = if current == "/" { "/" + segment } else { current + "/" + segment }
+            if bundle_fs.is_link(current) { return .Err("refusing to write through the symbolic link " + current) }
+            if i < path.len && sys.metadata(current).ok && !sys.metadata(current).is_dir {
+                return .Err(current + " exists but is not a directory")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Ok(current)
+}
+
+// Strips `<root>/` when every entry lives under it and `<root>/dunder.toml` is present.
+fn strip_single_root(entries: &mut []ArchiveEntry) {
+    if entries.len == 0 { return }
+    mut root_len := -1
+    for i in 0..entries[0].path.len {
+        if entries[0].path[i] == 47 { root_len = i + 1; break }
+    }
+    if root_len < 0 { return }
+    prefix := entries[0].path[0..root_len]
+    manifest := prefix + "dunder.toml"
+    mut has_manifest := false
+    for entry in &entries {
+        if !text.starts_with(entry.path, prefix) { return }
+        if entry.path == manifest { has_manifest = true }
+    }
+    if !has_manifest { return }
+    for entry in &mut entries { entry.path = entry.path[root_len..entry.path.len] }
+}
+
+pub fn unpack_tar_gz(archive_path: string, dest_dir: string, expected_sha256: string, platform: i32) -> Result<(), string> {
+    if dest_dir == "" { return .Err("empty destination directory") }
+    if bundle_fs.is_link(dest_dir) { return .Err("refusing to unpack into the symbolic link " + dest_dir) }
+    read := sys.read_u8_limit(archive_path, MAX_ARCHIVE_BYTES)
+    if !read.ok { return .Err("cannot read " + archive_path + ": " + sys.error_message(read.error)) }
+    gz := read.value
+    if expected_sha256 != "" && cache_io.binary_hash(&gz) != expected_sha256 {
+        return .Err("SHA-256 mismatch for " + archive_path)
+    }
+    tar := gzip_decompress(&gz, MAX_TAR_BYTES, platform)?
+    mut entries := decode_tar(&tar, MAX_TAR_BYTES, MAX_FILES)?
+    strip_single_root(&mut entries)
+    created := fs.mkdir_all(dest_dir)
+    if !created.ok { return .Err("cannot create " + dest_dir + ": " + sys.error_message(created.error)) }
+    dest_real := cache_io.root(dest_dir)
+    if dest_real == "" { return .Err("cannot resolve the destination directory " + dest_dir) }
+    for entry in &entries {
+        reason := unsafe_path(entry.path)
+        if reason != "" { return .Err("unsafe entry path '" + entry.path + "': " + reason) }
+        target := safe_join(dest_real.clone(), entry.path)?
+        parent := paths.parent(target)
+        made := fs.mkdir_all(parent)
+        if !made.ok { return .Err("cannot create " + parent + ": " + sys.error_message(made.error)) }
+        written := sys.write_u8(target, &entry.data)
+        if !written.ok { return .Err("cannot write " + target + ": " + sys.error_message(written.error)) }
+        if !target_is("windows") {
+            match fs.chmod(target, u32(stored_mode(entry.mode))) {
+                .Ok(_) => {},
+                .Err(err) => return .Err("cannot set the mode of " + target + ": " + err.message()),
+            }
+        }
+    }
+    .Ok
+}
+
+fn skipped_name(name: string) -> bool {
+    name == "build" || name == "target" || name == ".git" || name == ".dunder" || name == ".DS_Store" || name == "dunder.lock"
+}
+
+fn collect_dir(dir: string, prefix: string, rel: string, out: &mut []ArchiveEntry) -> string {
+    listed := fs.list_dir(dir)
+    if listed.is_err() { return "cannot list " + dir }
+    for name in listed.unwrap() {
+        if skipped_name(name) { continue }
+        child := paths.join(dir, name)
+        child_rel := if rel == "" { name.clone() } else { rel + "/" + name }
+        if bundle_fs.is_link(child) { continue }
+        info := sys.metadata(child)
+        if !info.ok { return "cannot inspect " + child + ": " + sys.error_message(info.error) }
+        if info.is_dir {
+            failed := collect_dir(child, prefix, child_rel, &mut out)
+            if failed != "" { return failed }
+            continue
+        }
+        if !info.is_file { continue }
+        reason := unsafe_path(child_rel)
+        if reason != "" { return "unsafe file name in package: '" + child_rel + "' (" + reason + ")" }
+        data := sys.read_u8(child)
+        if !data.ok { return "cannot read " + child + ": " + sys.error_message(data.error) }
+        out.push(ArchiveEntry {
+            path: if prefix == "" { child_rel } else { prefix + "/" + child_rel },
+            data: data.value,
+            mode: stored_mode(i32(info.mode)),
+        })
+    }
+    ""
+}
+
+fn by_path(a: &ArchiveEntry, b: &ArchiveEntry) -> Ordering { a.path.cmp(b.path) }
+
+// Walks `pkg_dir` recursively and returns its regular files sorted by path. Symlinks and the
+// `build`, `target`, `.git`, `.dunder`, `.DS_Store`, and `dunder.lock` entries are skipped.
+pub fn collect_package_entries(pkg_dir: string, prefix: string) -> Result<[]ArchiveEntry, string> {
+    if pkg_dir == "" { return .Err("empty package directory") }
+    if bundle_fs.is_link(pkg_dir) { return .Err("package directory is a symbolic link: " + pkg_dir) }
+    if !sys.metadata(pkg_dir).is_dir { return .Err("package directory not found: " + pkg_dir) }
+    mut out: []ArchiveEntry = []
+    failed := collect_dir(pkg_dir, prefix, "", &mut out)
+    if failed != "" { return .Err(failed) }
+    array.sort_by<ArchiveEntry>(&mut out, by_path)
+    .Ok(out)
+}
+
+// ---- tests ---------------------------------------------------------------------------
+
+fn make_entry(move path: string, move data: []u8, mode: i32) -> ArchiveEntry {
+    ArchiveEntry { path: path, data: data, mode: mode }
+}
+
+fn text_bytes(value: string) -> []u8 { bytes.from_text(value) }
+
+fn repeats(count: i32) -> string {
+    mut out := ""
+    for _ in 0..count { out += "x" }
+    out
+}
+
+fn crafted_block(name: &str, typeflag: u8, link: &str) -> []u8 {
+    build_header(name, 0, 0, typeflag, link).unwrap()
+}
+
+fn trailer() -> []u8 { bytes.zeroed(1024) }
+
+fn temp_dir_name(prefix: string) -> string {
+    temp := fs.temp_dir(prefix)
+    assert(temp.ok)
+    temp.value
+}
+
+fn err_of(move result: Result<[]ArchiveEntry, string>) -> string {
+    assert(result.is_err())
+    result.unwrap_err()
+}
+
+fn err_of_bytes(move result: Result<[]u8, string>) -> string {
+    assert(result.is_err())
+    result.unwrap_err()
+}
+
+fn err_of_unit(move result: Result<(), string>) -> string {
+    assert(result.is_err())
+    result.unwrap_err()
+}
+
+// Wraps a single header block in a complete archive.
+fn tar_of(block: &[]u8) -> []u8 {
+    mut raw := block.clone()
+    bytes.extend(&mut raw, &trailer())
+    raw
+}
+
+fn read_bytes(path: string) -> []u8 {
+    read := sys.read_u8(path)
+    assert(read.ok)
+    read.value
+}
+
+fn read_text_of(path: string) -> string {
+    read := sys.read_text(path)
+    assert(read.ok)
+    read.value
+}
+
+fn sample_entries() -> []ArchiveEntry {
+    mut payload := bytes.zeroed(513)
+    payload[512] = 7
+    [
+        make_entry("z.txt", text_bytes("zebra"), 0),
+        make_entry("bin/tool", text_bytes("#!/bin/sh\necho hi\n"), 493),
+        make_entry("empty", [], 0),
+        make_entry("a.txt", text_bytes("alpha"), 0x1a4),
+        make_entry("deep/" + repeats(60) + "/" + repeats(60), payload, 0),
+        make_entry("block", bytes.zeroed(512), 0),
+    ]
+}
+
+@test fn encode_decode_round_trip_is_deterministic() {
+    a := sample_entries()
+    first := encode_tar(&a).unwrap()
+    second := encode_tar(&a).unwrap()
+    assert(first.len == second.len && bytes.equal(&first, &second))
+    assert(first.len % 512 == 0)
+    // Six headers + data blocks (513 -> 2, 512 -> 1, 5 -> 1, 18 -> 1, 5 -> 1) + the 1024-byte trailer.
+    assert(first.len == 14 * 512, "archive size")
+    // USTAR header of the first (sorted) entry "a.txt": magic, version, numeric fields.
+    assert(bytes.equals_text(&first, 257, 262, "ustar") && first[262] == 0 && first[263] == 48 && first[264] == 48)
+    assert(bytes.equals_text(&first, 0, 5, "a.txt") && first[5] == 0)
+    assert(bytes.equals_text(&first, 100, 107, "0000644") && first[107] == 0, "mode 0644")
+    assert(bytes.equals_text(&first, 108, 115, "0000000") && first[115] == 0, "uid 0")
+    assert(bytes.equals_text(&first, 116, 123, "0000000") && first[123] == 0, "gid 0")
+    assert(bytes.equals_text(&first, 124, 135, "00000000005") && first[135] == 0, "size 5")
+    assert(bytes.equals_text(&first, 136, 147, "00000000000") && first[147] == 0, "mtime 0")
+    assert(first[156] == 48, "typeflag '0'")
+    assert(first[154] == 0 && first[155] == 32, "checksum field ends with NUL and space")
+    // The stored checksum equals the unsigned byte sum with the checksum field read as spaces.
+    mut sum := 0
+    for i in 0..512 { if i >= 148 && i < 156 { sum += 32 } else { sum += i32(first[i]) } }
+    assert(parse_octal(&first, 148, 156).unwrap() == i64(sum))
+    // "bin/tool" follows with mode 0755; its header sits at 1024.
+    assert(bytes.equals_text(&first, 1024, 1032, "bin/tool") && first[1024 + 8] == 0)
+    assert(bytes.equals_text(&first, 1024 + 100, 1024 + 107, "0000755"))
+    // The long entry (header at 3072) is split into prefix "deep/<60 x>" and name "<60 x>".
+    assert(bytes.equals_text(&first, 3072 + PREFIX_AT, 3072 + PREFIX_AT + 65, "deep/" + repeats(60)) && first[3072 + PREFIX_AT + 65] == 0)
+    assert(bytes.equals_text(&first, 3072, 3072 + 60, repeats(60)) && first[3072 + 60] == 0)
+    // The trailer is two zero blocks.
+    tail := &first[first.len - 1024..first.len]
+    assert(block_is_zero(tail, 0) && block_is_zero(tail, 512))
+
+    decoded := decode_tar(&first, 67108864, 1000).unwrap()
+    assert(decoded.len == 6)
+    // Sorted ascending by path in byte order.
+    assert(decoded[0].path == "a.txt" && decoded[1].path == "bin/tool" && decoded[2].path == "block")
+    assert(decoded[3].path == "deep/" + repeats(60) + "/" + repeats(60) && decoded[4].path == "empty" && decoded[5].path == "z.txt")
+    assert(bytes.equal(&decoded[0].data, &text_bytes("alpha")))
+    assert(decoded[1].mode == 493 && decoded[0].mode == 0x1a4 && decoded[2].mode == 0x1a4)
+    assert(decoded[3].data.len == 513)
+    assert(decoded[4].data.len == 0 && decoded[5].data.len == 5 && decoded[3].data[512] == 7)
+    assert(decoded[2].data.len == 512)
+    // Re-encoding the decoded entries reproduces the identical archive.
+    assert(bytes.equal(&encode_tar(&decoded).unwrap(), &first))
+    // An empty archive is just the trailer.
+    none: []ArchiveEntry = []
+    assert(encode_tar(&none).unwrap().len == 1024)
+    assert(decode_tar(&trailer(), 1024, 10).unwrap().len == 0)
+}
+
+@test fn encode_rejects_unsafe_paths() {
+    bad: []string = ["../escape", "/abs/path", "a/../b", "a/./b", "a\\b", "", "a//b", "dir/", "with\x01ctrl", "a/..", "..", "./x", "C:/windows"]
+    for i in 0..bad.len {
+        one: []ArchiveEntry = [make_entry(bad[i].clone(), [], 0)]
+        assert(encode_tar(&one).is_err(), bad[i])
+    }
+    dup: []ArchiveEntry = [make_entry("same", [], 0), make_entry("same", text_bytes("x"), 0)]
+    assert(text.contains(encode_tar(&dup).unwrap_err(), "duplicate"))
+    // Paths longer than 100 bytes need a '/' that leaves <= 155 bytes of prefix and <= 100 bytes of name.
+    fit_path := repeats(154) + "/" + repeats(100)
+    fit: []ArchiveEntry = [make_entry(fit_path.clone(), [], 0)]
+    fit_tar := encode_tar(&fit).unwrap()
+    // A full 100-byte name leaves no NUL terminator; the mode field follows directly.
+    assert(fit_tar[0] == 120 && fit_tar[99] == 120 && fit_tar[100] == 48 && fit_tar[PREFIX_AT] == 120 && fit_tar[PREFIX_AT + 154] == 0)
+    assert(decode_tar(&fit_tar, 1024, 10).unwrap()[0].path == fit_path)
+    unsplittable: []ArchiveEntry = [make_entry(repeats(10) + "/" + repeats(120), [], 0)]
+    assert(encode_tar(&unsplittable).is_err())
+    too_long: []ArchiveEntry = [make_entry(repeats(155) + "/" + repeats(100), [], 0)]
+    assert(text.contains(encode_tar(&too_long).unwrap_err(), "longer than 255 bytes"))
+    assert(unsafe_path("ok/path.txt") == "" && unsafe_path(".hidden") == "" && unsafe_path("..dots") == "" && unsafe_path("a..b/c") == "")
+}
+
+@test fn decode_rejects_symlinks_hardlinks_and_special_files() {
+    kinds: []u8 = [TYPE_SYMLINK, TYPE_HARDLINK, TYPE_CHARDEV, TYPE_BLOCKDEV, TYPE_FIFO, 55, 120, 103, 76, 75, 68]
+    for kind in kinds {
+        mut raw := crafted_block("link", kind, "../../etc/passwd")
+        bytes.extend(&mut raw, &trailer())
+        message := err_of(decode_tar(&raw, 1024, 10))
+        assert(message != "", "typeflag")
+    }
+    symlink := err_of(decode_tar(&tar_of(&crafted_block("link", TYPE_SYMLINK, "target")), 1024, 10))
+    assert(text.contains(symlink, "symlink") && text.contains(symlink, "link"))
+    // Directories are accepted but not returned as entries; "./" denotes the archive root.
+    mut raw := crafted_block("pkg/", TYPE_DIRECTORY, "")
+    bytes.extend(&mut raw, &crafted_block("./", TYPE_DIRECTORY, ""))
+    bytes.extend(&mut raw, &crafted_block("pkg/dunder.toml", TYPE_REGULAR, ""))
+    bytes.pad(&mut raw, 512)
+    bytes.extend(&mut raw, &trailer())
+    decoded := decode_tar(&raw, 1024, 10).unwrap()
+    assert(decoded.len == 1 && decoded[0].path == "pkg/dunder.toml" && decoded[0].data.len == 0)
+    // A file may not be nested below another file, and directories may not collide with files.
+    mut nested := crafted_block("a", TYPE_REGULAR, "")
+    bytes.extend(&mut nested, &crafted_block("a/b", TYPE_REGULAR, ""))
+    bytes.extend(&mut nested, &trailer())
+    assert(text.contains(err_of(decode_tar(&nested, 1024, 10)), "nested below the file"))
+    mut collide := crafted_block("d/", TYPE_DIRECTORY, "")
+    bytes.extend(&mut collide, &crafted_block("d", TYPE_REGULAR, ""))
+    bytes.extend(&mut collide, &trailer())
+    assert(text.contains(err_of(decode_tar(&collide, 1024, 10)), "collides with a directory"))
+    mut dup := crafted_block("f", TYPE_REGULAR, "")
+    bytes.extend(&mut dup, &crafted_block("f", TYPE_REGULAR, ""))
+    bytes.extend(&mut dup, &trailer())
+    assert(text.contains(err_of(decode_tar(&dup, 1024, 10)), "duplicate"))
+    // Path traversal, absolute paths, and control characters inside archives are rejected.
+    evil: []string = ["../evil", "/etc/passwd", "a/../../b", "a\\b", "./../x", "..", ".", "x\x01y", "C:/x", "a/./b"]
+    for i in 0..evil.len {
+        mut archive := crafted_block(evil[i], TYPE_REGULAR, "")
+        bytes.extend(&mut archive, &trailer())
+        message := err_of(decode_tar(&archive, 1024, 10))
+        assert(message != "", evil[i])
+    }
+}
+
+@test fn decode_rejects_bad_checksums_and_truncation() {
+    good := encode_tar(&sample_entries()).unwrap()
+    // Flip one name byte without fixing the checksum.
+    mut corrupt := good.clone()
+    corrupt[0] = 65
+    assert(text.contains(err_of(decode_tar(&corrupt, 67108864, 100)), "checksum"))
+    // Truncate inside the data of the last entry, drop the trailer, or append a partial block.
+    assert(text.contains(err_of(decode_tar(&good[0..good.len - 1024], 67108864, 100)), "end-of-archive"))
+    assert(text.contains(err_of(decode_tar(&good[0..good.len - 1536], 67108864, 100)), "truncated"))
+    assert(text.contains(err_of(decode_tar(&good[0..good.len - 1024 - 1], 67108864, 100)), "multiple of 512"))
+    assert(text.contains(err_of(decode_tar(&good[0..1024], 67108864, 100)), "end-of-archive"))
+    assert(text.contains(err_of(decode_tar(&good[0..1023], 67108864, 100)), "shorter"))
+    assert(text.contains(err_of(decode_tar(&good[0..0], 67108864, 100)), "shorter"))
+    // Data after the end-of-archive marker is rejected.
+    mut trailing := good.clone()
+    trailing[trailing.len - 1] = 1
+    assert(text.contains(err_of(decode_tar(&trailing, 67108864, 100)), "after the end-of-archive"))
+    // A zero block followed by a non-zero block is not a valid end marker either.
+    mut junk := good.clone()
+    junk[junk.len - 512] = 65
+    assert(err_of(decode_tar(&junk, 67108864, 100)) != "")
+    // Signed checksums written by historic tars are accepted.
+    mut signed := crafted_block("hi", TYPE_REGULAR, "")
+    signed[20] = 200
+    (unsigned, signed_sum) := entry_checksum(&signed, 0)
+    assert(unsigned != signed_sum)
+    write_octal(&mut signed, 148, 6, signed_sum)
+    bytes.pad(&mut signed, 512)
+    bytes.extend(&mut signed, &trailer())
+    assert(decode_tar(&signed, 1024, 10).unwrap()[0].path == "hi")
+    // GNU headers ("ustar  \0") are read without a prefix; unknown magics are rejected.
+    mut gnu := crafted_block("g", TYPE_REGULAR, "")
+    gnu[262] = 32; gnu[263] = 32; gnu[264] = 0
+    write_text(&mut gnu, PREFIX_AT, 6, "ignored")
+    (gnu_sum, _) := entry_checksum(&gnu, 0)
+    write_octal(&mut gnu, 148, 6, gnu_sum)
+    bytes.pad(&mut gnu, 512)
+    bytes.extend(&mut gnu, &trailer())
+    assert(decode_tar(&gnu, 1024, 10).unwrap()[0].path == "g")
+    mut v7 := crafted_block("old", 0, "")
+    for i in 257..265 { v7[i] = 0 }
+    (v7_sum, _) := entry_checksum(&v7, 0)
+    write_octal(&mut v7, 148, 6, v7_sum)
+    bytes.pad(&mut v7, 512)
+    bytes.extend(&mut v7, &trailer())
+    assert(decode_tar(&v7, 1024, 10).unwrap()[0].path == "old")
+    mut star := crafted_block("s", TYPE_REGULAR, "")
+    for i in 257..265 { star[i] = 65 }
+    (star_sum, _) := entry_checksum(&star, 0)
+    write_octal(&mut star, 148, 6, star_sum)
+    bytes.pad(&mut star, 512)
+    bytes.extend(&mut star, &trailer())
+    assert(text.contains(err_of(decode_tar(&star, 1024, 10)), "unsupported tar format"))
+}
+
+@test fn decode_enforces_file_count_and_size_limits() {
+    many: []ArchiveEntry = [
+        make_entry("a", text_bytes("1"), 0),
+        make_entry("b", bytes.zeroed(600), 0),
+        make_entry("c", bytes.zeroed(600), 0),
+    ]
+    raw := encode_tar(&many).unwrap()
+    assert(decode_tar(&raw, 4096, 3).unwrap().len == 3)
+    assert(text.contains(err_of(decode_tar(&raw, 4096, 2)), "more than 2 files"))
+    assert(text.contains(err_of(decode_tar(&raw, 4096, 0)), "more than 0 files"))
+    assert(text.contains(err_of(decode_tar(&raw, 1200, 10)), "beyond 1200 bytes"))
+    // Directory headers count toward `max_files` so empty directory bombs are rejected too.
+    mut many_dirs := crafted_block("d0/", TYPE_DIRECTORY, "")
+    bytes.extend(&mut many_dirs, &crafted_block("d1/", TYPE_DIRECTORY, ""))
+    bytes.extend(&mut many_dirs, &crafted_block("d2/", TYPE_DIRECTORY, ""))
+    bytes.extend(&mut many_dirs, &trailer())
+    assert(text.contains(err_of(decode_tar(&many_dirs, 4096, 2)), "more than 2 files"))
+    // Padding bytes beyond the entry size are never returned.
+    two := decode_tar(&raw, 4096, 10).unwrap()
+    assert(two[0].data.len == 1 && two[1].data.len == 600 && two[2].data.len == 600)
+    // Base-256 sizes and malformed octal fields are rejected rather than guessed.
+    mut base256 := crafted_block("big", TYPE_REGULAR, "")
+    for i in 124..136 { base256[i] = 0 }
+    base256[124] = 128
+    (base_sum, _) := entry_checksum(&base256, 0)
+    write_octal(&mut base256, 148, 6, base_sum)
+    bytes.extend(&mut base256, &trailer())
+    assert(err_of(decode_tar(&base256, 67108864, 10)) != "")
+}
+
+@test fn gzip_round_trip_and_limits() {
+    platform := if target_is("macos") { 0 } else { 1 }
+    mut original := bytes.zeroed(200000)
+    for i in 0..200000 { original[i] = u8((i * 7) % 251) }
+    gz := gzip_compress(&original, platform).unwrap()
+    assert(gz.len < original.len && gz[0] == 31 && gz[1] == 139)
+    // Reproducible: no timestamp or file name is embedded.
+    assert(bytes.equal(&gz, &gzip_compress(&original, platform).unwrap()))
+    assert(bytes.equal(&gzip_decompress(&gz, 400000, platform).unwrap(), &original))
+    assert(gzip_compress(&[], platform).unwrap().len > 0)
+    // Corrupt input, truncation, and exceeding the output cap all fail cleanly.
+    junk: []u8 = [1, 2, 3, 4]
+    assert(text.contains(err_of_bytes(gzip_decompress(&junk, 1000, platform)), "gzip failed"))
+    assert(err_of_bytes(gzip_decompress(&gz[0..gz.len - 5], 400000, platform)) != "")
+    assert(text.contains(err_of_bytes(gzip_decompress(&gz, 1000, platform)), "exceeds 1000 bytes"))
+    assert(err_of_bytes(gzip_decompress(&gz, 0, platform)) != "")
+}
+
+@test fn pack_unpack_round_trip_rejects_bad_sha256_and_symlinks() {
+    platform := if target_is("macos") { 0 } else { 1 }
+    tmp := temp_dir_name("dunder-tar-pack-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    entries := sample_entries()
+    out_path := paths.join(paths.join(tmp.clone(), "nested/dir"), "pkg.tar.gz")
+    hash := pack_tar_gz(&entries, out_path.clone(), platform).unwrap()
+    assert(hash.len == 64)
+    on_disk := read_bytes(out_path.clone())
+    assert(on_disk.len > 10 && on_disk[0] == 31 && on_disk[1] == 139)
+    assert(cache_io.binary_hash(&on_disk) == hash)
+    // Packing twice yields byte-identical archives.
+    other_path := paths.join(tmp.clone(), "again.tar.gz")
+    assert(pack_tar_gz(&entries, other_path.clone(), platform).unwrap() == hash)
+
+    dest := paths.join(tmp.clone(), "dest")
+    flipped := if hash[0] == 48 { "1" } else { "0" }
+    bad := err_of_unit(unpack_tar_gz(out_path.clone(), dest.clone(), flipped + hash[1..64], platform))
+    assert(text.contains(bad, "SHA-256 mismatch") && !sys.metadata(dest).ok)
+    assert(unpack_tar_gz(out_path.clone(), dest.clone(), hash, platform).is_ok())
+    assert(unpack_tar_gz(out_path.clone(), paths.join(tmp.clone(), "nohash"), "", platform).is_ok())
+    assert(read_text_of(paths.join(dest.clone(), "a.txt")) == "alpha")
+    assert(sys.metadata(paths.join(dest.clone(), "bin/tool")).mode.bit_and(73) == 73)
+    assert(sys.metadata(paths.join(dest.clone(), "z.txt")).mode.bit_and(73) == 0)
+    deep := paths.join(dest.clone(), "deep/" + repeats(60) + "/" + repeats(60))
+    assert(read_bytes(deep).len == 513)
+    // Unpacking again over stale files rewrites their contents exactly (truncating or emptying).
+    assert(sys.write_text(paths.join(dest.clone(), "a.txt"), "stale content that is longer than alpha").ok)
+    assert(sys.write_text(paths.join(dest.clone(), "empty"), "stale").ok)
+    assert(unpack_tar_gz(out_path.clone(), dest.clone(), hash, platform).is_ok())
+    assert(read_text_of(paths.join(dest.clone(), "a.txt")) == "alpha" && read_bytes(paths.join(dest.clone(), "empty")).len == 0)
+    assert(err_of_unit(unpack_tar_gz(paths.join(tmp.clone(), "missing.tar.gz"), dest.clone(), "", platform)) != "")
+    assert(err_of_unit(unpack_tar_gz(out_path.clone(), "", "", platform)) != "")
+}
+
+@test fn unpack_strips_a_single_root_directory_only_for_packages() {
+    platform := if target_is("macos") { 0 } else { 1 }
+    tmp := temp_dir_name("dunder-tar-root-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    packaged: []ArchiveEntry = [
+        make_entry("mypkg-1.0/dunder.toml", text_bytes("name = 'x'\n"), 0),
+        make_entry("mypkg-1.0/src/main.ddr", text_bytes("fn main() {}\n"), 0),
+    ]
+    archive := paths.join(tmp.clone(), "pkg.tar.gz")
+    hash := pack_tar_gz(&packaged, archive.clone(), platform).unwrap()
+    dest := paths.join(tmp.clone(), "dest")
+    assert(unpack_tar_gz(archive.clone(), dest.clone(), hash, platform).is_ok())
+    assert(read_text_of(paths.join(dest.clone(), "dunder.toml")) == "name = 'x'\n")
+    assert(sys.metadata(paths.join(dest.clone(), "src/main.ddr")).is_file)
+    assert(!sys.metadata(paths.join(dest.clone(), "mypkg-1.0")).ok)
+    // Without dunder.toml at the root, or with several top-level entries, the layout is kept.
+    plain: []ArchiveEntry = [make_entry("mypkg-1.0/README.md", text_bytes("doc"), 0)]
+    plain_path := paths.join(tmp.clone(), "plain.tar.gz")
+    plain_hash := pack_tar_gz(&plain, plain_path.clone(), platform).unwrap()
+    assert(unpack_tar_gz(plain_path.clone(), paths.join(tmp.clone(), "plain"), plain_hash, platform).is_ok())
+    assert(sys.metadata(paths.join(tmp.clone(), "plain/mypkg-1.0/README.md")).ok)
+    mixed: []ArchiveEntry = [
+        make_entry("b/dunder.toml", text_bytes("name = 'y'\n"), 0),
+        make_entry("top.txt", text_bytes("t"), 0),
+    ]
+    mixed_path := paths.join(tmp.clone(), "mixed.tar.gz")
+    mixed_hash := pack_tar_gz(&mixed, mixed_path.clone(), platform).unwrap()
+    assert(unpack_tar_gz(mixed_path.clone(), paths.join(tmp.clone(), "mixed"), mixed_hash, platform).is_ok())
+    assert(sys.metadata(paths.join(tmp.clone(), "mixed/b/dunder.toml")).ok && sys.metadata(paths.join(tmp.clone(), "mixed/top.txt")).ok)
+}
+
+@test fn unpack_refuses_to_write_through_symlinks() {
+    if target_is("windows") { return } // creating symlinks needs privileges on Windows
+    platform := if target_is("macos") { 0 } else { 1 }
+    tmp := temp_dir_name("dunder-tar-link-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    outside := paths.join(tmp.clone(), "outside")
+    assert(fs.mkdir_all(outside.clone()).ok)
+    assert(sys.write_text(paths.join(outside.clone(), "keep.txt"), "intact").ok)
+    // A pre-existing symlinked directory inside the destination is never followed.
+    dest := paths.join(tmp.clone(), "dest")
+    assert(fs.mkdir_all(dest.clone()).ok)
+    assert(fs.symlink(outside.clone(), paths.join(dest.clone(), "escape")).ok)
+    entries: []ArchiveEntry = [make_entry("escape/keep.txt", text_bytes("pwned"), 0), make_entry("ok.txt", text_bytes("ok"), 0)]
+    archive := paths.join(tmp.clone(), "link.tar.gz")
+    assert(pack_tar_gz(&entries, archive.clone(), platform).is_ok())
+    message := err_of_unit(unpack_tar_gz(archive.clone(), dest.clone(), "", platform))
+    assert(text.contains(message, "symbolic link"))
+    assert(read_text_of(paths.join(outside.clone(), "keep.txt")) == "intact")
+    // A symlink at the target path itself is refused as well, leaving its referent untouched.
+    file_dest := paths.join(tmp.clone(), "file-dest")
+    assert(fs.mkdir_all(file_dest.clone()).ok)
+    assert(fs.symlink(paths.join(outside.clone(), "keep.txt"), paths.join(file_dest.clone(), "keep.txt")).ok)
+    single: []ArchiveEntry = [make_entry("keep.txt", text_bytes("pwned"), 0)]
+    single_archive := paths.join(tmp.clone(), "file.tar.gz")
+    assert(pack_tar_gz(&single, single_archive.clone(), platform).is_ok())
+    assert(text.contains(err_of_unit(unpack_tar_gz(single_archive.clone(), file_dest.clone(), "", platform)), "symbolic link"))
+    assert(read_text_of(paths.join(outside.clone(), "keep.txt")) == "intact")
+    // A symlinked destination directory itself is also refused before unpacking.
+    link_dest := paths.join(tmp.clone(), "dest-link")
+    assert(fs.symlink(outside.clone(), link_dest.clone()).ok)
+    assert(text.contains(err_of_unit(unpack_tar_gz(single_archive.clone(), link_dest.clone(), "", platform)), "symbolic link"))
+    assert(read_text_of(paths.join(outside.clone(), "keep.txt")) == "intact")
+}
+
+@test fn collect_package_entries_walks_deterministically() {
+    tmp := temp_dir_name("dunder-tar-collect-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    for dir in ["src", "bin", "build", "target", ".git", ".dunder", "b.dir"] {
+        assert(fs.mkdir_all(paths.join(tmp.clone(), dir)).ok)
+    }
+    for (file, content) in [
+        ("dunder.toml", "[package]\n"),
+        ("README.md", "# demo\n"),
+        ("src/lib.ddr", "pub fn value() -> i32 { 1 }\n"),
+        ("src/main.ddr", "fn main() {}\n"),
+        ("b.txt", "b"),
+        ("build/x.o", "object"),
+        ("target/x", "binary"),
+        (".git/config", "repo"),
+        (".dunder/cache", "cache"),
+        (".DS_Store", "finder"),
+        ("dunder.lock", "lock"),
+        ("b.dir/c.txt", "c"),
+    ] {
+        assert(sys.write_text(paths.join(tmp.clone(), file), content).ok)
+    }
+    tool := paths.join(tmp.clone(), "bin/tool")
+    assert(sys.write_text(tool.clone(), "#!/bin/sh\n").ok)
+    assert(fs.chmod(tool.clone(), u32(493)).is_ok())
+    if !target_is("windows") { assert(fs.symlink("README.md", paths.join(tmp.clone(), "src/link.md")).ok) }
+
+    collected := collect_package_entries(tmp.clone(), "").unwrap()
+    mut names: []string = []
+    for item in &collected { names.push(item.path.clone()) }
+    // Sorted by full path in byte order; "." sorts before "/", so "b.txt" precedes "b.dir/c.txt".
+    assert(names == ["README.md", "b.dir/c.txt", "b.txt", "bin/tool", "dunder.toml", "src/lib.ddr", "src/main.ddr"])
+    assert(collected[0].data.len == 7 && bytes.equal(&collected[0].data, &text_bytes("# demo\n")))
+    assert(collected[3].mode == 493 && collected[0].mode == 0x1a4 && collected[5].mode == 0x1a4)
+    assert(bytes.equal(&collected[4].data, &text_bytes("[package]\n")))
+    // A prefix is applied to every path and the result still round-trips through the encoder.
+    prefixed := collect_package_entries(tmp.clone(), "demo-1.0").unwrap()
+    assert(prefixed.len == 7 && prefixed[0].path == "demo-1.0/README.md" && prefixed[6].path == "demo-1.0/src/main.ddr")
+    tar := encode_tar(&prefixed).unwrap()
+    assert(decode_tar(&tar, 67108864, 100).unwrap().len == 7)
+    // Missing directories fail cleanly.
+    assert(collect_package_entries(paths.join(tmp.clone(), "missing"), "").is_err())
+    assert(collect_package_entries("", "").is_err())
+}
+
+// Runs the system tar; `ok` is false when no tar executable is available.
+fn run_tar(move args: []string) -> std_proc.Output {
+    mut cmd := std_proc.Command::new("tar", move args)
+    cmd.max_output_bytes = 1048576
+    cmd.timeout_ms = 60000
+    cmd.exec()
+}
+
+// Cross-checks the encoder and decoder against the system tar whenever one is installed.
+@test fn system_tar_reads_our_archives_and_we_read_theirs() {
+    tmp := temp_dir_name("dunder-tar-system-")
+    defer { _ := fs.remove_all(tmp.clone()) }
+    archive := paths.join(tmp.clone(), "ours.tar")
+    assert(sys.write_u8(archive.clone(), &encode_tar(&sample_entries()).unwrap()).ok)
+    listed := run_tar(["-tf", archive.clone()])
+    if listed.ok {
+        assert(listed.succeeded(), listed.stderr_text())
+        expected := ["a.txt", "bin/tool", "block", "deep/" + repeats(60) + "/" + repeats(60), "empty", "z.txt"]
+        mut count := 0
+        for line in text.split(listed.stdout_text(), "\n") {
+            if text.trim(line) == "" { continue }
+            assert(count < expected.len && text.trim(line) == expected[count], line)
+            count += 1
+        }
+        assert(count == expected.len)
+        // Detailed listing agrees on the modes and sizes we wrote.
+        verbose := run_tar(["-tvf", archive.clone()])
+        assert(verbose.succeeded(), verbose.stderr_text())
+        detail := verbose.stdout_text()
+        assert(text.contains(detail, "rwxr-xr-x") && text.contains(detail, "rw-r--r--") && text.contains(detail, " 513 ") && text.contains(detail, " 5 "))
+    }
+    // Plain ustar archives written by the system tool decode with the same layout.
+    src := paths.join(tmp.clone(), "src")
+    assert(fs.mkdir_all(paths.join(src.clone(), "sub")).ok)
+    assert(sys.write_text(paths.join(src.clone(), "dunder.toml"), "name = 'demo'\n").ok)
+    assert(sys.write_text(paths.join(src.clone(), "sub/hello.txt"), "hello\n").ok)
+    theirs := paths.join(tmp.clone(), "theirs.tar")
+    created := run_tar(["-cf", theirs.clone(), "--format=ustar", "-C", src.clone(), "."])
+    if created.ok {
+        assert(created.succeeded(), created.stderr_text())
+        match decode_tar(&read_bytes(theirs.clone()), 67108864, 100) {
+            .Ok(decoded) => {
+                assert(decoded.len == 2)
+                assert(decoded[0].path == "dunder.toml" && decoded[1].path == "sub/hello.txt")
+                assert(text.contains(sys.decode_u8(&decoded[0].data).value, "demo") && decoded[1].data.len == 6)
+            },
+            .Err(message) => { print("cannot decode the system ustar archive: " + message); assert(false) },
+        }
+    }
+}

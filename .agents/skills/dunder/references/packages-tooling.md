@@ -5,13 +5,20 @@
 ```toml
 name = "myapp"
 version = "0.1.0"
+dunder = "2.6"                  # optional minimum compiler version (>= 2.6.0)
 kind = "bin"                    # "bin" (default) | "staticlib" | "dylib"
 root = "src/main.ddr"           # optional when [bins] is non-empty
 default_bin = "myapp"           # default binary for bare `dunder run` / `install`
 test_root = "tests/suite.ddr"
 
+[registries]
+default = "https://registry.example.test"
+company = { index = "https://packages.company.test/dunder" }
+
 [dependencies]
 utils = { path = "../utils", capabilities = ["filesystem"] }
+json  = "^1.2"
+pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
 http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.6.8", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
 
 [bins]
@@ -42,7 +49,9 @@ frameworks = ["vendor/Foo.framework"]
 members = ["crates/*"]          # multi-package workspace: shared dunder.lock & build/ cache; use --workspace or -p <name>
 ```
 
-- Git dependencies accept at most one of `branch`, `tag`, or `rev` (plus optional `subdir`), pinned in `dunder.lock`.
+- Registry dependencies support SemVer 2.0 requirements (`^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`/`1.*`/`1.2.*`, comma-separated comparators; bare `"1.2"` defaults to `^`). String shorthands without `/` or `\` that look like version requirements (`*` or starting with digit/`^`/`~`/`=`/`<`/`>`) resolve via `[registries]`, while paths like `"../utils"` stay `path` deps; use `package = "@org/pkg"` for scoped or hyphenated packages.
+- `[registries]` accepts `https://`, `http://`, or `file://` URLs (`default` when `registry` is omitted) and is inherited by workspace members; global defaults and auth live in `$DUNDER_HOME/config.toml` and `credentials.toml`, overridable by `DUNDER_REGISTRY_DEFAULT`, `DUNDER_REGISTRIES_<NAME>_INDEX`, `DUNDER_REGISTRIES_<NAME>_TOKEN`, and `DUNDER_TOKEN`.
+- Git dependencies accept at most one of `branch`, `tag`, or `rev` (plus optional `subdir`), pinned in `dunder.lock`. `dunder.lock` uses `version = 1` (`[[git]]`-only) or `version = 2` (`[[git]]` + `[[package]]`), preserving locked yanked versions, unifying compatible versions per major group, and letting distinct major versions coexist.
 - Capabilities (`filesystem`, `network`, `process`, `stdio`, `unsafe`) and `native_libs` must be explicitly granted at every hop in the dependency graph, and are enforced **only for symbols reachable on the active target** (respecting `@cfg(...)` and `target_is(...)`).
 
 ## Bundled packages (`packages/`)
@@ -75,6 +84,14 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
   - `dunder lsp [--stdio]`
   - `dunder shim zsh`
   - `dunder fuzz <list|run|repro|shrink>` (extension `dunder-fuzz`, build with `--fuzz-cov` from `tools/fuzz/main.ddr` for 64 KiB edge coverage across `lexer`/`parser`/`fmt`/`frontend`/`ssa`/`stdlib`/`diff`/`diff-wasm`)
+- **Packages & registries**:
+  - `dunder add <pkg>[@<req>] [--registry <name>] [--as <alias>] [--cap <cap>]... [--native-lib <lib>]... [--offline] [--locked]`
+  - `dunder pack [-o <path>]`
+  - `dunder publish [--registry <name>] [--token <tok>] [--dry-run]`
+  - `dunder yank <pkg>@<version> [--undo] [--registry <name>] [--token <tok>]`
+  - `dunder login [--registry <name>] [--token <tok>]`
+  - `dunder search [query] [--registry <name>]`
+  - `dunder store init <dir> [--public-url <url>]` / `dunder store serve --dir <dir> [--addr <host:port>] [--token <tok>] [--public-url <url>] [--read-only]` (alias: `dunder registry`)
 - **Discovery & help**:
   - `dunder --version`
   - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, `esp32`)

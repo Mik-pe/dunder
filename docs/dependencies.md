@@ -44,7 +44,12 @@ When `kind` is `"staticlib"` or `"dylib"`, `dunder build` emits
 manifest setting per build. `dunder test` and `--example` always compile
 executables regardless of `kind`. The optional top-level `version` field
 (also created by `dunder init`) is used, among other places, in `Info.plist` for
-macOS `.app` bundles. `import math` reads the root module; `import math.algebra`
+macOS `.app` bundles. Set optional top-level `dunder = "2.6"` (or `"2.6.8"`) in
+a package, dependency, or `[workspace]` `dunder.toml` to require that minimum
+Dunder compiler version (enforced as `>= 2.6.0` / `>= 2.6.8` with no upper
+bound across `build`, `run`, `check`, `test`, `build-tests`, `install`,
+`update`, `add`, `pack`, and `publish`, as well as when resolving dependencies).
+`import math` reads the root module; `import math.algebra`
 reads `algebra.ddr` in the root module's directory. If a manifest is absent, the
 directory's modules can be used via explicit submodule imports.
 
@@ -87,6 +92,73 @@ See [FFI and manifest policy](ffi.md) for the full `[native]`, `[native.libs.*]`
 `[target.<target>.native]`, and `[app]` sections as well as `-L` / `--lib-dir`,
 `--link`, and `--no-stage`.
 
+## Registry dependencies
+
+Packages published to a Dunder registry are declared under `[dependencies]`
+using SemVer 2.0 version requirements. Both a string shorthand and an inline
+table form are supported:
+
+```toml
+[dependencies]
+json = "^1.2"
+cli = "0.4"
+exact = "=1.2.3"
+bounded = ">=1.0, <2.0"
+any = "*"
+my_pkg = { version = "^1.2", registry = "company", package = "@org/pkg", capabilities = ["network"], native_libs = ["z"] }
+```
+
+### SemVer 2.0 requirements
+
+Version requirements support Cargo-style comparators separated by commas:
+
+- **`^` (caret, default):** `^1.2.3` allows `>=1.2.3, <2.0.0`; `^0.2.3` allows
+  `>=0.2.3, <0.3.0`; `^0.0.3` allows `>=0.0.3, <0.0.4`. Bare versions without
+  an operator (such as `"1.2"` or `"1.2.0"`) default to caret (`^`).
+- **`~` (tilde):** `~1.2.3` allows `>=1.2.3, <1.3.0`; `~1.2` allows
+  `>=1.2.0, <1.3.0`; `~1` allows `>=1.0.0, <2.0.0`.
+- **`=`, `>`, `>=`, `<`, `<=`:** exact and range comparisons (partial versions
+  such as `=1.2` match `>=1.2.0, <1.3.0`).
+- **Wildcards:** `"*"`, `"1.*"`, and `"1.2.*"` match any non-prerelease version
+  in that range.
+- **Pre-releases and build metadata:** Pre-release tags require a full
+  `MAJOR.MINOR.PATCH` in a comparator, and a pre-release version only matches
+  when at least one comparator names a pre-release with the same
+  `MAJOR.MINOR.PATCH`. Build metadata (`+...`) is disallowed in requirements.
+
+### String shorthand vs. local paths
+
+A string value in `[dependencies]` is parsed as a registry version requirement
+when it is `"*"`, or when it begins with an ASCII digit, `^`, `~`, `=`, `<`, or
+`>`, contains at least one digit, and contains no `/` or `\`:
+
+- `"../tools"`, `"./lib"`, and `"bibliotek"` remain local `path` dependencies.
+- `"^1.2"`, `"1.2.0"`, `">=1.0, <2.0"`, and `"*"` are registry version
+  requirements.
+
+### Inline tables and scoped or hyphenated packages
+
+Because the dependency key in `[dependencies]` is the Dunder import identifier
+(ASCII letters, digits, and `_`, not starting with a digit and not `std` or
+`sys`), scoped (`@org/pkg`) or hyphenated (`my-pkg`) registry packages use the
+`package` field alongside an identifier key:
+
+```toml
+[dependencies]
+pkg = { version = "^0.4", package = "@org/pkg" }
+```
+
+Inline registry dependency fields:
+
+- `version`: required SemVer requirement string. Cannot be combined with `path`
+  or `git`.
+- `registry`: optional configured registry name (defaults to `"default"`).
+- `package`: optional registry package name (`[a-z][a-z0-9_-]*` up to 64
+  characters, not ending in `-` or `_` and not `std`/`sys`; or scoped
+  `@org/pkg` up to 128 bytes).
+- `capabilities` and `native_libs`: enforced identically to `path` and `git`
+  dependencies.
+
 ## Selecting a Git version
 
 A Git source may have at most one of `branch`, `tag`, and `rev`:
@@ -110,15 +182,140 @@ also works. Inline tables are written on one line. Values can be standard
 double-quoted TOML strings or single-quoted literal strings. Comments outside
 strings begin with `#`.
 
+## Registries and custom stores
+
+Registry endpoints can be configured in `dunder.toml`, globally in
+`$DUNDER_HOME/config.toml`, or via environment variables.
+
+### Configuring `[registries]`
+
+A manifest or `$DUNDER_HOME/config.toml` declares named registries under
+`[registries]` using either a URL string or `{ index = "..." }`:
+
+```toml
+[registries]
+default = "https://registry.example.test"
+company = { index = "https://packages.company.test/dunder" }
+local_store = "file:///opt/dunder-store"
+```
+
+- Supported schemes are `https://`, `http://`, and `file://` (with an absolute
+  path for `file://`).
+- Registry names must be 1–64 characters, start with an ASCII letter, and
+  contain only ASCII letters, digits, `-`, and `_`.
+- `"default"` is used whenever a dependency omits `registry`.
+
+### Global configuration, credentials, and environment overrides
+
+- **Home directory (`$DUNDER_HOME`):** Defaults to `~/.dunder` (or
+  `%USERPROFILE%/.dunder` on Windows when `HOME` is unset, or `build/.dunder`
+  when neither is set).
+- **`$DUNDER_HOME/config.toml`:** Global `[registries]` table used across
+  projects.
+- **`$DUNDER_HOME/credentials.toml`:** Stores per-registry authentication tokens
+  with private file permissions (`0600` on POSIX), written by `dunder login`:
+  ```toml
+  [registries.default]
+  token = "your-token"
+  ```
+- **Environment variables:**
+  - `DUNDER_REGISTRY_DEFAULT` overrides the `"default"` registry URL.
+  - `DUNDER_REGISTRIES_<UPPER_UNDERSCORE>_INDEX` overrides any registry URL
+    (uppercase the registry name and replace `-` with `_`, e.g. `corp-eu` ->
+    `DUNDER_REGISTRIES_CORP_EU_INDEX`).
+  - `DUNDER_TOKEN` sets the token for `"default"`.
+  - `DUNDER_REGISTRIES_<UPPER_UNDERSCORE>_TOKEN` sets the token for a named
+    registry.
+
+URL resolution precedence is: environment variable > package `dunder.toml`
+`[registries]` > enclosing workspace `dunder.toml` `[registries]` >
+`$DUNDER_HOME/config.toml`. Token resolution precedence is: `--token` CLI flag
+(for `publish` / `yank`) > environment variable > `$DUNDER_HOME/credentials.toml`.
+
+### Package and store CLI commands
+
+- **`dunder add <pkg>[@<req>] [--registry <name>] [--as <alias>] [--cap <cap>]... [--native-lib <lib>]... [--offline] [--locked]`:**
+  Adds or updates a registry dependency in `dunder.toml` and updates
+  `dunder.lock` (rolling back `dunder.toml` if resolution fails). If `@<req>`
+  is omitted, Dunder queries the registry for the latest compatible non-yanked
+  version and writes `^<version>`. For `@org/pkg`, the default import key is
+  `pkg` unless `--as <alias>` is given. Cannot be run directly on a virtual
+  workspace manifest; run inside a member package instead.
+- **`dunder pack [-o <path>]`:**
+  Validates that the current package has `name` (valid registry package name),
+  a SemVer `version`, `root`, and no `path` or `git` dependencies, then writes a
+  reproducible `.tar.gz` archive to `build/package/<pkg_key>-<version>.tar.gz`
+  (or `-o <path>`) and prints its size and SHA-256 digest. Symlinks and
+  `build/`, `target/`, `.git/`, `.dunder/`, `.DS_Store`, and `dunder.lock` are
+  excluded.
+- **`dunder publish [--registry <name>] [--token <tok>] [--dry-run]`:**
+  Validates and packs the current package and publishes it to a `file://` or
+  HTTP(S) store/registry. `--dry-run` prints the target URL, archive size,
+  SHA-256 digest, and index metadata JSON without uploading.
+- **`dunder yank <pkg>@<version> [--undo] [--registry <name>] [--token <tok>]`:**
+  Marks a published package version as yanked (or restores it with `--undo`).
+- **`dunder login [--registry <name>] [--token <tok>]`:**
+  Saves a registry token to `$DUNDER_HOME/credentials.toml` (reads `--token`,
+  else `DUNDER_TOKEN`, else prompts on stdin).
+- **`dunder search [query] [--registry <name>]`:**
+  Searches a `file://` or HTTP(S) store and prints `<name> = "<latest>" (<n> versions)`
+  for packages with at least one non-yanked version.
+- **`dunder store init <dir> [--public-url <url>]`** (alias `dunder registry init`):
+  Initializes a static package store directory with `index/`, `packages/`,
+  `.lock`, and `config.json`.
+- **`dunder store serve --dir <dir> [--addr <host:port>] [--token <tok>] [--public-url <url>] [--read-only]`** (alias `dunder registry serve`):
+  Runs a built-in HTTP/1.1 package store server (default `127.0.0.1:8080`),
+  auto-initializing `--dir` if `config.json` is absent (unless `--read-only`).
+  When `--token` is set, write endpoints require `Authorization: Bearer <tok>`.
+
+### Sparse-index and HTTP store protocol
+
+A Dunder package store (local `file://` directory or HTTP(S) server) uses a
+sparse NDJSON index and verified `.tar.gz` archives (`curl` is used for HTTP(S)
+requests, and `gzip` for compression/decompression):
+
+- **`config.json`:** JSON object with `"dl"` (tarball URL template, defaulting
+  to `<registry>/packages/{name}/{version}.tar.gz`) and optional `"api"` (base
+  API URL for publishing, yanking, and searching).
+- **`index/<sparse>.ndjson`:** Newline-delimited JSON records, one per published
+  version, with `name`, `vers`, `deps` (`name`, `package`, `req`, `registry`,
+  `capabilities`, `native_libs`), `cksum` (64-char lowercase hex SHA-256),
+  `yanked` (boolean), and optional `dunder` (minimum compiler requirement).
+  The sparse path for `<name>` is:
+  - 1 character: `1/<name>.ndjson`
+  - 2 characters: `2/<name>.ndjson`
+  - 3 characters: `3/<first-char>/<name>.ndjson`
+  - 4+ characters: `<c0c1>/<c2c3>/<name>.ndjson`
+  - Scoped `@org/pkg`: `@org/pkg.ndjson`
+  HTTP index fetches support `ETag` and `If-None-Match` (`304 Not Modified`).
+- **`packages/<name>/<version>.tar.gz`:** Source archive fetched and verified
+  against `cksum`.
+- **HTTP store API routes (`dunder store serve`):**
+  - `GET /health` -> `200 {"ok":true}`
+  - `GET /config.json` -> `200` endpoint config
+  - `GET /index/<sparse>.ndjson` -> `200` NDJSON or `304 Not Modified`
+  - `GET /packages/<name>/<version>.tar.gz` -> `200` gzip archive or `304`
+  - `PUT /api/v1/packages/<name>/<version>` -> `201 {"ok":true}` (Bearer auth;
+    request body `[4-byte big-endian metadata length][metadata JSON][.tar.gz]`)
+  - `POST /api/v1/packages/<name>/<version>/yank` and `/unyank` -> `200 {"ok":true}`
+  - `GET /api/v1/search?q=<query>` -> `200 {"packages":[...]}`
+
 ## Lockfile and updates
 
 The first successful resolution of the entire dependency graph writes
-`dunder.lock` in the root project. The lockfile contains the Git URL, selector,
-and full commit identifier for every direct and transitive Git source. Check the
-file in alongside `dunder.toml`. A library's own lockfiles are not used by the
+`dunder.lock` in the root project (or workspace root). Check the file in
+alongside `dunder.toml`. A dependency's own `dunder.lock` is not used by the
 consuming project.
 
-Normal builds preserve locked commits even if the branch or tag moves:
+- **`version = 1`:** Written when the graph contains only Git dependencies (or
+  no external dependencies), recording each `[[git]]` URL, selector, and full
+  commit identifier.
+- **`version = 2`:** Written whenever registry dependencies are present,
+  recording both `[[git]]` entries and sorted `[[package]]` entries (`name`,
+  `version`, `registry`, and SHA-256 `checksum`).
+
+Normal builds preserve locked commits and locked package versions even if a
+branch, tag, or registry index advances:
 
 ```sh
 dunder build
@@ -127,38 +324,61 @@ dunder test --offline --locked
 dunder update
 ```
 
-`dunder update` resolves sources again and updates the lockfile without
-compiling the program. A pinned `rev` continues to point to the same commit.
-Changed or removed requirements are reflected in the lockfile on the next
-resolution. Manifest errors, missing sources, dependency cycles, or name
-conflicts leave the previous lockfile untouched. Program output is published
-only after a successful build.
+- **Yanked versions:** Index resolution skips `yanked: true` versions, except
+  when a compatible version is already pinned in `dunder.lock`—existing locked
+  builds keep working until `dunder update` selects a newer non-yanked release.
+- **Unification and parallel major versions:** Requirements within the same
+  SemVer compatibility group (`M` for `M >= 1`, `0.m` for `0.m`, or `0.0.p` for
+  `0.0.p`) are unified to a single version satisfying every dependent;
+  conflicting bounds within the same compatibility group fail resolution.
+  Incompatible major groups (such as `^1.2` and `^2.0`) resolve independently
+  and coexist in `dunder.lock` and the compiled program.
 
-`--locked` rejects a resolution that needs to modify the lockfile. A missing
-lockfile with Git dependencies is also an error. The flag does not forbid
-network access; a locked commit may need to be fetched if it is not already
-present locally.
+`dunder update` refreshes Git refs and sparse registry indexes and updates
+`dunder.lock` without compiling the program. A pinned `rev` continues to point
+to the same commit. Changed or removed requirements are reflected in the lockfile
+on the next resolution. Manifest errors, missing sources, dependency cycles, or
+unification conflicts leave the previous lockfile untouched. Program output is
+published only after a successful build.
 
-`--offline` forbids fetching and requires the source to be in the local cache.
-The flag can be combined with `--locked` and used with `build`, `run`, `check`,
-`test`, `build-tests`, `install`, and `update`.
+`--locked` rejects any resolution that needs to add, upgrade, or otherwise
+modify `dunder.lock` (including a missing lockfile when external dependencies
+are declared). It does not forbid network access; a locked commit or tarball may
+need to be fetched if it is not already in the local cache.
+
+`--offline` forbids fetching and requires sources, cached indexes, and tarballs
+to be present locally. The flag can be combined with `--locked` and used with
+`build`, `run`, `check`, `test`, `build-tests`, `install`, `update`, and `add`.
 
 ## Cache and transitive dependencies
 
-Git sources are stored in a shared cache under `$DUNDER_HOME/git` (or
-`~/.dunder/git` when `DUNDER_HOME` is unset, or `%USERPROFILE%/.dunder/git` on
-Windows when `HOME` is unset); when none of those environment variables are set,
-the root project's `build/.dunder/git` is used. Each checkout is at a fixed,
-detached commit. Sources must not be edited there; use `path` for a library you
-are developing locally. A modified cache checkout is rejected. The cache can be
-deleted and recreated from the manifest and lockfile. Concurrent resolutions in
-the same project are coordinated before the cache and lockfile are published.
+External sources are stored in a shared cache under `$DUNDER_HOME` (or
+`~/.dunder` when `DUNDER_HOME` is unset, or `%USERPROFILE%/.dunder` on Windows
+when `HOME` is unset; otherwise `<project>/build/.dunder`):
 
-A library can have its own `[dependencies]`, including mixtures of Git sources
-and local subdirectories. Local dependencies and the manifest's `root` inside a
-Git checkout must stay within the same checkout, even through symbolic links.
-All imports go through Dunder's regular module and capability checks.
-Resolution executes no build scripts, Git hooks, or submodule builds.
+- **Git cache (`$DUNDER_HOME/git`):** Each checkout is at a fixed, detached
+  commit. Sources must not be edited there; use `path` for a library you are
+  developing locally. A modified cache checkout is rejected.
+- **Registry cache (`$DUNDER_HOME/registry`):** Stores cached `config.json`
+  and sparse indexes with `.etag` files under `index/<sha256(url)>/`, verified
+  `.tar.gz` archives under `cache/<sha256(url)>/<pkg_key>/<version>.tar.gz`,
+  and extracted read-only source trees under
+  `src/<sha256(url)>/<pkg_key>/<version>/` (with `.dunder-registry-stamp`,
+  where scoped `@org/pkg` uses `@org__pkg`). Tarball SHA-256 checksums and
+  cache stamps are verified before use, and symlinks along cache paths are
+  rejected.
+
+The cache can be deleted and recreated from the manifest and lockfile.
+Concurrent resolutions in the same project are coordinated before the cache and
+lockfile are published.
+
+A library can have its own `[dependencies]`, including mixtures of registry
+packages, Git sources, and local subdirectories (published registry packages
+may only depend on registry packages). Local dependencies and the manifest's
+`root` inside a Git or registry package must stay within that package's
+checkout or extracted directory, even through symbolic links. All imports go
+through Dunder's regular module and capability checks. Resolution executes no
+build scripts, Git hooks, or submodule builds.
 
 Each package has its own isolated dependency namespace and sees only the names
 declared in its own `[dependencies]`. Two different packages can bind the same
@@ -213,13 +433,20 @@ Packages inside a workspace depend on each other using normal relative `path`
 dependencies in their own `dunder.toml`, for example
 `pkg_a = { path = "../pkg_a" }`.
 
-### Shared lockfile and build cache
+### Shared registries, lockfile, and build cache
+
+A virtual or hybrid workspace root `dunder.toml` can also declare `[registries]`,
+which all workspace members inherit automatically (a member's own
+`[registries]` can add or override entries unless overridden by environment
+variables).
 
 When working inside any member of a workspace:
 
-- `dunder.lock` is stored at the workspace root (`<workspace>/dunder.lock`).
-- Checking, building, testing, or updating a single member preserves lockfile
-  entries belonging to other workspace members rather than pruning them.
+- `dunder.lock` (`version = 1` or `version = 2` when registry packages are used)
+  is stored at the workspace root (`<workspace>/dunder.lock`).
+- Checking, building, testing, or updating a single member preserves `[[git]]`
+  and `[[package]]` lockfile entries belonging to other workspace members rather
+  than pruning them.
 - `dunder update --workspace` (or `dunder update` at a virtual workspace root)
   resolves all workspace members together against one shared store and prunes
   stale pins cleanly.
