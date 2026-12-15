@@ -59,38 +59,42 @@ pipeline. `dunder check` skips the receipt when `--timings`, `--agent`, or
 ## Reusing machine code
 
 The module [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr)
-implements a content-hashed per-function fragment cache via `ssa_driver`'s
-`cache_dir` API (stored as `.frag` files under `.dunder-ssa-cache`). The key in
-`ssa_fragments.ddr` covers `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`, the
-target, optimization mode (`run_opt`), entry flag, the function's canonical HIR,
-referenced types, direct call signatures, and constants (though not the identity
-of the compiler binary). Restored fragments contain pre-generated
-`ObjectModule` parts with rodata, imports, and debug info that do not go
-through the SSA optimizer or ISel a second time.
+implements a content-hashed per-function fragment cache (stored as `.frag` files
+under the compiler fragment cache directory). The key in `ssa_fragments.ddr`
+covers `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`, the target, optimization mode
+(`run_opt`), entry flag, compiler binary identity, the function's canonical HIR,
+referenced types, direct call signatures, embedded bytes/statics, and constants.
+Restored fragments contain pre-generated `ObjectModule` parts with rodata,
+imports, and debug info that do not go through the SSA optimizer or ISel a
+second time.
 
-In the current CLI driver (`selfhost/driver/driver.ddr`), an empty `cache_dir`
-(`""`) is still passed to `ssa_driver.native_options`, so `--incremental` skips
-the project receipt in `dunder/builds` and performs a full build instead of
-enabling the per-function fragment cache.
+In the CLI driver (`selfhost/driver/driver.ddr`), `--incremental` skips the
+whole-build receipt in `dunder/builds` and routes eligible native builds through
+`ssa_fragments.ddr` via `can_use_incremental_fragments_pre_mir` and
+`can_use_incremental_fragments` (keyed with the compiler binary identity via
+`build_receipt.fragment_cache_info`). Unsupported configurations — including
+`-g`/`--debug`, `--symbols`, `--verify-ssa`, `--fuzz-cov`, `--runtime-profile`,
+`--app`, library outputs, custom link configs (`-L`/`--link`/`--rpath`), Wasm,
+ESP32, and Android — automatically fall back to a full build.
 
 ## Measuring build pipeline phases
 
 `--timings` writes a summary line in text format to stdout for `check`
-(`check-v2 timings: load=... parse=... lower=... mono=... mir2=... total=...`)
+(`check timings: load=... lower=... mono=... mir2=... total=...`)
 and for `build` or `install`
-(`build-v2 timings: load=... parse=... lower=... mono=... mir2=... emit=... image=... total=...`),
-including counts of types, functions, and lowered bodies. The flag produces no
-timing output for `run` or `test` and does not report reuse counts.
+(`build timings: load=... lower=... mono=... mir2=... emit=... image=... total=...`),
+including counts of types, functions, and lowered bodies (and `reused=... emitted=...; ssa-inc` when `--incremental` uses the fragment cache). The flag produces no
+timing output for `run` or `test`.
 
-The `--timings=json` and `--profile-compiler` flags are not yet wired into the
-CLI driver: `--timings=json` suppresses the text output without producing a
-JSON timing report, and `--profile-compiler` only forces single-threaded
-compilation (`--jobs 1`) together with `--timings` (without `compiler_detail`
-or `slowest_mir_functions`, which belonged to the older interface in
-`timings.ddr` and `compiler_profile.ddr`).
+`--timings=json` emits a single-line v1 `timings` JSON object (`kind: "timings"`,
+`version: 1`, `phases`, `functions`, and `pipeline` phase durations/counts) to
+stderr. `--profile-compiler` forces single-threaded compilation (`--jobs 1`) and
+emits a single-line `dunder-compiler-profile-v1` JSON report to stderr with
+per-phase `phases`/`calls`/`work` counters and the top-20 slowest compiled
+`functions` (`lower_ns`, `expand_ns`, `opt_ns`, `isel_ns`, `total_ns`,
+`blocks`, `insts`, `code_bytes`).
 
-`--mir=off` disables the SSA optimization passes (`ssa_opts.run_opt = false`),
-while `--mir-opt=off` only affects the receipt policy for `test --affected`.
+`--mir=off` disables the SSA optimization passes (`ssa_opts.run_opt = false`).
 `-g` / `--debug` also disables SSA optimization and forces `--jobs 1`.
 
 ### Counting allocations in the built program
@@ -128,7 +132,7 @@ reuses passing results for groups whose transitively reachable function bodies
 and type context match. Dependencies also include function values, comparison
 methods, `for`-loop `next`, `Display.str` when printing, and resource cleanup
 methods. If multiple types share a method name, a change may rerun additional
-tests. A changed timeout or scalar optimization mode triggers a rerun. Tests
+tests. A changed timeout or optimization mode (`--mir=on`/`--mir=off`) triggers a rerun. Tests
 with reachable system calls, raw pointers, or external calls run every time
 because the outside environment may have changed. Failing groups require a new
 passing run. Regular `dunder test` always runs the entire suite.

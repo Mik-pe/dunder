@@ -63,9 +63,16 @@ composed, verified passes over `SsaProgram` / `SsaFunc` (disabled with
 | **Mem2Reg / SROA** | `pass_mem2reg` | Promotes unexposed scalar `StackSlot` locations and fields in POD structs to pure SSA values and block parameters. |
 | **Unified SSA inlining** | `pass_inline` | Inlines small and leaf-like functions (including methods, generic instances, `Option`/`Result`, and views, and `@inline`/`@inline(always)` targets while honoring `@inline(never)`) directly in SSA MIR while preserving type and effect integrity. |
 | **GVN, store-to-load forwarding & constant folding** | `pass_gvn_const_fold` | Dominator-based value numbering, alias-safe store-to-load forwarding, constant folding, algebraic simplifications, and copy propagation. |
-| **Loop-invariant code motion (LICM)** | `pass_licm_with_dom` | Hoists loop-invariant pure computations and invariant loads out of natural loops into loop preheaders. |
-| **Bounds & overflow elimination + loop BCE versioning** | `pass_check_elision`, `pass_loop_bce_version_with_dom` | Proves redundant index-bounds and overflow checks in loops and straight-line blocks (including bitmask/shift upper-bound proofs and counted-loop versioning) and eliminates provably safe checks. |
-| **CFG simplification, canonical switches & DCE** | `pass_cfg_dce` | Removes unused SSA values, folds constant branches and diamonds, merges forwarding jump blocks, coalesces dense `if`/`else` chains into canonical `Switch` terminators (for single-bitmask and dense jump-table lowering in ISel), and eliminates unreachable code. |
+| **LICM** | `pass_licm_with_dom_scratch` | Hoists loop-invariant pure computations and invariant loads out of natural loops into loop preheaders. |
+| **Constant vector pooling** | `pass_const_vec_pool` / `pass_const_vec_pool_ex` | Pools repeated constant SIMD vector materializations into `.rodata`. |
+| **Loop field promotion** | `pass_loop_field_promote` | Promotes loop-invariant or loop-carried struct field loads/stores to SSA loop values across cold calls. |
+| **Bounds & overflow elimination + loop BCE versioning** | `pass_check_elision_with_dom_scratch`, `pass_loop_bce_version` | Proves redundant index-bounds and overflow checks in loops and straight-line blocks (including bitmask/shift upper-bound proofs and counted-loop versioning) and eliminates provably safe checks. |
+| **Loop unrolling** | `pass_loop_unroll` | Unrolls small counted loops to expose instruction-level parallelism and reduce branch overhead. |
+| **Fixed-array SROA** | `pass_fixed_array_sroa` | Scalarizes non-escaping fixed-size array stack slots into SSA registers when indexed statically or unrolled. |
+| **Store coalescing** | `pass_combine_4byte_stores` | Combines adjacent 4-byte stores into wider 8-byte stores. |
+| **Loop address LSR** | `pass_loop_addr_lsr` | Strength-reduces loop-indexed address arithmetic into post-incrementing pointers. |
+| **ILP reassociation** | `pass_ilp_reassoc` | Reassociates independent reduction chains to break serial data dependencies. |
+| **CFG simplification, canonical switches & DCE** | `pass_cfg_dce_track_cfg_ex_scratch` / `pass_cfg_dce_scratch` | Removes unused SSA values, folds constant branches and diamonds, merges forwarding jump blocks, coalesces dense `if`/`else` chains into canonical `Switch` terminators (for single-bitmask and dense jump-table lowering in ISel), and eliminates unreachable code. |
 
 ## Shared backend analyses, instruction selectors, and encoders
 
@@ -116,17 +123,21 @@ and stateless encoder:
 ## Incremental fragment cache and verification
 
 The module [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr)
-implements a content-hashed fragment cache via `ssa_driver`'s `cache_dir` API.
-Each function fragment is keyed on the SHA-256 of `"dunder-ssa-frag-v1"`,
-`FRAGMENT_VERSION`, target, `run_opt`, entry flag, plus the function's canonical
-HIR, referenced types, direct call signatures, and constants (though not the
-identity of the compiler binary). Warm hits reuse prebuilt `ObjectModule`
-fragments without rerunning SSA optimization or ISel and produce results
-byte-for-byte identical to clean builds. In the CLI (`driver.ddr`), unchanged
-project builds reuse verified whole-build receipts via
-[`build_receipt.ddr`](../selfhost/driver/build_receipt.ddr), while an empty
-`cache_dir` is still passed to `ssa_driver` so `dunder build --incremental`
-awaits wiring to `ssa_fragments.ddr`. Read more in [fast rebuilds and agent
+implements a content-hashed fragment cache used by both `ssa_driver` and CLI
+`--incremental` in [`driver.ddr`](../selfhost/driver/driver.ddr). Each function
+fragment is keyed on the SHA-256 of `"dunder-ssa-frag-v1"`, `FRAGMENT_VERSION`,
+target, `run_opt`, entry flag, compiler binary identity, plus the function's
+canonical HIR, referenced types, direct call signatures, embedded bytes/statics,
+and constants. Warm hits reuse prebuilt `ObjectModule` fragments without
+rerunning SSA optimization or ISel and produce results byte-for-byte identical
+to clean builds. In the CLI (`driver.ddr`), unchanged project builds without
+`--incremental` reuse verified whole-build receipts via
+[`build_receipt.ddr`](../selfhost/driver/build_receipt.ddr), while `--incremental`
+enables `ssa_fragments.ddr` via `can_use_incremental_fragments_pre_mir` /
+`can_use_incremental_fragments` (falling back to a full build for unsupported
+configurations such as `-g`, `--symbols`, `--verify-ssa`, `--fuzz-cov`,
+`--runtime-profile`, `--app`, library outputs, custom link configs, Wasm, ESP32,
+or Android). Read more in [fast rebuilds and agent
 output](incremental.md) and [architecture overview](architecture.md).
 
 The entire SSA pipeline is verified via the [SSA unit

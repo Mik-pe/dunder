@@ -22,7 +22,7 @@ with any related cause via `note:`), and **how** to fix the problem (`help:` and
    - Use edit distance (`diag.closest_match`) for misspelled commands, locals, types, methods, fields, variants, and capabilities (`did you mean '...'?`).
 4. **Consistent error codes and no spurious cascading errors**:
    - Classify every diagnostic consistently (`E1xxx` syntax/lexer/encoding, `E2xxx` modules/names/visibility, `E3xxx` types/traits/generics/patterns, `E4xxx` ownership/borrows/resources/regions, `E5xxx` `unsafe`/capabilities/FFI/tasks, `E9xxx` internal IR verification, `W1xxx` warnings).
-   - Avoid `E1000` and minimize follow-on errors after parsing or type lowering (for example, recover `let x = 1` as a local binding after reporting `E1002`).
+   - Never emit a generic unclassified error code (such as `E1000`), and minimize follow-on errors after parsing or type lowering (for example, recover `let x = 1` as a local binding after reporting `E1002`).
 5. **Machine-readable parity (`--agent` and `dunder lsp`)**:
    - `dunder check --agent` and `dunder build --agent` emit NDJSON records with `code`, `path`, `start`, `end`, `message`, plus optional `note_path`, `note_start`, `note_end`, `note`, and `help`.
    - `dunder check --agent` excludes `<stdlib/*>` binding records by default to keep output concise; pass `--include-stdlib` to include standard-library bindings, or `--diagnostics-only` to omit all `"kind":"binding"` records and emit only diagnostics and the final status record.

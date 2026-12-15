@@ -163,11 +163,12 @@ full type and borrow checking across the entire source tree.
 [Runnable borrow tests](../tests/suites/test_local_borrows.ddr) ·
 [Phase 0 regressions](../tests/suites/test_phase0_soundness.ddr).
 
-On macOS and Linux, isolated tasks can run across multiple OS threads with
+On macOS, Linux, and Windows, isolated tasks can run across multiple OS threads with
 `Sendable` + `Sync`, per-thread arenas, and lock-free `SyncSlab`-backed
-synchronization primitives (`std.sync` also supports `VirtualAlloc`/`VirtualFree`
-on Windows, while multithreaded `task scope` code generation for Windows remains
-to be implemented). [Tasks and ownership](tasks.md)
+synchronization primitives (ARM64 uses a persistent worker pool, x86-64 Linux uses
+`pthread_create`, and Win64 code generation in `x86_isel.ddr` uses
+`CreateThread`/`WaitForSingleObject`; native Windows runtime verification is
+tracked in [Next steps](next-steps.md)). [Tasks and ownership](tasks.md)
 
 ## Unidirectional compiler pipeline (from source to machine code)
 
@@ -176,7 +177,7 @@ Source code (.ddr)
   → Lexer + lossless AST           (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr, sources.ddr)
   → Typed HIR + monomorphization   (selfhost/hir/hir_types, hir_body, hir_resolve, hir_expr, hir_builtins, hir_subst, hir_lower, hir_mono)
   → High-level CFG MIR + borrowck  (selfhost/mir2/mir_body, mir_build, mir_verify, mir_init, mir_borrowck, mir_escape, mir_drop_elab, mir_check)
-  → Target-indep. typed SSA MIR    (selfhost/ssa/ssa_ir, ssa_lower, ssa_expand, ssa_verify, ssa_opt, ssa_runtime)
+  → Target-indep. typed SSA MIR    (selfhost/ssa/ssa_ir, ssa_lower, ssa_expand, ssa_verify, ssa_opt, ssa_runtime, ssa_fuzz_cov)
   → Native LIR/ISel + regalloc     (selfhost/backend/regalloc, loop_vec, div_magic, arm64_isel/neon, x86_isel/sse, wasm_isel, xtensa_isel)
   → Stateless encoders             (selfhost/backend/arm64_enc, x86_enc, wasm_bytes, xtensa_enc)
   → Driver, inspect & ObjectModule (selfhost/backend/ssa_driver, ssa_fragments, object_module, imports, link_inspect)
@@ -190,9 +191,9 @@ Source code (.ddr)
 | `selfhost/frontend/` | Lexer, lossless parser, AST, unified source store, diagnostics, error-code explanations, derives, and scalar/type syntax helpers (`ast`, `derive`, `diagnostics`, `explain`, `lexer`, `parser`, `scalar_rules`, `source_diagnostics`, `sources`, `type_syntax`). [Diagnostics guidelines](diagnostics.md) |
 | `selfhost/hir/` | Unidirectional type checking, name/trait resolution, expression/builtin lowering, type substitution, monomorphization, and sealed `TypeTable` (`hir_types`, `hir_body`, `hir_resolve`, `hir_expr`, `hir_builtins`, `hir_subst`, `hir_lower`, `hir_mono`). |
 | `selfhost/mir2/` | High-level CFG MIR, verification, definite initialization, Polonius-like CFG borrow checking, raw-pointer escape checking, and drop elaboration (`mir_body`, `mir_build`, `mir_verify`, `mir_init`, `mir_borrowck`, `mir_escape`, `mir_drop_elab`, `mir_check`). |
-| `selfhost/ssa/` | Target-independent typed SSA MIR, lowering from post-drop MIR2, intrinsic expansion, semantic verifier, unified SSA optimizer, and synthesized runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_expand`, `ssa_verify`, `ssa_opt`, `ssa_runtime`). |
+| `selfhost/ssa/` | Target-independent typed SSA MIR, lowering from post-drop MIR2, intrinsic expansion, semantic verifier, unified SSA optimizer, edge-coverage instrumentation, and synthesized runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_expand`, `ssa_verify`, `ssa_opt`, `ssa_runtime`, `ssa_fuzz_cov`). |
 | `selfhost/backend/` | Shared linear-scan register allocator, counted-loop auto-vectorization, and constant-division math (`regalloc`, `loop_vec`, `div_magic`), native instruction selectors (`arm64_isel`, `arm64_neon`, `x86_isel`, `x86_sse`, `wasm_isel`, `xtensa_isel`), stateless encoders (`arm64_enc`, `x86_enc`, `wasm_bytes`, `xtensa_enc`), SSA driver, SHA-256 fragment cache, and O(1) native shared-library inspector (`ssa_driver`, `ssa_fragments`, `object_module`, `imports`, `link_inspect`), and binary/archive/debug emitters (`macho`, `elf`, `pe`, `archive`, `esp_image`, `dwarf`). |
-| `selfhost/driver/` | CLI, build driver, module loader, manifest, Git/package dependencies, local native-library resolution/verification/staging, build receipts, incremental cache I/O, test runner, formatter (`fmt`), language server (`lsp`), app bundling, external subcommand dispatch, bundled agent skill, and self-upgrade (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `extensions`, `fmt`, `git_dependencies`, `json_compat`, `lsp`, `lsp_positions`, `manifest`, `modules`, `native_link`, `paths`, `process`, `project_tools`, `receipts`, `shim`, `skill`, `stderr`, `test_suite`, `timings`, `upgrade`). |
+| `selfhost/driver/` | CLI, build driver, module loader, manifest, Git/package dependencies, package capability/native-lib grants, registry client/store/tar/SemVer, local native-library resolution/verification/staging, build receipts, incremental cache I/O, test runner, formatter (`fmt`), language server (`lsp`), app bundling, external subcommand dispatch, bundled agent skill, and self-upgrade (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `extensions`, `fmt`, `git_dependencies`, `json_compat`, `lsp`, `lsp_positions`, `manifest`, `modules`, `native_link`, `paths`, `pkg_grants`, `process`, `project_tools`, `receipts`, `registry`, `registry_cli`, `semver`, `shim`, `skill`, `stderr`, `store_server`, `tar`, `test_suite`, `timings`, `upgrade`). |
 | `selfhost/tasks/` | Parallel module lexing and parallel Mach-O page hashing/signing (`lex_modules`, `sign_macho`). |
 
 1. **Module loading and AST**: [The module loader](../selfhost/driver/modules.ddr)
@@ -250,7 +251,7 @@ microcontroller target is `esp32`. Dunder owns the parser, type checker, code
 generation, relocations, native shared-library inspection, image and archive
 emission (Mach-O, ELF64, PE32+, BSD/SysV/COFF `ar`, Wasm, ESP32), DWARF v4
 debug info, Apple ad-hoc signing, and build driver
-(`dunder build`/`run`/`test`/`check`/`fmt`/`lsp`/`install`/`upgrade`/`explain`).
+(`dunder build`/`run`/`test`/`build-tests`/`check`/`install`/`init`/`fmt`/`clean`/`update`/`upgrade`/`lsp`/`shim`/`explain`/`help`, plus registry commands `add`/`pack`/`publish`/`yank`/`login`/`search`/`store`).
 All native targets support executable builds as well as C-ABI static libraries
 (`--staticlib`) and shared libraries (`--dylib`) exporting `@export` functions.
 A regular Dunder build never invokes LLVM, GCC, an external assembler, linker,
@@ -307,9 +308,11 @@ including O(1) compiler identity via Mach-O `LC_UUID` / Linux
 `NT_GNU_BUILD_ID` and O(1) `kind == 5` native-library stamps) to reuse
 previously built binaries.
 [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) also implements
-per-function caching via `ssa_driver`'s `cache_dir` API (verified in the unit
-tests), whereas the CLI in `driver.ddr` currently passes an empty `cache_dir`
-so `--incremental` instead performs a full build without a build receipt.
+content-hashed per-function caching via `ssa_driver` and is wired into CLI
+`--incremental` in [`driver.ddr`](../selfhost/driver/driver.ddr) (falling back
+to a full build for unsupported configurations such as `-g`, `--symbols`,
+`--verify-ssa`, `--fuzz-cov`, `--runtime-profile`, `--app`, library outputs,
+custom link configs, Wasm, ESP32, or Android).
 [Usage and cache contract](incremental.md).
 
 ## Rebuilding

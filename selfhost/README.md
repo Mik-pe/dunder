@@ -46,7 +46,10 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
    instruction selector ([`arm64_isel.ddr`](backend/arm64_isel.ddr),
    [`x86_isel.ddr`](backend/x86_isel.ddr), [`wasm_isel.ddr`](backend/wasm_isel.ddr))
    and stateless encoders ([`arm64_enc.ddr`](backend/arm64_enc.ddr),
-   [`x86_enc.ddr`](backend/x86_enc.ddr), [`wasm_bytes.ddr`](backend/wasm_bytes.ddr))
+   [`x86_enc.ddr`](backend/x86_enc.ddr), [`wasm_bytes.ddr`](backend/wasm_bytes.ddr),
+   [`xtensa_enc.ddr`](backend/xtensa_enc.ddr)), target vector/firmware passes
+   ([`arm64_neon.ddr`](backend/arm64_neon.ddr), [`x86_sse.ddr`](backend/x86_sse.ddr),
+   [`esp_image.ddr`](backend/esp_image.ddr)), and [`xtensa_isel.ddr`](backend/xtensa_isel.ddr)
    into [`object_module.ddr`](backend/object_module.ddr) and the format emitters
    ([`macho.ddr`](backend/macho.ddr), [`elf.ddr`](backend/elf.ddr),
    [`pe.ddr`](backend/pe.ddr), [`archive.ddr`](backend/archive.ddr),
@@ -56,10 +59,15 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
    architecture and exports, inject auto-RPATHs, and stage local libraries beside
    the output (or inside `.app` bundles via [`bundle.ddr`](driver/bundle.ddr)).
    The driver publishes the executable or library only after a successful build.
-   [`ssa_fragments.ddr`](backend/ssa_fragments.ddr) provides
-   per-function caching via the `ssa_driver` API (CLI `--incremental` still passes
-   `""` as `cache_dir` in [`driver.ddr`](driver/driver.ddr) and instead uses
-   the [build receipt](../docs/incremental.md)).
+   [`ssa_fragments.ddr`](backend/ssa_fragments.ddr) provides content-hashed
+   per-function caching via `ssa_driver` and is wired into CLI `--incremental`
+   in [`driver.ddr`](driver/driver.ddr) (keyed with the compiler binary identity
+   from [`build_receipt.ddr`](driver/build_receipt.ddr), falling back to a full
+   build for unsupported configurations such as `-g`, `--symbols`, `--verify-ssa`,
+   `--fuzz-cov`, `--runtime-profile`, `--app`, library outputs, custom link
+   configs, Wasm, ESP32, or Android). Unchanged project builds without
+   `--incremental` reuse the verified whole-build
+   [build receipt](../docs/incremental.md).
 
 ## Tasks in the compiler
 

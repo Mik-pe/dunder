@@ -61,12 +61,7 @@ directory. First, the return value in a private function with one caller is
 changed. Next, a small private function that can be inlined into 50 callers is
 changed. Each round uses new return values. A modified struct layout is
 compared byte-for-byte with a clean build of the same sources. Locked
-dependency sources may remain in Dunder's Git directory. *(Unchanged project
-builds reuse the verified receipt in `build_receipt.ddr` — including O(1)
-compiler-identity and native-library stamps — while `private-edit` and
-`private-inline-edit` run the full parallel pipeline with shared linear-scan
-register allocation and NEON/SSE2/AVX2 auto-vectorization until the
-per-function fragment cache in `ssa_fragments.ddr` is wired into the CLI.)*
+dependency sources may remain in Dunder's Git directory. *(Unchanged project builds reuse the verified receipt in `build_receipt.ddr` — including O(1) compiler-identity and native-library stamps — while CLI `--incremental` routes eligible native builds through the content-hashed per-function fragment cache in `ssa_fragments.ddr`, and clean `private-edit` / `private-inline-edit` runs exercise the full parallel pipeline with shared linear-scan register allocation and NEON/SSE2/AVX2 auto-vectorization.)*
 
 ## What it means to compete with C and C++
 

@@ -1,11 +1,14 @@
 # Isolated tasks
 
 `task scope`, `.spawn`, and `.join()` use OS threads (`pthread_create` /
-`pthread_join`). On ARM64/macOS (`libc`, with an 8 MiB stack per worker thread),
-ARM64/Linux (`libpthread`), and x86-64/Linux (`libpthread`), a new thread is
-created per `.spawn(...)` call. Multithreaded `task scope` code generation for
-`x86_64-windows` is not yet wired into the backend (`!ctx.is_win64`). Reachable
-task operations on the Wasm targets (`wasm32`, `wasm32-wasi`) are rejected before
+`pthread_join` on POSIX; `CreateThread` / `WaitForSingleObject` on
+`x86_64-windows`). On ARM64/macOS (`libc`, with an 8 MiB stack per worker
+thread) and ARM64/Linux (`libpthread`), workers are served by a persistent
+thread pool (`__dunder_rt_task_spawn` / `__dunder_rt_task_wait`). On
+x86-64/Linux (`libpthread`) and x86-64/Windows (`CreateThread`), a new thread is
+created per `.spawn(...)` call (native Windows runtime verification of the
+Win64 codegen is tracked in [Next steps](next-steps.md)). Reachable task
+operations on the Wasm targets (`wasm32`, `wasm32-wasi`) are rejected before
 code emission, and `--runtime-profile` rejects any compiled function body that
 contains `task scope`.
 
@@ -31,8 +34,9 @@ The program prints `6` and `30`. If the capacity is omitted in
 value `4` is used; with an explicit parameter, a positive `i32` value is given as
 `task scope jobs(N)` (values below `1` trigger trap `112`). The capacity sizes
 the scope's workspace slots (`clamp(N, 1, 16)`), while each `.spawn(...)`
-allocates its own `TaskNode` and starts a worker thread that is later joined by
-`.join()` or when the scope closes (`TaskScopeJoin`). A standalone expression
+allocates its own `TaskNode` and dispatches work to a worker thread (via the
+persistent worker pool on ARM64, or a spawned OS thread on x86-64) that is later
+awaited by `.join()` or when the scope closes (`TaskScopeJoin`). A standalone expression
 statement call `jobs.spawn(worker, arg)` (or `jobs.spawn(worker)`) where
 `worker` returns `()` runs without a result handle and is awaited at
 `TaskScopeJoin`. `jobs.wait_any(&tasks)` takes a `[]Task<T>` (or a borrow of it)
@@ -307,7 +311,7 @@ and `--profile-compiler` run single-threaded without worker threads.
 4. **Parallel MIR2 checking ([`mir_check.ddr`](../selfhost/mir2/mir_check.ddr)):**
    Runs `mir_build`, definite initialization, `mir_borrowck`, `mir_escape`, and drop elaboration in parallel per function.
 5. **Parallel SSA lowering and optimization ([`ssa_lower.ddr`](../selfhost/ssa/ssa_lower.ddr), [`ssa_opt.ddr`](../selfhost/ssa/ssa_opt.ddr), [`ssa_driver.ddr`](../selfhost/backend/ssa_driver.ddr)):**
-   Lowers and optimizes reachable SSA functions in parallel (including fused lower+fold+Mem2Reg) and supports per-function caching via `ssa_fragments.ddr` when `cache_dir` is supplied in the `ssa_driver` API (CLI `driver.ddr` currently passes `""`).
+   Lowers and optimizes reachable SSA functions in parallel (including fused lower+fold+Mem2Reg) and reuses cached per-function fragments via `ssa_fragments.ddr` when `--incremental` is passed on eligible native builds.
 6. **Parallel native code generation ([`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr), [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr)):**
    Generates target machine code in parallel per function before linking objects in deterministic order.
 7. **Parallel Mach-O page hashing ([`sign_macho.ddr`](../selfhost/tasks/sign_macho.ddr)):**
