@@ -1,8 +1,13 @@
 # How We Measure Dunder
 
-The target for the default profile is at least 100,000 source lines per second
-on a clean build and competitive runtime performance with safety checks enabled.
-Use the same compiler revision and profile for both measurements.
+The target for the default profile is at least **1,000,000 source lines per
+second (1M LOC/s)** on a clean build and competitive runtime performance with
+safety checks enabled. Because Dunder is self-hosted, code generation quality
+and compile speed reinforce each other: tighter machine code, denser allocator
+classes, and lower runtime overhead directly accelerate the compiler itself,
+while disciplined pass engineering avoids paying compile-time cost for dead or
+redundant IR work. Use the same compiler revision and profile for both
+measurements.
 [Benchmark tools](../benchmarks/README.md) · [Incremental compilation](incremental.md) · [Code generation and SSA optimization](optimization.md)
 
 ## From command to finished ARM64 binary
@@ -21,7 +26,7 @@ scaling with parallelism is visible.
 
 | Workload | Measurement and initial target |
 | --- | --- |
-| Clean optimized build | Empty Dunder cache and empty output directory per trial. The OS file cache may be warm and is labeled as such. On a corpus of at least 100,000 source lines, even the p95 build time must achieve at least 100,000 lines/s. An exact 100,000-line corpus therefore has a budget of 1.0 s. |
+| Clean optimized build | Empty Dunder cache and empty output directory per trial. The OS file cache may be warm and is labeled as such. On a corpus of at least 100,000 source lines, even the p95 build time must achieve at least 1,000,000 lines/s (0.1 s per 100,000 source lines, or 1.0 s for a 1,000,000-line corpus). |
 | First run after reboot | Report separately. This also captures cold disk I/O. |
 | Build with no changes | Measure latency in milliseconds from a fresh process. Suggested interactive target is p95 ≤ 50 ms on the reference corpus. |
 | A private function body changes | Measure end-to-end to a new executable, including relinking and signing. Suggested target is p95 ≤ 100 ms on the same corpus. |
