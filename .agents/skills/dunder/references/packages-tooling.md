@@ -1,4 +1,4 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.7.1)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.7.2)
 
 ## Project manifest (`dunder.toml`)
 
@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.7.1", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.7.2", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`

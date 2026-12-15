@@ -1344,6 +1344,58 @@ pub fn pass_mem2reg_with_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc
     pass_mem2reg_with_scratch_ex(&types, &mut f, &mut msc, true)
 }
 
+fn fold_const_branches_stage_a(f: &mut ssa.SsaFunc) -> bool {
+    mut changed := false
+    tlen := f.terms.len
+    vlen := f.vals.len
+    ilen := f.insts.len
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= tlen || f.terms[tid].kind != .Branch { continue }
+        mut cv := f.terms[tid].cond_val
+        mut neg := false
+        mut resolved := false
+        mut cval: i64 = 0
+        for _ in 0..4 {
+            if cv < 0 || cv >= vlen { break }
+            di := f.vals[cv].def_inst
+            if di < 0 || di >= ilen { break }
+            dins := &f.insts[di]
+            if dins.kind == .ConstInt {
+                cval = ssa.inst_imm(dins)
+                resolved = true
+                break
+            }
+            if dins.kind == .Copy {
+                cv = dins.op_a
+                continue
+            }
+            if dins.kind == .Unary && dins.aux == hb.UNOP_NOT {
+                neg = !neg
+                cv = dins.op_a
+                continue
+            }
+            break
+        }
+        if !resolved { continue }
+        take_then := if neg { cval == 0 } else { cval != 0 }
+        f.terms[tid].kind = .Goto
+        f.terms[tid].cond_val = -1
+        if !take_then {
+            f.terms[tid].target_a = f.terms[tid].target_b
+            f.terms[tid].arg_start = f.terms[tid].arg2_start
+            f.terms[tid].arg_len = f.terms[tid].arg2_len
+        }
+        f.terms[tid].target_b = -1
+        f.terms[tid].arg2_start = 0
+        f.terms[tid].arg2_len = 0
+        f.preds_dirty = true
+        f.reachable_clean = false
+        changed = true
+    }
+    changed
+}
+
 pub fn pass_mem2reg_with_scratch_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, check_size_align: bool) -> bool {
     msc.promoted_addr_slot = false
     n_slots := f.slots.len
@@ -1351,12 +1403,12 @@ pub fn pass_mem2reg_with_scratch_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaF
     if check_size_align {
         _ := fold_size_align_intrinsics(&types, &mut f)
     }
-    if n_slots == 0 { return false }
-
-    // Prune unreachable blocks first so dead blocks cannot hold stale SlotAddrs of promoted slots!
-    if !f.reachable_clean {
+    folded_br := fold_const_branches_stage_a(&mut f)
+    if folded_br || !f.reachable_clean {
         _ := remove_unreachable_blocks_scratch(&mut f, &mut msc.unreach_reach, &mut msc.unreach_q, &mut msc.unreach_bb_map)
+        if folded_br { ssa.ensure_preds(&mut f) }
     }
+    if n_slots == 0 { return folded_br }
 
     // Step 1: Identify strictly promotable slots (verify EVERY use of SlotAddr(slot)!)
     cap_cnt := if f.is_closure_body && f.sig_ty >= 0 && f.sig_ty < types.entries.len { types.entries[f.sig_ty].count } else { 0 }
@@ -1555,10 +1607,14 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
         }
     }
 
-    // 2. Clone const_strs from callee into caller
+    // 2. Clone const_strs and const_vecs from callee into caller
     mut str_map: []i32 = []
     for si in 0..callee.const_strs.len {
         str_map.push(ssa.add_const_str(&mut caller, callee.const_strs[si]))
+    }
+    mut vec_map: []i32 = []
+    for vi in 0..callee.const_vecs_lo.len {
+        vec_map.push(ssa.add_const_vec(&mut caller, callee.const_vecs_lo[vi], callee.const_vecs_hi[vi]))
     }
 
     // 3. Create cloned blocks for callee + merge_bb for Return values
@@ -1632,6 +1688,12 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
             old_sidx := ssa.inst_str_idx(&old_ins)
             if old_sidx >= 0 && old_sidx < str_map.len {
                 ssa.set_inst_str_idx(&mut ni, str_map[old_sidx])
+            }
+            if ni.kind == .ConstBlob && ni.aux == 4 {
+                old_vid := i32(ssa.inst_imm(&old_ins))
+                if old_vid >= 0 && old_vid < vec_map.len {
+                    ssa.set_inst_imm(&mut ni, i64(vec_map[old_vid]))
+                }
             }
             if ni.kind == .SlotAddr && ni.aux >= 0 && ni.aux < slot_map.len {
                 ni.aux = slot_map[ni.aux]
@@ -1780,7 +1842,7 @@ fn measure_inline_func_metrics(f: &ssa.SsaFunc, fn_id_to_idx: &[]i32, nf: i32,
     m.block_count = nb
     hint := f.inline_hint
     max_measure_bb := if hint == hb.INLINE_ALWAYS { 256 }
-    else if hint == hb.INLINE_HINT { 96 }
+    else if hint == hb.INLINE_HINT { 160 }
     else { 48 }
     need_measure := !f.is_extern && !f.is_closure_body && hint != hb.INLINE_NEVER && nb > 0 && nb <= max_measure_bb
     mut ic := 0
@@ -1791,7 +1853,13 @@ fn measure_inline_func_metrics(f: &ssa.SsaFunc, fn_id_to_idx: &[]i32, nf: i32,
     mut has_cd := false
     map_len := fn_id_to_idx.len
     for bb in 0..nb {
-        if need_measure { ic += f.blocks[bb].inst_len }
+        if need_measure {
+            bs0 := f.blocks[bb].inst_start
+            bn0 := f.blocks[bb].inst_len
+            for bi in 0..bn0 {
+                if f.insts[f.block_insts[bs0 + bi]].kind != .Nop { ic += 1 }
+            }
+        }
         tid := f.blocks[bb].term_id
         if tid >= 0 {
             tm := &f.terms[tid]
@@ -1907,7 +1975,7 @@ fn is_potential_inline_callee(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, m: &F
         return m.inst_count <= 280 && m.cfg_block_count <= 48 && m.live_inst_count <= 320 && f.blocks.len <= 256
     }
     if hint == hb.INLINE_HINT {
-        return m.inst_count <= 96 && m.cfg_block_count <= 20 && m.live_inst_count <= 128 && f.blocks.len <= 96
+        return m.inst_count <= 160 && m.cfg_block_count <= 28 && m.live_inst_count <= 192 && f.blocks.len <= 160
     }
     is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && m.live_inst_count <= 24 && f.blocks.len <= 12
     is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && m.live_inst_count <= 44 && f.blocks.len <= 24
@@ -1975,9 +2043,9 @@ fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_addr
                                     eligible = m.inst_count <= 280 && m.cfg_block_count <= 48 &&
                                         live_ic <= 320 && live_bc <= 256 && cur_depth < 6
                                 } else if hint == hb.INLINE_HINT {
-                                    eligible = m.inst_count <= 96 && m.cfg_block_count <= 20 &&
-                                        live_ic <= 128 && live_bc <= 96 &&
-                                        caller_ic < 6000 && caller_bc < 1024 && inlines_here < 128 && cur_depth < 4
+                                    eligible = m.inst_count <= 160 && m.cfg_block_count <= 28 &&
+                                        live_ic <= 192 && live_bc <= 160 &&
+                                        caller_ic < 8000 && caller_bc < 1280 && inlines_here < 128 && cur_depth < 4
                                 } else if inlines_here < 256 && caller_ic < 24000 && caller_bc < 2048 {
                                     is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && live_ic <= 24 && live_bc <= 12
                                     is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && live_ic <= 44 && live_bc <= 24
@@ -3366,7 +3434,7 @@ fn gvn_insert_or_cse(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, ctx: &mut 
             epoch = ctx.container_epoch
         }
     } else if ck == .ConstBlob {
-        if caux != 0 && caux != 3 { return false }
+        if caux != 0 && caux != 3 && caux != 4 { return false }
     } else if ck == .Binary {
         if cty >= 21 && cty < types.entries.len && types.entries[cty].kind == .String {
             return false
@@ -6355,7 +6423,7 @@ fn pass_check_elision_with_dom_scratch(types: &ht.SealedTypeTable, f: &mut ssa.S
                 ctx.non_neg[ins.res] = true
             } else if ik == .Binary && ins.res >= 0 && ssa.is_int_ty(&types, f.vals[ins.res].ty) &&
                 (ins.aux == hb.BINOP_ADD || ins.aux == hb.BINOP_MAX || ins.aux == hb.BINOP_MIN ||
-                 ins.aux == hb.BINOP_ASHR || ins.aux == hb.BINOP_MOD || ins.aux == hb.BINOP_DIV) {
+                    ins.aux == hb.BINOP_ASHR || ins.aux == hb.BINOP_MOD || ins.aux == hb.BINOP_DIV) {
                 if ins.aux == hb.BINOP_ADD {
                     if !ctx.non_neg[ins.res] || !ctx.pos[ins.res] {
                         ctx.cand_adds.push(iid)
@@ -9609,6 +9677,477 @@ fn scalar_mem_may_alias(f: &ssa.SsaFunc, types: &ht.SealedTypeTable,
     true
 }
 
+fn cvp_resolve_slot_off(f: &ssa.SsaFunc, v_in: i32, base_off: i64) -> (i32, i64) {
+    mut cur := v_in
+    mut off := base_off
+    for _ in 0..8 {
+        if cur < 0 || cur >= f.vals.len { return (-1, 0) }
+        di := f.vals[cur].def_inst
+        if di < 0 || di >= f.insts.len { return (-1, 0) }
+        ins := &f.insts[di]
+        ik := ins.kind
+        if ik == .SlotAddr {
+            return (ins.aux, off + ssa.inst_imm(ins))
+        }
+        if ik == .FieldAddr {
+            off += ssa.inst_imm(ins)
+            cur = ins.op_a
+            continue
+        }
+        if ik == .IndexAddr {
+            if ins.op_b < 0 || ins.op_b >= f.vals.len { return (-1, 0) }
+            bdi := f.vals[ins.op_b].def_inst
+            if bdi < 0 || bdi >= f.insts.len || f.insts[bdi].kind != .ConstInt { return (-1, 0) }
+            idx := ssa.inst_imm(&f.insts[bdi])
+            if idx < 0 || idx > 16 { return (-1, 0) }
+            off += idx * ssa.inst_imm(ins)
+            cur = ins.op_a
+            continue
+        }
+        if ik == .Copy {
+            cur = ins.op_a
+            continue
+        }
+        if ik == .Cast {
+            // Pointer-to-pointer cast preserves slot address
+            cur = ins.op_a
+            continue
+        }
+        return (-1, 0)
+    }
+    (-1, 0)
+}
+
+fn cvp_resolve_const_bits(f: &ssa.SsaFunc, types: &ht.SealedTypeTable, v_in: i32, st_ty: i32) -> (bool, i64, i32) {
+    if st_ty < 0 || st_ty >= types.entries.len { return (false, 0, 0) }
+    sz := types.entries[st_ty].size
+    if sz != 1 && sz != 2 && sz != 4 && sz != 8 { return (false, 0, 0) }
+    mut cur := v_in
+    for _ in 0..4 {
+        if cur < 0 || cur >= f.vals.len { return (false, 0, 0) }
+        di := f.vals[cur].def_inst
+        if di < 0 || di >= f.insts.len { return (false, 0, 0) }
+        ins := &f.insts[di]
+        ik := ins.kind
+        if ik == .ConstInt || ik == .ConstFloat {
+            return (true, ssa.inst_imm(ins), sz)
+        }
+        if ik == .Copy {
+            cur = ins.op_a
+            continue
+        }
+        if ik == .Cast {
+            src_v := ins.op_a
+            if src_v < 0 || src_v >= f.vals.len { return (false, 0, 0) }
+            sdi := f.vals[src_v].def_inst
+            if sdi < 0 || sdi >= f.insts.len || f.insts[sdi].kind != .ConstInt { return (false, 0, 0) }
+            src_ty := f.vals[src_v].ty
+            dst_ty := ins.ty
+            if !ssa.is_int_ty(&types, src_ty) || !ssa.is_int_ty(&types, dst_ty) { return (false, 0, 0) }
+            cv := ssa.inst_imm(&f.insts[sdi])
+            d_u := ssa.is_unsigned_int_ty(&types, dst_ty)
+            d_sz := types.entries[dst_ty].size
+            s_u := ssa.is_unsigned_int_ty(&types, src_ty)
+            mut fits := false
+            if d_sz == 1 {
+                fits = if d_u { cv >= 0 && cv <= 255 } else { cv >= -128 && cv <= 127 }
+            } else if d_sz == 2 {
+                fits = if d_u { cv >= 0 && cv <= 65535 } else { cv >= -32768 && cv <= 32767 }
+            } else if d_sz == 4 {
+                fits = if d_u { cv >= 0 && cv <= 4294967295 } else { cv >= -2147483648 && cv <= 2147483647 }
+            } else if d_sz == 8 {
+                fits = if d_u { s_u || cv >= 0 } else { !s_u || cv >= 0 }
+            }
+            if fits { return (true, cv, sz) }
+            return (false, 0, 0)
+        }
+        return (false, 0, 0)
+    }
+    (false, 0, 0)
+}
+
+fn cvp_cleanup_dead_slots(f: &mut ssa.SsaFunc, touched: &[]bool) {
+    ns := f.slots.len
+    nv := f.vals.len
+    mut val_slot: []i32 = []
+    val_slot.reserve(nv)
+    for _ in 0..nv { val_slot.push(-1) }
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            ins := &f.insts[f.block_insts[is0 + i]]
+            ik := ins.kind
+            if ik == .SlotAddr && ins.res >= 0 && ins.res < nv {
+                val_slot[ins.res] = ins.aux
+            } else if (ik == .FieldAddr || ik == .IndexAddr || ik == .Copy) &&
+                ins.res >= 0 && ins.res < nv && ins.op_a >= 0 && ins.op_a < nv {
+                val_slot[ins.res] = val_slot[ins.op_a]
+            }
+        }
+    }
+    mut val_used: []bool = []
+    val_used.reserve(nv)
+    for _ in 0..nv { val_used.push(false) }
+    mut alive: []bool = []
+    alive.reserve(ns)
+    for _ in 0..ns { alive.push(false) }
+
+    for _ in 0..5 {
+        for v in 0..nv { val_used[v] = false }
+        for bb in 0..f.blocks.len {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                ins := &f.insts[f.block_insts[is0 + i]]
+                ik := ins.kind
+                if ik == .Nop { continue }
+                if ins.op_a >= 0 && ins.op_a < nv { val_used[ins.op_a] = true }
+                if ins.op_b >= 0 && ins.op_b < nv { val_used[ins.op_b] = true }
+                oc := ssa.inst_op_c(&f, ins)
+                if oc >= 0 && oc < nv { val_used[oc] = true }
+                if ik == .ClosureMake {
+                    as0 := ssa.inst_arg_start(ins)
+                    al0 := ssa.inst_arg_len(ins)
+                    for ai in 0..al0 {
+                        av := f.val_args[as0 + ai]
+                        if av >= 0 && av < nv { val_used[av] = true }
+                    }
+                }
+            }
+            tid := f.blocks[bb].term_id
+            if tid >= 0 {
+                tm := &f.terms[tid]
+                if tm.cond_val >= 0 && tm.cond_val < nv { val_used[tm.cond_val] = true }
+                if tm.env_val >= 0 && tm.env_val < nv { val_used[tm.env_val] = true }
+                for ai in 0..tm.arg_len {
+                    av := f.val_args[tm.arg_start + ai]
+                    if av >= 0 && av < nv { val_used[av] = true }
+                }
+                for ai in 0..tm.arg2_len {
+                    av := f.val_args[tm.arg2_start + ai]
+                    if av >= 0 && av < nv { val_used[av] = true }
+                }
+                for ci in 0..tm.case_len {
+                    cs := f.switch_arg_starts[tm.case_start + ci]
+                    cl := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..cl {
+                        av := f.val_args[cs + ai]
+                        if av >= 0 && av < nv { val_used[av] = true }
+                    }
+                }
+            }
+        }
+        mut killed_any := false
+        // Kill unused Load/Copy reading from touched slots so their source slots can become write-only
+        for bb in 0..f.blocks.len {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                iid := f.block_insts[is0 + i]
+                ik := f.insts[iid].kind
+                if (ik == .Load || ik == .Copy) && f.insts[iid].res >= 0 && f.insts[iid].res < nv &&
+                    !val_used[f.insts[iid].res] {
+                    if ik == .Copy {
+                        f.insts[iid].kind = .Nop
+                        killed_any = true
+                    } else {
+                        oa := f.insts[iid].op_a
+                        sa := if oa >= 0 && oa < nv { val_slot[oa] } else { -1 }
+                        if sa >= 0 && sa < ns && touched[sa] {
+                            f.insts[iid].kind = .Nop
+                            killed_any = true
+                        }
+                    }
+                }
+            }
+        }
+        for s in 0..ns { alive[s] = f.slots[s].dead || f.slots[s].is_sret || f.slots[s].is_param || !touched[s] }
+        for bb in 0..f.blocks.len {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                ins := &f.insts[f.block_insts[is0 + i]]
+                ik := ins.kind
+                if ik == .Nop || ik == .SlotAddr || ik == .FieldAddr || ik == .IndexAddr || ik == .Copy { continue }
+                if ik == .Store {
+                    if ins.op_b >= 0 && ins.op_b < nv {
+                        sb := val_slot[ins.op_b]
+                        if sb >= 0 && sb < ns { alive[sb] = true }
+                    }
+                    continue
+                }
+                if ik == .MemZero { continue }
+                if ik == .MemCopy {
+                    if ins.op_b >= 0 && ins.op_b < nv {
+                        sb := val_slot[ins.op_b]
+                        if sb >= 0 && sb < ns { alive[sb] = true }
+                    }
+                    continue
+                }
+                if ins.op_a >= 0 && ins.op_a < nv {
+                    sa := val_slot[ins.op_a]
+                    if sa >= 0 && sa < ns { alive[sa] = true }
+                }
+                if ins.op_b >= 0 && ins.op_b < nv {
+                    sb := val_slot[ins.op_b]
+                    if sb >= 0 && sb < ns { alive[sb] = true }
+                }
+                oc := ssa.inst_op_c(&f, ins)
+                if oc >= 0 && oc < nv {
+                    sc := val_slot[oc]
+                    if sc >= 0 && sc < ns { alive[sc] = true }
+                }
+                if ik == .ClosureMake {
+                    as0 := ssa.inst_arg_start(ins)
+                    al0 := ssa.inst_arg_len(ins)
+                    for ai in 0..al0 {
+                        av := f.val_args[as0 + ai]
+                        if av >= 0 && av < nv {
+                            sa := val_slot[av]
+                            if sa >= 0 && sa < ns { alive[sa] = true }
+                        }
+                    }
+                }
+            }
+            tid := f.blocks[bb].term_id
+            if tid >= 0 {
+                tm := &f.terms[tid]
+                if tm.cond_val >= 0 && tm.cond_val < nv {
+                    sc := val_slot[tm.cond_val]
+                    if sc >= 0 && sc < ns { alive[sc] = true }
+                }
+                if tm.env_val >= 0 && tm.env_val < nv {
+                    se := val_slot[tm.env_val]
+                    if se >= 0 && se < ns { alive[se] = true }
+                }
+                for ai in 0..tm.arg_len {
+                    av := f.val_args[tm.arg_start + ai]
+                    if av >= 0 && av < nv {
+                        sa := val_slot[av]
+                        if sa >= 0 && sa < ns { alive[sa] = true }
+                    }
+                }
+                for ai in 0..tm.arg2_len {
+                    av := f.val_args[tm.arg2_start + ai]
+                    if av >= 0 && av < nv {
+                        sa := val_slot[av]
+                        if sa >= 0 && sa < ns { alive[sa] = true }
+                    }
+                }
+                for ci in 0..tm.case_len {
+                    cs := f.switch_arg_starts[tm.case_start + ci]
+                    cl := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..cl {
+                        av := f.val_args[cs + ai]
+                        if av >= 0 && av < nv {
+                            sa := val_slot[av]
+                            if sa >= 0 && sa < ns { alive[sa] = true }
+                        }
+                    }
+                }
+            }
+        }
+        for bb in 0..f.blocks.len {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                iid := f.block_insts[is0 + i]
+                ik := f.insts[iid].kind
+                if ik == .Store || ik == .MemCopy || ik == .MemZero {
+                    oa := f.insts[iid].op_a
+                    if oa >= 0 && oa < nv {
+                        sa := val_slot[oa]
+                        if sa >= 0 && sa < ns && !alive[sa] {
+                            f.insts[iid].kind = .Nop
+                            killed_any = true
+                        }
+                    }
+                } else if ik == .SlotAddr || ik == .FieldAddr || ik == .IndexAddr || ik == .Copy {
+                    res := f.insts[iid].res
+                    if res >= 0 && res < nv {
+                        sr := val_slot[res]
+                        if sr >= 0 && sr < ns && !alive[sr] {
+                            f.insts[iid].kind = .Nop
+                            killed_any = true
+                        }
+                    }
+                }
+            }
+        }
+        for s in 0..ns {
+            if !alive[s] {
+                f.slots[s].dead = true
+                killed_any = true
+            }
+        }
+        if !killed_any { break }
+    }
+}
+
+fn pass_const_vec_pool(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    ns := f.slots.len
+    if ns == 0 || f.blocks.len == 0 { return false }
+    mut n_cand := 0
+    for s in 0..ns {
+        if !f.slots[s].dead && !f.slots[s].is_sret && f.slots[s].size == 16 {
+            n_cand += 1
+        }
+    }
+    if n_cand == 0 { return false }
+    mut has_vec_ld := false
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            ins := &f.insts[f.block_insts[is0 + i]]
+            if ins.kind == .Load && ins.res >= 0 && ht.is_simd128_ty(&types, ins.ty) {
+                has_vec_ld = true
+                break
+            }
+        }
+        if has_vec_ld { break }
+    }
+    if !has_vec_ld { return false }
+
+    mut slot_idx: []i32 = []
+    slot_idx.reserve(ns)
+    mut touched: []bool = []
+    touched.reserve(ns)
+    mut ci := 0
+    for s in 0..ns {
+        touched.push(false)
+        if !f.slots[s].dead && !f.slots[s].is_sret && f.slots[s].size == 16 {
+            slot_idx.push(ci)
+            ci += 1
+        } else {
+            slot_idx.push(-1)
+        }
+    }
+    mut masks: []i32 = []
+    masks.reserve(n_cand)
+    for _ in 0..n_cand { masks.push(0) }
+    mut bytes: []u8 = []
+    bytes.reserve(n_cand * 16)
+    for _ in 0..(n_cand * 16) { bytes.push(u8(0)) }
+
+    nv := f.vals.len
+    mut val_c16: []i32 = []
+    val_c16.reserve(nv)
+    for _ in 0..nv { val_c16.push(-1) }
+    mut val_c16_bytes: []u8 = []
+
+    mut any_changed := false
+    for bb in 0..f.blocks.len {
+        for k in 0..n_cand { masks[k] = 0 }
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            iid := f.block_insts[is0 + i]
+            ik := f.insts[iid].kind
+            if ik == .Copy {
+                oa := f.insts[iid].op_a
+                res := f.insts[iid].res
+                if res >= 0 && res < nv && oa >= 0 && oa < nv && val_c16[oa] >= 0 {
+                    val_c16[res] = val_c16[oa]
+                }
+            } else if ik == .Store {
+                (sl, off) := cvp_resolve_slot_off(&f, f.insts[iid].op_a, ssa.inst_imm(&f.insts[iid]))
+                if sl >= 0 && sl < ns && slot_idx[sl] >= 0 {
+                    idx := slot_idx[sl]
+                    ob := f.insts[iid].op_b
+                    sty := f.insts[iid].ty
+                    if off == 0 && sty >= 0 && sty < types.entries.len && types.entries[sty].size == 16 &&
+                        ob >= 0 && ob < nv && val_c16[ob] >= 0 {
+                        cbase := val_c16[ob] * 16
+                        for bi in 0..16 { bytes[idx * 16 + bi] = val_c16_bytes[cbase + bi] }
+                        masks[idx] = 65535
+                    } else {
+                        (ok_c, bits, sz) := cvp_resolve_const_bits(&f, &types, ob, sty)
+                        if ok_c && off >= 0 && off + i64(sz) <= 16 {
+                            base := idx * 16 + i32(off)
+                            for bi in 0..sz {
+                                bytes[base + bi] = u8(bits.shr(bi * 8).bit_and(255))
+                            }
+                            wmask := (1.shl(sz) - 1).shl(i32(off))
+                            masks[idx] = masks[idx].bit_or(wmask)
+                        } else {
+                            masks[idx] = 0
+                        }
+                    }
+                } else {
+                    for k in 0..n_cand { masks[k] = 0 }
+                }
+            } else if ik == .MemZero {
+                (sl, off) := cvp_resolve_slot_off(&f, f.insts[iid].op_a, 0)
+                sz := ssa.inst_imm(&f.insts[iid])
+                if sl >= 0 && sl < ns && slot_idx[sl] >= 0 && off >= 0 && sz > 0 && off + sz <= 16 {
+                    idx := slot_idx[sl]
+                    base := idx * 16 + i32(off)
+                    for bi in 0..i32(sz) { bytes[base + bi] = u8(0) }
+                    wmask := (1.shl(i32(sz)) - 1).shl(i32(off))
+                    masks[idx] = masks[idx].bit_or(wmask)
+                } else {
+                    for k in 0..n_cand { masks[k] = 0 }
+                }
+            } else if ik == .MemCopy {
+                (dsl, doff) := cvp_resolve_slot_off(&f, f.insts[iid].op_a, 0)
+                (ssl, soff) := cvp_resolve_slot_off(&f, f.insts[iid].op_b, 0)
+                sz := ssa.inst_imm(&f.insts[iid])
+                if dsl >= 0 && dsl < ns && slot_idx[dsl] >= 0 {
+                    didx := slot_idx[dsl]
+                    if ssl >= 0 && ssl < ns && slot_idx[ssl] >= 0 && doff == 0 && soff == 0 && sz == 16 && masks[slot_idx[ssl]] == 65535 {
+                        sidx := slot_idx[ssl]
+                        for bi in 0..16 { bytes[didx * 16 + bi] = bytes[sidx * 16 + bi] }
+                        masks[didx] = 65535
+                        touched[ssl] = true
+                    } else {
+                        masks[didx] = 0
+                    }
+                } else {
+                    for k in 0..n_cand { masks[k] = 0 }
+                }
+            } else if ik == .Load {
+                lty := f.insts[iid].ty
+                lres := f.insts[iid].res
+                if lres >= 0 && lty >= 0 && lty < types.entries.len && types.entries[lty].size == 16 {
+                    (sl, off) := cvp_resolve_slot_off(&f, f.insts[iid].op_a, ssa.inst_imm(&f.insts[iid]))
+                    if sl >= 0 && sl < ns && slot_idx[sl] >= 0 && off == 0 && masks[slot_idx[sl]] == 65535 {
+                        base := slot_idx[sl] * 16
+                        if lres < nv {
+                            cid := val_c16_bytes.len / 16
+                            for bi in 0..16 { val_c16_bytes.push(bytes[base + bi]) }
+                            val_c16[lres] = cid
+                        }
+                        touched[sl] = true
+                        if ht.is_simd128_ty(&types, lty) {
+                            mut lo: i64 = 0
+                            mut hi: i64 = 0
+                            for bi in 0..8 {
+                                lo = lo.bit_or(i64(bytes[base + bi]).shl(bi * 8))
+                                hi = hi.bit_or(i64(bytes[base + 8 + bi]).shl(bi * 8))
+                            }
+                            vid := ssa.add_const_vec(&mut f, lo, hi)
+                            f.insts[iid].kind = .ConstBlob
+                            f.insts[iid].op_a = -1
+                            f.insts[iid].op_b = -1
+                            f.insts[iid].aux = 4
+                            ssa.set_inst_imm(&mut f.insts[iid], i64(vid))
+                            any_changed = true
+                        }
+                    }
+                }
+            } else if ik == .SetDiscriminant {
+                for k in 0..n_cand { masks[k] = 0 }
+            }
+        }
+    }
+    if any_changed {
+        cvp_cleanup_dead_slots(&mut f, &touched)
+    }
+    any_changed
+}
+
 fn pass_licm_with_dom_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, dom: &ssa.DomTree, lsc: &mut LicmScratch) -> bool {
     nb := f.blocks.len
     if nb <= 1 { return false }
@@ -9774,7 +10313,7 @@ fn pass_licm_with_dom_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, d
                             ik == .ConstFn || ik == .SlotAddr || ik == .FieldAddr || ik == .Copy ||
                             ik == .FatPtr || ik == .FatLen || ik == .FatMake ||
                             ik == .Unary || ik == .Select ||
-                            (ik == .ConstBlob && (ins.aux == 0 || ins.aux == 3)) {
+                            (ik == .ConstBlob && (ins.aux == 0 || ins.aux == 3 || ins.aux == 4)) {
                             can_hoist = true
                         } else if ik == .Binary {
                             op := ins.aux
@@ -9942,6 +10481,90 @@ fn lfp_emit_wb(f: &mut ssa.SsaFunc, dst_bb: i32, c_ty: i32, c_off: i64, c_slot: 
     ssa.emit_store(&mut f, dst_bb, c_ty, wb_ptr, tmp_v, c_off, c_slot, sp_s, sp_e)
 }
 
+fn lfp_prepend_reload(f: &mut ssa.SsaFunc, dst_bb: i32, c_ty: i32, c_off: i64, c_slot: i32,
+    wb_ptr: i32, tmp_slot: i32, sp_s: i32, sp_e: i32) {
+    sp_v := ssa.add_val(&mut f, ht.TY_PTR, -1, -1)
+    val_v := ssa.add_val(&mut f, c_ty, -1, -1)
+    st_ins := ssa.make_inst(.Store, c_ty, sp_v, val_v, -1, tmp_slot, -1, 0, -1, 0, 0)
+    _ := ssa.prepend_inst_span(&mut f, dst_bb, st_ins, sp_s, sp_e)
+    mut sa_ins := ssa.make_inst(.SlotAddr, ht.TY_PTR, -1, -1, -1, tmp_slot, -1, 0, -1, 0, 0)
+    sa_ins.res = sp_v
+    _ := ssa.prepend_inst_span(&mut f, dst_bb, sa_ins, sp_s, sp_e)
+    mut ld_ins := ssa.make_inst(.Load, c_ty, wb_ptr, -1, -1, c_slot, -1, c_off, -1, 0, 0)
+    ld_ins.res = val_v
+    _ := ssa.prepend_inst_span(&mut f, dst_bb, ld_ins, sp_s, sp_e)
+}
+
+fn lfp_emit_reload(f: &mut ssa.SsaFunc, dst_bb: i32, c_ty: i32, c_off: i64, c_slot: i32,
+    wb_ptr: i32, tmp_slot: i32, sp_s: i32, sp_e: i32) {
+    val_v := ssa.emit_load(&mut f, dst_bb, c_ty, wb_ptr, c_off, c_slot, sp_s, sp_e)
+    sp_v := ssa.emit_slot_addr(&mut f, dst_bb, ht.TY_PTR, tmp_slot, 0, sp_s, sp_e)
+    ssa.emit_store(&mut f, dst_bb, c_ty, sp_v, val_v, 0, tmp_slot, sp_s, sp_e)
+}
+
+fn lfp_has_call_free_cycle(f: &ssa.SsaFunc, h: i32, in_loop: &[]bool, call_bbs: &[]i32) -> bool {
+    for ci in 0..call_bbs.len {
+        if call_bbs[ci] == h { return false }
+    }
+    nb := f.blocks.len
+    mut seen: []bool = []
+    seen.reserve(nb)
+    for _ in 0..nb { seen.push(false) }
+    for ci in 0..call_bbs.len {
+        cb := call_bbs[ci]
+        if cb >= 0 && cb < nb { seen[cb] = true }
+    }
+    mut q: []i32 = []
+    seen[h] = true
+    q.push(h)
+    mut head := 0
+    while head < q.len {
+        cur := q[head]
+        head += 1
+        tid := f.blocks[cur].term_id
+        if tid < 0 { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Goto || tk == .IntrinsicCall {
+            ta := tm.target_a
+            if ta == h { return true }
+            if ta >= 0 && ta < nb && in_loop[ta] && !seen[ta] {
+                seen[ta] = true
+                q.push(ta)
+            }
+        } else if tk == .Branch {
+            ta := tm.target_a
+            if ta == h { return true }
+            if ta >= 0 && ta < nb && in_loop[ta] && !seen[ta] {
+                seen[ta] = true
+                q.push(ta)
+            }
+            tb := tm.target_b
+            if tb == h { return true }
+            if tb >= 0 && tb < nb && in_loop[tb] && !seen[tb] {
+                seen[tb] = true
+                q.push(tb)
+            }
+        } else if tk == .Switch {
+            ta := tm.target_a
+            if ta == h { return true }
+            if ta >= 0 && ta < nb && in_loop[ta] && !seen[ta] {
+                seen[ta] = true
+                q.push(ta)
+            }
+            for si in 0..tm.case_len {
+                sb := f.switch_bbs[tm.case_start + si]
+                if sb == h { return true }
+                if sb >= 0 && sb < nb && in_loop[sb] && !seen[sb] {
+                    seen[sb] = true
+                    q.push(sb)
+                }
+            }
+        }
+    }
+    false
+}
+
 fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
     msc: &mut Mem2RegScratch, lsc: &mut LicmScratch) -> bool {
     mut any_changed := false
@@ -9960,6 +10583,7 @@ fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
     mut exit_slot: []i32 = []
     mut exit_dst: []i32 = []
     mut ret_bbs: []i32 = []
+    mut call_bbs: []i32 = []
     mut excl_done: []i32 = []
 
     for round in 0..4 {
@@ -10067,17 +10691,24 @@ fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
             mut bad_loop := false
             lsc.loop_stores.clear()
             loop_loads.clear()
+            call_bbs.clear()
             for li in 0..lsc.loop_bbs.len {
                 bb := lsc.loop_bbs[li]
                 tid := f.blocks[bb].term_id
                 if tid >= 0 {
                     tm := &f.terms[tid]
                     tk := tm.kind
-                    if tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
-                        tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
-                        tk == .RegionEnter || tk == .RegionExit ||
-                        (tk == .IntrinsicCall && !is_pure_intrinsic_for_bce(tm.callee)) {
+                    if tk == .TaskScopeEnter || tk == .TaskScopeJoin ||
+                        tk == .RegionEnter || tk == .RegionExit {
                         bad_loop = true; break
+                    }
+                    if tk == .Call || tk == .IndirectCall || tk == .ExternCall ||
+                        (tk == .IntrinsicCall && !is_pure_intrinsic_for_bce(tm.callee)) {
+                        if tm.target_a >= 0 && tm.target_a < f.blocks.len && f.blocks[tm.target_a].params_len > 0 {
+                            bad_loop = true; break
+                        }
+                        call_bbs.push(bb)
+                        if call_bbs.len > 8 { bad_loop = true; break }
                     }
                     if tk == .Switch {
                         ta := tm.target_a
@@ -10103,6 +10734,7 @@ fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
                 if bad_loop { break }
             }
             if bad_loop || lsc.loop_stores.len == 0 || loop_loads.len == 0 { continue }
+            if call_bbs.len > 0 && !lfp_has_call_free_cycle(&f, h, &lsc.in_loop, &call_bbs) { continue }
 
             cand_base.clear()
             cand_off.clear()
@@ -10114,7 +10746,7 @@ fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
             cand_has_ld.clear()
 
             for si in 0..lsc.loop_stores.len {
-                if cand_base.len >= 6 { break }
+                if cand_base.len >= 10 { break }
                 siid := lsc.loop_stores[si]
                 sins := &f.insts[siid]
                 cty := sins.ty
@@ -10324,6 +10956,36 @@ fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
                 }
             }
 
+            // Sync back before cold in-loop calls, and reload after any call whose continuation stays in the loop
+            mut no_rl_args: []i32 = []
+            for cbi in 0..call_bbs.len {
+                cbb := call_bbs[cbi]
+                for ci in 0..n_surv {
+                    lfp_emit_wb(&mut f, cbb, cand_ty[ci], cand_off[ci], cand_slot[ci], cand_wb_ptr[ci], cand_tmp[ci], sp_s, sp_e)
+                }
+                ctid := f.blocks[cbb].term_id
+                if ctid < 0 { continue }
+                da := f.terms[ctid].target_a
+                if da >= 0 && da < lsc.in_loop.len && lsc.in_loop[da] {
+                    if da != h && f.blocks[da].pred_len == 1 {
+                        for ci in 0..n_surv {
+                            lfp_prepend_reload(&mut f, da, cand_ty[ci], cand_off[ci], cand_slot[ci],
+                                cand_wb_ptr[ci], cand_tmp[ci], sp_s, sp_e)
+                        }
+                    } else {
+                        rl_bb := ssa.add_block(&mut f)
+                        for ci in 0..n_surv {
+                            lfp_emit_reload(&mut f, rl_bb, cand_ty[ci], cand_off[ci], cand_slot[ci],
+                                cand_wb_ptr[ci], cand_tmp[ci], sp_s, sp_e)
+                        }
+                        f.terms[ctid].target_a = rl_bb
+                        _ := ssa.set_goto(&mut f, rl_bb, da, &no_rl_args, sp_s, sp_e)
+                        f.preds_dirty = true
+                        round_created_tramp = true
+                    }
+                }
+            }
+
             // Write back on all CFG exit edges (prepend to exclusive exit blocks, else insert trampoline block)
             excl_done.clear()
             for ei in 0..exit_src.len {
@@ -10339,6 +11001,13 @@ fn pass_loop_field_promote(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc,
                         all_in_loop = false
                         break
                     }
+                    for cbi in 0..call_bbs.len {
+                        if call_bbs[cbi] == pr {
+                            all_in_loop = false
+                            break
+                        }
+                    }
+                    if !all_in_loop { break }
                 }
                 if all_in_loop {
                     mut already := false
@@ -13682,6 +14351,7 @@ pub fn optimize_func_with_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFun
     if f.blocks.len > 0 {
         simplify_cfg_before_dom_scratch_ex(&mut f, &mut sc.cfg, f.slots.len > 0)
         if f.blocks.len > 0 {
+            _ := pass_const_vec_pool(&types, &mut f)
             ssa.ensure_preds(&mut f)
             ssa.compute_doms_into(&f, &mut sc.msc.dom, &mut sc.msc.dom_sc)
             _ := pass_licm_with_dom_scratch(&types, &mut f, &sc.msc.dom, &mut sc.licm)
@@ -13696,6 +14366,7 @@ pub fn optimize_func_with_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFun
             }
             _ := pass_gvn_with_dom_scratch(&types, &mut f, &sc.msc.dom, &mut sc.gvn)
             if verify_each && !ssa_verify.verify_func(&types, &f, &mut diags) { ok = false }
+            _ := pass_const_vec_pool(&types, &mut f)
             _ := pass_check_elision_with_dom_scratch(&types, &mut f, &sc.msc.dom, &mut sc.elide)
             if verify_each && !ssa_verify.verify_func(&types, &f, &mut diags) { ok = false }
 
@@ -13996,6 +14667,7 @@ fn opt_stage_c_one_in_place(funcs_addr: i64, nf: i32, idx: i32, was_inlined: boo
                 simplify_cfg_before_dom_scratch_ex(&mut f, &mut sc.cfg, cfg_clean_in)
                 mut known_live := -1
                 if f.blocks.len > 0 {
+                    _ := pass_const_vec_pool(&types, &mut f)
                     ssa.ensure_preds(&mut f)
                     ssa.compute_doms_into(&f, &mut sc.msc.dom, &mut sc.msc.dom_sc)
                     _ := pass_licm_with_dom_scratch(&types, &mut f, &sc.msc.dom, &mut sc.licm)
@@ -14006,6 +14678,7 @@ fn opt_stage_c_one_in_place(funcs_addr: i64, nf: i32, idx: i32, was_inlined: boo
                         ssa.compute_doms_into(&f, &mut sc.msc.dom, &mut sc.msc.dom_sc)
                     }
                     _ := pass_gvn_with_dom_scratch(&types, &mut f, &sc.msc.dom, &mut sc.gvn)
+                    _ := pass_const_vec_pool(&types, &mut f)
                     _ := pass_check_elision_with_dom_scratch(&types, &mut f, &sc.msc.dom, &mut sc.elide)
                     (_, dom_changed) := pass_cfg_dce_track_cfg_ex_scratch(&types, &mut f, true, true, false, &mut sc.cfg)
                     known_live = sc.cfg.last_live_insts
@@ -14297,6 +14970,7 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
             if prog.funcs[i].blocks.len > 0 {
                 simplify_cfg_before_dom_scratch_ex(&mut prog.funcs[i], &mut sc_c.cfg, cfg_clean_in)
                 if prog.funcs[i].blocks.len > 0 {
+                    _ := pass_const_vec_pool(&types, &mut prog.funcs[i])
                     ssa.ensure_preds(&mut prog.funcs[i])
                     ssa.compute_doms_into(&prog.funcs[i], &mut sc_c.msc.dom, &mut sc_c.msc.dom_sc)
                     _ := pass_licm_with_dom_scratch(&types, &mut prog.funcs[i], &sc_c.msc.dom, &mut sc_c.licm)
@@ -14312,6 +14986,7 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
 
                     _ := pass_gvn_with_dom_scratch(&types, &mut prog.funcs[i], &sc_c.msc.dom, &mut sc_c.gvn)
                     if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
+                    _ := pass_const_vec_pool(&types, &mut prog.funcs[i])
 
                     _ := pass_check_elision_with_dom_scratch(&types, &mut prog.funcs[i], &sc_c.msc.dom, &mut sc_c.elide)
                     if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
