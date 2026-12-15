@@ -1,5 +1,20 @@
 # Distributing Dunder
 
+## Dunder 2.7
+
+### 2.7.0
+
+- **Versioned package registries & SemVer resolution (`selfhost/driver/semver.ddr`, `registry.ddr`, `manifest.ddr`, `git_dependencies.ddr`, `dependencies.ddr`)**:
+  - Added full SemVer 2.0 parsing, comparison, and Cargo/npm-style version requirement matching (`^`, `~`, `=`, ordering comparators, wildcards, prereleases, and bare shorthand requirements in `[dependencies]`) for both flat names and scoped `@org/pkg` packages.
+  - Added `[registries]` in project and virtual workspace `dunder.toml` manifests as well as `$DUNDER_HOME/config.toml` and `$DUNDER_HOME/credentials.toml` (`0600`), environment overrides, sparse NDJSON indexes with `ETag` / `If-None-Match` (`304`) caching, `dunder.lock` v2 (`[[package]]` + `[[git]]` with backwards-compatible v1 loading), transitive major-version-aware unification, `--offline` / `--locked` / `--update`, and mandatory SHA-256 tarball verification.
+- **Custom stores & built-in HTTP/1.1 registry server (`selfhost/driver/tar.ddr`, `store_server.ddr`, `registry_cli.ddr`, `driver.ddr`, `shim.ddr`)**:
+  - Implemented deterministic pure-Dunder USTAR `.tar.gz` archiving and extraction with path-traversal, duplicate, bomb-limit, and symlink defenses.
+  - Added `file://` and HTTP/1.1 custom store support (`dunder store init`, `dunder store serve` with bearer-token auth, `--read-only`, `--public-url`, conditional `ETag` responses, yank/unyank, and search) alongside `dunder add`, `dunder pack`, `dunder publish`, `dunder yank`, `dunder login`, `dunder search`, and zsh completion updates.
+- **Minimum compiler version enforcement (`manifest.ddr`, `cli.ddr`, `dependencies.ddr`)**:
+  - Added optional `dunder = "2.7"` constraint checking across root projects, virtual workspaces, and local/Git/registry dependencies.
+- **Verification & documentation (`tests/suites/test_registry.ddr`, `tests/all_units.ddr`, `tests/suites/test_tooling_cli.ddr`, `docs/dependencies.md`)**:
+  - Added unit tests across the new driver modules and 12 end-to-end registry scenarios covering local `file://` stores, live HTTP `dunder store serve`, yanking, `--offline --locked`, tamper rejection, and mixed Git+registry workspaces.
+
 ## Dunder 2.6
 
 ### 2.6.8

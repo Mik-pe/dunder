@@ -1,11 +1,11 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.6.8)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.7.0)
 
 ## Project manifest (`dunder.toml`)
 
 ```toml
 name = "myapp"
 version = "0.1.0"
-dunder = "2.6"                  # optional minimum compiler version (>= 2.6.0)
+dunder = "2.7"                  # optional minimum compiler version (>= 2.7.0)
 kind = "bin"                    # "bin" (default) | "staticlib" | "dylib"
 root = "src/main.ddr"           # optional when [bins] is non-empty
 default_bin = "myapp"           # default binary for bare `dunder run` / `install`
@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.6.8", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.7.0", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`
