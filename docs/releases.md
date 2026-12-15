@@ -2,6 +2,19 @@
 
 ## Dunder 2.7
 
+### 2.7.3
+
+- **ARM64 runtime allocator, `ThreadArena` recycling, and NEON `memcpy` (`selfhost/backend/arm64_isel.ddr`, `selfhost/ssa/ssa_runtime.ddr`)**:
+  - Upgraded the ARM64 slab allocator to exact `pow2 + 16B` size classes (`(16 << idx) + 16` for `16B..256 KiB` payloads), eliminating ~50% slab waste on power-of-2 array headers and `Vec`/`Map`/`string` buffers (32B array headers now fit in 48B instead of 64B).
+  - Added a `ThreadArena` recycling pool in `__dunder_rt_pthread_trampoline` so `task scope` worker threads reuse warm freelists and bump slabs across scopes instead of `mmap`/faulting fresh 4 MiB arenas on every scope (**−23.2% peak RSS** and **−17.7% page reclaims** on clean self-builds).
+  - Added `__dunder_rt_alloc_uninit` for array headers and backing buffers, a zero-length skip in `__dunder_rt_arr_grow` / `__dunder_rt_arr_try_grow`, and upgraded `__dunder_rt_memcpy` 64-byte NEON loops to `ldp`/`stp` (8 instructions per 64B).
+- **Zero-codegen-loss SSA pass speedups (`selfhost/ssa/ssa_opt.ddr`)**: Reused `LicmScratch` buffers in `pass_loop_field_promote`, added O(1) non-`@inline` metrics and `ssa_const_int` lookups, zero-allocation pre-filters for `pass_loop_addr_lsr`, `pass_ilp_reassoc`, and `pass_loop_bce_version`, and true loop-header gating (which also shrank ARM64 `__text` by 288 bytes by preserving shifted-operand fusion).
+- **Fuzz-driven soundness & typechecking fixes (`selfhost/ssa/ssa_ir.ddr`, `ssa_lower.ddr`, `ssa_opt.ddr`, `selfhost/hir/hir_expr.ddr`)**:
+  - Tagged `wrapping_add` / `wrapping_sub` / `wrapping_mul` with `BINARY_FLAG_WRAPPING` in SSA so `pass_check_elision`, `pass_loop_bce_version`, and `pass_loop_addr_lsr` never infer non-negativity or non-overflow across wrapping arithmetic (fixes unsound elimination of checked signed-to-unsigned casts found by differential fuzzing).
+  - Rejected non-`bool` operands to unary `!` and non-signed-numeric operands to unary `-` in HIR typechecking with `E3001` instead of reaching SSA verification.
+  - Fixed SysV x86-64 `ConstBlob(aux=4)` lowering (`selfhost/backend/x86_isel.ddr`) to store 16-byte `REPR_PAIR` SIMD constants via `store_pair_halves` instead of writing to `LOC_MEM_HOME` offset 0.
+- **Performance roadmap (`docs/performance.md`, `docs/next-steps.md`)**: Updated clean-build target to **1M LOC/s** alongside C/C++-class runtime performance (**≤ 1.10× geomean** vs Clang `-O3`).
+
 ### 2.7.2
 
 - **Expanded ARM64 SIMD register allocation (`selfhost/backend/regalloc.ddr`, `selfhost/backend/arm64_isel.ddr`)**: Unified physical FP/NEON register reservation (`fp_vec_busy`) so scalar FP (`d0..d15`) and 128-bit SIMD (`v0..v15`) never collide, expanding the ARM64 vector register pool from `v19..v31` (13 registers) to `v19..v31`, `v0..v7`, and `v8..v15` (29 allocatable non-call-crossing vector registers, automatically saving/restoring AAPCS64 callee-saved `d8..d15` when `v8..v15` are used).
