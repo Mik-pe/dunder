@@ -2,6 +2,20 @@
 
 ## Dunder 2.7
 
+### 2.7.4
+
+- **Persistent ARM64 `task scope` worker thread pool (`selfhost/backend/arm64_enc.ddr`, `selfhost/backend/arm64_isel.ddr`)**:
+  - Replaced per-spawn `pthread_create` / `pthread_join` round-trips with an elastic persistent worker pool (`__dunder_rt_task_spawn`, `__dunder_rt_task_wait`, and persistent worker loop in `__dunder_rt_pthread_trampoline`, caching up to 64 detached workers, emitted only when a binary actually spawns tasks so single-threaded/no-alloc binaries pull zero `libpthread` imports).
+  - Workers keep their warm `ThreadArena` across tasks, park via a short `yield`-hint spin followed by per-worker `pthread_cond_wait`, and wake joiners via a lock-free `dmb ish` + atomic waiter check (**3.24× faster** `task scope` spawn/join microbenchmark: `13.4 ms` → `4.1 ms` across 1,600 spawns).
+- **x86-64 runtime allocator parity & codegen improvements (`selfhost/backend/x86_isel.ddr`, `tests/x86_isel_units.ddr`)**:
+  - Upgraded both Linux x86-64 and Win64 `__dunder_alloc` / `__dunder_free` to exact `pow2 + 16B` size classes (`0..11`, payloads `16B..32 KiB`, `(16 << idx) + 16`), added `ThreadArena` recycling (`bss_alloc_pool_off`) in `__dunder_rt_pthread_trampoline` on Linux & Win64, and added a zero-length fast skip in `__dunder_arr_grow` / `__dunder_arr_try_grow`.
+  - Fused single-use `FieldAddr + Load/Store` into direct `[base + (foff + disp)]` memory operands (eliminating redundant `lea`), fused single-use integer `Binary(cmp) + Select` into direct `cmp`/`test` + `cmovcc` (eliminating `setcc + movzx + test`), folded `Select(bool_cond, 1, 0)` / `(0, 1)` without branches, made spilled-condition `Select` branchless when the result lives in a register, and guarded `RCX` spill/reload around variable shifts/rotates with live-across checks — shrinking the cross-compiled `x86_64-linux` self-hosted compiler binary by **12.3 KiB** (`14,184,488` → `14,172,216` bytes) even after adding the arena pool runtime.
+- **Compiler pipeline speedups (`selfhost/ssa/ssa_ir.ddr`, `ssa_opt.ddr`, `selfhost/backend/regalloc.ddr`, `selfhost/frontend/sources.ddr`)**:
+  - Reused buffer lengths/capacities across `compute_preds`, `compute_doms_into_ex`, `doms_build_children_and_euler`, `compute_dom_euler_into`, and `remove_unreachable_blocks_scratch`, and guarded unreachable-block cleanup with `reachable_clean`.
+  - Collapsed three full-function GVN scans (`val_slot` propagation + escape scan) into a single `dom.rpo_order` pass, and added O(1) memoized `mem2reg_resolve_addr_slot` so `mem2reg_fused_scan_validate_du` handles 100% of functions in a single pass regardless of block ordering.
+  - Replaced full-instruction scans for dying-operand coalescing hints in `allocate_registers_into` with an O(`n_ord`) walk over `sc.order`, lazy-initialized single-block loop hole arrays only when a candidate loop exists, and pre-reserved `StringInterner::buf` with first/last-byte fast reject in `bytes_match`.
+  - Reduced clean `--jobs 10` self-build work by **−193M instructions** and **−130M cycles** vs `v2.7.3` (**−1.01B instructions** and **−420M cycles** vs `v2.7.2`, median `~322–328 ms` on Apple Silicon).
+
 ### 2.7.3
 
 - **ARM64 runtime allocator, `ThreadArena` recycling, and NEON `memcpy` (`selfhost/backend/arm64_isel.ddr`, `selfhost/ssa/ssa_runtime.ddr`)**:
