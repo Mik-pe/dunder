@@ -2,6 +2,11 @@
 
 ## Dunder 2.7
 
+### 2.7.1
+
+- **Scoped `TypeParam` trait-method resolution (`selfhost/hir/hir_builtins.ddr`, `selfhost/hir/hir_expr.ddr`)**: Fixed `resolve_type_param_method_ret` (`lower_method_call_expr`) to resolve method return types against the receiver type parameter's declared trait bounds (on the function/method, enclosing `impl`, owner `struct`/`enum`, `where` predicates, and `Self` in trait defaults, including supertraits) rather than scanning every trait in the compilation unit globally. Prevents return-type collisions when unrelated traits define same-named methods (such as `std.io.Write::flush` vs. a user `Backend::flush` trait).
+- **Regression tests (`tests/hir_units.ddr`)**: Added `hir_type_param_trait_method_disambiguates_by_bound` verifying generic wrappers over distinct traits sharing method names resolve their exact return types without interference.
+
 ### 2.7.0
 
 - **Versioned package registries & SemVer resolution (`selfhost/driver/semver.ddr`, `registry.ddr`, `manifest.ddr`, `git_dependencies.ddr`, `dependencies.ddr`)**:
