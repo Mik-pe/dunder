@@ -29,12 +29,47 @@ extern "C" {
     @link_name("ioctl")
     @thread_safe
     fn sync_c_ioctl(fd: i32, req: usize, ...) -> i32
+    @link_name("clock_gettime")
+    @thread_safe
+    fn sync_darwin_clock_gettime(clk_id: i32, tp: ptr) -> i32
+}
+
+@link(macos = "c")
+extern "C" {
     @link_name("__ulock_wait")
     @thread_safe
     fn sync_darwin_ulock_wait(operation: u32, address: ptr, value: u64, timeout_us: u32) -> i32
     @link_name("__ulock_wake")
     @thread_safe
     fn sync_darwin_ulock_wake(operation: u32, address: ptr, wake_value: u64) -> i32
+}
+
+@link(darwin = "pthread")
+extern "C" {
+    @link_name("pthread_mutex_init")
+    @thread_safe
+    fn sync_pthread_mutex_init(mutex: ptr, attr: ptr) -> i32
+    @link_name("pthread_mutex_lock")
+    @thread_safe
+    fn sync_pthread_mutex_lock(mutex: ptr) -> i32
+    @link_name("pthread_mutex_unlock")
+    @thread_safe
+    fn sync_pthread_mutex_unlock(mutex: ptr) -> i32
+    @link_name("pthread_cond_init")
+    @thread_safe
+    fn sync_pthread_cond_init(cond: ptr, attr: ptr) -> i32
+    @link_name("pthread_cond_destroy")
+    @thread_safe
+    fn sync_pthread_cond_destroy(cond: ptr) -> i32
+    @link_name("pthread_cond_wait")
+    @thread_safe
+    fn sync_pthread_cond_wait(cond: ptr, mutex: ptr) -> i32
+    @link_name("pthread_cond_timedwait")
+    @thread_safe
+    fn sync_pthread_cond_timedwait(cond: ptr, mutex: ptr, abstime: ptr) -> i32
+    @link_name("pthread_cond_signal")
+    @thread_safe
+    fn sync_pthread_cond_signal(cond: ptr) -> i32
 }
 
 @link("kernel32")
@@ -140,13 +175,181 @@ unsafe fn spin_unlock(lock: ptr) {
 }
 
 // =========================================================================
-// OS Futex Primitives (Darwin __ulock_*, Linux/Android SYS_futex)
+// OS Futex Primitives (macOS __ulock_*, iOS public POSIX pthread parking lot,
+// Linux/Android SYS_futex)
 // =========================================================================
+
+@repr(C, align(64))
+struct IosFutexBucket {
+    init_state: u32,
+    _pad: u32,
+    head: ptr,
+    tail: ptr,
+    mutex: [u64; 8], // 64 bytes == sizeof(pthread_mutex_t) on arm64 Darwin
+    _pad2: [u64; 5], // pad to 128 bytes (2 cache lines)
+}
+
+@repr(C)
+struct IosFutexWaiter {
+    uaddr: ptr,
+    prev: ptr,
+    next: ptr,
+    woken: u32,
+    _pad: u32,
+    cond: [u64; 6], // 48 bytes == sizeof(pthread_cond_t) on arm64 Darwin
+}
+
+static mut IOS_FUTEX_TABLE: [IosFutexBucket; 64] = zeroed()
+
+@thread_safe
+unsafe fn ios_futex_bucket(uaddr: ptr) -> ptr {
+    h := (u64(usize(uaddr)).shr(2)).wrapping_mul(u64(11400714819323198485))
+    idx := i32(h.shr(58))
+    b := addr(&mut IOS_FUTEX_TABLE[idx])
+    init_p := ptr(usize(b) + offset_of(IosFutexBucket, init_state))
+    if sys.atomic_load_u32(init_p) != u32(2) {
+        while true {
+            st := sys.atomic_load_u32(init_p)
+            if st == u32(2) { break }
+            if st == u32(0) && sys.atomic_cas_u32(init_p, u32(0), u32(1)) == u32(0) {
+                _ := sync_pthread_mutex_init(ptr(usize(b) + offset_of(IosFutexBucket, mutex)), ptr(0))
+                sys.atomic_store_u32(init_p, u32(2))
+                break
+            }
+            sys.sleep_ms(0)
+        }
+    }
+    b
+}
+
+@thread_safe
+unsafe fn ios_futex_push_tail(b: ptr, w: ptr) {
+    tail_p := ptr(usize(b) + offset_of(IosFutexBucket, tail))
+    old_tail := load_ptr(tail_p)
+    store_ptr(ptr(usize(w) + offset_of(IosFutexWaiter, prev)), old_tail)
+    store_ptr(ptr(usize(w) + offset_of(IosFutexWaiter, next)), ptr(0))
+    if usize(old_tail) != usize(0) {
+        store_ptr(ptr(usize(old_tail) + offset_of(IosFutexWaiter, next)), w)
+    } else {
+        store_ptr(ptr(usize(b) + offset_of(IosFutexBucket, head)), w)
+    }
+    store_ptr(tail_p, w)
+}
+
+@thread_safe
+unsafe fn ios_futex_unlink(b: ptr, w: ptr) {
+    prev := load_ptr(ptr(usize(w) + offset_of(IosFutexWaiter, prev)))
+    next := load_ptr(ptr(usize(w) + offset_of(IosFutexWaiter, next)))
+    if usize(prev) != usize(0) {
+        store_ptr(ptr(usize(prev) + offset_of(IosFutexWaiter, next)), next)
+    } else {
+        store_ptr(ptr(usize(b) + offset_of(IosFutexBucket, head)), next)
+    }
+    if usize(next) != usize(0) {
+        store_ptr(ptr(usize(next) + offset_of(IosFutexWaiter, prev)), prev)
+    } else {
+        store_ptr(ptr(usize(b) + offset_of(IosFutexBucket, tail)), prev)
+    }
+    store_ptr(ptr(usize(w) + offset_of(IosFutexWaiter, prev)), ptr(0))
+    store_ptr(ptr(usize(w) + offset_of(IosFutexWaiter, next)), ptr(0))
+}
+
+@thread_safe
+unsafe fn ios_futex_wait(uaddr: ptr, expected: u32, timeout_ms: i64) -> bool {
+    if timeout_ms == 0 { return false }
+    if sys.atomic_load_u32(uaddr) != expected { return true }
+    b := ios_futex_bucket(uaddr)
+    mu_p := ptr(usize(b) + offset_of(IosFutexBucket, mutex))
+    _ := sync_pthread_mutex_lock(mu_p)
+    if sys.atomic_load_u32(uaddr) != expected {
+        _ := sync_pthread_mutex_unlock(mu_p)
+        return true
+    }
+    mut waiter := IosFutexWaiter {
+        uaddr: uaddr,
+        prev: ptr(0),
+        next: ptr(0),
+        woken: u32(0),
+        _pad: u32(0),
+        cond: [u64(0); 6],
+    }
+    w_p := addr(&mut waiter)
+    cond_p := ptr(usize(w_p) + offset_of(IosFutexWaiter, cond))
+    woken_p := ptr(usize(w_p) + offset_of(IosFutexWaiter, woken))
+    _ := sync_pthread_cond_init(cond_p, ptr(0))
+    ios_futex_push_tail(b, w_p)
+    if timeout_ms < 0 {
+        while load_u32(woken_p) == u32(0) {
+            _ := sync_pthread_cond_wait(cond_p, mu_p)
+        }
+    } else {
+        mut clamped_ms := timeout_ms
+        if clamped_ms > 3153600000000 { clamped_ms = 3153600000000 }
+        mut abs_ts: [i64; 2] = [0, 0]
+        _ := sync_darwin_clock_gettime(0, addr(&mut abs_ts[0])) // CLOCK_REALTIME = 0
+        mut sec := abs_ts[0] + (clamped_ms / 1000)
+        mut nsec := abs_ts[1] + ((clamped_ms % 1000) * 1000000)
+        if nsec >= 1000000000 {
+            sec += 1
+            nsec -= 1000000000
+        }
+        abs_ts[0] = sec
+        abs_ts[1] = nsec
+        while load_u32(woken_p) == u32(0) {
+            rc := sync_pthread_cond_timedwait(cond_p, mu_p, addr(&abs_ts[0]))
+            if rc == 60 { break } // ETIMEDOUT
+        }
+    }
+    woke := load_u32(woken_p) != u32(0)
+    if !woke {
+        ios_futex_unlink(b, w_p)
+    }
+    _ := sync_pthread_mutex_unlock(mu_p)
+    _ := sync_pthread_cond_destroy(cond_p)
+    woke
+}
+
+@thread_safe
+unsafe fn ios_futex_wake_one(uaddr: ptr) {
+    b := ios_futex_bucket(uaddr)
+    mu_p := ptr(usize(b) + offset_of(IosFutexBucket, mutex))
+    _ := sync_pthread_mutex_lock(mu_p)
+    mut cur := load_ptr(ptr(usize(b) + offset_of(IosFutexBucket, head)))
+    while usize(cur) != usize(0) {
+        next := load_ptr(ptr(usize(cur) + offset_of(IosFutexWaiter, next)))
+        if load_ptr(ptr(usize(cur) + offset_of(IosFutexWaiter, uaddr))) == uaddr {
+            ios_futex_unlink(b, cur)
+            store_u32(ptr(usize(cur) + offset_of(IosFutexWaiter, woken)), u32(1))
+            _ := sync_pthread_cond_signal(ptr(usize(cur) + offset_of(IosFutexWaiter, cond)))
+            break
+        }
+        cur = next
+    }
+    _ := sync_pthread_mutex_unlock(mu_p)
+}
+
+@thread_safe
+unsafe fn ios_futex_wake_all(uaddr: ptr) {
+    b := ios_futex_bucket(uaddr)
+    mu_p := ptr(usize(b) + offset_of(IosFutexBucket, mutex))
+    _ := sync_pthread_mutex_lock(mu_p)
+    mut cur := load_ptr(ptr(usize(b) + offset_of(IosFutexBucket, head)))
+    while usize(cur) != usize(0) {
+        next := load_ptr(ptr(usize(cur) + offset_of(IosFutexWaiter, next)))
+        if load_ptr(ptr(usize(cur) + offset_of(IosFutexWaiter, uaddr))) == uaddr {
+            ios_futex_unlink(b, cur)
+            store_u32(ptr(usize(cur) + offset_of(IosFutexWaiter, woken)), u32(1))
+            _ := sync_pthread_cond_signal(ptr(usize(cur) + offset_of(IosFutexWaiter, cond)))
+        }
+        cur = next
+    }
+    _ := sync_pthread_mutex_unlock(mu_p)
+}
 
 @thread_safe
 unsafe fn futex_wait(uaddr: ptr, expected: u32, timeout_ms: i64) -> bool {
     if timeout_ms == 0 { return false }
-    if target_is("darwin") {
+    if target_is("macos") {
         op := u32(0x01000001) // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
         if timeout_ms < 0 {
             while true {
@@ -169,6 +372,9 @@ unsafe fn futex_wait(uaddr: ptr, expected: u32, timeout_ms: i64) -> bool {
             if rc == -4 { continue }
             return true
         }
+    }
+    if target_is("ios") {
+        return ios_futex_wait(uaddr, expected, timeout_ms)
     }
     if target_is("linux") || target_is("android") {
         // SYS_futex = 98 (ARM64; mapped to 202 on x86-64 by backend), FUTEX_WAIT_PRIVATE = 128
@@ -200,8 +406,10 @@ unsafe fn futex_wait(uaddr: ptr, expected: u32, timeout_ms: i64) -> bool {
 
 @thread_safe
 unsafe fn futex_wake_one(uaddr: ptr) {
-    if target_is("darwin") {
+    if target_is("macos") {
         _ := sync_darwin_ulock_wake(u32(0x01000001), uaddr, u64(0))
+    } else if target_is("ios") {
+        ios_futex_wake_one(uaddr)
     } else if target_is("linux") || target_is("android") {
         _ := sys.linux_syscall(98, u64(usize(uaddr)).cast_signed(), 129, 1, 0, 0, 0)
     }
@@ -209,8 +417,10 @@ unsafe fn futex_wake_one(uaddr: ptr) {
 
 @thread_safe
 unsafe fn futex_wake_all(uaddr: ptr) {
-    if target_is("darwin") {
+    if target_is("macos") {
         _ := sync_darwin_ulock_wake(u32(0x01000101), uaddr, u64(0))
+    } else if target_is("ios") {
+        ios_futex_wake_all(uaddr)
     } else if target_is("linux") || target_is("android") {
         _ := sys.linux_syscall(98, u64(usize(uaddr)).cast_signed(), 129, 2147483647, 0, 0, 0)
     }
@@ -4143,5 +4353,69 @@ fn cancel_after_15ms(move tok: CancelToken) -> i32 {
         t_c := s3.spawn(cancel_after_15ms, tok2.clone_handle())
         assert(ch.1.recv_cancel(&tok2).is_none())
         assert(t_c.join() == 1)
+    }
+}
+
+@thread_safe
+fn ios_futex_wake_after_15ms(word_addr: usize, wake_all: bool) -> i32 {
+    sys.sleep_ms(15)
+    unsafe {
+        p := ptr(word_addr)
+        sys.atomic_store_u32(p, u32(1))
+        if wake_all {
+            ios_futex_wake_all(p)
+        } else {
+            ios_futex_wake_one(p)
+        }
+    }
+    1
+}
+
+@thread_safe
+fn ios_futex_wait_worker(word_addr: usize) -> i32 {
+    unsafe {
+        p := ptr(word_addr)
+        while sys.atomic_load_u32(p) == u32(0) {
+            _ := ios_futex_wait(p, u32(0), -1)
+        }
+    }
+    1
+}
+
+@test fn ios_pthread_futex_wait_wake_and_timeout() {
+    if !target_is("darwin") { return }
+    assert(size_of(IosFutexBucket) == usize(128))
+    unsafe {
+        // Immediate return when value != expected
+        mut v0: u32 = u32(7)
+        assert(ios_futex_wait(addr(&mut v0), u32(0), 5000))
+
+        // Timed wait expires cleanly with false
+        mut v1: u32 = u32(0)
+        assert(!ios_futex_wait(addr(&mut v1), u32(0), 10))
+
+        // wake_one wakes a blocked waiter
+        mut v2: u32 = u32(0)
+        p2 := usize(addr(&mut v2))
+        task scope s1(2) {
+            tw := s1.spawn(ios_futex_wake_after_15ms, p2, false)
+            assert(ios_futex_wait(ptr(p2), u32(0), 5000))
+            assert(sys.atomic_load_u32(ptr(p2)) == u32(1))
+            assert(tw.join() == 1)
+        }
+
+        // wake_all wakes multiple blocked waiters simultaneously
+        mut v3: u32 = u32(0)
+        p3 := usize(addr(&mut v3))
+        task scope s2(4) {
+            w1 := s2.spawn(ios_futex_wait_worker, p3)
+            w2 := s2.spawn(ios_futex_wait_worker, p3)
+            w3 := s2.spawn(ios_futex_wait_worker, p3)
+            tw := s2.spawn(ios_futex_wake_after_15ms, p3, true)
+            assert(w1.join() == 1)
+            assert(w2.join() == 1)
+            assert(w3.join() == 1)
+            assert(tw.join() == 1)
+        }
     }
 }
