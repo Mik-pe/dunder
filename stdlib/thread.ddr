@@ -2,6 +2,7 @@
 capability unsafe
 
 import std.ffi as ffi
+import sys
 
 @link(darwin = "pthread", linux = "pthread", android = "c")
 extern "C" {
@@ -118,21 +119,225 @@ impl ThreadHandle {
 }
 
 @thread_safe
-pub unsafe fn spawn_raw(entry: extern fn(ptr) -> ptr, arg: ptr) -> Result<ThreadHandle, i32> {
+pub unsafe fn spawn_raw_with_stack(entry: extern fn(ptr) -> ptr, arg: ptr, stack_bytes: usize) -> Result<ThreadHandle, i32> {
+    stack := if stack_bytes == usize(0) { usize(8 * 1024 * 1024) } else { stack_bytes }
     if target_is("windows") {
         mut tid: u32 = u32(0)
-        h := th_win_create_thread(ptr(0), usize(8 * 1024 * 1024), entry, arg, u32(0), addr(&mut tid))
+        h := th_win_create_thread(ptr(0), stack, entry, arg, u32(0), addr(&mut tid))
         if usize(h) == usize(0) { return .Err(ffi.last_os_error()) }
         return .Ok(ThreadHandle { raw: h, active: true })
     }
     mut attr: [u64; 8] = [0; 8]
     _ := th_pthread_attr_init(addr(&mut attr[0]))
-    _ := th_pthread_attr_setstacksize(addr(&mut attr[0]), usize(8 * 1024 * 1024))
+    _ := th_pthread_attr_setstacksize(addr(&mut attr[0]), stack)
     mut tid := ptr(0)
     rc := th_pthread_create(addr(&mut tid), addr(&attr[0]), entry, arg)
     _ := th_pthread_attr_destroy(addr(&mut attr[0]))
     if rc != 0 { return .Err(rc) }
     .Ok(ThreadHandle { raw: tid, active: true })
+}
+
+@thread_safe
+pub unsafe fn spawn_raw(entry: extern fn(ptr) -> ptr, arg: ptr) -> Result<ThreadHandle, i32> {
+    spawn_raw_with_stack(entry, arg, usize(8 * 1024 * 1024))
+}
+
+struct ThreadTrampoline {
+    run: fn(ptr),
+    payload: ptr,
+}
+
+struct SpawnState<R> {
+    refs: i64,
+    result: Option<R>,
+}
+
+struct SpawnPacket<T, R> {
+    entry: fn(move T) -> R,
+    arg: T,
+    slot: *mut SpawnState<R>,
+}
+
+struct DetachedPacket<T> {
+    entry: fn(move T),
+    arg: T,
+}
+
+extern "C" fn thread_trampoline(raw: ptr) -> ptr {
+    unsafe {
+        pkg := Box::into_inner(Box::from_raw(ffi.from_addr_mut<ThreadTrampoline>(usize(raw))))
+        run := pkg.run
+        run(pkg.payload)
+        ptr(0)
+    }
+}
+
+@thread_safe
+fn run_spawn_packet<T: Sendable, R: Sendable>(raw: ptr) {
+    unsafe {
+        pkt := Box::into_inner(Box::from_raw(ffi.from_addr_mut<SpawnPacket<T, R>>(usize(raw))))
+        f := pkt.entry
+        slot := pkt.slot
+        res := f(move pkt.arg)
+        (*slot).result = .Some(move res)
+        refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+        if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+            _ := Box::from_raw(slot)
+        }
+    }
+}
+
+@thread_safe
+fn run_detached_packet<T: Sendable>(raw: ptr) {
+    unsafe {
+        pkt := Box::into_inner(Box::from_raw(ffi.from_addr_mut<DetachedPacket<T>>(usize(raw))))
+        f := pkt.entry
+        f(move pkt.arg)
+    }
+}
+
+@resource(dispose)
+pub opaque struct JoinHandle<R> {
+    handle: ThreadHandle,
+    slot: ptr,
+    active: bool,
+}
+unsafe impl Sendable for JoinHandle<R> where R: Sendable {}
+
+impl JoinHandle<R> {
+    @thread_safe
+    pub fn join(move self) -> Result<R, i32> {
+        mut h := self
+        if !h.active { return .Err(22) }
+        h.active = false
+        slot_raw := h.slot
+        h.slot = unsafe { ptr(0) }
+        match h.handle.join() {
+            .Ok(_) => {},
+            .Err(rc) => {
+                unsafe {
+                    if usize(slot_raw) != usize(0) {
+                        slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+                        refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+                        if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+                            _ := Box::from_raw(slot)
+                        }
+                    }
+                }
+                return .Err(rc)
+            },
+        }
+        unsafe {
+            slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+            refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+            _ := sys.atomic_fetch_add_i64(refs_ptr, -1)
+            mut state := Box::into_inner(Box::from_raw(slot))
+            match replace(&mut state.result, .None) {
+                .Some(val) => { return .Ok(val) },
+                .None => { return .Err(5) },
+            }
+        }
+        .Err(5)
+    }
+
+    @thread_safe
+    pub fn detach(move self) -> Result<(), i32> {
+        mut h := self
+        if !h.active { return .Err(22) }
+        h.active = false
+        slot_raw := h.slot
+        h.slot = unsafe { ptr(0) }
+        res := h.handle.detach()
+        unsafe {
+            if usize(slot_raw) != usize(0) {
+                slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+                refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+                if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+                    _ := Box::from_raw(slot)
+                }
+            }
+        }
+        res
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        if !self.active { return }
+        self.active = false
+        slot_raw := self.slot
+        self.slot = unsafe { ptr(0) }
+        _ := self.handle.detach()
+        unsafe {
+            if usize(slot_raw) != usize(0) {
+                slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+                refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+                if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+                    _ := Box::from_raw(slot)
+                }
+            }
+        }
+    }
+}
+
+@thread_safe
+pub fn spawn_with_stack<T: Sendable, R: Sendable>(stack_bytes: usize, entry: fn(move T) -> R, move arg: T) -> Result<JoinHandle<R>, i32> {
+    unsafe {
+        slot_ptr := Box::into_raw(Box::new(SpawnState<R> { refs: 2, result: .None }))
+        pkt_ptr := Box::into_raw(Box::new(SpawnPacket<T, R> { entry: entry, arg: move arg, slot: slot_ptr }))
+        tramp_ptr := Box::into_raw(Box::new(ThreadTrampoline {
+            run: run_spawn_packet<T, R>,
+            payload: ptr(pkt_ptr.addr()),
+        }))
+        match spawn_raw_with_stack(thread_trampoline, ptr(tramp_ptr.addr()), stack_bytes) {
+            .Ok(handle) => {
+                return .Ok(JoinHandle<R> {
+                    handle: move handle,
+                    slot: ptr(slot_ptr.addr()),
+                    active: true,
+                })
+            },
+            .Err(rc) => {
+                _ := Box::from_raw(tramp_ptr)
+                _ := Box::from_raw(pkt_ptr)
+                _ := Box::from_raw(slot_ptr)
+                return .Err(rc)
+            },
+        }
+    }
+    .Err(22)
+}
+
+@thread_safe
+pub fn spawn<T: Sendable, R: Sendable>(entry: fn(move T) -> R, move arg: T) -> Result<JoinHandle<R>, i32> {
+    spawn_with_stack(usize(8 * 1024 * 1024), entry, move arg)
+}
+
+@thread_safe
+pub fn spawn_detached_with_stack<T: Sendable>(stack_bytes: usize, entry: fn(move T), move arg: T) -> Result<(), i32> {
+    unsafe {
+        pkt_ptr := Box::into_raw(Box::new(DetachedPacket<T> { entry: entry, arg: move arg }))
+        tramp_ptr := Box::into_raw(Box::new(ThreadTrampoline {
+            run: run_detached_packet<T>,
+            payload: ptr(pkt_ptr.addr()),
+        }))
+        match spawn_raw_with_stack(thread_trampoline, ptr(tramp_ptr.addr()), stack_bytes) {
+            .Ok(mut handle) => {
+                _ := handle.detach()
+                return .Ok(())
+            },
+            .Err(rc) => {
+                _ := Box::from_raw(tramp_ptr)
+                _ := Box::from_raw(pkt_ptr)
+                return .Err(rc)
+            },
+        }
+    }
+    .Err(22)
+}
+
+@thread_safe
+pub fn spawn_detached<T: Sendable>(entry: fn(move T), move arg: T) -> Result<(), i32> {
+    spawn_detached_with_stack(usize(8 * 1024 * 1024), entry, move arg)
 }
 
 @thread_safe
@@ -204,4 +409,47 @@ pub fn available_parallelism() -> usize {
         }
     }
     usize(1)
+}
+
+struct SpawnJob {
+    prefix: string,
+    values: []i32,
+}
+
+fn compute_spawn_job(move job: SpawnJob) -> string {
+    mut sum := 0
+    for v in &job.values { sum += v }
+    f"{job.prefix}:{sum}"
+}
+
+fn detached_signal(flag_addr: usize) {
+    unsafe {
+        _ := sys.atomic_fetch_add_u32(ptr(flag_addr), u32(1))
+    }
+}
+
+@test fn safe_spawn_and_spawn_detached_roundtrip() {
+    if !target_is("native") { return }
+    job := SpawnJob { prefix: "ugla", values: [10, 20, 12] }
+    h := spawn(compute_spawn_job, move job).unwrap()
+    assert(h.join().unwrap() == "ugla:42")
+
+    job2 := SpawnJob { prefix: "stack", values: [1, 2, 3, 4] }
+    h2 := spawn_with_stack(usize(2 * 1024 * 1024), compute_spawn_job, move job2).unwrap()
+    assert(h2.join().unwrap() == "stack:10")
+
+    // Verify detach without join cleans up SpawnState safely
+    job3 := SpawnJob { prefix: "detach", values: [7] }
+    h3 := spawn(compute_spawn_job, move job3).unwrap()
+    assert(h3.detach().is_ok())
+
+    mut done: u32 = u32(0)
+    done_addr := unsafe { usize(addr(&mut done)) }
+    assert(spawn_detached(detached_signal, done_addr).is_ok())
+    mut spins := 0
+    while unsafe { sys.atomic_load_u32(ptr(done_addr)) } == u32(0) && spins < 5000 {
+        sleep_us(200)
+        spins += 1
+    }
+    assert(unsafe { sys.atomic_load_u32(ptr(done_addr)) } == u32(1))
 }
