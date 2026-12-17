@@ -1078,7 +1078,9 @@ const RT_PRINT_BT: i32 = 35
 const RT_TEXT_START: i32 = 36
 const RT_SYMTAB: i32 = 37
 const RT_FUZZ_COV_EDGE: i32 = 38
-const RT_COUNT: i32 = 39
+const RT_TASK_SPAWN: i32 = 39
+const RT_TASK_WAIT: i32 = 40
+const RT_COUNT: i32 = 41
 
 pub struct FnAbiMeta {
     sig_ty: i32,
@@ -1143,6 +1145,7 @@ struct EmitCtx {
     bss_cpu_caps_off: i32,
     bss_args_off: i32,
     bss_alloc_pool_off: i32,
+    bss_tpool_off: i32,
     bss_prof_off: i32,
     bss_fuzz_cov_off: i32,
     environ_imp_id: i32,
@@ -3668,413 +3671,920 @@ fn emit_start_and_runtime(ctx: &mut EmitCtx, entry_fn_sym: i32, entry_returns_in
     }
     _ := commit_code_block(&mut ctx, ctx.rt_syms[RT_XLAT_SYSCALL], &mut xls, &xls_r, &empty_i, 16)
 
-    // 25. __dunder_rt_pthread_trampoline(rdi = TaskNode*) -> rax = NULL
-    mut pt := x64.new()
-    mut pt_globs: []PendingGlobal = []
-    if !ctx.is_win64 {
-        x64.push_r(&mut pt, x64.RBP)
-        x64.mov_rr(&mut pt, true, x64.RBP, x64.RSP)
-        x64.push_r(&mut pt, x64.RBX)
-        x64.push_r(&mut pt, x64.R12)
-        x64.push_r(&mut pt, x64.R13)
-        x64.push_r(&mut pt, x64.R14)
-        x64.push_r(&mut pt, ARENA_REG)
-        x64.sub_ri(&mut pt, true, x64.RSP, 24)
-        x64.xor_rr(&mut pt, false, ARENA_REG, ARENA_REG) // fresh or recycled ThreadArena per worker thread
-        if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
-            // Pop recycled warm ThreadArena from bss_alloc_pool_off { [0]=lock, [8]=head }
-            g_ap_pop := x64.lea_rip(&mut pt, x64.RBX, -1)
-            pt_globs.push(PendingGlobal { local_off: g_ap_pop, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
-            emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
-            x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
-            pt_ap_empty := x64.label(&mut pt)
+    // 25. Persistent task-scope worker pool:
+    //     __dunder_rt_pthread_trampoline(rdi/rcx = PoolWorker*) -> rax = 0,
+    //     __dunder_rt_task_spawn(rdi/rcx = TaskNode*),
+    //     __dunder_rt_task_wait(rdi/rcx = TaskNode*)
+    // Only emitted when the program actually uses task scopes/spawns (bss_tpool_off >= 0),
+    // keeping single-threaded and no-alloc binaries free of pthread / SRWLock imports.
+    // bss_tpool_off (192B): [0]=lock, [8]=idle_head, [16]=idle_count, [24]=done_init (Linux),
+    //                       [32..96]=done_mu (pthread_mutex_t / Win64 SRWLOCK),
+    //                       [96..160]=done_cond (pthread_cond_t / Win64 CONDITION_VARIABLE),
+    //                       [160]=done_waiters
+    // PoolWorker (192B):    [0]=next_idle, [8]=task_node, [16]=sleeping, [24]=tid/HANDLE,
+    //                       [32..96]=mu (pthread_mutex_t / Win64 SRWLOCK),
+    //                       [96..160]=cond (pthread_cond_t / Win64 CONDITION_VARIABLE)
+    if ctx.bss_tpool_off >= 0 {
+        mut pt := x64.new()
+        mut pt_imps: []PendingImport = []
+        mut pt_globs: []PendingGlobal = []
+        mut ts := x64.new()
+        mut ts_r: []PendingReloc = []
+        mut ts_imps: []PendingImport = []
+        mut ts_globs: []PendingGlobal = []
+        mut tw := x64.new()
+        mut tw_imps: []PendingImport = []
+        mut tw_globs: []PendingGlobal = []
+
+        if !ctx.is_win64 {
+            imp_pt_create := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_create"))
+            imp_pt_detach := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_detach"))
+            imp_mu_init := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_mutex_init"))
+            imp_mu_lock := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_mutex_lock"))
+            imp_mu_unlock := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_mutex_unlock"))
+            imp_cv_init := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_cond_init"))
+            imp_cv_wait := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_cond_wait"))
+            imp_cv_signal := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_cond_signal"))
+            imp_cv_bcast := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("pthread", "pthread_cond_broadcast"))
+
+            // 25a. __dunder_rt_pthread_trampoline(rdi = PoolWorker*) -> rax = 0
+            // Frame: push rbp (RSP%16==0); 5 pushes (40B) + sub rsp, 24 => 64B (RSP%16==0).
+            // [rbp - 48] stores PoolWorker* across workspace acquire and worker calls.
+            x64.push_r(&mut pt, x64.RBP)
+            x64.mov_rr(&mut pt, true, x64.RBP, x64.RSP)
+            x64.push_r(&mut pt, x64.RBX)
+            x64.push_r(&mut pt, x64.R12)
+            x64.push_r(&mut pt, x64.R13)
+            x64.push_r(&mut pt, x64.R14)
+            x64.push_r(&mut pt, ARENA_REG)
+            x64.sub_ri(&mut pt, true, x64.RSP, 24)
+            x64.mov_store(&mut pt, x64.RBP, -48, x64.RDI, 8) // save PoolWorker*
+            x64.xor_rr(&mut pt, false, ARENA_REG, ARENA_REG) // fresh or recycled ThreadArena kept across tasks
+            if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+                // Pop recycled warm ThreadArena once when this worker boots
+                g_ap_pop := x64.lea_rip(&mut pt, x64.RBX, -1)
+                pt_globs.push(PendingGlobal { local_off: g_ap_pop, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+                emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
+                x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
+                pt_ap_empty := x64.label(&mut pt)
+                x64.test_rr(&mut pt, true, SCRATCH_A, SCRATCH_A)
+                _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_ap_empty)
+                x64.mov_load(&mut pt, SCRATCH_B, SCRATCH_A, 112, 8, false) // next_arena
+                x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
+                x64.xor_rr(&mut pt, false, SCRATCH_B, SCRATCH_B)
+                x64.mov_store(&mut pt, SCRATCH_A, 112, SCRATCH_B, 8)
+                x64.mov_rr(&mut pt, true, ARENA_REG, SCRATCH_A)
+                x64.mark(&mut pt, pt_ap_empty)
+                emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
+            }
+            // Take initial TaskNode from [w + 8]
+            x64.mov_load(&mut pt, x64.R14, x64.RBP, -48, 8, false)
+            x64.mov_load(&mut pt, x64.R12, x64.R14, 8, 8, false)
+            x64.xor_rr(&mut pt, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut pt, x64.R14, 8, SCRATCH_A, 8)
+
+            pt_wl_run := x64.label(&mut pt)
+            x64.mark(&mut pt, pt_wl_run)
+            x64.mov_imm(&mut pt, true, x64.R13, 0) // r13 = acquired ws_slot
+
+            // Optional workspace slot acquire
+            pt_nows := x64.label(&mut pt)
+            x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
+            x64.test_rr(&mut pt, true, x64.RBX, x64.RBX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
+            x64.mov_load(&mut pt, x64.R14, x64.R12, 136, 8, false) // ws_arg_idx (-1 none, >= 0 GP slot, <= -2 stack word)
+            x64.cmp_ri(&mut pt, true, x64.R14, -1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
+            x64.mov_load(&mut pt, x64.R8, x64.RBX, 32, 8, false) // ws_slots
+            x64.mov_load(&mut pt, x64.R9, x64.RBX, 40, 8, false) // ws_count
+            x64.test_rr(&mut pt, true, x64.R8, x64.R8)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
+            x64.test_rr(&mut pt, true, x64.R9, x64.R9)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
+
+            // Strict FIFO when ws_count == 1
+            pt_nofifo := x64.label(&mut pt)
+            x64.cmp_ri(&mut pt, true, x64.R9, 1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_nofifo)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 144, 8, false) // my_ticket
+            pt_wait_tk := x64.label(&mut pt)
+            x64.mark(&mut pt, pt_wait_tk)
+            x64.mov_load(&mut pt, SCRATCH_B, x64.RBX, 56, 8, false) // cur_ticket
+            x64.cmp_rr(&mut pt, true, SCRATCH_B, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nofifo)
+            x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
+            _ := x64.jmp_lbl(&mut pt, pt_wait_tk)
+            x64.mark(&mut pt, pt_nofifo)
+
+            // Round-robin preferred starting slot: rcx = ticket % ws_count
+            x64.mov_load(&mut pt, x64.RAX, x64.R12, 144, 8, false) // ticket
+            x64.mov_imm(&mut pt, true, x64.RDX, 0)
+            x64.div_r(&mut pt, true, x64.R9)
+            x64.mov_rr(&mut pt, true, x64.RCX, x64.RDX) // start = ticket % ws_count
+
+            pt_outer := x64.label(&mut pt)
+            pt_inner := x64.label(&mut pt)
+            pt_next := x64.label(&mut pt)
+            x64.mark(&mut pt, pt_outer)
+            x64.mov_imm(&mut pt, true, x64.RSI, 0) // i = 0
+            x64.mark(&mut pt, pt_inner)
+            x64.cmp_rr(&mut pt, true, x64.RSI, x64.R9)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_AE, pt_outer)
+            x64.mov_rr(&mut pt, true, x64.RDI, x64.RCX)
+            x64.add_rr(&mut pt, true, x64.RDI, x64.RSI)
+            pt_wrap := x64.label(&mut pt)
+            x64.cmp_rr(&mut pt, true, x64.RDI, x64.R9)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_B, pt_wrap)
+            x64.sub_rr(&mut pt, true, x64.RDI, x64.R9)
+            x64.mark(&mut pt, pt_wrap)
+            x64.shl_imm(&mut pt, true, x64.RDI, 4)
+            x64.add_rr(&mut pt, true, x64.RDI, x64.R8) // slot ptr
+            x64.mov_imm(&mut pt, true, x64.RAX, 1)
+            // xchg [rdi], rax
+            x64.rex(&mut pt, true, x64.RAX, 0, x64.RDI, false)
+            x64.u8_emit(&mut pt, 0x87)
+            x64.mem_disp(&mut pt, x64.RDI, 0, x64.RAX)
+            x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_next)
+            // Acquired slot rdi!
+            x64.mov_rr(&mut pt, true, x64.R13, x64.RDI)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.RDI, 8, 8, false) // ws_ptr
+            pt_ws_stk := x64.label(&mut pt)
+            x64.cmp_ri(&mut pt, true, x64.R14, 0)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_L, pt_ws_stk)
+            x64.mov_store_sib(&mut pt, x64.R12, x64.R14, 8, 24, SCRATCH_A, 8)
+            _ := x64.jmp_lbl(&mut pt, pt_nows)
+            // Workspace pointer overflowed the GP argument registers: store it into stack word (-2 - idx)
+            x64.mark(&mut pt, pt_ws_stk)
+            x64.mov_imm(&mut pt, true, SCRATCH_B, -2)
+            x64.sub_rr(&mut pt, true, SCRATCH_B, x64.R14)
+            x64.mov_load(&mut pt, x64.RDI, x64.R12, 200, 8, false) // stack_args_ptr
+            x64.mov_store_sib(&mut pt, x64.RDI, SCRATCH_B, 8, 0, SCRATCH_A, 8)
+            _ := x64.jmp_lbl(&mut pt, pt_nows)
+            x64.mark(&mut pt, pt_next)
+            x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
+            x64.add_ri(&mut pt, true, x64.RSI, 1)
+            _ := x64.jmp_lbl(&mut pt, pt_inner)
+
+            x64.mark(&mut pt, pt_nows)
+            // Copy any SysV stack-passed REPR_MEM args ([node+200]=ptr, [node+208]=aligned_bytes) onto RSP
+            x64.mov_load(&mut pt, x64.RCX, x64.R12, 208, 8, false) // stack_args_bytes (16B aligned)
+            pt_nostk := x64.label(&mut pt)
+            x64.test_rr(&mut pt, true, x64.RCX, x64.RCX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_LE, pt_nostk)
+            x64.sub_rr(&mut pt, true, x64.RSP, x64.RCX)
+            x64.mov_load(&mut pt, x64.RSI, x64.R12, 200, 8, false) // src
+            x64.mov_imm(&mut pt, true, x64.RDX, 0)
+            pt_stklp := x64.label(&mut pt)
+            x64.mark(&mut pt, pt_stklp)
+            x64.cmp_rr(&mut pt, true, x64.RDX, x64.RCX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_AE, pt_nostk)
+            x64.mov_load_sib(&mut pt, SCRATCH_A, x64.RSI, x64.RDX, 1, 0, 8, false)
+            x64.mov_store_sib(&mut pt, x64.RSP, x64.RDX, 1, 0, SCRATCH_A, 8)
+            x64.add_ri(&mut pt, true, x64.RDX, 8)
+            _ := x64.jmp_lbl(&mut pt, pt_stklp)
+            x64.mark(&mut pt, pt_nostk)
+            // Load FP args xmm0..xmm3 from [node + 160..184] and xmm4..xmm7 from [node + 224..248]
+            x64.movs_load(&mut pt, true, x64.XMM0, x64.R12, 160)
+            x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 168)
+            x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 176)
+            x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 184)
+            x64.movs_load(&mut pt, true, x64.XMM4, x64.R12, 224)
+            x64.movs_load(&mut pt, true, x64.XMM5, x64.R12, 232)
+            x64.movs_load(&mut pt, true, x64.XMM6, x64.R12, 240)
+            x64.movs_load(&mut pt, true, x64.XMM7, x64.R12, 248)
+            // Check sret_buf ([node + 104]): on SysV x86_64, sret shifts GP args by 1!
+            x64.mov_load(&mut pt, x64.RAX, x64.R12, 104, 8, false)
+            pt_no_sret := x64.label(&mut pt)
+            pt_do_call := x64.label(&mut pt)
+            x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_no_sret)
+            // sret present: rdi=sret_buf, rsi..r9=arg0..arg4
+            x64.mov_rr(&mut pt, true, x64.RDI, x64.RAX)
+            x64.mov_load(&mut pt, x64.RSI, x64.R12, 24, 8, false)
+            x64.mov_load(&mut pt, x64.RDX, x64.R12, 32, 8, false)
+            x64.mov_load(&mut pt, x64.RCX, x64.R12, 40, 8, false)
+            x64.mov_load(&mut pt, x64.R8, x64.R12, 48, 8, false)
+            x64.mov_load(&mut pt, x64.R9, x64.R12, 56, 8, false)
+            _ := x64.jmp_lbl(&mut pt, pt_do_call)
+
+            x64.mark(&mut pt, pt_no_sret)
+            // no sret: rdi..r9=arg0..arg5
+            x64.mov_load(&mut pt, x64.RDI, x64.R12, 24, 8, false)
+            x64.mov_load(&mut pt, x64.RSI, x64.R12, 32, 8, false)
+            x64.mov_load(&mut pt, x64.RDX, x64.R12, 40, 8, false)
+            x64.mov_load(&mut pt, x64.RCX, x64.R12, 48, 8, false)
+            x64.mov_load(&mut pt, x64.R8, x64.R12, 56, 8, false)
+            x64.mov_load(&mut pt, x64.R9, x64.R12, 64, 8, false)
+
+            x64.mark(&mut pt, pt_do_call)
+            x64.mov_rr(&mut pt, true, x64.RBX, x64.RBP)
+            x64.xor_rr(&mut pt, false, x64.RBP, x64.RBP) // terminate worker thread backtraces at trampoline
+            x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 16, 8, false) // worker_fn
+            x64.call_reg(&mut pt, SCRATCH_B)
+            x64.mov_rr(&mut pt, true, x64.RBP, x64.RBX)
+            // Restore RSP to post-prologue position regardless of stack_args_bytes
+            x64.lea_disp(&mut pt, x64.RSP, x64.RBP, -64)
+            x64.mov_store(&mut pt, x64.R12, 88, x64.RAX, 8)
+            x64.mov_store(&mut pt, x64.R12, 96, x64.RDX, 8)
+            x64.movs_store(&mut pt, true, x64.R12, 120, x64.XMM0)
+
+            // Release workspace lock if acquired (and advance cur_ticket when ws_count == 1)
+            pt_norel := x64.label(&mut pt)
+            x64.test_rr(&mut pt, true, x64.R13, x64.R13)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_norel)
+            emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
+            x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
+            x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 40, 8, false) // ws_count
+            x64.cmp_ri(&mut pt, true, SCRATCH_A, 1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_norel)
+            x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 144, 8, false) // my_ticket
+            x64.add_ri(&mut pt, true, SCRATCH_B, 1)
+            x64.mov_store(&mut pt, x64.RBX, 56, SCRATCH_B, 8) // cur_ticket++
+            x64.mark(&mut pt, pt_norel)
+
+            // Mark task done ([node + 192] = 1), mfence before checking done_waiters
+            x64.mov_imm(&mut pt, true, SCRATCH_A, 1)
+            x64.mov_store(&mut pt, x64.R12, 192, SCRATCH_A, 8)
+            x64.mfence(&mut pt)
+            g_tp_done := x64.lea_rip(&mut pt, x64.R13, -1) // R13 = &tpool
+            pt_globs.push(PendingGlobal { local_off: g_tp_done, bss_off: ctx.bss_tpool_off, is_local_bss: false })
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R13, 160, 8, false) // done_waiters
+            pt_nowake := x64.label(&mut pt)
             x64.test_rr(&mut pt, true, SCRATCH_A, SCRATCH_A)
-            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_ap_empty)
-            x64.mov_load(&mut pt, SCRATCH_B, SCRATCH_A, 112, 8, false) // next_arena
-            x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
-            x64.xor_rr(&mut pt, false, SCRATCH_B, SCRATCH_B)
-            x64.mov_store(&mut pt, SCRATCH_A, 112, SCRATCH_B, 8)
-            x64.mov_rr(&mut pt, true, ARENA_REG, SCRATCH_A)
-            x64.mark(&mut pt, pt_ap_empty)
-            emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
-        }
-        x64.mov_rr(&mut pt, true, x64.R12, x64.RDI) // r12 = node
-        x64.mov_imm(&mut pt, true, x64.R13, 0) // r13 = acquired ws_slot
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nowake)
+            x64.lea_disp(&mut pt, x64.RDI, x64.R13, 32) // &done_mu
+            co_dl := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_dl, imp_id: imp_mu_lock })
+            x64.lea_disp(&mut pt, x64.RDI, x64.R13, 96) // &done_cond
+            co_db := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_db, imp_id: imp_cv_bcast })
+            x64.lea_disp(&mut pt, x64.RDI, x64.R13, 32) // &done_mu
+            co_du := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_du, imp_id: imp_mu_unlock })
+            x64.mark(&mut pt, pt_nowake)
 
-        // Optional workspace slot acquire
-        pt_nows := x64.label(&mut pt)
-        x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
-        x64.test_rr(&mut pt, true, x64.RBX, x64.RBX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
-        x64.mov_load(&mut pt, x64.R14, x64.R12, 136, 8, false) // ws_arg_idx (-1 none, >= 0 GP slot, <= -2 stack word)
-        x64.cmp_ri(&mut pt, true, x64.R14, -1)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
-        x64.mov_load(&mut pt, x64.R8, x64.RBX, 32, 8, false) // ws_slots
-        x64.mov_load(&mut pt, x64.R9, x64.RBX, 40, 8, false) // ws_count
-        x64.test_rr(&mut pt, true, x64.R8, x64.R8)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
-        x64.test_rr(&mut pt, true, x64.R9, x64.R9)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nows)
+            // Park this worker onto the idle stack (up to 64 cached idle workers)
+            x64.mov_load(&mut pt, x64.R14, x64.RBP, -48, 8, false) // PoolWorker*
+            emit_x86_spin_lock(&mut pt, x64.R13, SCRATCH_A)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R13, 16, 8, false) // idle_count
+            pt_exit_unlock := x64.label(&mut pt)
+            x64.cmp_ri(&mut pt, true, SCRATCH_A, 64)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_AE, pt_exit_unlock)
+            x64.add_ri(&mut pt, true, SCRATCH_A, 1)
+            x64.mov_store(&mut pt, x64.R13, 16, SCRATCH_A, 8)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R13, 8, 8, false) // idle_head
+            x64.mov_store(&mut pt, x64.R14, 0, SCRATCH_A, 8) // w.next_idle = idle_head
+            x64.mov_store(&mut pt, x64.R13, 8, x64.R14, 8) // idle_head = w
+            emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
 
-        // Strict FIFO when ws_count == 1
-        pt_nofifo := x64.label(&mut pt)
-        x64.cmp_ri(&mut pt, true, x64.R9, 1)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_nofifo)
-        x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 144, 8, false) // my_ticket
-        pt_wait_tk := x64.label(&mut pt)
-        x64.mark(&mut pt, pt_wait_tk)
-        x64.mov_load(&mut pt, SCRATCH_B, x64.RBX, 56, 8, false) // cur_ticket
-        x64.cmp_rr(&mut pt, true, SCRATCH_B, SCRATCH_A)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_nofifo)
-        x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
-        _ := x64.jmp_lbl(&mut pt, pt_wait_tk)
-        x64.mark(&mut pt, pt_nofifo)
+            // Wait for next task: brief spin (512 pauses) for fast scope-to-scope handoff, then cond_wait
+            x64.mov_imm(&mut pt, true, x64.RCX, 512)
+            pt_spin := x64.label(&mut pt)
+            pt_got_fast := x64.label(&mut pt)
+            x64.mark(&mut pt, pt_spin)
+            x64.mov_load(&mut pt, x64.R12, x64.R14, 8, 8, false) // w.task_node
+            x64.test_rr(&mut pt, true, x64.R12, x64.R12)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_got_fast)
+            x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
+            x64.sub_ri(&mut pt, true, x64.RCX, 1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_spin)
+            // Slow sleep on per-worker condvar
+            x64.lea_disp(&mut pt, x64.RDI, x64.R14, 32) // &w.mu
+            co_wl := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wl, imp_id: imp_mu_lock })
+            x64.mov_imm(&mut pt, true, SCRATCH_A, 1)
+            x64.mov_store(&mut pt, x64.R14, 16, SCRATCH_A, 8) // w.sleeping = 1
+            x64.mfence(&mut pt)
+            pt_wait_lp := x64.label(&mut pt)
+            pt_woke := x64.label(&mut pt)
+            x64.mark(&mut pt, pt_wait_lp)
+            x64.mov_load(&mut pt, x64.R12, x64.R14, 8, 8, false)
+            x64.test_rr(&mut pt, true, x64.R12, x64.R12)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_woke)
+            x64.lea_disp(&mut pt, x64.RDI, x64.R14, 96) // &w.cond
+            x64.lea_disp(&mut pt, x64.RSI, x64.R14, 32) // &w.mu
+            co_ww := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_ww, imp_id: imp_cv_wait })
+            _ := x64.jmp_lbl(&mut pt, pt_wait_lp)
+            x64.mark(&mut pt, pt_woke)
+            x64.xor_rr(&mut pt, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut pt, x64.R14, 16, SCRATCH_A, 8) // w.sleeping = 0
+            x64.mov_store(&mut pt, x64.R14, 8, SCRATCH_A, 8) // w.task_node = 0
+            x64.lea_disp(&mut pt, x64.RDI, x64.R14, 32) // &w.mu
+            co_wu := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wu, imp_id: imp_mu_unlock })
+            _ := x64.jmp_lbl(&mut pt, pt_wl_run)
 
-        // Round-robin preferred starting slot: rcx = ticket % ws_count
-        x64.mov_load(&mut pt, x64.RAX, x64.R12, 144, 8, false) // ticket
-        x64.mov_imm(&mut pt, true, x64.RDX, 0)
-        x64.div_r(&mut pt, true, x64.R9)
-        x64.mov_rr(&mut pt, true, x64.RCX, x64.RDX) // start = ticket % ws_count
+            x64.mark(&mut pt, pt_got_fast)
+            x64.xor_rr(&mut pt, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut pt, x64.R14, 8, SCRATCH_A, 8)
+            _ := x64.jmp_lbl(&mut pt, pt_wl_run)
 
-        pt_outer := x64.label(&mut pt)
-        pt_inner := x64.label(&mut pt)
-        pt_next := x64.label(&mut pt)
-        x64.mark(&mut pt, pt_outer)
-        x64.mov_imm(&mut pt, true, x64.RSI, 0) // i = 0
-        x64.mark(&mut pt, pt_inner)
-        x64.cmp_rr(&mut pt, true, x64.RSI, x64.R9)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_AE, pt_outer)
-        x64.mov_rr(&mut pt, true, x64.RDI, x64.RCX)
-        x64.add_rr(&mut pt, true, x64.RDI, x64.RSI)
-        pt_wrap := x64.label(&mut pt)
-        x64.cmp_rr(&mut pt, true, x64.RDI, x64.R9)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_B, pt_wrap)
-        x64.sub_rr(&mut pt, true, x64.RDI, x64.R9)
-        x64.mark(&mut pt, pt_wrap)
-        x64.shl_imm(&mut pt, true, x64.RDI, 4)
-        x64.add_rr(&mut pt, true, x64.RDI, x64.R8) // slot ptr
-        x64.mov_imm(&mut pt, true, x64.RAX, 1)
-        // xchg [rdi], rax
-        x64.rex(&mut pt, true, x64.RAX, 0, x64.RDI, false)
-        x64.u8_emit(&mut pt, 0x87)
-        x64.mem_disp(&mut pt, x64.RDI, 0, x64.RAX)
-        x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_next)
-        // Acquired slot rdi!
-        x64.mov_rr(&mut pt, true, x64.R13, x64.RDI)
-        x64.mov_load(&mut pt, SCRATCH_A, x64.RDI, 8, 8, false) // ws_ptr
-        pt_ws_stk := x64.label(&mut pt)
-        x64.cmp_ri(&mut pt, true, x64.R14, 0)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_L, pt_ws_stk)
-        x64.mov_store_sib(&mut pt, x64.R12, x64.R14, 8, 24, SCRATCH_A, 8)
-        _ := x64.jmp_lbl(&mut pt, pt_nows)
-        // Workspace pointer overflowed the GP argument registers: store it into stack word (-2 - idx)
-        x64.mark(&mut pt, pt_ws_stk)
-        x64.mov_imm(&mut pt, true, SCRATCH_B, -2)
-        x64.sub_rr(&mut pt, true, SCRATCH_B, x64.R14)
-        x64.mov_load(&mut pt, x64.RDI, x64.R12, 200, 8, false) // stack_args_ptr
-        x64.mov_store_sib(&mut pt, x64.RDI, SCRATCH_B, 8, 0, SCRATCH_A, 8)
-        _ := x64.jmp_lbl(&mut pt, pt_nows)
-        x64.mark(&mut pt, pt_next)
-        x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
-        x64.add_ri(&mut pt, true, x64.RSI, 1)
-        _ := x64.jmp_lbl(&mut pt, pt_inner)
+            // Pool overflow exit: return warm ThreadArena to global pool and exit cleanly
+            x64.mark(&mut pt, pt_exit_unlock)
+            emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
+            if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+                pt_ap_nopush := x64.label(&mut pt)
+                x64.mov_rr(&mut pt, true, SCRATCH_B, ARENA_REG)
+                x64.test_rr(&mut pt, true, SCRATCH_B, SCRATCH_B)
+                _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_ap_nopush)
+                g_ap_push := x64.lea_rip(&mut pt, x64.RBX, -1)
+                pt_globs.push(PendingGlobal { local_off: g_ap_push, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+                emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
+                x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
+                x64.mov_store(&mut pt, SCRATCH_B, 112, SCRATCH_A, 8)
+                x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
+                emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
+                x64.mark(&mut pt, pt_ap_nopush)
+            }
+            x64.xor_rr(&mut pt, false, x64.RAX, x64.RAX)
+            x64.add_ri(&mut pt, true, x64.RSP, 24)
+            x64.pop_r(&mut pt, ARENA_REG)
+            x64.pop_r(&mut pt, x64.R14)
+            x64.pop_r(&mut pt, x64.R13)
+            x64.pop_r(&mut pt, x64.R12)
+            x64.pop_r(&mut pt, x64.RBX)
+            x64.pop_r(&mut pt, x64.RBP)
+            x64.ret(&mut pt)
 
-        x64.mark(&mut pt, pt_nows)
-        // Copy any SysV stack-passed REPR_MEM args ([node+200]=ptr, [node+208]=aligned_bytes) onto RSP
-        x64.mov_load(&mut pt, x64.RCX, x64.R12, 208, 8, false) // stack_args_bytes (16B aligned)
-        pt_nostk := x64.label(&mut pt)
-        x64.test_rr(&mut pt, true, x64.RCX, x64.RCX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_LE, pt_nostk)
-        x64.sub_rr(&mut pt, true, x64.RSP, x64.RCX)
-        x64.mov_load(&mut pt, x64.RSI, x64.R12, 200, 8, false) // src
-        x64.mov_imm(&mut pt, true, x64.RDX, 0)
-        pt_stklp := x64.label(&mut pt)
-        x64.mark(&mut pt, pt_stklp)
-        x64.cmp_rr(&mut pt, true, x64.RDX, x64.RCX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_AE, pt_nostk)
-        x64.mov_load_sib(&mut pt, SCRATCH_A, x64.RSI, x64.RDX, 1, 0, 8, false)
-        x64.mov_store_sib(&mut pt, x64.RSP, x64.RDX, 1, 0, SCRATCH_A, 8)
-        x64.add_ri(&mut pt, true, x64.RDX, 8)
-        _ := x64.jmp_lbl(&mut pt, pt_stklp)
-        x64.mark(&mut pt, pt_nostk)
-        // Load FP args xmm0..xmm3 from [node + 160..184] and xmm4..xmm7 from [node + 224..248]
-        x64.movs_load(&mut pt, true, x64.XMM0, x64.R12, 160)
-        x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 168)
-        x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 176)
-        x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 184)
-        x64.movs_load(&mut pt, true, x64.XMM4, x64.R12, 224)
-        x64.movs_load(&mut pt, true, x64.XMM5, x64.R12, 232)
-        x64.movs_load(&mut pt, true, x64.XMM6, x64.R12, 240)
-        x64.movs_load(&mut pt, true, x64.XMM7, x64.R12, 248)
-        // Check sret_buf ([node + 104]): on SysV x86_64, sret shifts GP args by 1!
-        x64.mov_load(&mut pt, x64.RAX, x64.R12, 104, 8, false)
-        pt_no_sret := x64.label(&mut pt)
-        pt_do_call := x64.label(&mut pt)
-        x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_no_sret)
-        // sret present: rdi=sret_buf, rsi..r9=arg0..arg4
-        x64.mov_rr(&mut pt, true, x64.RDI, x64.RAX)
-        x64.mov_load(&mut pt, x64.RSI, x64.R12, 24, 8, false)
-        x64.mov_load(&mut pt, x64.RDX, x64.R12, 32, 8, false)
-        x64.mov_load(&mut pt, x64.RCX, x64.R12, 40, 8, false)
-        x64.mov_load(&mut pt, x64.R8, x64.R12, 48, 8, false)
-        x64.mov_load(&mut pt, x64.R9, x64.R12, 56, 8, false)
-        _ := x64.jmp_lbl(&mut pt, pt_do_call)
+            // 25b. __dunder_rt_task_spawn(rdi = TaskNode*)
+            // Note: does NOT save/restore ARENA_REG (R15) so slow-path RT_ALLOC updates caller's live ThreadArena.
+            x64.push_r(&mut ts, x64.RBP)
+            x64.mov_rr(&mut ts, true, x64.RBP, x64.RSP)
+            x64.push_r(&mut ts, x64.RBX)
+            x64.push_r(&mut ts, x64.R12)
+            x64.push_r(&mut ts, x64.R13)
+            x64.sub_ri(&mut ts, true, x64.RSP, 8) // 32B frame => RSP%16==0
+            x64.mov_rr(&mut ts, true, x64.R12, x64.RDI) // TaskNode*
+            g_ts_tp := x64.lea_rip(&mut ts, x64.RBX, -1) // &tpool
+            ts_globs.push(PendingGlobal { local_off: g_ts_tp, bss_off: ctx.bss_tpool_off, is_local_bss: false })
+            emit_x86_spin_lock(&mut ts, x64.RBX, SCRATCH_A)
+            x64.mov_load(&mut ts, x64.R13, x64.RBX, 8, 8, false) // idle_head
+            ts_new := x64.label(&mut ts)
+            ts_ret := x64.label(&mut ts)
+            x64.test_rr(&mut ts, true, x64.R13, x64.R13)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_E, ts_new)
+            // Pop idle worker R13
+            x64.mov_load(&mut ts, SCRATCH_A, x64.R13, 0, 8, false) // w.next_idle
+            x64.mov_store(&mut ts, x64.RBX, 8, SCRATCH_A, 8)
+            x64.mov_load(&mut ts, SCRATCH_A, x64.RBX, 16, 8, false) // idle_count
+            x64.sub_ri(&mut ts, true, SCRATCH_A, 1)
+            x64.mov_store(&mut ts, x64.RBX, 16, SCRATCH_A, 8)
+            emit_x86_spin_unlock(&mut ts, x64.RBX, SCRATCH_A)
+            // Hand task to idle worker and wake if sleeping
+            x64.mov_store(&mut ts, x64.R13, 8, x64.R12, 8) // w.task_node = node
+            x64.mfence(&mut ts)
+            x64.mov_load(&mut ts, SCRATCH_A, x64.R13, 16, 8, false) // w.sleeping
+            x64.test_rr(&mut ts, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_E, ts_ret)
+            x64.lea_disp(&mut ts, x64.RDI, x64.R13, 32) // &w.mu
+            co_tsl := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_tsl, imp_id: imp_mu_lock })
+            x64.lea_disp(&mut ts, x64.RDI, x64.R13, 96) // &w.cond
+            co_tss := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_tss, imp_id: imp_cv_signal })
+            x64.lea_disp(&mut ts, x64.RDI, x64.R13, 32) // &w.mu
+            co_tsu := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_tsu, imp_id: imp_mu_unlock })
+            _ := x64.jmp_lbl(&mut ts, ts_ret)
 
-        x64.mark(&mut pt, pt_no_sret)
-        // no sret: rdi..r9=arg0..arg5
-        x64.mov_load(&mut pt, x64.RDI, x64.R12, 24, 8, false)
-        x64.mov_load(&mut pt, x64.RSI, x64.R12, 32, 8, false)
-        x64.mov_load(&mut pt, x64.RDX, x64.R12, 40, 8, false)
-        x64.mov_load(&mut pt, x64.RCX, x64.R12, 48, 8, false)
-        x64.mov_load(&mut pt, x64.R8, x64.R12, 56, 8, false)
-        x64.mov_load(&mut pt, x64.R9, x64.R12, 64, 8, false)
+            // Slow path: lazily init global done_mu/done_cond (holding tpool.lock), then spawn persistent worker
+            x64.mark(&mut ts, ts_new)
+            x64.mov_load(&mut ts, SCRATCH_A, x64.RBX, 24, 8, false) // done_init
+            ts_done_ok := x64.label(&mut ts)
+            x64.test_rr(&mut ts, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_NE, ts_done_ok)
+            x64.lea_disp(&mut ts, x64.RDI, x64.RBX, 32) // &done_mu
+            x64.xor_rr(&mut ts, false, x64.RSI, x64.RSI)
+            co_dmi := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_dmi, imp_id: imp_mu_init })
+            x64.lea_disp(&mut ts, x64.RDI, x64.RBX, 96) // &done_cond
+            x64.xor_rr(&mut ts, false, x64.RSI, x64.RSI)
+            co_dci := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_dci, imp_id: imp_cv_init })
+            x64.mov_imm(&mut ts, true, SCRATCH_A, 1)
+            x64.mov_store(&mut ts, x64.RBX, 24, SCRATCH_A, 8)
+            x64.mark(&mut ts, ts_done_ok)
+            emit_x86_spin_unlock(&mut ts, x64.RBX, SCRATCH_A)
 
-        x64.mark(&mut pt, pt_do_call)
-        x64.mov_rr(&mut pt, true, x64.RBX, x64.RBP)
-        x64.xor_rr(&mut pt, false, x64.RBP, x64.RBP) // terminate worker thread backtraces at trampoline
-        x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 16, 8, false) // worker_fn
-        x64.call_reg(&mut pt, SCRATCH_B)
-        x64.mov_rr(&mut pt, true, x64.RBP, x64.RBX)
-        // Restore RSP to post-prologue position regardless of stack_args_bytes
-        x64.lea_disp(&mut pt, x64.RSP, x64.RBP, -64)
-        x64.mov_store(&mut pt, x64.R12, 88, x64.RAX, 8)
-        x64.mov_store(&mut pt, x64.R12, 96, x64.RDX, 8)
-        x64.movs_store(&mut pt, true, x64.R12, 120, x64.XMM0)
+            // Allocate and zero 192B PoolWorker
+            x64.mov_imm(&mut ts, true, x64.RDI, 192)
+            ca_pw := x64.call_lbl(&mut ts, -1)
+            ts_r.push(PendingReloc { local_off: ca_pw, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
+            x64.mov_rr(&mut ts, true, x64.R13, x64.RAX)
+            x64.mov_rr(&mut ts, true, x64.RDI, x64.R13)
+            x64.mov_imm(&mut ts, true, x64.RSI, 192)
+            cz_pw := x64.call_lbl(&mut ts, -1)
+            ts_r.push(PendingReloc { local_off: cz_pw, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_ZERO]), addend: 0 })
+            x64.mov_store(&mut ts, x64.R13, 8, x64.R12, 8) // w.task_node = node
+            x64.lea_disp(&mut ts, x64.RDI, x64.R13, 32)
+            x64.xor_rr(&mut ts, false, x64.RSI, x64.RSI)
+            co_wmi := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wmi, imp_id: imp_mu_init })
+            x64.lea_disp(&mut ts, x64.RDI, x64.R13, 96)
+            x64.xor_rr(&mut ts, false, x64.RSI, x64.RSI)
+            co_wci := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wci, imp_id: imp_cv_init })
+            x64.lea_disp(&mut ts, x64.RDI, x64.R13, 24) // &w.tid
+            x64.xor_rr(&mut ts, false, x64.RSI, x64.RSI) // attr = NULL
+            ro_pt := x64.lea_rip(&mut ts, x64.RDX, -1)
+            ts_r.push(PendingReloc { local_off: ro_pt, kind: .X86RipDisp32, target: .Runtime(ctx.rt_syms[RT_PTHREAD_TRAMP]), addend: 0 })
+            x64.mov_rr(&mut ts, true, x64.RCX, x64.R13) // arg = PoolWorker*
+            co_pc := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_pc, imp_id: imp_pt_create })
+            x64.test_rr(&mut ts, false, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_NE, ts_ret)
+            x64.mov_load(&mut ts, x64.RDI, x64.R13, 24, 8, false) // w.tid
+            co_pd := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_pd, imp_id: imp_pt_detach })
 
-        // Release workspace lock if acquired (and advance cur_ticket when ws_count == 1)
-        pt_norel := x64.label(&mut pt)
-        x64.test_rr(&mut pt, true, x64.R13, x64.R13)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_norel)
-        emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
-        x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
-        x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 40, 8, false) // ws_count
-        x64.cmp_ri(&mut pt, true, SCRATCH_A, 1)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_NE, pt_norel)
-        x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 144, 8, false) // my_ticket
-        x64.add_ri(&mut pt, true, SCRATCH_B, 1)
-        x64.mov_store(&mut pt, x64.RBX, 56, SCRATCH_B, 8) // cur_ticket++
-        x64.mark(&mut pt, pt_norel)
+            x64.mark(&mut ts, ts_ret)
+            x64.add_ri(&mut ts, true, x64.RSP, 8)
+            x64.pop_r(&mut ts, x64.R13)
+            x64.pop_r(&mut ts, x64.R12)
+            x64.pop_r(&mut ts, x64.RBX)
+            x64.pop_r(&mut ts, x64.RBP)
+            x64.ret(&mut ts)
 
-        if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
-            // Return warm ThreadArena to global pool BEFORE marking done!
-            pt_ap_nopush := x64.label(&mut pt)
-            x64.mov_rr(&mut pt, true, SCRATCH_B, ARENA_REG)
-            x64.test_rr(&mut pt, true, SCRATCH_B, SCRATCH_B)
-            _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_ap_nopush)
-            g_ap_push := x64.lea_rip(&mut pt, x64.RBX, -1)
-            pt_globs.push(PendingGlobal { local_off: g_ap_push, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
-            emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
-            x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
-            x64.mov_store(&mut pt, SCRATCH_B, 112, SCRATCH_A, 8)
-            x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
-            emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
-            x64.mark(&mut pt, pt_ap_nopush)
-        }
-        // Mark done ([node + 192] = 1)
-        x64.mov_imm(&mut pt, true, SCRATCH_A, 1)
-        x64.mov_store(&mut pt, x64.R12, 192, SCRATCH_A, 8)
-        x64.mov_imm(&mut pt, true, x64.RAX, 0)
-        x64.add_ri(&mut pt, true, x64.RSP, 24)
-        x64.pop_r(&mut pt, ARENA_REG)
-        x64.pop_r(&mut pt, x64.R14)
-        x64.pop_r(&mut pt, x64.R13)
-        x64.pop_r(&mut pt, x64.R12)
-        x64.pop_r(&mut pt, x64.RBX)
-        x64.pop_r(&mut pt, x64.RBP)
-        x64.ret(&mut pt)
-    } else {
-        // Win64 DWORD WINAPI ThreadProc(LPVOID rcx = TaskNode*)
-        // Save all Win64 callee-saved GP regs + RBP + ARENA_REG (R15), zero R15 for fresh ThreadArena.
-        // Frame: push rbp (RSP%16==0); 7 pushes (56B) + sub rsp, 88 => 144B (RSP%16==0!).
-        //   [rsp+0..31]=32B shadow space, [rsp+32..71]=5 stack arg slots (slots 4..8 for sret+8 args).
-        x64.push_r(&mut pt, x64.RBP)
-        x64.mov_rr(&mut pt, true, x64.RBP, x64.RSP)
-        x64.push_r(&mut pt, x64.RBX)
-        x64.push_r(&mut pt, x64.RDI)
-        x64.push_r(&mut pt, x64.RSI)
-        x64.push_r(&mut pt, x64.R12)
-        x64.push_r(&mut pt, x64.R13)
-        x64.push_r(&mut pt, x64.R14)
-        x64.push_r(&mut pt, ARENA_REG)
-        x64.sub_ri(&mut pt, true, x64.RSP, 88)
-        x64.xor_rr(&mut pt, false, ARENA_REG, ARENA_REG)
-        if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
-            g_wap_pop := x64.lea_rip(&mut pt, x64.RBX, -1)
-            pt_globs.push(PendingGlobal { local_off: g_wap_pop, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
-            emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
-            x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
-            wpt_ap_empty := x64.label(&mut pt)
+            // 25c. __dunder_rt_task_wait(rdi = TaskNode*)
+            // Leaf fast path spins briefly (512 pauses) on [node + 192] (done); slow path waits on tpool.done_cond.
+            x64.mov_imm(&mut tw, true, x64.RCX, 512)
+            tw_spin := x64.label(&mut tw)
+            tw_fast_ret := x64.label(&mut tw)
+            x64.mark(&mut tw, tw_spin)
+            x64.mov_load(&mut tw, SCRATCH_A, x64.RDI, 192, 8, false)
+            x64.test_rr(&mut tw, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut tw, x64.CC_NE, tw_fast_ret)
+            x64.u8_emit(&mut tw, 0xf3); x64.u8_emit(&mut tw, 0x90) // pause
+            x64.sub_ri(&mut tw, true, x64.RCX, 1)
+            _ := x64.jcc_lbl(&mut tw, x64.CC_NE, tw_spin)
+            // Slow path: sleep on tpool.done_cond
+            x64.push_r(&mut tw, x64.RBP)
+            x64.mov_rr(&mut tw, true, x64.RBP, x64.RSP)
+            x64.push_r(&mut tw, x64.RBX)
+            x64.push_r(&mut tw, x64.R12) // 3 pushes + retaddr = 32B => RSP%16==0
+            x64.mov_rr(&mut tw, true, x64.R12, x64.RDI) // TaskNode*
+            g_tw_tp := x64.lea_rip(&mut tw, x64.RBX, -1) // &tpool
+            tw_globs.push(PendingGlobal { local_off: g_tw_tp, bss_off: ctx.bss_tpool_off, is_local_bss: false })
+            x64.lea_disp(&mut tw, x64.RDI, x64.RBX, 32) // &done_mu
+            co_twl := x64.call_rip_ind(&mut tw, -1)
+            tw_imps.push(PendingImport { local_off: co_twl, imp_id: imp_mu_lock })
+            x64.mov_load(&mut tw, SCRATCH_A, x64.RBX, 160, 8, false)
+            x64.add_ri(&mut tw, true, SCRATCH_A, 1)
+            x64.mov_store(&mut tw, x64.RBX, 160, SCRATCH_A, 8) // done_waiters++
+            x64.mfence(&mut tw)
+            tw_lp := x64.label(&mut tw)
+            tw_out := x64.label(&mut tw)
+            x64.mark(&mut tw, tw_lp)
+            x64.mov_load(&mut tw, SCRATCH_A, x64.R12, 192, 8, false)
+            x64.test_rr(&mut tw, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut tw, x64.CC_NE, tw_out)
+            x64.lea_disp(&mut tw, x64.RDI, x64.RBX, 96) // &done_cond
+            x64.lea_disp(&mut tw, x64.RSI, x64.RBX, 32) // &done_mu
+            co_tww := x64.call_rip_ind(&mut tw, -1)
+            tw_imps.push(PendingImport { local_off: co_tww, imp_id: imp_cv_wait })
+            _ := x64.jmp_lbl(&mut tw, tw_lp)
+            x64.mark(&mut tw, tw_out)
+            x64.mov_load(&mut tw, SCRATCH_A, x64.RBX, 160, 8, false)
+            x64.sub_ri(&mut tw, true, SCRATCH_A, 1)
+            x64.mov_store(&mut tw, x64.RBX, 160, SCRATCH_A, 8) // done_waiters--
+            x64.lea_disp(&mut tw, x64.RDI, x64.RBX, 32) // &done_mu
+            co_twu := x64.call_rip_ind(&mut tw, -1)
+            tw_imps.push(PendingImport { local_off: co_twu, imp_id: imp_mu_unlock })
+            x64.pop_r(&mut tw, x64.R12)
+            x64.pop_r(&mut tw, x64.RBX)
+            x64.pop_r(&mut tw, x64.RBP)
+            x64.mark(&mut tw, tw_fast_ret)
+            x64.ret(&mut tw)
+        } else {
+            // Win64 persistent worker pool using native kernel32 SRWLOCK + CONDITION_VARIABLE
+            // (zero-initialized in .bss and zeroed PoolWorker, so no separate init calls needed).
+            imp_ct := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "CreateThread"))
+            imp_ch := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "CloseHandle"))
+            imp_srw_acq := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "AcquireSRWLockExclusive"))
+            imp_srw_rel := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "ReleaseSRWLockExclusive"))
+            imp_cv_sleep := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "SleepConditionVariableSRW"))
+            imp_cv_wake := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "WakeConditionVariable"))
+            imp_cv_wake_all := obj.add_import(&mut ctx.m, &native_imports.symbol_spec("kernel32", "WakeAllConditionVariable"))
+
+            // 25a. Win64 DWORD WINAPI ThreadProc(LPVOID rcx = PoolWorker*)
+            // Frame: push rbp (RSP%16==0); 7 pushes (56B) + sub rsp, 104 => 160B (RSP%16==0!).
+            //   [rsp+0..31]=32B shadow space, [rsp+32..71]=5 stack arg slots, [rbp-64]=saved PoolWorker*.
+            x64.push_r(&mut pt, x64.RBP)
+            x64.mov_rr(&mut pt, true, x64.RBP, x64.RSP)
+            x64.push_r(&mut pt, x64.RBX)
+            x64.push_r(&mut pt, x64.RDI)
+            x64.push_r(&mut pt, x64.RSI)
+            x64.push_r(&mut pt, x64.R12)
+            x64.push_r(&mut pt, x64.R13)
+            x64.push_r(&mut pt, x64.R14)
+            x64.push_r(&mut pt, ARENA_REG)
+            x64.sub_ri(&mut pt, true, x64.RSP, 104)
+            x64.mov_store(&mut pt, x64.RBP, -64, x64.RCX, 8) // save PoolWorker*
+            x64.xor_rr(&mut pt, false, ARENA_REG, ARENA_REG)
+            if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+                g_wap_pop := x64.lea_rip(&mut pt, x64.RBX, -1)
+                pt_globs.push(PendingGlobal { local_off: g_wap_pop, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+                emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
+                x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
+                wpt_ap_empty := x64.label(&mut pt)
+                x64.test_rr(&mut pt, true, SCRATCH_A, SCRATCH_A)
+                _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_ap_empty)
+                x64.mov_load(&mut pt, SCRATCH_B, SCRATCH_A, 112, 8, false)
+                x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
+                x64.xor_rr(&mut pt, false, SCRATCH_B, SCRATCH_B)
+                x64.mov_store(&mut pt, SCRATCH_A, 112, SCRATCH_B, 8)
+                x64.mov_rr(&mut pt, true, ARENA_REG, SCRATCH_A)
+                x64.mark(&mut pt, wpt_ap_empty)
+                emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
+            }
+            // Take initial TaskNode from [w + 8]
+            x64.mov_load(&mut pt, x64.R14, x64.RBP, -64, 8, false)
+            x64.mov_load(&mut pt, x64.R12, x64.R14, 8, 8, false)
+            x64.xor_rr(&mut pt, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut pt, x64.R14, 8, SCRATCH_A, 8)
+
+            wpt_wl_run := x64.label(&mut pt)
+            x64.mark(&mut pt, wpt_wl_run)
+            x64.mov_imm(&mut pt, true, x64.R13, 0) // r13 = acquired ws_slot
+
+            // Optional workspace slot acquire (identical lock-free/FIFO/round-robin protocol as Linux)
+            wpt_nows := x64.label(&mut pt)
+            x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
+            x64.test_rr(&mut pt, true, x64.RBX, x64.RBX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nows)
+            x64.mov_load(&mut pt, x64.R14, x64.R12, 136, 8, false) // ws_arg_idx
+            x64.cmp_ri(&mut pt, true, x64.R14, 0)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_L, wpt_nows)
+            x64.mov_load(&mut pt, x64.R8, x64.RBX, 32, 8, false) // ws_slots
+            x64.mov_load(&mut pt, x64.R9, x64.RBX, 40, 8, false) // ws_count
+            x64.test_rr(&mut pt, true, x64.R8, x64.R8)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nows)
+            x64.test_rr(&mut pt, true, x64.R9, x64.R9)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nows)
+
+            wpt_nofifo := x64.label(&mut pt)
+            x64.cmp_ri(&mut pt, true, x64.R9, 1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_nofifo)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 144, 8, false) // my_ticket
+            wpt_wait_tk := x64.label(&mut pt)
+            x64.mark(&mut pt, wpt_wait_tk)
+            x64.mov_load(&mut pt, SCRATCH_B, x64.RBX, 56, 8, false) // cur_ticket
+            x64.cmp_rr(&mut pt, true, SCRATCH_B, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nofifo)
+            x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
+            _ := x64.jmp_lbl(&mut pt, wpt_wait_tk)
+            x64.mark(&mut pt, wpt_nofifo)
+
+            x64.mov_load(&mut pt, x64.RAX, x64.R12, 144, 8, false) // ticket
+            x64.mov_imm(&mut pt, true, x64.RDX, 0)
+            x64.div_r(&mut pt, true, x64.R9)
+            x64.mov_rr(&mut pt, true, x64.RCX, x64.RDX) // start = ticket % ws_count
+
+            wpt_outer := x64.label(&mut pt)
+            wpt_inner := x64.label(&mut pt)
+            wpt_next := x64.label(&mut pt)
+            x64.mark(&mut pt, wpt_outer)
+            x64.mov_imm(&mut pt, true, x64.RSI, 0) // i = 0
+            x64.mark(&mut pt, wpt_inner)
+            x64.cmp_rr(&mut pt, true, x64.RSI, x64.R9)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_AE, wpt_outer)
+            x64.mov_rr(&mut pt, true, x64.RDI, x64.RCX)
+            x64.add_rr(&mut pt, true, x64.RDI, x64.RSI)
+            wpt_wrap := x64.label(&mut pt)
+            x64.cmp_rr(&mut pt, true, x64.RDI, x64.R9)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_B, wpt_wrap)
+            x64.sub_rr(&mut pt, true, x64.RDI, x64.R9)
+            x64.mark(&mut pt, wpt_wrap)
+            x64.shl_imm(&mut pt, true, x64.RDI, 4)
+            x64.add_rr(&mut pt, true, x64.RDI, x64.R8)
+            x64.mov_imm(&mut pt, true, x64.RAX, 1)
+            // xchg [rdi], rax
+            x64.rex(&mut pt, true, x64.RAX, 0, x64.RDI, false)
+            x64.u8_emit(&mut pt, 0x87)
+            x64.mem_disp(&mut pt, x64.RDI, 0, x64.RAX)
+            x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_next)
+            x64.mov_rr(&mut pt, true, x64.R13, x64.RDI)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.RDI, 8, 8, false)
+            x64.mov_store_sib(&mut pt, x64.R12, x64.R14, 8, 24, SCRATCH_A, 8)
+            _ := x64.jmp_lbl(&mut pt, wpt_nows)
+            x64.mark(&mut pt, wpt_next)
+            x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90)
+            x64.add_ri(&mut pt, true, x64.RSI, 1)
+            _ := x64.jmp_lbl(&mut pt, wpt_inner)
+
+            // Win64 unified-slot ABI unpack: load BOTH GP (RCX..R9) & FP (XMM0..XMM3) + stack slots [rsp+32..]
+            x64.mark(&mut pt, wpt_nows)
+            x64.mov_load(&mut pt, x64.RAX, x64.R12, 104, 8, false) // sret_buf
+            wpt_no_sret := x64.label(&mut pt)
+            wpt_do_call := x64.label(&mut pt)
+            x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_no_sret)
+            // sret present: RCX=sret_buf, RDX/XMM1=slot0, R8/XMM2=slot1, R9/XMM3=slot2, [rsp+32..64]=slot3..7
+            x64.mov_rr(&mut pt, true, x64.RCX, x64.RAX)
+            x64.mov_load(&mut pt, x64.RDX, x64.R12, 24, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 24)
+            x64.mov_load(&mut pt, x64.R8, x64.R12, 32, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 32)
+            x64.mov_load(&mut pt, x64.R9, x64.R12, 40, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 40)
+            for si in 0..5 {
+                x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 48 + si * 8, 8, false)
+                x64.mov_store(&mut pt, x64.RSP, 32 + si * 8, SCRATCH_A, 8)
+            }
+            _ := x64.jmp_lbl(&mut pt, wpt_do_call)
+
+            x64.mark(&mut pt, wpt_no_sret)
+            // no sret: RCX/XMM0=slot0, RDX/XMM1=slot1, R8/XMM2=slot2, R9/XMM3=slot3, [rsp+32..56]=slot4..7
+            x64.mov_load(&mut pt, x64.RCX, x64.R12, 24, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM0, x64.R12, 24)
+            x64.mov_load(&mut pt, x64.RDX, x64.R12, 32, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 32)
+            x64.mov_load(&mut pt, x64.R8, x64.R12, 40, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 40)
+            x64.mov_load(&mut pt, x64.R9, x64.R12, 48, 8, false)
+            x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 48)
+            for si in 0..4 {
+                x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 56 + si * 8, 8, false)
+                x64.mov_store(&mut pt, x64.RSP, 32 + si * 8, SCRATCH_A, 8)
+            }
+
+            x64.mark(&mut pt, wpt_do_call)
+            x64.mov_rr(&mut pt, true, x64.RBX, x64.RBP)
+            x64.xor_rr(&mut pt, false, x64.RBP, x64.RBP) // terminate worker thread backtraces at trampoline
+            x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 16, 8, false) // worker_fn
+            x64.call_reg(&mut pt, SCRATCH_B)
+            x64.mov_rr(&mut pt, true, x64.RBP, x64.RBX)
+            x64.mov_store(&mut pt, x64.R12, 88, x64.RAX, 8)
+            x64.mov_store(&mut pt, x64.R12, 96, x64.RDX, 8)
+            x64.movs_store(&mut pt, true, x64.R12, 120, x64.XMM0)
+
+            // Release workspace lock if acquired (and advance cur_ticket when ws_count == 1)
+            wpt_norel := x64.label(&mut pt)
+            x64.test_rr(&mut pt, true, x64.R13, x64.R13)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_norel)
+            emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
+            x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
+            x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 40, 8, false) // ws_count
+            x64.cmp_ri(&mut pt, true, SCRATCH_A, 1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_norel)
+            x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 144, 8, false) // my_ticket
+            x64.add_ri(&mut pt, true, SCRATCH_B, 1)
+            x64.mov_store(&mut pt, x64.RBX, 56, SCRATCH_B, 8) // cur_ticket++
+            x64.mark(&mut pt, wpt_norel)
+
+            // Mark done ([node + 192] = 1), mfence before checking done_waiters
+            x64.mov_imm(&mut pt, true, SCRATCH_A, 1)
+            x64.mov_store(&mut pt, x64.R12, 192, SCRATCH_A, 8)
+            x64.mfence(&mut pt)
+            g_wtp_done := x64.lea_rip(&mut pt, x64.R13, -1) // R13 = &tpool
+            pt_globs.push(PendingGlobal { local_off: g_wtp_done, bss_off: ctx.bss_tpool_off, is_local_bss: false })
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R13, 160, 8, false) // done_waiters
+            wpt_nowake := x64.label(&mut pt)
             x64.test_rr(&mut pt, true, SCRATCH_A, SCRATCH_A)
-            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_ap_empty)
-            x64.mov_load(&mut pt, SCRATCH_B, SCRATCH_A, 112, 8, false)
-            x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
-            x64.xor_rr(&mut pt, false, SCRATCH_B, SCRATCH_B)
-            x64.mov_store(&mut pt, SCRATCH_A, 112, SCRATCH_B, 8)
-            x64.mov_rr(&mut pt, true, ARENA_REG, SCRATCH_A)
-            x64.mark(&mut pt, wpt_ap_empty)
-            emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nowake)
+            x64.lea_disp(&mut pt, x64.RCX, x64.R13, 32) // &done_mu
+            co_wdl := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wdl, imp_id: imp_srw_acq })
+            x64.lea_disp(&mut pt, x64.RCX, x64.R13, 96) // &done_cond
+            co_wdb := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wdb, imp_id: imp_cv_wake_all })
+            x64.lea_disp(&mut pt, x64.RCX, x64.R13, 32) // &done_mu
+            co_wdu := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wdu, imp_id: imp_srw_rel })
+            x64.mark(&mut pt, wpt_nowake)
+
+            // Park this worker onto idle stack (up to 64 cached idle workers)
+            x64.mov_load(&mut pt, x64.R14, x64.RBP, -64, 8, false) // PoolWorker*
+            emit_x86_spin_lock(&mut pt, x64.R13, SCRATCH_A)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R13, 16, 8, false) // idle_count
+            wpt_exit_unlock := x64.label(&mut pt)
+            x64.cmp_ri(&mut pt, true, SCRATCH_A, 64)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_AE, wpt_exit_unlock)
+            x64.add_ri(&mut pt, true, SCRATCH_A, 1)
+            x64.mov_store(&mut pt, x64.R13, 16, SCRATCH_A, 8)
+            x64.mov_load(&mut pt, SCRATCH_A, x64.R13, 8, 8, false) // idle_head
+            x64.mov_store(&mut pt, x64.R14, 0, SCRATCH_A, 8) // w.next_idle = idle_head
+            x64.mov_store(&mut pt, x64.R13, 8, x64.R14, 8) // idle_head = w
+            emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
+
+            // Wait for next task: brief spin (512 pauses), then SleepConditionVariableSRW
+            x64.mov_imm(&mut pt, true, x64.RCX, 512)
+            wpt_spin := x64.label(&mut pt)
+            wpt_got_fast := x64.label(&mut pt)
+            x64.mark(&mut pt, wpt_spin)
+            x64.mov_load(&mut pt, x64.R12, x64.R14, 8, 8, false)
+            x64.test_rr(&mut pt, true, x64.R12, x64.R12)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_got_fast)
+            x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
+            x64.sub_ri(&mut pt, true, x64.RCX, 1)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_spin)
+            x64.lea_disp(&mut pt, x64.RCX, x64.R14, 32) // &w.mu
+            co_wwl := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wwl, imp_id: imp_srw_acq })
+            x64.mov_imm(&mut pt, true, SCRATCH_A, 1)
+            x64.mov_store(&mut pt, x64.R14, 16, SCRATCH_A, 8) // w.sleeping = 1
+            x64.mfence(&mut pt)
+            wpt_wait_lp := x64.label(&mut pt)
+            wpt_woke := x64.label(&mut pt)
+            x64.mark(&mut pt, wpt_wait_lp)
+            x64.mov_load(&mut pt, x64.R12, x64.R14, 8, 8, false)
+            x64.test_rr(&mut pt, true, x64.R12, x64.R12)
+            _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_woke)
+            x64.lea_disp(&mut pt, x64.RCX, x64.R14, 96) // &w.cond
+            x64.lea_disp(&mut pt, x64.RDX, x64.R14, 32) // &w.mu
+            x64.mov_imm(&mut pt, false, x64.R8, -1) // INFINITE
+            x64.xor_rr(&mut pt, false, x64.R9, x64.R9) // Flags = 0 (exclusive)
+            co_www := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_www, imp_id: imp_cv_sleep })
+            _ := x64.jmp_lbl(&mut pt, wpt_wait_lp)
+            x64.mark(&mut pt, wpt_woke)
+            x64.xor_rr(&mut pt, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut pt, x64.R14, 16, SCRATCH_A, 8)
+            x64.mov_store(&mut pt, x64.R14, 8, SCRATCH_A, 8)
+            x64.lea_disp(&mut pt, x64.RCX, x64.R14, 32) // &w.mu
+            co_wwu := x64.call_rip_ind(&mut pt, -1)
+            pt_imps.push(PendingImport { local_off: co_wwu, imp_id: imp_srw_rel })
+            _ := x64.jmp_lbl(&mut pt, wpt_wl_run)
+
+            x64.mark(&mut pt, wpt_got_fast)
+            x64.xor_rr(&mut pt, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut pt, x64.R14, 8, SCRATCH_A, 8)
+            _ := x64.jmp_lbl(&mut pt, wpt_wl_run)
+
+            // Pool overflow exit: return warm ThreadArena and exit worker thread cleanly
+            x64.mark(&mut pt, wpt_exit_unlock)
+            emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
+            if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+                wpt_ap_nopush := x64.label(&mut pt)
+                x64.mov_rr(&mut pt, true, SCRATCH_B, ARENA_REG)
+                x64.test_rr(&mut pt, true, SCRATCH_B, SCRATCH_B)
+                _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_ap_nopush)
+                g_wap_push := x64.lea_rip(&mut pt, x64.RBX, -1)
+                pt_globs.push(PendingGlobal { local_off: g_wap_push, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+                emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
+                x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
+                x64.mov_store(&mut pt, SCRATCH_B, 112, SCRATCH_A, 8)
+                x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
+                emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
+                x64.mark(&mut pt, wpt_ap_nopush)
+            }
+            x64.xor_rr(&mut pt, false, x64.RAX, x64.RAX)
+            x64.add_ri(&mut pt, true, x64.RSP, 104)
+            x64.pop_r(&mut pt, ARENA_REG)
+            x64.pop_r(&mut pt, x64.R14)
+            x64.pop_r(&mut pt, x64.R13)
+            x64.pop_r(&mut pt, x64.R12)
+            x64.pop_r(&mut pt, x64.RSI)
+            x64.pop_r(&mut pt, x64.RDI)
+            x64.pop_r(&mut pt, x64.RBX)
+            x64.pop_r(&mut pt, x64.RBP)
+            x64.ret(&mut pt)
+
+            // 25b. Win64 __dunder_rt_task_spawn(rcx = TaskNode*)
+            // Frame: push rbp (RSP%16==0); 3 pushes (24B) + sub rsp, 56 => 80B (RSP%16==0!).
+            // [rsp+0..31]=32B shadow space, [rsp+32..47]=CreateThread stack args 5..6.
+            x64.push_r(&mut ts, x64.RBP)
+            x64.mov_rr(&mut ts, true, x64.RBP, x64.RSP)
+            x64.push_r(&mut ts, x64.RBX)
+            x64.push_r(&mut ts, x64.R12)
+            x64.push_r(&mut ts, x64.R13)
+            x64.sub_ri(&mut ts, true, x64.RSP, 56)
+            x64.mov_rr(&mut ts, true, x64.R12, x64.RCX) // TaskNode*
+            g_wts_tp := x64.lea_rip(&mut ts, x64.RBX, -1) // &tpool
+            ts_globs.push(PendingGlobal { local_off: g_wts_tp, bss_off: ctx.bss_tpool_off, is_local_bss: false })
+            emit_x86_spin_lock(&mut ts, x64.RBX, SCRATCH_A)
+            x64.mov_load(&mut ts, x64.R13, x64.RBX, 8, 8, false) // idle_head
+            wts_new := x64.label(&mut ts)
+            wts_ret := x64.label(&mut ts)
+            x64.test_rr(&mut ts, true, x64.R13, x64.R13)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_E, wts_new)
+            // Pop idle worker R13
+            x64.mov_load(&mut ts, SCRATCH_A, x64.R13, 0, 8, false)
+            x64.mov_store(&mut ts, x64.RBX, 8, SCRATCH_A, 8)
+            x64.mov_load(&mut ts, SCRATCH_A, x64.RBX, 16, 8, false)
+            x64.sub_ri(&mut ts, true, SCRATCH_A, 1)
+            x64.mov_store(&mut ts, x64.RBX, 16, SCRATCH_A, 8)
+            emit_x86_spin_unlock(&mut ts, x64.RBX, SCRATCH_A)
+            // Hand task to idle worker and wake if sleeping
+            x64.mov_store(&mut ts, x64.R13, 8, x64.R12, 8) // w.task_node = node
+            x64.mfence(&mut ts)
+            x64.mov_load(&mut ts, SCRATCH_A, x64.R13, 16, 8, false) // w.sleeping
+            x64.test_rr(&mut ts, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_E, wts_ret)
+            x64.lea_disp(&mut ts, x64.RCX, x64.R13, 32) // &w.mu
+            co_wtsl := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wtsl, imp_id: imp_srw_acq })
+            x64.lea_disp(&mut ts, x64.RCX, x64.R13, 96) // &w.cond
+            co_wtss := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wtss, imp_id: imp_cv_wake })
+            x64.lea_disp(&mut ts, x64.RCX, x64.R13, 32) // &w.mu
+            co_wtsu := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wtsu, imp_id: imp_srw_rel })
+            _ := x64.jmp_lbl(&mut ts, wts_ret)
+
+            // Slow path: allocate zeroed 192B PoolWorker and spawn persistent OS thread
+            x64.mark(&mut ts, wts_new)
+            emit_x86_spin_unlock(&mut ts, x64.RBX, SCRATCH_A)
+            x64.mov_imm(&mut ts, true, x64.RCX, 192)
+            ca_wpw := x64.call_lbl(&mut ts, -1)
+            ts_r.push(PendingReloc { local_off: ca_wpw, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_ALLOC]), addend: 0 })
+            x64.mov_rr(&mut ts, true, x64.R13, x64.RAX)
+            x64.mov_rr(&mut ts, true, x64.RCX, x64.R13)
+            x64.mov_imm(&mut ts, true, x64.RDX, 192)
+            cz_wpw := x64.call_lbl(&mut ts, -1)
+            ts_r.push(PendingReloc { local_off: cz_wpw, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_MEM_ZERO]), addend: 0 })
+            x64.mov_store(&mut ts, x64.R13, 8, x64.R12, 8) // w.task_node = node
+            // CreateThread(NULL, 0x800000, &__dunder_rt_pthread_trampoline, w, 0, NULL)
+            x64.xor_rr(&mut ts, false, x64.RCX, x64.RCX)
+            x64.mov_imm(&mut ts, true, x64.RDX, 0x800000)
+            ro_wpt := x64.lea_rip(&mut ts, x64.R8, -1)
+            ts_r.push(PendingReloc { local_off: ro_wpt, kind: .X86RipDisp32, target: .Runtime(ctx.rt_syms[RT_PTHREAD_TRAMP]), addend: 0 })
+            x64.mov_rr(&mut ts, true, x64.R9, x64.R13)
+            x64.xor_rr(&mut ts, false, SCRATCH_A, SCRATCH_A)
+            x64.mov_store(&mut ts, x64.RSP, 32, SCRATCH_A, 8)
+            x64.mov_store(&mut ts, x64.RSP, 40, SCRATCH_A, 8)
+            co_wct := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wct, imp_id: imp_ct })
+            wts_ct_ok := x64.label(&mut ts)
+            x64.test_rr(&mut ts, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut ts, x64.CC_NE, wts_ct_ok)
+            x64.mov_imm(&mut ts, true, x64.RCX, 109)
+            ct_trp := x64.call_lbl(&mut ts, -1)
+            ts_r.push(PendingReloc { local_off: ct_trp, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_TRAP]), addend: 0 })
+            x64.mark(&mut ts, wts_ct_ok)
+            x64.mov_rr(&mut ts, true, x64.RCX, x64.RAX) // detach handle immediately via CloseHandle
+            co_wch := x64.call_rip_ind(&mut ts, -1)
+            ts_imps.push(PendingImport { local_off: co_wch, imp_id: imp_ch })
+
+            x64.mark(&mut ts, wts_ret)
+            x64.add_ri(&mut ts, true, x64.RSP, 56)
+            x64.pop_r(&mut ts, x64.R13)
+            x64.pop_r(&mut ts, x64.R12)
+            x64.pop_r(&mut ts, x64.RBX)
+            x64.pop_r(&mut ts, x64.RBP)
+            x64.ret(&mut ts)
+
+            // 25c. Win64 __dunder_rt_task_wait(rcx = TaskNode*)
+            x64.mov_imm(&mut tw, true, x64.RDX, 512)
+            wtw_spin := x64.label(&mut tw)
+            wtw_fast_ret := x64.label(&mut tw)
+            x64.mark(&mut tw, wtw_spin)
+            x64.mov_load(&mut tw, SCRATCH_A, x64.RCX, 192, 8, false)
+            x64.test_rr(&mut tw, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut tw, x64.CC_NE, wtw_fast_ret)
+            x64.u8_emit(&mut tw, 0xf3); x64.u8_emit(&mut tw, 0x90) // pause
+            x64.sub_ri(&mut tw, true, x64.RDX, 1)
+            _ := x64.jcc_lbl(&mut tw, x64.CC_NE, wtw_spin)
+            // Slow path: sleep on tpool.done_cond via SRWLOCK + CONDITION_VARIABLE
+            x64.push_r(&mut tw, x64.RBP)
+            x64.mov_rr(&mut tw, true, x64.RBP, x64.RSP)
+            x64.push_r(&mut tw, x64.RBX)
+            x64.push_r(&mut tw, x64.R12)
+            x64.sub_ri(&mut tw, true, x64.RSP, 32) // 32B shadow space; RSP%16==0!
+            x64.mov_rr(&mut tw, true, x64.R12, x64.RCX) // TaskNode*
+            g_wtw_tp := x64.lea_rip(&mut tw, x64.RBX, -1) // &tpool
+            tw_globs.push(PendingGlobal { local_off: g_wtw_tp, bss_off: ctx.bss_tpool_off, is_local_bss: false })
+            x64.lea_disp(&mut tw, x64.RCX, x64.RBX, 32) // &done_mu
+            co_wtwl := x64.call_rip_ind(&mut tw, -1)
+            tw_imps.push(PendingImport { local_off: co_wtwl, imp_id: imp_srw_acq })
+            x64.mov_load(&mut tw, SCRATCH_A, x64.RBX, 160, 8, false)
+            x64.add_ri(&mut tw, true, SCRATCH_A, 1)
+            x64.mov_store(&mut tw, x64.RBX, 160, SCRATCH_A, 8) // done_waiters++
+            x64.mfence(&mut tw)
+            wtw_lp := x64.label(&mut tw)
+            wtw_out := x64.label(&mut tw)
+            x64.mark(&mut tw, wtw_lp)
+            x64.mov_load(&mut tw, SCRATCH_A, x64.R12, 192, 8, false)
+            x64.test_rr(&mut tw, true, SCRATCH_A, SCRATCH_A)
+            _ := x64.jcc_lbl(&mut tw, x64.CC_NE, wtw_out)
+            x64.lea_disp(&mut tw, x64.RCX, x64.RBX, 96) // &done_cond
+            x64.lea_disp(&mut tw, x64.RDX, x64.RBX, 32) // &done_mu
+            x64.mov_imm(&mut tw, false, x64.R8, -1) // INFINITE
+            x64.xor_rr(&mut tw, false, x64.R9, x64.R9) // Flags = 0
+            co_wtww := x64.call_rip_ind(&mut tw, -1)
+            tw_imps.push(PendingImport { local_off: co_wtww, imp_id: imp_cv_sleep })
+            _ := x64.jmp_lbl(&mut tw, wtw_lp)
+            x64.mark(&mut tw, wtw_out)
+            x64.mov_load(&mut tw, SCRATCH_A, x64.RBX, 160, 8, false)
+            x64.sub_ri(&mut tw, true, SCRATCH_A, 1)
+            x64.mov_store(&mut tw, x64.RBX, 160, SCRATCH_A, 8) // done_waiters--
+            x64.lea_disp(&mut tw, x64.RCX, x64.RBX, 32) // &done_mu
+            co_wtwu := x64.call_rip_ind(&mut tw, -1)
+            tw_imps.push(PendingImport { local_off: co_wtwu, imp_id: imp_srw_rel })
+            x64.add_ri(&mut tw, true, x64.RSP, 32)
+            x64.pop_r(&mut tw, x64.R12)
+            x64.pop_r(&mut tw, x64.RBX)
+            x64.pop_r(&mut tw, x64.RBP)
+            x64.mark(&mut tw, wtw_fast_ret)
+            x64.ret(&mut tw)
         }
-        x64.mov_rr(&mut pt, true, x64.R12, x64.RCX) // r12 = node
-        x64.mov_imm(&mut pt, true, x64.R13, 0) // r13 = acquired ws_slot
-
-        // Optional workspace slot acquire (identical lock-free/FIFO/round-robin protocol as Linux)
-        wpt_nows := x64.label(&mut pt)
-        x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
-        x64.test_rr(&mut pt, true, x64.RBX, x64.RBX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nows)
-        x64.mov_load(&mut pt, x64.R14, x64.R12, 136, 8, false) // ws_arg_idx
-        x64.cmp_ri(&mut pt, true, x64.R14, 0)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_L, wpt_nows)
-        x64.mov_load(&mut pt, x64.R8, x64.RBX, 32, 8, false) // ws_slots
-        x64.mov_load(&mut pt, x64.R9, x64.RBX, 40, 8, false) // ws_count
-        x64.test_rr(&mut pt, true, x64.R8, x64.R8)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nows)
-        x64.test_rr(&mut pt, true, x64.R9, x64.R9)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nows)
-
-        wpt_nofifo := x64.label(&mut pt)
-        x64.cmp_ri(&mut pt, true, x64.R9, 1)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_nofifo)
-        x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 144, 8, false) // my_ticket
-        wpt_wait_tk := x64.label(&mut pt)
-        x64.mark(&mut pt, wpt_wait_tk)
-        x64.mov_load(&mut pt, SCRATCH_B, x64.RBX, 56, 8, false) // cur_ticket
-        x64.cmp_rr(&mut pt, true, SCRATCH_B, SCRATCH_A)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_nofifo)
-        x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90) // pause
-        _ := x64.jmp_lbl(&mut pt, wpt_wait_tk)
-        x64.mark(&mut pt, wpt_nofifo)
-
-        x64.mov_load(&mut pt, x64.RAX, x64.R12, 144, 8, false) // ticket
-        x64.mov_imm(&mut pt, true, x64.RDX, 0)
-        x64.div_r(&mut pt, true, x64.R9)
-        x64.mov_rr(&mut pt, true, x64.RCX, x64.RDX) // start = ticket % ws_count
-
-        wpt_outer := x64.label(&mut pt)
-        wpt_inner := x64.label(&mut pt)
-        wpt_next := x64.label(&mut pt)
-        x64.mark(&mut pt, wpt_outer)
-        x64.mov_imm(&mut pt, true, x64.RSI, 0) // i = 0
-        x64.mark(&mut pt, wpt_inner)
-        x64.cmp_rr(&mut pt, true, x64.RSI, x64.R9)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_AE, wpt_outer)
-        x64.mov_rr(&mut pt, true, x64.RDI, x64.RCX)
-        x64.add_rr(&mut pt, true, x64.RDI, x64.RSI)
-        wpt_wrap := x64.label(&mut pt)
-        x64.cmp_rr(&mut pt, true, x64.RDI, x64.R9)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_B, wpt_wrap)
-        x64.sub_rr(&mut pt, true, x64.RDI, x64.R9)
-        x64.mark(&mut pt, wpt_wrap)
-        x64.shl_imm(&mut pt, true, x64.RDI, 4)
-        x64.add_rr(&mut pt, true, x64.RDI, x64.R8)
-        x64.mov_imm(&mut pt, true, x64.RAX, 1)
-        // xchg [rdi], rax
-        x64.rex(&mut pt, true, x64.RAX, 0, x64.RDI, false)
-        x64.u8_emit(&mut pt, 0x87)
-        x64.mem_disp(&mut pt, x64.RDI, 0, x64.RAX)
-        x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_next)
-        x64.mov_rr(&mut pt, true, x64.R13, x64.RDI)
-        x64.mov_load(&mut pt, SCRATCH_A, x64.RDI, 8, 8, false)
-        x64.mov_store_sib(&mut pt, x64.R12, x64.R14, 8, 24, SCRATCH_A, 8)
-        _ := x64.jmp_lbl(&mut pt, wpt_nows)
-        x64.mark(&mut pt, wpt_next)
-        x64.u8_emit(&mut pt, 0xf3); x64.u8_emit(&mut pt, 0x90)
-        x64.add_ri(&mut pt, true, x64.RSI, 1)
-        _ := x64.jmp_lbl(&mut pt, wpt_inner)
-
-        // Win64 unified-slot ABI unpack: load BOTH GP (RCX..R9) & FP (XMM0..XMM3) + stack slots [rsp+32..]
-        x64.mark(&mut pt, wpt_nows)
-        x64.mov_load(&mut pt, x64.RAX, x64.R12, 104, 8, false) // sret_buf
-        wpt_no_sret := x64.label(&mut pt)
-        wpt_do_call := x64.label(&mut pt)
-        x64.test_rr(&mut pt, true, x64.RAX, x64.RAX)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_no_sret)
-        // sret present: RCX=sret_buf, RDX/XMM1=slot0, R8/XMM2=slot1, R9/XMM3=slot2, [rsp+32..64]=slot3..7
-        x64.mov_rr(&mut pt, true, x64.RCX, x64.RAX)
-        x64.mov_load(&mut pt, x64.RDX, x64.R12, 24, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 24)
-        x64.mov_load(&mut pt, x64.R8, x64.R12, 32, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 32)
-        x64.mov_load(&mut pt, x64.R9, x64.R12, 40, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 40)
-        for si in 0..5 {
-            x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 48 + si * 8, 8, false)
-            x64.mov_store(&mut pt, x64.RSP, 32 + si * 8, SCRATCH_A, 8)
-        }
-        _ := x64.jmp_lbl(&mut pt, wpt_do_call)
-
-        x64.mark(&mut pt, wpt_no_sret)
-        // no sret: RCX/XMM0=slot0, RDX/XMM1=slot1, R8/XMM2=slot2, R9/XMM3=slot3, [rsp+32..56]=slot4..7
-        x64.mov_load(&mut pt, x64.RCX, x64.R12, 24, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM0, x64.R12, 24)
-        x64.mov_load(&mut pt, x64.RDX, x64.R12, 32, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM1, x64.R12, 32)
-        x64.mov_load(&mut pt, x64.R8, x64.R12, 40, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM2, x64.R12, 40)
-        x64.mov_load(&mut pt, x64.R9, x64.R12, 48, 8, false)
-        x64.movs_load(&mut pt, true, x64.XMM3, x64.R12, 48)
-        for si in 0..4 {
-            x64.mov_load(&mut pt, SCRATCH_A, x64.R12, 56 + si * 8, 8, false)
-            x64.mov_store(&mut pt, x64.RSP, 32 + si * 8, SCRATCH_A, 8)
-        }
-
-        x64.mark(&mut pt, wpt_do_call)
-        x64.mov_rr(&mut pt, true, x64.RBX, x64.RBP)
-        x64.xor_rr(&mut pt, false, x64.RBP, x64.RBP) // terminate worker thread backtraces at trampoline
-        x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 16, 8, false) // worker_fn
-        x64.call_reg(&mut pt, SCRATCH_B)
-        x64.mov_rr(&mut pt, true, x64.RBP, x64.RBX)
-        x64.mov_store(&mut pt, x64.R12, 88, x64.RAX, 8)
-        x64.mov_store(&mut pt, x64.R12, 96, x64.RDX, 8)
-        x64.movs_store(&mut pt, true, x64.R12, 120, x64.XMM0)
-
-        // Release workspace lock if acquired (and advance cur_ticket when ws_count == 1)
-        wpt_norel := x64.label(&mut pt)
-        x64.test_rr(&mut pt, true, x64.R13, x64.R13)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_norel)
-        emit_x86_spin_unlock(&mut pt, x64.R13, SCRATCH_A)
-        x64.mov_load(&mut pt, x64.RBX, x64.R12, 128, 8, false) // scope_hdr
-        x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 40, 8, false) // ws_count
-        x64.cmp_ri(&mut pt, true, SCRATCH_A, 1)
-        _ := x64.jcc_lbl(&mut pt, x64.CC_NE, wpt_norel)
-        x64.mov_load(&mut pt, SCRATCH_B, x64.R12, 144, 8, false) // my_ticket
-        x64.add_ri(&mut pt, true, SCRATCH_B, 1)
-        x64.mov_store(&mut pt, x64.RBX, 56, SCRATCH_B, 8) // cur_ticket++
-        x64.mark(&mut pt, wpt_norel)
-
-        if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
-            wpt_ap_nopush := x64.label(&mut pt)
-            x64.mov_rr(&mut pt, true, SCRATCH_B, ARENA_REG)
-            x64.test_rr(&mut pt, true, SCRATCH_B, SCRATCH_B)
-            _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_ap_nopush)
-            g_wap_push := x64.lea_rip(&mut pt, x64.RBX, -1)
-            pt_globs.push(PendingGlobal { local_off: g_wap_push, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
-            emit_x86_spin_lock(&mut pt, x64.RBX, SCRATCH_A)
-            x64.mov_load(&mut pt, SCRATCH_A, x64.RBX, 8, 8, false)
-            x64.mov_store(&mut pt, SCRATCH_B, 112, SCRATCH_A, 8)
-            x64.mov_store(&mut pt, x64.RBX, 8, SCRATCH_B, 8)
-            emit_x86_spin_unlock(&mut pt, x64.RBX, SCRATCH_A)
-            x64.mark(&mut pt, wpt_ap_nopush)
-        }
-        // Mark done ([node + 192] = 1) and return 0 (DWORD)
-        x64.mov_imm(&mut pt, true, SCRATCH_A, 1)
-        x64.mov_store(&mut pt, x64.R12, 192, SCRATCH_A, 8)
-        x64.xor_rr(&mut pt, false, x64.RAX, x64.RAX)
-        x64.add_ri(&mut pt, true, x64.RSP, 88)
-        x64.pop_r(&mut pt, ARENA_REG)
-        x64.pop_r(&mut pt, x64.R14)
-        x64.pop_r(&mut pt, x64.R13)
-        x64.pop_r(&mut pt, x64.R12)
-        x64.pop_r(&mut pt, x64.RSI)
-        x64.pop_r(&mut pt, x64.RDI)
-        x64.pop_r(&mut pt, x64.RBX)
-        x64.pop_r(&mut pt, x64.RBP)
-        x64.ret(&mut pt)
+        _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_PTHREAD_TRAMP], &mut pt, &empty_r, &pt_imps, &pt_globs, 16)
+        _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_TASK_SPAWN], &mut ts, &ts_r, &ts_imps, &ts_globs, 16)
+        _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_TASK_WAIT], &mut tw, &empty_r, &tw_imps, &tw_globs, 16)
     }
-    _ := commit_code_block_g(&mut ctx, ctx.rt_syms[RT_PTHREAD_TRAMP], &mut pt, &empty_r, &empty_i, &pt_globs, 16)
 
     // 26. __dunder_rt_linux_errno(rdi = raw_errno) -> rax = portable (Darwin/BSD) errno
     mut le := x64.new()
@@ -12379,39 +12889,10 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
             x64.mark(&mut b, lbl_nolink)
         }
 
-        if !ctx.is_win64 {
-            // pthread_create(&node[0], NULL, &__dunder_rt_pthread_trampoline, node)
-            x64.mov_load(&mut b, x64.RDI, x64.RSP, loc_off, 8, false)
-            x64.mov_imm(&mut b, true, x64.RSI, 0)
-            ro_tr := x64.lea_rip(&mut b, x64.RDX, -1)
-            relocs.push(PendingReloc { local_off: ro_tr, kind: .X86RipDisp32, target: .Runtime(ctx.rt_syms[RT_PTHREAD_TRAMP]), addend: 0 })
-            x64.mov_rr(&mut b, true, x64.RCX, x64.RDI)
-            imp_pc := chunk_add_import(&mut fc, &native_imports.symbol_spec("pthread", "pthread_create"))
-            co_pc := x64.call_rip_ind(&mut b, -1)
-            imps.push(PendingImport { local_off: co_pc, imp_id: imp_pc })
-            x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off, 8, false)
-        } else {
-            // CreateThread(NULL, 0x800000, &__dunder_rt_pthread_trampoline, node, 0, NULL)
-            x64.xor_rr(&mut b, false, x64.RCX, x64.RCX)
-            x64.mov_imm(&mut b, true, x64.RDX, 0x800000)
-            ro_tr := x64.lea_rip(&mut b, x64.R8, -1)
-            relocs.push(PendingReloc { local_off: ro_tr, kind: .X86RipDisp32, target: .Runtime(ctx.rt_syms[RT_PTHREAD_TRAMP]), addend: 0 })
-            x64.mov_load(&mut b, x64.R9, x64.RSP, loc_off, 8, false)
-            x64.xor_rr(&mut b, false, SCRATCH_A, SCRATCH_A)
-            x64.mov_store(&mut b, x64.RSP, 32, SCRATCH_A, 8) // dwCreationFlags = 0
-            x64.mov_store(&mut b, x64.RSP, 40, SCRATCH_A, 8) // lpThreadId = NULL
-            imp_ct := chunk_add_import(&mut fc, &native_imports.symbol_spec("kernel32", "CreateThread"))
-            co_ct := x64.call_rip_ind(&mut b, -1)
-            imps.push(PendingImport { local_off: co_ct, imp_id: imp_ct })
-            lbl_ct_ok := x64.label(&mut b)
-            x64.test_rr(&mut b, true, x64.RAX, x64.RAX)
-            _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_ct_ok)
-            emit_trap_call(&mut b, &ctx, &mut relocs, 109)
-            x64.mark(&mut b, lbl_ct_ok)
-            x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-            x64.mov_store(&mut b, SCRATCH_A, 0, x64.RAX, 8) // store Win64 thread HANDLE at [node + 0]
-            x64.mov_rr(&mut b, true, x64.RAX, SCRATCH_A)
-        }
+        x64.mov_load(&mut b, ta0, x64.RSP, loc_off, 8, false) // node
+        cs_ts := x64.call_lbl(&mut b, -1)
+        relocs.push(PendingReloc { local_off: cs_ts, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_TASK_SPAWN]), addend: 0 })
+        x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off, 8, false)
         x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
         if tm.dest_val >= 0 && ra.locs[tm.dest_val].kind != LOC_NONE {
             store_gp_val_from(&mut b, &ra, tm.dest_val, x64.RAX)
@@ -12445,24 +12926,9 @@ fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &IselSharedCtx, fc: &mut FnEmitC
         _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_joined)
         x64.mov_imm(&mut b, true, SCRATCH_B, 1)
         x64.mov_store(&mut b, SCRATCH_A, 8, SCRATCH_B, 8)
-        if !ctx.is_win64 {
-            x64.mov_load(&mut b, x64.RDI, SCRATCH_A, 0, 8, false) // pthread_t
-            x64.mov_imm(&mut b, true, x64.RSI, 0) // retval = NULL
-            imp_pj := chunk_add_import(&mut fc, &native_imports.symbol_spec("pthread", "pthread_join"))
-            co_pj := x64.call_rip_ind(&mut b, -1)
-            imps.push(PendingImport { local_off: co_pj, imp_id: imp_pj })
-        } else {
-            x64.mov_load(&mut b, x64.RCX, SCRATCH_A, 0, 8, false) // HANDLE
-            x64.mov_imm(&mut b, false, x64.RDX, -1) // INFINITE (0xFFFFFFFF)
-            imp_wfso := chunk_add_import(&mut fc, &native_imports.symbol_spec("kernel32", "WaitForSingleObject"))
-            co_wfso := x64.call_rip_ind(&mut b, -1)
-            imps.push(PendingImport { local_off: co_wfso, imp_id: imp_wfso })
-            x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
-            x64.mov_load(&mut b, x64.RCX, SCRATCH_A, 0, 8, false) // HANDLE
-            imp_ch := chunk_add_import(&mut fc, &native_imports.symbol_spec("kernel32", "CloseHandle"))
-            co_ch := x64.call_rip_ind(&mut b, -1)
-            imps.push(PendingImport { local_off: co_ch, imp_id: imp_ch })
-        }
+        x64.mov_rr(&mut b, true, ta0, SCRATCH_A) // node
+        cw_tj := x64.call_lbl(&mut b, -1)
+        relocs.push(PendingReloc { local_off: cw_tj, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_TASK_WAIT]), addend: 0 })
         x64.mark(&mut b, lbl_joined)
         x64.mov_load(&mut b, SCRATCH_A, x64.RSP, loc_off, 8, false)
         x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
@@ -15160,24 +15626,9 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                 x64.mov_imm(&mut b, true, SCRATCH_B, 1)
                 x64.mov_store(&mut b, SCRATCH_A, 8, SCRATCH_B, 8)
                 x64.mov_store(&mut b, x64.RSP, j_off + 16, SCRATCH_A, 8)
-                if !ctx.is_win64 {
-                    x64.mov_load(&mut b, x64.RDI, SCRATCH_A, 0, 8, false) // pthread_t
-                    x64.mov_imm(&mut b, true, x64.RSI, 0)
-                    imp_pj := chunk_add_import(&mut fc, &native_imports.symbol_spec("pthread", "pthread_join"))
-                    co_pj := x64.call_rip_ind(&mut b, -1)
-                    imps.push(PendingImport { local_off: co_pj, imp_id: imp_pj })
-                } else {
-                    x64.mov_load(&mut b, x64.RCX, SCRATCH_A, 0, 8, false) // HANDLE
-                    x64.mov_imm(&mut b, false, x64.RDX, -1) // INFINITE
-                    imp_wfso := chunk_add_import(&mut fc, &native_imports.symbol_spec("kernel32", "WaitForSingleObject"))
-                    co_wfso := x64.call_rip_ind(&mut b, -1)
-                    imps.push(PendingImport { local_off: co_wfso, imp_id: imp_wfso })
-                    x64.mov_load(&mut b, SCRATCH_A, x64.RSP, j_off + 16, 8, false)
-                    x64.mov_load(&mut b, x64.RCX, SCRATCH_A, 0, 8, false) // HANDLE
-                    imp_ch := chunk_add_import(&mut fc, &native_imports.symbol_spec("kernel32", "CloseHandle"))
-                    co_ch := x64.call_rip_ind(&mut b, -1)
-                    imps.push(PendingImport { local_off: co_ch, imp_id: imp_ch })
-                }
+                x64.mov_rr(&mut b, true, ta0, SCRATCH_A) // node
+                cw_sj := x64.call_lbl(&mut b, -1)
+                relocs.push(PendingReloc { local_off: cw_sj, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[RT_TASK_WAIT]), addend: 0 })
                 // Drop unawaited task result if [node + 152] (res_drop_fn) != 0
                 x64.mov_load(&mut b, SCRATCH_A, x64.RSP, j_off + 16, 8, false)
                 x64.mov_load(&mut b, SCRATCH_B, SCRATCH_A, 152, 8, false)
@@ -15722,6 +16173,28 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
     bss_cpu_caps_off := obj.reserve_bss(&mut m, 8, 8)
     bss_args_off := obj.reserve_bss(&mut m, 24, 8)
     bss_alloc_pool_off := if !is_lib { obj.reserve_bss(&mut m, 16, 8) } else { -1 }
+    mut has_any_tasks := false
+    for fi in 0..prog.funcs.len {
+        ff := &prog.funcs[fi]
+        for ti in 0..ff.terms.len {
+            tk := ff.terms[ti].kind
+            if tk == .TaskScopeJoin ||
+                (tk == .IntrinsicCall && (ff.terms[ti].callee == hb.INTRINSIC_TASK_SPAWN || ff.terms[ti].callee == hb.INTRINSIC_TASK_JOIN)) {
+                has_any_tasks = true
+                break
+            }
+        }
+        if has_any_tasks { break }
+    }
+    if !has_any_tasks {
+        for si in 0..hir.stmts.len {
+            if hir.stmts[si].kind == .TaskScope {
+                has_any_tasks = true
+                break
+            }
+        }
+    }
+    bss_tpool_off := if has_any_tasks { obj.reserve_bss(&mut m, 192, 8) } else { -1 }
     bss_prof_off := if !is_win64 && runtime_profile { obj.reserve_bss(&mut m, 128, 8) } else { -1 }
     bss_fuzz_cov_off := if fuzz_cov { obj.reserve_bss(&mut m, 65544, 8) } else { -1 }
     prof_report_sym := if !is_win64 && runtime_profile {
@@ -15743,7 +16216,7 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
     rt_syms[RT_TRAP_MSG] = obj.add_symbol(&mut m, "__dunder_trap_msg", .Function, .Text, 0, 0, false)
     rt_syms[RT_ALLOC] = obj.add_symbol(&mut m, "__dunder_alloc", .Function, .Text, 0, 0, false)
     rt_syms[RT_FREE] = obj.add_symbol(&mut m, "__dunder_free", .Function, .Text, 0, 0, false)
-    rt_syms[RT_STR_RETAIN] = obj.add_symbol(&mut m, "__dunder_str_retain", .Function, .Text, 0, 0, false)
+    rt_syms[RT_STR_RETAIN] = obj.add_symbol(&mut m, "__dunder_rt_str_retain", .Function, .Text, 0, 0, false)
     rt_syms[RT_MEM_COPY] = obj.add_symbol(&mut m, "__dunder_mem_copy", .Function, .Text, 0, 0, false)
     rt_syms[RT_MEM_ZERO] = obj.add_symbol(&mut m, "__dunder_mem_zero", .Function, .Text, 0, 0, false)
     rt_syms[RT_MEM_EQUAL] = obj.add_symbol(&mut m, "__dunder_mem_equal", .Function, .Text, 0, 0, false)
@@ -15766,7 +16239,11 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
     rt_syms[RT_SYS_WRITE_FILE] = obj.add_symbol(&mut m, "__dunder_sys_write_file", .Function, .Text, 0, 0, false)
     rt_syms[RT_SYS_STAT] = obj.add_symbol(&mut m, "__dunder_sys_stat", .Function, .Text, 0, 0, false)
     rt_syms[RT_XLAT_SYSCALL] = obj.add_symbol(&mut m, "__dunder_xlat_syscall", .Function, .Text, 0, 0, false)
-    rt_syms[RT_PTHREAD_TRAMP] = obj.add_symbol(&mut m, "__dunder_rt_pthread_trampoline", .Function, .Text, 0, 0, false)
+    if bss_tpool_off >= 0 {
+        rt_syms[RT_PTHREAD_TRAMP] = obj.add_symbol(&mut m, "__dunder_rt_pthread_trampoline", .Function, .Text, 0, 0, false)
+        rt_syms[RT_TASK_SPAWN] = obj.add_symbol(&mut m, "__dunder_rt_task_spawn", .Function, .Text, 0, 0, false)
+        rt_syms[RT_TASK_WAIT] = obj.add_symbol(&mut m, "__dunder_rt_task_wait", .Function, .Text, 0, 0, false)
+    }
     rt_syms[RT_LINUX_ERRNO] = obj.add_symbol(&mut m, "__dunder_rt_linux_errno", .Function, .Text, 0, 0, false)
     rt_syms[RT_LINUX_NEG_ERRNO] = obj.add_symbol(&mut m, "__dunder_rt_linux_neg_errno", .Function, .Text, 0, 0, false)
     rt_syms[RT_ALLOC_TRY] = obj.add_symbol(&mut m, "__dunder_rt_alloc_try", .Function, .Text, 0, 0, false)
@@ -15836,6 +16313,7 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj
         bss_cpu_caps_off: bss_cpu_caps_off,
         bss_args_off: bss_args_off,
         bss_alloc_pool_off: bss_alloc_pool_off,
+        bss_tpool_off: bss_tpool_off,
         bss_prof_off: bss_prof_off,
         bss_fuzz_cov_off: bss_fuzz_cov_off,
         environ_imp_id: environ_imp,
