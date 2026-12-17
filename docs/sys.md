@@ -77,7 +77,7 @@ implemented in the
 | `unsafe sys.atomic_fence()` | `()` | Full hardware memory barrier. |
 | `unsafe sys.icache_invalidate(p, count)` | `()` | Invalidates instruction cache for `[p, p + count)` (required for JIT code on ARM64; no-op on x86-64). |
 | `unsafe sys.fp_get_*`, `fp_set_*` | `u64` / `bool` / `FpRounding` / `()` | Hardware floating-point control (ARM64 FPCR / x86-64 MXCSR): `fp_get_control`, `fp_set_control`, `fp_get_flush_to_zero`, `fp_set_flush_to_zero`, `fp_get_rounding`, and `fp_set_rounding` (`FpRounding`: `NearestEven`, `TowardPosInf`, `TowardNegInf`, `TowardZero`). |
-| `sys.fuzz_cov_ptr()`, `fuzz_cov_len()`, `fuzz_cov_reset()` | `ptr` / `i32` / `()` | Inspects and resets the 64 KiB edge-coverage bitmap when built with `--fuzz-cov` (returns `(ptr(0), 0)` / no-op otherwise); see [Fuzzing](fuzzing.md). |
+| `sys.fuzz_cov_ptr()`, `fuzz_cov_len()`, `fuzz_cov_word(idx)`, `fuzz_cov_reset()` | `ptr` / `i32` / `u64` / `()` | Inspects (including safe bounds-checked 8-byte word reads via `fuzz_cov_word`) and resets the 64 KiB edge-coverage bitmap when built with `--fuzz-cov` (returns `ptr(0)` / `0` / no-op otherwise); see [Fuzzing](fuzzing.md). |
 
 All paths and text arguments have type `string`:
 
@@ -360,10 +360,10 @@ dependency libraries cannot silently acquire privileges.
 | `sys` (stderr, clock, arguments, exit) | `capability stdio` for `write_stderr`/`eprint`; none for clock/arguments/exit | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count`, `sys.exit` |
 | `sys` & `std.io` (raw FDs, raw memory, atomics, FP control & syscalls) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_poll_ptr`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free`, `sys.atomic_*_i64`, `sys.atomic_*_u32`, `sys.atomic_fence`, `sys.icache_invalidate`, `sys.fp_get_*`/`fp_set_*` |
 | `sys` (low-level sockets) | `capability network` (plus `capability unsafe` for `net_read`/`net_write`/`net_poll`/`net_set_nonblocking`/`net_set_nodelay`/`net_shutdown_write`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
-| `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, and creating handles `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create`, and `File::open` |
+| `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.temp_dir_in`, `fs.copy_file`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.read_link`, `fs.hard_link`, `fs.is_symlink`, and creating handles `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create`, and `File::open` |
 | `std.io` (standard streams) | `capability stdio` | `io.stdin()`, `io.stdout()`, `io.stderr()`, `io.read_stdin`, `io.read_stdin_bytes`, `io.read_stdin_limit` |
 | `std.net` | `capability network` | `TcpListener::listen`/`listen_addr`, `TcpStream::connect*`, `UdpSocket::bind`, `net.resolve` |
-| `std.process` | `capability process` | `Command::spawn`/`exec`, `Executable::grant`, `process.run`, `process.replace`, `process.env` |
+| `std.process` | `capability process` | `Command::spawn`/`exec`, `Executable::grant`, `process.run`, `process.replace`, `process.env`, `process.current_exe`, `process.signal_pid` |
 | `std.dl`, `std.alloc.RawAllocator`, FFI | `capability unsafe` | `dl.open`/`dl.symbol` (`Library::open`/`symbol`), `RawAllocator::alloc`/`dealloc`, `extern`, `addr`, `ptr`, `bytes_view` |
 
 Note that `sys.read_text` and `sys.write_text` now also require
