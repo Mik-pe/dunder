@@ -42,10 +42,10 @@ fn main() {
 
 ## Highlights
 
-- **Fast self-hosted native compiler**: ~640k LOC/s parallel native builds, 3-stage byte-identical self-bootstrap in ~2.4s, packed incremental fragment caching (~109ms warm), DWARF debug info (`-g`), and zero-toolchain emission of native executables, static/dynamic libraries (`.a`/`.lib`, `.dylib`/`.so`/`.dll`), and signed macOS/iOS `.app` bundles — including fast local shared-library linking (`-L`, `--link`, `[native]`) across Mach-O, ELF64, and PE32+.
+- **Fast self-hosted native compiler**: fast parallel native builds (~590–640k LOC/s on 10-core Apple Silicon), 3-stage byte-identical self-bootstrap in ~2.4s, packed incremental fragment caching (~109ms warm), DWARF debug info (`-g`), and zero-toolchain emission of native executables, dead-strippable static/dynamic libraries (`.a`/`.lib`, `.dylib`/`.so`/`.dll`), and signed macOS/iOS `.app` bundles — including fast local shared-library linking (`-L`, `--link`, `[native]`) across Mach-O, ELF64, and PE32+.
 - **Memory safety without GC or vtables**: ownership and NLL borrow checking, `@resource(dispose)` RAII, `Box<T>`, borrowing structs (`&mut` fields), explicit `unsafe` blocks, overflow-checked integer arithmetic, and symbolized zero-allocation trap backtraces.
-- **Data-oriented by design**: `using` flat struct composition, SoA `alloc.Pool<T>`/`Id<T>`, `std.sparse` (`SparseSet`/`BitSet`), `Arena`, lexical `region` scratch buffers, `@no_alloc`, register-resident `@repr(simd)` / `std.simd` (128-bit NEON `Q`-register allocation & SSE), tagged `enum`s with `.discriminant()`, `if`/`while` pattern bindings, `?` with `From<T>`, `@cfg(...)`, and `pub import` re-exports.
-- **Built-in tooling & agent workflow**: bundled skill (`dunder --skill`), structured `dunder check --agent` diagnostics, `dunder explain <CODE>`, `dunder test --all`, `[workspace]` manifests, `dunder fmt`, `dunder lsp`, coverage-guided `dunder fuzz` (`--fuzz-cov` 64 KiB SSA edge coverage & `diff-wasm`), `--verify-ssa`, `--profile-compiler`, and reachability-scoped `capability` & `native_libs` grants.
+- **Data-oriented by design**: `using` flat struct composition, SoA `alloc.Pool<T>`/`Id<T>`, `std.sparse` (`SparseSet`/`BitSet`), `Arena`, lexical `region` scratch buffers, `@no_alloc`, register-resident `@repr(simd)` / `std.simd` (128-bit NEON `Q`-register allocation & SSE) plus general integer/SLP auto-vectorization, tagged `enum`s with `.discriminant()`, `if`/`while` pattern bindings, `?` with `From<T>`, `@cfg(...)`, and `pub import` re-exports.
+- **Built-in tooling & agent workflow**: bundled skill (`dunder skill` / `dunder --skill`, `--check`, `--write`), structured `dunder check --agent` diagnostics, `dunder explain <CODE>`, `dunder test --all`, `[workspace]` and `[bins]` (`--bin`, `--list-bins`) manifests, versioned package registries (`dunder add`/`pack`/`publish`/`store serve`), `dunder fmt`, `dunder lsp`, coverage-guided `dunder fuzz` (`--fuzz-cov` 64 KiB SSA edge coverage & `diff-wasm`), `--verify-ssa`, `--profile-compiler`, and reachability-scoped `capability` & `native_libs` grants.
 
 ## Install & Quickstart
 
@@ -59,9 +59,9 @@ dunder test
 dunder run
 ```
 
-`dunder init demo` creates `src/main.ddr` and `tests/suite.ddr`. Run `dunder run file.ddr` to build and execute a single file, `dunder build file.ddr -o app` to produce a standalone binary, `dunder install` to install a binary or example, `dunder clean` to clear build outputs, and `dunder upgrade` to update the compiler.
+`dunder init demo` creates `src/main.ddr` and `tests/suite.ddr`. Run `dunder run file.ddr` to build and execute a single file, `dunder build file.ddr -o app` to produce a standalone binary, `dunder install` to install a binary (`--bin`) or example (`--example`), `dunder add` / `pack` / `publish` / `store serve` to manage versioned packages, `dunder clean` to clear build outputs, and `dunder upgrade` to update the compiler.
 
-- **AI agents**: run `dunder --skill` (or `dunder --skill <topic>` / `--list` / `--all`) to read the language guide directly from the compiler, or `dunder --skill --write` inside a project to materialize [`.agents/skills/dunder/`](.agents/skills/dunder/SKILL.md).
+- **AI agents**: run `dunder skill` (or `dunder --skill`, plus `<topic>` / `--list` / `--all`) to read the language guide directly from the compiler, `dunder skill --write` inside a project to materialize [`.agents/skills/dunder/`](.agents/skills/dunder/SKILL.md), and `dunder skill --check` to verify it matches the installed compiler.
 - **Windows x86-64**: a cross-built `.exe` and SHA-256 checksum are published with each release, and `install.sh --release` works in Git Bash. [Windows x86-64 installation](docs/releases.md#windows-x86-64) · [All release notes](docs/releases.md#installing-a-compiler)
 
 ## Targets
@@ -88,6 +88,7 @@ See [Target platforms and runtimes](docs/targets.md) and [App bundles for macOS 
 ```sh
 dunder check src/main.ddr --agent          # fast type & borrow checking with JSON diagnostics
 dunder explain E4003                       # error explanation and minimal fix example
+dunder skill --check                       # verify local .agents/skills/dunder/ is up to date
 dunder test --all                          # discover and run all @test files recursively
 dunder test --workspace                    # run tests across every workspace member
 dunder build src/main.ddr --target x86_64-linux -o build/app-linux

@@ -9,7 +9,7 @@ wide: i64 = 42                  // explicit type
 mut total := 0                  // mutable inferred
 mut big: i64 = 0                // mutable explicit
 _ := side_effect()              // discard value (repeatable in same scope)
-(a, b) := pair()                // tuple destructuring (`mut (a, b) := ...`)
+(a, b) := pair()                // tuple destructuring (`mut (a, b) := ...`; supports nested `..`)
 
 // Compile-time constants (rodata; scalars, strings, fixed arrays; no @resource)
 const LIMIT: i32 = 64
@@ -49,11 +49,11 @@ pub opaque struct Counter { value: i32 } // exported type; construction & field 
 - **Borrowed slices `&[]T`**: 2-word `Copy` `(ptr, len)` view created with `&arr` or `&arr[a..b]`. Bare `arr[a..b]` without `&` is rejected (use `(&arr[a..b]).clone()` for an owned copy).
 - **Flat struct composition (`using`)**: mark an inline struct field with contextual `using` (`struct Button { using base: WidgetHeader, label: string }`) to promote fields & methods and coerce `&Button -> &WidgetHeader` / `&mut Button -> &mut WidgetHeader` with zero vtables and `@repr(C)` compatibility (direct fields shadow; ambiguous diamond `using` is `E3001`; `using` remains valid as a variable/parameter name).
 - **Enum discriminant**: `e.discriminant() -> i32` returns the integer tag of any unit, payload (without moving), `@repr(<int>)`, `Option`, or `Result` enum (auto-derefs `&Enum`/`Box<Enum>`).
-- **Ranges**: `a..b` (half-open), `a..=b` (inclusive) over `i32`.
+- **Ranges**: `a..b` (half-open), `a..=b` (inclusive) over `i32` (and integer range patterns in `match`).
 - **Numeric rules**:
   - No implicit conversions: write `i64(x)`, `f64(n)`, `u8(v)`. Untyped numeric literals unify bidirectionally across `if`/`match` branches (e.g. `if x > 10.0 { 10.0 } else { x }` for `x: f32`). Narrowing checks range and traps (`101`); float-to-int traps (`107`) on NaN/Inf/out-of-range.
   - Arithmetic is overflow-checked by default (trap `101`; div/rem by zero `102`; OOB index `103`). Explicit wrapping/saturating: `.wrapping_add/sub/mul`, `.saturating_add/sub/mul`. Primitive numeric helpers: `.min(other)`, `.max(other)`, `.clamp(lo, hi)` on integers and floats.
-  - No infix bitwise operators: use `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`, `.rotate_left`, `.rotate_right`, `.swap_bytes`, `.reverse_bits`, `.leading_zeros`, `.trailing_zeros`, `.count_ones`, `.count_zeros`.
+  - No infix bitwise operators: use `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`, `.rotate_left`, `.rotate_right`, `.swap_bytes`, `.reverse_bits`, `.leading_zeros`, `.trailing_zeros`, `.count_ones`, `.count_zeros` (supported in `const` evaluation too).
 
 ## Strings, literals & compile-time embedding
 
@@ -82,7 +82,7 @@ const ICON: []u8   = @embed_bytes("assets/icon.bin")      // []u8 or [u8; N]
 ```
 
 - `s[a..b]` allocates a new `string` (UTF-8 boundary checked; traps `106` mid-char, `103` OOB).
-- `&s[a..b]` and `s.as_str()` return `&str`; `view.as_bytes()` returns `&[]u8`.
+- `&s[a..b]` and `s.as_str()` return `&str`; `view.as_bytes()` returns `&[]u8`; `s.as_ptr()` / `view.as_ptr()` return `*const u8`.
 - `+` concatenates owned `string + string` only (not `&str`; use `f"..."` or `.clone()`).
 - Direct `for` over `string`/`&str` is rejected; use `s.bytes()`, `s.runes()`, `text.lines(s.as_str())`, or `text.graphemes(s.as_str())`.
 
@@ -121,10 +121,11 @@ impl Wrapper<T> where T: Display {
 }
 fn label<T: Ordered + Display>(x: T) -> string { f"{x.describe()}:{x}" }
 
-// Function values & closures
+// Function values & closures (parameter/return types inferred from call contexts & combinators)
 raw_fn: fn(i32) -> i32 = double                          // non-capturing fn(...) is Copy
 anon_fn := fn(x: i32) -> i32 { x * 2 }                   // non-capturing
 cap_fn: Fn(i32) -> i32 = fn[base](x: i32) -> i32 { x + base } // explicit capture list [...]
+inferred := opt.map(fn[base](x) { x + base })            // types inferred from expected signature
 mut_cl := fn[mut acc](x: i32) -> i32 { acc += x; acc }   // FnMut (non-Clone; needs mut/&mut)
 once_cl := move fn[handle]() { close(move handle) }      // FnOnce (can capture @resource)
 borrow_cl := fn[&v, &mut out]() { out.push(v.len) }      // borrowing closure (cannot escape/store)
@@ -136,12 +137,13 @@ borrow_cl := fn[&v, &mut out]() { out.push(v.len) }      // borrowing closure (c
 ## Control flow
 
 - **`if` / `else if` / `else`**: condition must be `bool`, or a pattern binding `if <pat> := <expr> { ... } [else ...]` (e.g. `if .Some(v) := opt { ... }`). In expression position, trailing `else` is required. Wrap direct struct literals in conditions in parens: `if (Point { x: 1, y: 2 }) == p { ... }`. Struct literals support `move` field shorthand: `Holder { move items, count }`.
-- **`match`**: exhaustive (up to pattern depth 6), comma-separated arms, including nested patterns through `&T`/`&mut T` (e.g. `.Some(.Text(v))` on `Option<&Val>`):
+- **`match`**: exhaustive (up to pattern depth 6, including integer range patterns `0..10` / `0..=9`, struct-field or-patterns, and nested patterns through `&T`/`&mut T` such as `.Some(.Text(v))` on `Option<&Val>`), comma-separated arms:
   ```dunder
   res := match value {
       .Ok(s) if s.len > 0 => s.clone(),             // guard borrows subject (cannot move/mutate in guard)
       .Ok(_) => "empty",
       .Err(.NotFound | .PermissionDenied) => "access",
+      .Err(.Other(1..=99, ..)) => "transient",      // inclusive/exclusive integer range patterns
       .Err(.Other(code, ..)) => f"err {code}",
       _ => "fallback",                              // required for @repr(<int>) open enums
   }

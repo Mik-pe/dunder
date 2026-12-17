@@ -1,8 +1,11 @@
 capability filesystem, stdio
 import sys
+import std.array as array
 import std.bytes as bytes
+import std.fs as fs
 import std.text as text
 import frontend.lexer
+import target as targets
 
 fn quoted(output: &mut []u8, source: string) {
     output.push(b'"')
@@ -87,9 +90,329 @@ fn append_unique(target: &mut []string, items: &[]string) {
     }
 }
 
+fn read_compiler_version() -> string {
+    source := sys.read_text("selfhost/driver/cli.ddr")
+    if !source.ok { return "" }
+    at := text.find(source.value, "fn compiler_version").unwrap_or(-1)
+    if at < 0 { return "" }
+    decl := source.value[at..source.value.len]
+    chunks := text.split(decl, "\"")
+    if chunks.len < 3 { return "" }
+    chunks[1].clone()
+}
+
+fn version_major_minor(ver: string) -> string {
+    parts := text.split(ver, ".")
+    if parts.len < 2 { return ver.clone() }
+    parts[0] + "." + parts[1]
+}
+
+fn is_version_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || b == 46 || b == 45 || b == 43 || (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+fn replace_delimited_version(src: string, prefix: string, suffix: string, repl: string) -> string {
+    mut out := ""
+    mut pos := 0
+    while pos < src.len {
+        rest := src[pos..src.len]
+        found := text.find(rest, prefix)
+        if found.is_none() {
+            out += rest
+            break
+        }
+        off := found.unwrap()
+        p_end := pos + off + prefix.len
+        out += src[pos..p_end]
+        mut v_end := p_end
+        if v_end < src.len && src[v_end] >= 48 && src[v_end] <= 57 {
+            while v_end < src.len && is_version_char(src[v_end]) { v_end += 1 }
+            if v_end > p_end && v_end + suffix.len <= src.len && src[v_end..(v_end + suffix.len)] == suffix {
+                out += repl + suffix
+                pos = v_end + suffix.len
+                continue
+            }
+        }
+        pos = p_end
+    }
+    out
+}
+
+fn sync_ref_header_version(src: string, ver: string) -> string {
+    nl := text.find(src, "\n").unwrap_or(src.len)
+    first := src[0..nl]
+    tail := if nl < src.len { src[nl..src.len] } else { "" }
+    mut open := -1
+    mut i := first.len - 1
+    while i >= 0 {
+        if first[i] == 40 { open = i; break }
+        i -= 1
+    }
+    if open >= 0 && text.ends_with(first, ")") && open + 1 < first.len - 1 {
+        inner := first[(open + 1)..(first.len - 1)]
+        if inner.len > 0 && inner[0] >= 48 && inner[0] <= 57 {
+            return first[0..(open + 1)] + ver + ")" + tail
+        }
+    }
+    src.clone()
+}
+
+fn sync_skill_main_version(src: string, ver: string) -> string {
+    mut s := replace_delimited_version(src, "this guide targets **", "**)", ver)
+    s = replace_delimited_version(s, "## Upstream documentation (v", ")", ver)
+    replace_delimited_version(s, "/blob/v", "/docs/", ver)
+}
+
+fn sync_packages_tooling_version(src: string, ver: string, major_minor: string) -> string {
+    mut s := sync_ref_header_version(src, ver)
+    s = replace_delimited_version(s, "dunder = \"", "\"", major_minor)
+    s = replace_delimited_version(s, "(>= ", ".0)", major_minor)
+    replace_delimited_version(s, "tag = \"v", "\"", ver)
+}
+
+fn strip_backticks(s: string) -> string {
+    text.replace(text.trim(s), "`", "")
+}
+
+struct SkillIndex {
+    ok: bool,
+    error: string,
+    names: []string,
+    descs: []string,
+}
+
+fn parse_skill_index(skill_md: string) -> SkillIndex {
+    mut names: []string = []
+    mut descs: []string = []
+    mut in_section := false
+    for raw_line in text.split(skill_md, "\n") {
+        line := text.trim(raw_line)
+        if text.starts_with(line, "## Built-in reference guides") {
+            in_section = true
+            continue
+        }
+        if in_section && text.starts_with(line, "## ") {
+            break
+        }
+        if !in_section || !text.starts_with(line, "|") { continue }
+        cells := text.split(line, "|")
+        if cells.len < 5 { continue }
+        col1 := text.trim(cells[1])
+        col3 := strip_backticks(cells[3])
+        if col1 == "" || col1 == "Topic" || text.starts_with(col1, "---") { continue }
+        topic := strip_backticks(col1)
+        if topic == "" || col3 == "" {
+            return SkillIndex { ok: false, error: "malformed reference table row in SKILL.md: " + line, names: [], descs: [] }
+        }
+        for prev in &names {
+            if prev == topic {
+                return SkillIndex { ok: false, error: "duplicate skill topic in SKILL.md: " + topic, names: [], descs: [] }
+            }
+        }
+        names.push(move topic)
+        descs.push(move col3)
+    }
+    if names.len == 0 {
+        return SkillIndex { ok: false, error: "no reference topics found in .agents/skills/dunder/SKILL.md table", names: [], descs: [] }
+    }
+    SkillIndex { ok: true, error: "", names: move names, descs: move descs }
+}
+
+fn extract_builtin_commands() -> []string {
+    src := sys.read_text("selfhost/driver/extensions.ddr")
+    if !src.ok { return [] }
+    at := text.find(src.value, "pub fn is_builtin").unwrap_or(-1)
+    if at < 0 { return [] }
+    tail := src.value[at..src.value.len]
+    end_brace := text.find(tail, "}").unwrap_or(tail.len)
+    body := tail[0..end_brace]
+    mut cmds: []string = []
+    mut pos := 0
+    while pos < body.len {
+        rest := body[pos..body.len]
+        found := text.find(rest, "cmd == \"")
+        if found.is_none() { break }
+        start := pos + found.unwrap() + 8
+        after := body[start..body.len]
+        q := text.find(after, "\"")
+        if q.is_none() { break }
+        cmds.push(after[0..q.unwrap()])
+        pos = start + q.unwrap() + 1
+    }
+    cmds
+}
+
+fn extract_diagnostic_codes() -> []string {
+    src := sys.read_text("selfhost/frontend/diagnostics.ddr")
+    if !src.ok { return [] }
+    at := text.find(src.value, "pub enum ErrorCode").unwrap_or(-1)
+    if at < 0 { return [] }
+    tail := src.value[at..src.value.len]
+    open := text.find(tail, "{").unwrap_or(-1)
+    close := text.find(tail, "}").unwrap_or(-1)
+    if open < 0 || close <= open { return [] }
+    body := tail[(open + 1)..close]
+    tokens := lexer.scan(body.as_str())
+    mut codes: []string = []
+    for i in 0..tokens.tokens.len {
+        tok := tokens.tokens[i]
+        if lexer.is_ident(tok.kind) {
+            code := body[tok.start..tok.end]
+            if code.len >= 5 && (code[0] == 69 || code[0] == 87) {
+                codes.push(move code)
+            }
+        }
+    }
+    codes
+}
+
+fn verify_skill_freshness(
+    ver: string,
+    major_minor: string,
+    skill_md: string,
+    skill_refs: &[]string,
+    ref_docs: &[]string,
+    stdlib_names: &[]string
+) -> bool {
+    mut errors: []string = []
+    if !text.contains(skill_md, f"this guide targets **{ver}**") ||
+        !text.contains(skill_md, f"## Upstream documentation (v{ver})") ||
+        !text.contains(skill_md, f"/blob/v{ver}/docs/") ||
+        sync_skill_main_version(skill_md, ver) != skill_md {
+        errors.push(f".agents/skills/dunder/SKILL.md version markers do not match compiler version {ver}")
+    }
+
+    // Check 1-to-1 parity between SKILL.md table and .agents/skills/dunder/references/*.md
+    match fs.list_dir(".agents/skills/dunder/references") {
+        .Ok(entries) => {
+            mut sorted := entries
+            array.sort(&mut sorted)
+            for entry in &sorted {
+                if !text.ends_with(entry, ".md") || entry.len <= 3 { continue }
+                stem := entry[0..(entry.len - 3)]
+                mut listed := false
+                for name in skill_refs {
+                    if name == stem { listed = true; break }
+                }
+                if !listed {
+                    errors.push(f".agents/skills/dunder/references/{entry} is not listed in SKILL.md reference table")
+                }
+            }
+        },
+        .Err(_) => {
+            errors.push("cannot list .agents/skills/dunder/references")
+        },
+    }
+
+    mut stdlib_doc := ""
+    mut pkg_doc := ""
+    for ri in 0..skill_refs.len {
+        rname := skill_refs[ri].clone()
+        rdoc := ref_docs[ri].clone()
+        nl := text.find(rdoc, "\n").unwrap_or(rdoc.len)
+        first := text.trim(rdoc[0..nl])
+        if !text.ends_with(first, f"({ver})") {
+            errors.push(f".agents/skills/dunder/references/{rname}.md header does not match version ({ver})")
+        }
+        if rname == "stdlib" { stdlib_doc = rdoc.clone() }
+        if rname == "packages-tooling" {
+            pkg_doc = rdoc.clone()
+            if !text.contains(rdoc, f"tag = \"v{ver}\"") || !text.contains(rdoc, f"dunder = \"{major_minor}\"") ||
+                sync_packages_tooling_version(rdoc, ver, major_minor) != rdoc {
+                errors.push(f".agents/skills/dunder/references/packages-tooling.md version markers do not match {ver}")
+            }
+        }
+    }
+
+    // Live surface check 1: every public stdlib module in stdlib/modules.txt
+    if stdlib_doc != "" {
+        for m in stdlib_names {
+            if !text.contains(m, "/") {
+                if m == "sys" {
+                    if !text.contains(stdlib_doc, "`sys`") {
+                        errors.push("references/stdlib.md is missing stdlib module `sys`")
+                    }
+                } else if !text.contains(stdlib_doc, "std." + m) {
+                    errors.push(f"references/stdlib.md is missing stdlib module std.{m}")
+                }
+            } else if m == "bytes/utf8" && !text.contains(stdlib_doc, "std.bytes.utf8") {
+                errors.push("references/stdlib.md is missing stdlib module std.bytes.utf8")
+            } else if m == "text/view" && !text.contains(stdlib_doc, "std.text.view") {
+                errors.push("references/stdlib.md is missing stdlib module std.text.view")
+            }
+        }
+    }
+
+    // Live surface check 2: every bundled package in packages/ (when present in checkout)
+    if pkg_doc != "" && sys.metadata("packages").is_dir {
+        match fs.list_dir("packages") {
+            .Ok(pkgs) => {
+                mut sorted := pkgs
+                array.sort(&mut sorted)
+                for pkg in &sorted {
+                    if sys.metadata(f"packages/{pkg}/dunder.toml").is_file {
+                        if !text.contains(pkg_doc, "`" + pkg + "`") {
+                            errors.push(f"references/packages-tooling.md is missing bundled package `{pkg}`")
+                        }
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    // Live surface check 3: every compilation target in selfhost/target.ddr
+    if pkg_doc != "" {
+        for tid in 0..targets.COUNT {
+            tname := targets.name(tid)
+            if tname != "" && !text.contains(pkg_doc, "`" + tname + "`") {
+                errors.push(f"references/packages-tooling.md is missing target `{tname}`")
+            }
+        }
+    }
+
+    // Live surface check 4: every builtin CLI subcommand in selfhost/driver/extensions.ddr
+    if pkg_doc != "" {
+        for cmd in extract_builtin_commands() {
+            if !text.contains(pkg_doc, "dunder " + cmd) {
+                errors.push(f"references/packages-tooling.md is missing CLI subcommand `dunder {cmd}`")
+            }
+        }
+    }
+
+    // Live surface check 5: every diagnostic code in selfhost/frontend/diagnostics.ddr
+    if pkg_doc != "" {
+        for code in extract_diagnostic_codes() {
+            if !text.contains(pkg_doc, "`" + code + "`") {
+                errors.push(f"references/packages-tooling.md is missing diagnostic code `{code}`")
+            }
+        }
+    }
+
+    if errors.len > 0 {
+        for e in &errors {
+            _ := sys.eprint("skill freshness check failed: " + e)
+        }
+        _ := sys.eprint(f"If only the compiler version changed, run 'dunder run selfhost/embed.ddr -- --sync-skill-version' (target {ver}).")
+        return false
+    }
+    true
+}
+
 fn main() -> i32 {
     checking := sys.arg_count() == 2 && sys.arg(1) == "--check"
-    if sys.arg_count() != 1 && !checking { _ := sys.eprint("usage: embed [--check]"); return 2 }
+    sync_version := sys.arg_count() == 2 && sys.arg(1) == "--sync-skill-version"
+    if sys.arg_count() != 1 && !checking && !sync_version {
+        _ := sys.eprint("usage: embed [--check | --sync-skill-version]")
+        return 2
+    }
+    ver := read_compiler_version()
+    if ver == "" {
+        _ := sys.eprint("cannot read compiler_version() from selfhost/driver/cli.ddr")
+        return 1
+    }
+    major_minor := version_major_minor(ver)
+
     manifest := sys.read_text("stdlib/modules.txt")
     if !manifest.ok { print(sys.error_message(manifest.error)); return 1 }
     mut names: []string = []
@@ -198,29 +521,76 @@ fn main() -> i32 {
     bytes.append_utf8(&mut output, " }\n\npub fn combinators_prelude() -> string { ")
     quoted(&mut output, combinators.value)
     bytes.append_utf8(&mut output, " }\n")
-    skill_main := sys.read_text(".agents/skills/dunder/SKILL.md")
-    if !skill_main.ok { print(sys.error_message(skill_main.error)); return 1 }
-    bytes.append_utf8(&mut output, "\npub fn skill_doc() -> string { ")
-    quoted(&mut output, skill_main.value)
-    bytes.append_utf8(&mut output, " }\n")
-    skill_refs: []string = ["syntax", "ownership", "stdlib", "concurrency-ffi", "packages-tooling"]
-    bytes.append_utf8(&mut output, "\npub fn skill_reference(name: string) -> string {\n")
-    for ref_name in &skill_refs {
+
+    skill_main_read := sys.read_text(".agents/skills/dunder/SKILL.md")
+    if !skill_main_read.ok { print(sys.error_message(skill_main_read.error)); return 1 }
+    mut skill_main_text := skill_main_read.value
+    if sync_version {
+        updated_main := sync_skill_main_version(skill_main_text, ver)
+        if updated_main != skill_main_text {
+            w := sys.write_text(".agents/skills/dunder/SKILL.md", updated_main)
+            if !w.ok { _ := sys.eprint(sys.error_message(w.error)); return 1 }
+            skill_main_text = updated_main
+        }
+    }
+
+    idx := parse_skill_index(skill_main_text)
+    if !idx.ok {
+        _ := sys.eprint(idx.error)
+        return 1
+    }
+    mut ref_docs: []string = []
+    for ri in 0..idx.names.len {
+        ref_name := idx.names[ri].clone()
         ref_path := f".agents/skills/dunder/references/{ref_name}.md"
-        ref_doc := sys.read_text(ref_path)
-        if !ref_doc.ok { print(sys.error_message(ref_doc.error)); return 1 }
+        ref_read := sys.read_text(ref_path)
+        if !ref_read.ok { print(sys.error_message(ref_read.error)); return 1 }
+        mut ref_text := ref_read.value
+        if sync_version {
+            updated_ref := if ref_name == "packages-tooling" {
+                sync_packages_tooling_version(ref_text, ver, major_minor)
+            } else {
+                sync_ref_header_version(ref_text, ver)
+            }
+            if updated_ref != ref_text {
+                w := sys.write_text(ref_path, updated_ref)
+                if !w.ok { _ := sys.eprint(sys.error_message(w.error)); return 1 }
+                ref_text = updated_ref
+            }
+        }
+        ref_docs.push(move ref_text)
+    }
+
+    if !verify_skill_freshness(ver, major_minor, skill_main_text, &idx.names, &ref_docs, &names) {
+        return 1
+    }
+
+    bytes.append_utf8(&mut output, "\npub fn skill_doc() -> string { ")
+    quoted(&mut output, skill_main_text)
+    bytes.append_utf8(&mut output, " }\n")
+    bytes.append_utf8(&mut output, "\npub fn skill_reference(name: string) -> string {\n")
+    for ri in 0..idx.names.len {
         bytes.append_utf8(&mut output, "    if name == ")
-        quoted(&mut output, ref_name)
+        quoted(&mut output, idx.names[ri])
         bytes.append_utf8(&mut output, " { return ")
-        quoted(&mut output, ref_doc.value)
+        quoted(&mut output, ref_docs[ri])
         bytes.append_utf8(&mut output, " }\n")
     }
     bytes.append_utf8(&mut output, "    \"\"\n}\n\npub fn skill_reference_names() -> []string {\n    [")
-    for ri in 0..skill_refs.len {
+    for ri in 0..idx.names.len {
         if ri > 0 { bytes.append_utf8(&mut output, ", ") }
-        quoted(&mut output, skill_refs[ri])
+        quoted(&mut output, idx.names[ri])
     }
-    bytes.append_utf8(&mut output, "]\n}\n")
+    bytes.append_utf8(&mut output, "]\n}\n\npub fn skill_reference_desc(name: string) -> string {\n")
+    for ri in 0..idx.names.len {
+        bytes.append_utf8(&mut output, "    if name == ")
+        quoted(&mut output, idx.names[ri])
+        bytes.append_utf8(&mut output, " { return ")
+        quoted(&mut output, idx.descs[ri])
+        bytes.append_utf8(&mut output, " }\n")
+    }
+    bytes.append_utf8(&mut output, "    \"\"\n}\n")
+
     path := "selfhost/bundled.ddr"
     if checking {
         current := sys.read_u8(path)

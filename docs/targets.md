@@ -99,15 +99,16 @@ You can also set a package's default artifact kind in `dunder.toml` with
 
 | Target | `--staticlib` | `--dylib` |
 | --- | --- | --- |
-| `arm64-macos`, `arm64-ios`, `arm64-ios-simulator` | `lib<name>.a` (BSD archive + Mach-O `MH_OBJECT`) | `lib<name>.dylib` (ad hoc-signed `MH_DYLIB`, `@rpath/lib<name>.dylib`) |
-| `arm64-linux`, `x86_64-linux`, `arm64-android` | `lib<name>.a` (SysV archive + ELF64 `ET_REL`) | `lib<name>.so` (ELF64 `ET_DYN` with `DT_SONAME`) |
+| `arm64-macos`, `arm64-ios`, `arm64-ios-simulator` | `lib<name>.a` (BSD archive + Mach-O `MH_OBJECT` with `MH_SUBSECTIONS_VIA_SYMBOLS`) | `lib<name>.dylib` (ad hoc-signed `MH_DYLIB`, `@rpath/lib<name>.dylib`) |
+| `arm64-linux`, `x86_64-linux`, `arm64-android` | `lib<name>.a` (SysV archive + ELF64 `ET_REL` with per-function `.text.<sym>` sections) | `lib<name>.so` (ELF64 `ET_DYN` with `DT_SONAME`) |
 | `x86_64-windows` | `<name>.lib` (COFF archive + x86-64 `.obj`) | `<name>.dll` (PE32+ DLL with Export Directory, `.reloc`, `DllMain`) |
 
 Library builds require at least one `@export("...") extern "C"` (or
 `extern "system"`) function and do not require `main`. Only `@export` symbols
 receive external linkage; all internal Dunder functions and runtime helpers
 stay local/hidden, so multiple Dunder static libraries can be linked into the
-same host binary without symbol collisions. Another Dunder program can link
+same host binary without symbol collisions, and host linkers can dead-strip
+unused functions (`-dead_strip` on Mach-O, `--gc-sections` on ELF). Another Dunder program can link
 against a built shared library cross-platform with `@link("<name>")` plus
 `-L <dir>`, `--link <path>`, or `[native] lib_dirs = [...]` in `dunder.toml` —
 with zero manual `--rpath` flags or file copying. The compiler verifies the
@@ -295,10 +296,6 @@ machine. Run the APK on Android to test the system's calls. `dunder run` and
 `dunder test` run on the host platform.
 
 ## Local verification
-
-During a standard run of `tools/verify-selfhost.sh`, Skrift's package tests are
-included when the repo exists alongside Dunder as `../dunder-skrift`. They run
-with the newly built host compiler and are selected with `--filter ecosystem:`.
 
 Run interactive window tests in an active graphical session. On Wayland, a
 compositor may pause presentation when the session is locked. A test over SSH

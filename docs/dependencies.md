@@ -603,22 +603,26 @@ from `dunder shim zsh`.
 - **`dunder init [name] [--lib]`:** Creates a new project (or a library with
   `--lib`) with `dunder.toml`, `src/main.ddr` (or `src/lib.ddr`), and
   `tests/suite.ddr`.
-- **`dunder clean [--all]`:** Removes build artifacts under `build/`. Without
+- **`dunder clean [--all] [--workspace]`:** Removes build artifacts under `build/`. Without
   flags, the cache in `build/.dunder` is preserved; `--all` removes all of
-  `build/`.
-- **`dunder install`:** Builds the project's binary (or a selected `--example`
-  or positional `.ddr` file) for the host platform and installs it atomically as
+  `build/`, and `--workspace` cleans across workspace members.
+- **`dunder install`:** Builds the project's binary (or a selected `--bin <name>`,
+  `--example <name>`, or positional `.ddr` file) for the host platform and installs it atomically as
   `<name>` in the target directory. Without `--dir` or `--prefix`, the same
   directory as the `dunder` binary is used (when launched via `PATH` or path);
   with `--dir=DIR` (or `--dir DIR`) or `--prefix=PREFIX` (or `--prefix PREFIX`),
   it is installed into `DIR` or `PREFIX/bin`.
+- **`dunder skill` (alias `dunder --skill`):** Prints the bundled AI-agent
+  language guide (`--list`, `--all`, `<topic>`, `--write [dir]`, and
+  `--check [dir]` to verify a project's `.agents/skills/dunder/` matches the
+  installed compiler).
 - `dunder test` runs every test in the imported source tree once per canonical
   file. Tests in imported third-party packages are included and reported with
   their path. The standard library's own tests run when the library is tested
   directly.
-- The `packages/zlib` package decodes a zlib stream with
-  `decompress(input, max_bytes) -> Result<[]u8, string>`. The limit applies to
-  the number of uncompressed bytes. An empty result fits at a limit of zero. The
+- The `packages/zlib` package provides capability-free zlib compression,
+  decompression, and checksums (`compress`, `compress_stored`, `decompress(input, max_bytes) -> Result<[]u8, string>`, `adler32`/`adler32_update`, and `crc32`/`crc32_update`). For `decompress`, the limit applies to
+  the number of uncompressed bytes (an empty result fits at limit zero), and the
   decoder checks Adler-32 and rejects preset dictionaries.
   [Package and tests](../packages/zlib)
 

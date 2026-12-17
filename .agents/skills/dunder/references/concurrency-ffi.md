@@ -1,8 +1,8 @@
-# Dunder Concurrency (`task scope`, `std.sync`) & FFI Reference (2.7.4)
+# Dunder Concurrency (`task scope`, `std.thread`, `std.sync`) & FFI Reference (2.7.4)
 
 ## Structured concurrency (`task scope`)
 
-Prefer `task scope` over raw OS threads (`std.thread`). Every spawned task is guaranteed to finish before the scope exits (in strict LIFO order, before outer `defer`/`dispose`):
+Prefer `task scope` for structured fork-join parallelism. Every spawned task is guaranteed to finish before the scope exits (in strict LIFO order, before outer `defer`/`dispose`):
 
 ```dunder
 capability network
@@ -43,14 +43,24 @@ fn run_batch(jobs: []Job, prefix: string) -> i64 {
   - Derived structurally for transparent structs/enums/tuples/arrays.
   - Non-`@resource` `opaque struct`: safe `impl Sendable for T {}` / `impl Sync for T {}` allowed (verified by compiler).
   - `@resource`, raw pointers, or interior mutability: requires `capability unsafe` and `unsafe impl Sendable for T {}` / `unsafe impl Sync for T {}`.
-- `task scope` is supported on native targets (including `arm64-macos`, `arm64-linux`, `x86_64-linux`, and Win64 `x86_64-windows` via `CreateThread`/`WaitForSingleObject`; not Wasm or `--runtime-profile`).
+- `task scope` uses persistent worker thread pools across native targets (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `arm64-ios`, `arm64-android`; not Wasm or `--runtime-profile`).
+
+## Safe OS threads (`std.thread`)
+
+When you need independent thread lifetimes outside a lexical `task scope`, use safe `std.thread` (no `capability unsafe` required):
+
+- `thread.spawn<T: Sendable, R: Sendable>(entry: fn(move T) -> R, move arg: T) -> Result<JoinHandle<R>, i32>` (and `spawn_with_stack(stack_bytes, entry, move arg)`)
+- `thread.spawn_detached<T: Sendable>(entry: fn(move T), move arg: T) -> Result<(), i32>` (and `spawn_detached_with_stack`)
+- `JoinHandle<R>`: `.join(move self) -> Result<R, i32>`, `.detach(move self) -> Result<(), i32>`
+- Utilities: `thread.yield_now()`, `thread.sleep_ms(ms)`, `thread.sleep_us(us)`, `thread.current_id() -> u64`, `thread.available_parallelism() -> usize`
+- Low-level raw threads (`capability unsafe`): `thread.spawn_raw` / `spawn_raw_with_stack` returning `ThreadHandle`.
 
 ## `std.sync` primitives (futex + `SyncSlab`, 0-FD channels)
 
 ```dunder
 import std.sync as sync
 
-// 2.0 Mutex<T> owns its protected value (T: Sendable + Storable)
+// Mutex<T> owns its protected value (T: Sendable + Storable)
 m := sync.Mutex<i64>::new(0)
 {
     mut g := m.lock()        // RAII MutexGuard<i64> (@resource(dispose))
@@ -73,7 +83,7 @@ m := sync.Mutex<i64>::new(0)
 
 ## Foreign Function Interface (FFI) & `unsafe`
 
-Requires `capability unsafe` at line 1 of the module. Use modern typed FFI syntax (do NOT use legacy `ptr<T>`, `sizeof`, `cstr()`, `@c_layout`, or `@extern`):
+Requires `capability unsafe` at line 1 of the module. Use typed FFI syntax (do NOT use legacy `ptr<T>`, `sizeof`, `cstr()`, `@c_layout`, or `@extern`):
 
 ```dunder
 capability unsafe
@@ -127,9 +137,9 @@ fn demo() {
   - Unsafe methods: `.add(n)`, `.sub(n)`, `.offset(n)`, `.byte_add(n)`, `.read()`, `.write(v)`, `.read_unaligned()`, `.write_unaligned(v)`, `.as_ref(&owner)`, `.as_mut(&mut owner)`.
 - **Layout & memory helpers**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`, `ffi.copy_bytes(dst, src, count)` (overlap-safe), `ffi.zero_bytes(dst, count)`.
 - **Function pointers & `ffi_fn`**: `extern "C" fn` supports `.addr() -> usize` and `.as_ptr() -> *const ffi.c_void`; `Option<extern "C" fn(...)>` is null-optimized and supports `= .None` in `static mut`. Convert a dynamic symbol pointer to a typed function inside `unsafe` with `ffi_fn<FnType>(sym)` (or via an explicitly typed binding `f: FnType = ffi_fn(sym)`); calling raw `ptr` directly is rejected (`E3001`).
-- **C strings**: `c"literal"` (`&ffi.CStr`, `.as_ptr()`, `.len()`), `w"literal"` (`&ffi.WStr`), owned `ffi.CString` / `ffi.WString` (accept `&str`), `ffi.from_cstr*` / `ffi.from_wstr*`, `ffi.cstr_to_string(p)`.
+- **C strings & UTF-8 pointers**: `c"literal"` (`&ffi.CStr`, `.as_ptr()`, `.len()`), `w"literal"` (`&ffi.WStr`), owned `ffi.CString` / `ffi.WString` (accept `&str`), `ffi.from_cstr*` / `ffi.from_wstr*`, `ffi.cstr_to_string(p)`. For length-delimited C APIs, `string.as_ptr()` and `&str.as_ptr()` return `*const u8` (not NUL-terminated).
 - **Layout attributes**: `@repr(C)`, `@repr(C, packed)`, `@repr(C, packed(N))`, `@repr(C, align(N))`, `@repr(<int>)` for open C enums (`from_raw`/`try_from_raw`/`to_raw`).
 - **`extern` block attributes**: `@link(...)` (`weak = true`, `delay = true`), member attrs `pub`, `@link_name("sym")`, `@weak`, `@delay`, `@thread_safe`, `@requires(...)`. Functions inside `extern` blocks are implicitly unsafe (omit `unsafe` before `fn`); call them inside `unsafe { ... }`.
 - **Dynamic loading**: `std.dl` (`@resource(dispose) Library::open`, `.symbol`, `load_required_symbols`, `load_optional_symbols`).
-- **Exporting & linking native libraries**: mark C-ABI entry points with `@export("sym_name") extern "C" fn ...` (or `extern "system"`, requires `capability unsafe`) and build with `dunder build --staticlib` (`.a`/`.lib`), `dunder build --dylib` (`.dylib`/`.so`/`.dll`), `--kind <bin|staticlib|dylib>`, or `kind = "staticlib" | "dylib"` in `dunder.toml`. Internal helpers remain local/hidden so multiple Dunder static libraries link cleanly into one host binary. Consume local shared libraries cross-platform with bare `@link("mylib")` plus `-L <dir>` / `--lib-dir <dir>`, `--link <path>`, or `[native] lib_dirs = [...]` in `dunder.toml` (supports runtime `delay = true` thunks on Windows): Dunder verifies target architecture and exported symbols at compile time (`E5003` with `"did you mean"` suggestions on both `build` and `check`), injects the matching RPATH automatically (`@executable_path`, `@loader_path`, `@executable_path/../Frameworks`, `$ORIGIN`), and stages the library beside the output binary (or inside `Contents/Frameworks/` for `--app`; opt out with `--no-stage` or `stage = false`).
+- **Exporting & linking native libraries**: mark C-ABI entry points with `@export("sym_name") extern "C" fn ...` (or `extern "system"`, requires `capability unsafe`) and build with `dunder build --staticlib` (`.a`/`.lib`, emitting dead-strippable Mach-O `MH_SUBSECTIONS_VIA_SYMBOLS` and ELF per-function `.text.<sym>` sections), `dunder build --dylib` (`.dylib`/`.so`/`.dll`), `--kind <bin|staticlib|dylib>`, or `kind = "staticlib" | "dylib"` in `dunder.toml`. Internal helpers remain local/hidden so multiple Dunder static libraries link cleanly into one host binary. Consume local shared libraries cross-platform with bare `@link("mylib")` plus `-L <dir>` / `--lib-dir <dir>`, `--link <path>`, or `[native] lib_dirs = [...]` in `dunder.toml` (supports runtime `delay = true` thunks on Windows): Dunder verifies target architecture and exported symbols at compile time (`E5003` with `"did you mean"` suggestions on both `build` and `check`), injects the matching RPATH automatically (`@executable_path`, `@loader_path`, `@executable_path/../Frameworks`, `$ORIGIN`), and stages the library beside the output binary (or inside `Contents/Frameworks/` for `--app`; opt out with `--no-stage` or `stage = false`).
 - **Dependency policy**: external dependencies with reachable `@link` items on the active target require explicit `native_libs = ["..."]` in the consumer's `dunder.toml` (`E5003`).

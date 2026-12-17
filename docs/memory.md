@@ -292,7 +292,7 @@ identity check; the raw pointer then follows the `unsafe` contract.
 
 Shared and exclusive borrows may appear in struct fields and enum payloads, including via nested types (such as `Option<&mut T>`, `Result<&str, E>`, and user-defined markers).
 A function returning such a value specifies the source with `from` when there are multiple possible source parameters.
-Local values — even from `if` and `match` expressions (`r := if c { &a } else { &b }`) — may borrow from multiple owners; each owner remains borrowed until the last reachable use. On return, all origins must derive from the declared `from` source. Fieldless enum variants such as `.None` and `.Err` have no owner (and `Option<extern "..." fn(...)>` uses null-pointer optimization). Pattern matching and destructuring preserve the link to the original storage.
+Local values — even from `if` and `match` expressions producing views or borrowing structs/enums (for example `r := if c { &a[0..2] } else { &b[0..2] }` or `opt := if c { .Some(&a) } else { .Some(&b) }`) — may borrow from multiple owners; each owner remains borrowed until the last reachable use. On return, all origins must derive from the declared `from` source. Fieldless enum variants such as `.None` and `.Err` have no owner (and `Option<extern "..." fn(...)>` uses null-pointer optimization). Pattern matching and destructuring preserve the link to the original storage.
 
 A value containing borrows may be bound locally and passed and returned between functions.
 Array elements, owned `Fn` struct fields (`E3001`), escaping closures, and task boundaries require standalone values.
@@ -424,17 +424,24 @@ the view is used; see [FFI and raw memory](ffi.md).
 
 ## Pool and costs
 
-On ARM64 (macOS/Linux) and x86-64/Linux, each thread uses a lock-free
-thread-local `ThreadArena` (in callee-saved register `X21` on ARM64 and
-`R15` on x86-64/Linux, respectively) with 11 small and medium size classes (`32 B` to `32 KiB`
-total size including 16-byte header). ARM64 requests `4 MiB` slabs with `64 KiB`
-reserved for out-of-memory; x86-64/Linux requests `64 KiB` for the first
-slab and `4 MiB` on refill (with `64 KiB` reserved). Larger allocations
-(`> 32,768` bytes total) bypass the size classes completely and use their own
-`mmap` (16 KiB-aligned on ARM64, 4 KiB-aligned on x86-64/Linux) and direct
-`munmap` on free. On x86-64/Windows, a `4 MiB` bump arena is reserved via
-`VirtualAlloc` at program startup. Wasm32 uses a simple first-fit free list
-combined with the `$hp` bump pointer and 8-byte headers on top of `memory.grow`.
+On ARM64 (macOS/Linux/iOS/Android) and x86-64 (Linux/Windows), each thread uses
+a lock-free thread-local `ThreadArena` (held in callee-saved register `X21` on
+ARM64 and `R15` on x86-64) with exact `pow2 + 16B` size classes
+(`(16 << idx) + 16`, so power-of-2 payloads fit without slab waste) and a
+`ThreadArena` recycling pool reused across `task scope` worker threads:
+
+- **ARM64**: 15 small/medium size classes (`0..14`, payloads `16 B` to
+  `256 KiB`, plus 16-byte header) carved from `4 MiB` `mmap` slabs (with
+  `64 KiB` reserved for out-of-memory); payloads `> 256 KiB` use direct
+  16 KiB-aligned `mmap`/`munmap`.
+- **x86-64/Linux and x86-64/Windows**: 12 small/medium size classes (`0..11`,
+  payloads `16 B` to `32 KiB`, plus 16-byte header) backed by per-thread
+  free-lists and slabs (`mmap` on Linux — `64 KiB` initial slab, `4 MiB` on
+  refill with `64 KiB` reserved; `VirtualAlloc` on Windows); larger payloads
+  `> 32 KiB` use direct OS page allocations and frees.
+- **Wasm32**: a compact first-fit free list combined with the `$hp` bump
+  pointer and 8-byte headers on top of `memory.grow`.
+
 With `--runtime-profile`, the counters are saved in a static 128-byte `.bss` block
 without any extra heap region at startup.
 
@@ -464,9 +471,11 @@ vtables, no `dyn Trait` fat-pointer objects, and no OOP inheritance hierarchies.
 Instead of cyclic reference graphs or heap-boxed base-class pointers, programs
 model relationships with flat contiguous arrays and typed handles:
 
-- **Unboxed POD storage**: `Copy` structs, tuples, data enums, and `[T; N]`
-  store inline in `[]T`, `Map`, `Set`, `std.alloc.Pool<T>`, and
-  `std.sparse.SparseSet<T>` with zero per-element heap allocation.
+- **Unboxed POD storage and flat composition**: `Copy` structs, tuples, data
+  enums, `[T; N]`, and `using` flat struct composition store inline in `[]T`,
+  `Map`, `Set`, `std.alloc.Pool<T>`, and `std.sparse.SparseSet<T>` with zero
+  per-element heap allocation; when a recursive type needs heap indirection,
+  use explicit `Box<T>`.
 - **Generational and sparse handles**: `std.alloc.Pool<T>` stores live values in
   a contiguous `[]T` column indexed through generation-checked `Id<T>` handles
   (preventing ABA reuse bugs while keeping `values()` contiguous for linear and

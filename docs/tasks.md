@@ -1,16 +1,15 @@
 # Isolated tasks
 
-`task scope`, `.spawn`, and `.join()` use OS threads (`pthread_create` /
-`pthread_join` on POSIX; `CreateThread` / `WaitForSingleObject` on
-`x86_64-windows`). On ARM64/macOS (`libc`, with an 8 MiB stack per worker
-thread) and ARM64/Linux (`libpthread`), workers are served by a persistent
-thread pool (`__dunder_rt_task_spawn` / `__dunder_rt_task_wait`). On
-x86-64/Linux (`libpthread`) and x86-64/Windows (`CreateThread`), a new thread is
-created per `.spawn(...)` call (native Windows runtime verification of the
-Win64 codegen is tracked in [Next steps](next-steps.md)). Reachable task
-operations on the Wasm targets (`wasm32`, `wasm32-wasi`) are rejected before
-code emission, and `--runtime-profile` rejects any compiled function body that
-contains `task scope`.
+`task scope`, `.spawn`, and `.join()` run across OS worker threads served by a
+persistent elastic worker pool (`__dunder_rt_task_spawn` / `__dunder_rt_task_wait`,
+caching up to 64 detached workers with recycled `ThreadArena`s, emitted only when
+a binary spawns tasks): `pthread` on ARM64/macOS (`libc`, 8 MiB stack),
+ARM64/Linux, and x86-64/Linux (`libpthread`), and `CreateThread` +
+`SRWLOCK`/`CONDITION_VARIABLE` on x86-64/Windows (native Windows runtime
+verification of the Win64 codegen is tracked in [Next steps](next-steps.md)).
+Reachable task operations on the Wasm targets (`wasm32`, `wasm32-wasi`) are
+rejected before code emission, and `--runtime-profile` rejects any compiled
+function body that contains `task scope`.
 
 ```dunder
 fn sum(values: []i64) -> i64 {
@@ -34,9 +33,8 @@ The program prints `6` and `30`. If the capacity is omitted in
 value `4` is used; with an explicit parameter, a positive `i32` value is given as
 `task scope jobs(N)` (values below `1` trigger trap `112`). The capacity sizes
 the scope's workspace slots (`clamp(N, 1, 16)`), while each `.spawn(...)`
-allocates its own `TaskNode` and dispatches work to a worker thread (via the
-persistent worker pool on ARM64, or a spawned OS thread on x86-64) that is later
-awaited by `.join()` or when the scope closes (`TaskScopeJoin`). A standalone expression
+allocates its own `TaskNode` and dispatches work to a pooled worker thread that
+is later awaited by `.join()` or when the scope closes (`TaskScopeJoin`). A standalone expression
 statement call `jobs.spawn(worker, arg)` (or `jobs.spawn(worker)`) where
 `worker` returns `()` runs without a result handle and is awaited at
 `TaskScopeJoin`. `jobs.wait_any(&tasks)` takes a `[]Task<T>` (or a borrow of it)
@@ -75,8 +73,11 @@ snapshots (`Published<T>` and `ReadGuard<T>`), `Semaphore`, `CancelToken`
 (integrated with [`std.signal`](standard.md#modules)), `AtomicI64`,
 `AtomicU32`, `AtomicBool`, and one-time initialization (`Once`, `OnceU64`,
 `OncePtr`, `OnceCell<T>`, plus zero-allocation `StaticOnce`, `StaticOnceU64`,
-and `StaticOncePtr`). For lower-level OS threads (e.g., custom worker pools or
-FFI callbacks), [`std.thread`](standard.md#modules) provides `spawn_raw`,
+and `StaticOncePtr`). For standalone OS threads (e.g., custom worker pools,
+long-lived background threads, or FFI callbacks),
+[`std.thread`](standard.md#modules) provides safe `spawn` / `spawn_with_stack`
+(returning `Result<JoinHandle<R>, i32>`) and `spawn_detached` /
+`spawn_detached_with_stack`, alongside low-level `spawn_raw`,
 `@resource(dispose) ThreadHandle` (`join`/`detach`), `yield_now`, `sleep_ms`,
 `sleep_us`, `current_id`, and `available_parallelism`.
 
@@ -253,15 +254,18 @@ semantically checked dead code are also included. A function signature alone doe
 not prove that a worker is permitted.
 
 At `.spawn`, the type-approved input is cloned (or, for movable
-`Sendable` `@resource`, moved via `move`) into the job node. Each worker thread
-is started with `pthread_create` (`libc` with an 8 MiB stack on ARM64/macOS;
-`libpthread` on ARM64/Linux and x86-64/Linux) with empty arena registers
-(`X19..X21 = 0` and `R15 = 0`, respectively) and allocates its own thread-local
-`ThreadArena` on demand. Scalars and up to four floating-point arguments
-(`d0`–`d3` on ARM64) are passed via the job node. After the job finishes, the
-thread is joined with `pthread_join`, the requested result is transferred to the
-caller, and `.join()` takes ownership. `arena <size>` is currently an advisory
-clause without a fixed pre-allocated 16 MiB reservation or 64-arena pool.
+`Sendable` `@resource`, moved via `move`) into the job node and dispatched to
+the persistent worker pool (`__dunder_rt_task_spawn`, backed by `pthread` on
+ARM64/macOS, ARM64/Linux, and x86-64/Linux, and `CreateThread` +
+`SRWLOCK`/`CONDITION_VARIABLE` on x86-64/Windows). Newly spawned workers start
+with empty arena registers (`X19..X21 = 0` on ARM64, `R15 = 0` on x86-64),
+acquire or recycle a thread-local `ThreadArena`, and keep their warm arena
+across subsequent tasks. Scalars, FP/SIMD registers (`q0..q7` on ARM64,
+`xmm0..xmm7` on SysV x86-64), and overflow stack arguments are forwarded via
+the job node. When the job finishes, `__dunder_rt_task_wait` wakes the joiner,
+the requested result is transferred to the caller, and `.join()` takes
+ownership. `arena <size>` is currently an advisory clause without a fixed
+pre-allocated 16 MiB reservation or 64-arena pool.
 
 ## Errors and compilation
 
@@ -290,7 +294,9 @@ In standard builds, [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) and
 | Record | Size | Fields at byte offset |
 | --- | ---: | --- |
 | `ScopeHdr` | 80 | 0 `task_head`, 8 `cap`, 16 `shared_val`, 24 `has_shared`, 32 `ws_slots`, 40 `ws_count`, 48 `next_ticket`, 56 `cur_ticket`, 64 `ws_drop_fn`, 72 `closed` |
-| `TaskNode` | 208 | 0 `pthread_t`, 8 `joined`, 16 `fn`, 24–80 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 `res_fp`, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `ticket`, 152 `res_drop_fn`, 160–184 floating-point arguments `D0`–`D3`, 192 `done` |
+| `PoolWorker` | 192 | 0 `next_idle`, 8 `task_node`, 16 `sleeping`, 24 `tid`/`HANDLE`, 32–95 `mu`, 96–159 `cond` |
+| `TaskNode` (ARM64) | 368 | 0 reserved, 8 `joined`, 16 `fn`, 24–87 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 reserved, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `my_ticket`, 152 `res_drop_fn`, 192 `done`, 208–223 `res_q0`, 224–351 `q0`–`q7`, 352 `stk_args_ptr`, 360 `stk_args_bytes` |
+| `TaskNode` (x86-64) | 256 | 0–192 common header/GP/XMM0–3/done slots, 200 `stack_args_ptr`, 208 `stack_args_bytes`, 224–255 SysV `xmm4`–`xmm7` |
 
 ## The compiler as a task consumer
 

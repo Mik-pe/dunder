@@ -43,8 +43,8 @@ pipeline after drop elaboration in
 3. **Semantic verification ([`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr)):**
    Verifies CFG integrity, SSA dominance, block-parameter arity, strict type
    equality across instructions and calls, and `StackSlot` bounds when
-   verification is enabled (`verify_ssa` and `verify_each` per pass, for
-   example in the unit tests; regular CLI builds run without this extra pass).
+   `--verify-ssa` is passed (and `verify_each` per pass in unit tests; regular
+   CLI builds run without this extra pass).
 4. **Optional SSA-synthesized runtime ([`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr)):**
    Synthesizes target-independent runtime helpers, `task scope` coordination,
    and the read-only `.rodata` table `TYPE_DESC_TABLE` (for frozen composite
@@ -89,7 +89,8 @@ and stateless encoder:
 - **ARM64 (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`, `arm64-linux`, `arm64-android`):**
   [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) (with
   [`arm64_neon.ddr`](../selfhost/backend/arm64_neon.ddr) NEON auto-vectorization
-  for counted `i64` reductions, elementwise `f32`/`f64`, and strided AoS loops,
+  for counted integer elementwise/reduction/`min`/`max` loops, 4-lane SLP,
+  elementwise `f32`/`f64`, and strided AoS loops,
   plus single-bitmask and dense jump-table `Switch` lowering) →
   [`arm64_enc.ddr`](../selfhost/backend/arm64_enc.ddr) →
   [`object_module.ddr`](../selfhost/backend/object_module.ddr) →
@@ -102,7 +103,8 @@ and stateless encoder:
   Win64 ABI, shared linear-scan register allocation, 0 `%r15` register-bank
   emulation, single-bitmask and jump-table `Switch` lowering, plus
   [`x86_sse.ddr`](../selfhost/backend/x86_sse.ddr) baseline SSE2 and runtime
-  CPUID-dispatched AVX2 auto-vectorization) →
+  CPUID-dispatched AVX2 auto-vectorization for elementwise, reduction, `min`/`max`,
+  and 4-lane SLP loops) →
   [`x86_enc.ddr`](../selfhost/backend/x86_enc.ddr) →
   [`object_module.ddr`](../selfhost/backend/object_module.ddr) →
   [`elf.ddr`](../selfhost/backend/elf.ddr) /

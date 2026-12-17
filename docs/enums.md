@@ -27,7 +27,9 @@ Omitted values start at zero and increment from the previous value. Explicit
 values are signed `i32` integer literals, including negative values. Empty
 enums, duplicate names, duplicate numbers, and values outside `i32` are
 rejected. No implicit conversion to integer is performed. `i32(kind)` and
-`i64(kind)` read the numeric value; `FileKind(number)` takes an `i32` and
+`i64(kind)` read the numeric value (and `.discriminant() -> i32` works on any
+enum, including data-carrying enums, returning its variant discriminant);
+`FileKind(number)` takes an `i32` and
 checks that the value exists in the declaration. An unknown value exits the
 process with status 108.
 
@@ -117,10 +119,23 @@ means. The name `code` binds an immutable `i32` in the arm. `.Err(err)` binds
 the full error value for the remaining errors. `.Err(_)` covers the same cases
 and discards the payload. Nested patterns such as `.Err(.Other(code)) if code > 0`,
 variants without a payload, and `_` can also have conditions. A bare `_` without
-a condition covers all remaining cases and must appear last. Multiple patterns
-can also be combined with `|` in the same arm, for example `.Stop | .Reset => 0`;
-in payload lists, `..` covers all remaining payloads (at most one `..` per
-pattern).
+a condition covers all remaining cases and must appear last. Multiple patterns can also be combined with `|` in the same arm, for example
+`.Stop | .Reset => 0`; integer patterns support half-open (`0..10`) and
+inclusive (`0..=9`) ranges; in payload lists, `..` covers all remaining
+payloads (at most one `..` per pattern).
+
+For matching a single variant cleanly without a full `match`, use pattern
+bindings in `if` and `while` conditions:
+
+```dunder
+if .Some(value) := maybe_value {
+    print(value)
+}
+
+while .Some(item) := iter.next() {
+    process(item)
+}
+```
 
 The compiler requires the unconditional arms together to cover all possible
 combinations of variants. This also applies when a condition is `if true`. If a
@@ -204,9 +219,9 @@ fn label(text: string) -> Result<string, string> {
 
 The postfix operator `?` evaluates its `Result` expression once. On `.Ok`, it
 yields the variant's value. On `.Err`, it returns the error from the enclosing
-function through its normal return cleanup. The function's error type must be
-the same as the operand's. The function's success type can be chosen
-independently.
+function through its normal return cleanup, automatically converting the error
+when an `impl From<SourceErr> for TargetErr` is in scope (otherwise the error
+types must match). The function's success type can be chosen independently.
 
 `Result` follows the same ownership rules as other enums. When a `Result`
 contains a resource, `?` moves out the selected variant. In a plain `match res`

@@ -98,6 +98,7 @@ static mut COUNTER: i64 = 0
 | `Command` / `sys.IoError` | A nominal enum with named values or payload variants. |
 | `Option<T>` | [The prelude's option type (`Some(T)`, `None`)](enums.md). |
 | `Result<T, E>` | [Typed enum for success and error](enums.md#typed-errors-with-result). |
+| `Box<T>` | Owned heap pointer for recursive types (`Box::new(move v)`, auto-deref, `into_inner`, `into_raw`/`from_raw`). |
 | `range` | An interval with `i32` bounds; `a..b` is half-open, `a..=b` includes both bounds. |
 | `Task<R>` | A movable result handle (`move_only`) to an [isolated task](tasks.md), consumed with `.join()`. |
 
@@ -348,10 +349,12 @@ imported types). The compiler provides five built-in structural traits:
   `Clone`.
 - `Clone` and `Copy` are structural and cannot be implemented manually.
 
-The prelude provides `Eq`, `Ord: Eq`, `Hash: Eq`, `Display`, and `Default`
-without an import. The `cmp` method in `Ord` returns the enum type `Ordering`
-with variants `Less`, `Equal`, and `Greater`. Integers, `bool`, `rune`, and
-`string` support all five. Floating-point types support `Display` and `Default`.
+The prelude provides `Eq`, `Ord: Eq`, `Hash: Eq`, `Display`, `Default`, and
+`From<T>` (used automatically by `?` for error conversion) without an import.
+The `cmp` method in `Ord` returns the enum type `Ordering` with variants `Less`,
+`Equal`, and `Greater`. Integers, `bool`, `rune`, and `string` support `Eq`,
+`Ord`, `Hash`, `Display`, and `Default`. Floating-point types support `Display`
+and `Default`.
 [Floating-point comparisons](floating.md#arithmetic-and-ieee-values)
 
 `Option<T>` and `Result<T, E>` support `Eq`, `Ord`, `Hash`, and `Display` when
@@ -434,12 +437,12 @@ fn tail(values: &[]i32) -> &[]i32 { &values[1..] }
 fn first(a: &i32, b: &i32) -> &i32 from a { a }
 ```
 
-Shared borrows (`&T`, `&str`, `&[]T`) may appear in both struct fields and enum
-payloads, whereas exclusive borrows (`&mut T`) may appear in enum payloads
-(including `Option<&mut T>` and `Result<&mut T, E>`) but are rejected in struct
-fields (`E3001`). The origin propagates through calls, field accesses, pattern
-bindings, and `?`. In the example, the caller may keep the result as long as
-`values` is alive and its elements remain in place.
+Shared and exclusive borrows (`&T`, `&mut T`, `&str`, `&[]T`, `&Fn`, `&mut FnMut`)
+may appear in both stack-scoped borrowing struct fields and enum payloads
+(including `Option<&mut T>` and `Result<&mut T, E>`). The origin propagates
+through calls, field accesses, pattern bindings, and `?`. In the example, the
+caller may keep the result as long as `values` is alive and its elements remain
+in place.
 
 ```dunder
 fn first_if_present(values: &[]i32) -> Option<&i32> from values {
@@ -565,7 +568,11 @@ A qualified variant with a payload can be used as a function. For
 
 For an enum, a `match` expression can select a value by variant and bind the
 variant's payload (`v` or `mut v` when the value may be owned/mutated), or
-discard unused values with the wildcard `_` (for example `.Err(_)`).
+discard unused values with the wildcard `_` (for example `.Err(_)`). Integer
+patterns also support half-open (`0..10`) and inclusive (`0..=9`) ranges, and
+`if .Some(x) := opt { ... }` / `while .Some(x) := iter.next() { ... }` provide
+single-pattern conditional and loop bindings. Any enum also supports
+`.discriminant() -> i32`.
 [Enums and match](enums.md#control-flow-with-match) ·
 [Match as an expression](enums.md#match-as-an-expression)
 
@@ -707,6 +714,10 @@ the matching type on all paths according to the rule above.
 - `@requires(...)` attaches module capability requirements, and `@thread_safe`
   certifies an `unsafe`/FFI function for `task scope` workers (see
   [FFI](ffi.md) and [Isolated tasks](tasks.md)).
+- `@cfg(...)` conditionally includes or excludes items (functions, structs,
+  enums, `impl` blocks, `const`, `static`, `import`) based on compile-time
+  predicates (`os`, `target`, `arch`, `test`, combined with `not(...)`,
+  `any(...)`, and `all(...)`).
 
 `dunder run [file.ddr]` builds and runs the new binary. Build diagnostics go to
 stderr and the program's stdout is preserved. A compilation error never launches
@@ -737,6 +748,8 @@ import ..shared.config
 import std.map
 import std.Map
 import std.json.Doc
+import std.alloc.{ Id, Pool }
+pub import .types.Point
 ```
 
 `import sys` selects the built-in system library; see [sys](sys.md). It can be
@@ -746,10 +759,12 @@ the same name is imported explicitly as `import .sys as local`.
 The final segment can also refer to an exported capitalized type or constant in
 the module instead of binding the entire module as an alias: `import std.Map`
 (or `import std.Map as HashMap`), `import std.json.Doc`, `import std.alloc.Pool`,
-and `import .geometry.Point`. Such a direct import provides the same usage
+grouped brace imports such as `import std.alloc.{ Id, Pool }`, and
+`import .geometry.Point`. Such a direct import provides the same usage
 without a module prefix, including method calls like `Map::new()`, and follows
 the module's normal `pub` visibility and capability checking. Lowercase paths
-continue to import the module.
+continue to import the module. Prefix an import with `pub import` to re-export
+the imported module or symbols to downstream callers.
 
 With `pub type Step = state.Phase`, a module can export a named struct or enum
 under a different name. The alias refers to the same type in signatures,
@@ -818,8 +833,8 @@ shorter name. With `import std.math as _`, the module is loaded without binding
 a name, allowing you to call e.g. `angle.sin()` on a floating-point number.
 Aliases must not collide with another import alias or a top-level function in
 the same file. Local values may shadow an alias; the shadowed name then no
-longer provides access to the module in that scope. A module's own imports are
-not re-exported. Each file imports its own dependencies explicitly.
+longer provides access to the module in that scope. Plain `import` bindings are
+private to the module; write `pub import` to re-export an import explicitly.
 
 Modules may contain constants, functions, type declarations, and `impl` blocks.
 Constant values are evaluated at compile time. Executable statements belong
@@ -867,10 +882,15 @@ fn main() {
 Structs are nominal: separate declarations produce distinct types even with
 identical fields. Imported types retain their identity across modules and in
 callbacks. All fields must be specified exactly once; their order in the
-expression is arbitrary. Field expressions are evaluated in source order. Each
-field may be a scalar type, a function value, a fixed/dynamic array, a struct,
-or an enum. A shared borrow may also be a field type. The compiler rejects
-inline cycles.
+expression is arbitrary, and field shorthand works for both plain bindings and
+moves (`Holder { move items, count }`). Field expressions are evaluated in
+source order. Each field may be a scalar type, a function value, a fixed/dynamic
+array, a struct, an enum, or `Box<T>` (for recursive types). Shared and
+exclusive borrows (`&T`, `&mut T`, `&Fn`, `&mut FnMut`) may also appear in
+stack-scoped borrowing structs. Inline value cycles are rejected. Flat struct
+composition uses `using` (`struct Body { using pos: Transform, vx: i32 }`),
+promoting the embedded struct's fields and methods with automatic `&Body -> &Transform`
+/ `&mut Body -> &mut Transform` coercion and zero vtables.
 
 A struct with only copyable fields can be copied on binding and assignment.
 Resource-owning structs are moved instead. Ordinary function parameters borrow
@@ -1099,12 +1119,14 @@ test builds; the regular function after an attached test block is included in
 both test builds and regular builds.
 
 `dunder test [file.ddr]` collects tests across the entire explicitly imported
-tree, once per canonical file. A missing `main` is allowed, and an existing
-`main` is not executed. Each test function or attached block runs in its own
-native process. The first failing assertion aborts that block; subsequent tests
-still run. The runner prints each test's stdout before its result in test order,
-even when the test passes. Stderr is forwarded directly. On a failing assertion,
-stderr includes the source line and operand values.
+tree, once per canonical file (use `dunder test --all [dir]` to discover `@test`
+files recursively). A missing `main` is allowed, and an existing `main` is not
+executed. On POSIX hosts, test groups run across a persistent worker pool
+(respawning workers on traps or timeouts; pass `--isolate` to force a separate
+OS process per `@test`). The first failing assertion aborts that block;
+subsequent tests still run. The runner prints each test's stdout before its
+result in test order, even when the test passes. Stderr is forwarded directly.
+On a failing assertion, stderr includes the source line and operand values.
 
 The default timeout is five seconds per test, configurable with
 `--timeout-ms 1000`. The runner terminates and waits for any process that
@@ -1186,12 +1208,13 @@ expressions point to their original source positions.
 
 | Operation | Meaning |
 | --- | --- |
-| `text.len`, `text.len()`, `len(text)` | Number of bytes, `i32`, constant time (works on both `string` and `&str`). |
+| `text.len`, `len(text)` | Number of bytes, `i32`, constant time (works on both `string` and `&str`; `.len` is a field, not a method). |
+| `text.as_ptr()`, `view.as_ptr()` | Raw pointer `*const u8` to the UTF-8 byte buffer (on `string` and `&str`). |
 | `text[i]`, `view[i]` | One byte as `u8` (consistent with `b'a'` literals). |
 | `text[start..end]` | New owned `string` from half-open byte bounds (unlike arrays, which require `&arr[start..end]` for a borrowed `&[]T` or `(&arr[start..end]).clone()` for a copy). Both bounds must be UTF-8 boundaries. |
 | `&text[start..end]`, `text.as_str()` | Borrowed UTF-8 string view of type `&str`, without allocating a new string or retain (`view.as_bytes()` returns `&[]u8`). |
 | `text.runes()[i]` | One `rune` after decoding from the start; linear time. |
-| `text.runes().len` | Number of code points; linear time. `.len()` and `len(...)` also work. |
+| `text.runes().len` | Number of code points; linear time (`len(text.runes())` also works). |
 | `for r in text.runes()` | Decodes code points in one linear pass (on both `string` and `&str`). |
 | `for byte in text.bytes()` | Iterates `u8` bytes in one linear pass (on both `string` and `&str`). |
 | `a + b` | Builds a new string from two owned `string` values (not on `&str`; use `.clone()` when needed). |
@@ -1236,10 +1259,9 @@ an invalid `rune(number)`. [Memory contract and runnable tests](memory.md).
 
 `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, as well
 as typed raw pointers (`*const T`, `*mut T`) and opaque `extern type`
-declarations, can be used in variables, fields, and collections. `@repr(C)` on
-`struct` and `union` (as well as the modifiers `packed`, `packed(N)`, and
-`align(N)`) specifies C field layout, and `@repr(<integer>) enum` declares open
-C-ABI enums. Static C and UTF-16 string literals are written `c"..."`
+declarations, can be used in variables, fields, and collections. `@repr(C)` on `struct` and `union` (as well as the modifiers `packed`,
+`packed(N)`, `align(N)`, and `simd` for register-resident 128-bit vectors)
+specifies C field layout, and `@repr(<integer>) enum` declares open C-ABI enums. Static C and UTF-16 string literals are written `c"..."`
 (`&ffi.CStr`) and `w"..."` (`&ffi.WStr`). A module with `capability unsafe` can
 use `unsafe fn` (also in `trait` and `impl Trait for Type`), `unsafe { ... }`,
 `unsafe impl Sendable` / `unsafe impl Sync`,

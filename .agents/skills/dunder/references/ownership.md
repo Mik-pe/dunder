@@ -49,8 +49,8 @@ fn demo() {
   ```
   Explicit `move h` still moves it. Passing an owned `mut x` still requires `&mut x`.
 - **Disjoint struct-field borrows**: Borrowing `&mut s.a` allows concurrent reads, `&`, or `&mut` of sibling fields (`s.b`, `&mut s.c`), including `for e in &mut self.items` while reading or mutating `self.count`. Indexing an array conservatively locks the entire array field.
-- **Partial field moves**: Moving an owned field leaves sibling fields usable; reassigning the field restores the whole struct. Forbidden on `@resource(dispose)` structs in safe code.
-- **In-place mutation & drop control** (`std.mem` / prelude): `prev := replace(&mut slot, move next_val)`, `swap(&mut a, &mut b)`, and `std.mem.forget(move val)` (consumes a value without running its `dispose`/drop).
+- **Partial field moves**: Moving an owned field leaves sibling fields usable (tracked recursively across nested structs and tuples); reassigning the field restores the whole aggregate. Forbidden on `@resource(dispose)` structs in safe code.
+- **In-place mutation & drop control** (`std.mem` / prelude): `prev := replace(&mut slot, move next_val)`, `val := mem.take(&mut slot)`, `swap(&mut a, &mut b)`, and `std.mem.forget(move val)` (consumes a value without running its `dispose`/drop).
 - **Borrowing structs & tuples**: Stack-scoped structs, enums, and tuples may store `&T`, `&mut T`, `&str`, `&[]T`, `&Fn(...)`, and `&mut FnMut(...)` fields (e.g. `struct Pass { state: &mut State, emit: &mut FnMut(i32) }`, `Option<(&mut T, &mut T)>`). Immutable owned `p: Pass` allows mutating through `p.state.x = 1` and calling `p.emit(v)` while forbidding rebinding `p.state = ...`; shared `&Pass` blocks mutation and `FnMut` calls (`E4002`). `@repr(C)` structs and `union`s still reject borrow fields (`E3099`).
 - **Heap ownership (`Box<T>`)**: `Box::new(move v)` allocates a single owned heap value (rejected in `@no_alloc` `E5005` and `@repr(C)`/`extern "C"` `E3099`). Immutable `b: Box<S>` forbids mutating `b.x = 1` (`E4002`), auto-deref borrows tie loans to `b`, and dropping `b` runs inner `T::dispose` before freeing.
 - **Returned borrows (`from`)**: Multi-origin return types (`PairMut`, `Option<(&mut T, &mut T)>`) link all return origin slots to their `from` source(s); `Iterator::next` rejects `from self.<field>` when the field contains `&mut` (`E4003`).
@@ -112,7 +112,7 @@ region bounded(4096) {              // explicit byte budget: traps 109 if alloca
   - Inside `@no_alloc`, use `[T; N]`, pre-reserved buffers with `.try_push()`, `&str`, `&[]T`, and `.as_bytes()`.
 - **`@inline`**, **`@inline(always)`**, **`@inline(never)`**: inlining hints for hot paths or cold error paths.
 
-## Data-Oriented Design (DOD) idioms for Dunder 2.0
+## Data-Oriented Design (DOD) idioms
 
 Dunder intentionally has **no `dyn Trait`, no vtables, and no OOP inheritance hierarchies**:
 

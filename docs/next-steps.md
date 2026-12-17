@@ -21,7 +21,7 @@ Run the zeroing, array-memory, and row-comparison workloads on physical Linux an
 
 ## Windows platform hardening
 
-Native Windows host verification of the cross-compiled `x86_64-windows` compiler (deterministic single-/multi-job self-builds, Unicode/spaces CLI & LSP & Win64 callback checks, in-use binary upgrade, console-mode restoration, and local-calendar DST/FILETIME tests) is complete, and Win64 multithreaded `task scope` code generation (`CreateThread` / `WaitForSingleObject` / `CloseHandle` / `GetCurrentThreadId`) is implemented. Remaining work:
+Native Windows host verification of the cross-compiled `x86_64-windows` compiler (deterministic single-/multi-job self-builds, Unicode/spaces CLI & LSP & Win64 callback checks, in-use binary upgrade, console-mode restoration, and local-calendar DST/FILETIME tests) is complete, and Win64 multithreaded `task scope` persistent worker-pool code generation (`CreateThread` + `SRWLOCK` / `CONDITION_VARIABLE`) is implemented. Remaining work:
 
 1. Define and verify a contract for **Windows private-file ACLs/DACLs** (tested under a second user account) and investigate what guarantees a **durable directory rename** can provide across a reboot. [File permissions and sync](sys.md)
 2. Execute the multithreaded `task scope` runtime suite on a native Windows host (beyond PE32+ codegen verification).

@@ -16,7 +16,7 @@ if [ ! -x "$host_compiler" ]; then
 fi
 
 bundle=selfhost/bundled.ddr
-if [ ! -f "$bundle" ] || [ selfhost/embed.ddr -nt "$bundle" ] || [ stdlib/modules.txt -nt "$bundle" ] || [ runtime/float.ddr -nt "$bundle" ] ||
+if [ ! -f "$bundle" ] || [ selfhost/embed.ddr -nt "$bundle" ] || [ selfhost/driver/cli.ddr -nt "$bundle" ] || [ stdlib/modules.txt -nt "$bundle" ] || [ runtime/float.ddr -nt "$bundle" ] ||
     [ -n "$(find stdlib runtime/prelude -type f -name '*.ddr' -newer "$bundle" -print)" ] ||
     [ -n "$(find .agents/skills/dunder -type f -name '*.md' -newer "$bundle" -print)" ]; then
     "$host_compiler" run selfhost/embed.ddr -o build/dev/embed

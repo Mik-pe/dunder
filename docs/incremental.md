@@ -43,18 +43,19 @@ size and embedded build ID (`kind == 5` stamps: Mach-O `LC_UUID`, ELF
 SHA-256 when absent), and verifies the published output binary. A modified or
 deleted binary or native library triggers a rebuild. Successful builds and runs
 save a receipt in the user's cache directory under `dunder/builds`, successful
-`check` runs save a receipt under `dunder/checks`, and `dunder test` caches its
-compiled `suite` binary and test group list under `dunder/tests` (skipping the
-receipt when `--affected` or an existing `.affected/` directory is active). On
-POSIX hosts, `dunder test` executes groups across a persistent worker pool
-(respawning workers on traps or timeouts); pass `--isolate` to force a separate
-OS process per `@test`. On a cache hit for `build` or `check`, any warnings are
-printed again.
+`check` runs save a receipt under `dunder/checks`, and `dunder test` caches its compiled `suite` binary and test group list under
+`dunder/tests` (skipping the receipt when `--all`, `--affected`, or an existing
+`.affected/` directory is active, or when diagnostic/instrumentation flags such
+as `--verify-ssa` or `--fuzz-cov` are passed). On POSIX hosts, `dunder test`
+executes groups across a persistent worker pool (respawning workers on traps or
+timeouts); pass `--isolate` to force a separate OS process per `@test`. On a
+cache hit for `build` or `check`, any warnings are printed again.
 
-Builds with `--timings`, `--agent`, `--debug`, `--app`, `--runtime-profile`, or
-`--incremental` (as well as `build` with an explicit source file) run the full
-pipeline. `dunder check` skips the receipt when `--timings`, `--agent`, or
-`--profile-compiler` is passed.
+Builds with `--timings`, `--profile-compiler`, `--agent`, `--debug`, `--app`,
+`--runtime-profile`, `--verify-ssa`, `--fuzz-cov`, or `--incremental` (as well
+as `build` with an explicit source file) run the full pipeline. `dunder check`
+skips the receipt when `--timings`, `--agent`, or `--profile-compiler` is
+passed.
 
 ## Reusing machine code
 

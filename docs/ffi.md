@@ -122,7 +122,9 @@ At positive length, `base` must be non-null and the entire range
 `==` and `!=` compare two pointers of the same type by address. An `addr_of(&buf)`
 on a dynamic array `[]T` points to Dunder's array descriptor; for the element
 buffer, pass `buf.as_ptr()` or `buf.as_mut_ptr()` (or `addr_of(&buf[0])` when
-`buf.len > 0`).
+`buf.len > 0`). Similarly, `string.as_ptr()` and `&str.as_ptr()` return
+`*const u8` pointing directly to the UTF-8 byte buffer (without NUL termination;
+pass `.len` alongside it).
 
 ### 1.3 Opaque FFI types (`extern type`)
 
@@ -932,12 +934,15 @@ extern "C" fn mylib_compute(x: i64) -> i64 {
   in both `.exe` and rebased `.dll` images.
 - **Mach-O (`arm64-macos`, `arm64-ios`, `arm64-ios-simulator`)**:
   `--staticlib` emits an 8-byte-aligned BSD `ar` archive (`__.SYMDEF SORTED`)
-  wrapping an `MH_OBJECT` `.o`. `--dylib` emits an ad hoc-signed `MH_DYLIB`
-  with `LC_ID_DYLIB` (`@rpath/<basename>`), `LC_DYLD_EXPORTS_TRIE`,
-  `LC_DYLD_CHAINED_FIXUPS`, deterministic `LC_UUID`, and `LC_CODE_SIGNATURE`.
+  wrapping an `MH_OBJECT` `.o` marked `MH_SUBSECTIONS_VIA_SYMBOLS` so Apple's
+  linker can dead-strip unused functions (`-dead_strip`). `--dylib` emits an
+  ad hoc-signed `MH_DYLIB` with `LC_ID_DYLIB` (`@rpath/<basename>`),
+  `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_CHAINED_FIXUPS`, deterministic `LC_UUID`,
+  and `LC_CODE_SIGNATURE`.
 - **ELF64 (`arm64-linux`, `x86_64-linux`, `arm64-android`)**:
   `--staticlib` emits a SysV `ar` archive wrapping an `ET_REL` `.o` with
-  `.note.GNU-stack`. `--dylib` emits a position-independent `ET_DYN` shared
+  per-function `.text.<sym>` sections (enabling `--gc-sections` dead-stripping)
+  and `.note.GNU-stack`. `--dylib` emits a position-independent `ET_DYN` shared
   object with `DT_SONAME`, `PT_GNU_RELRO`, `.dynsym`, and `DT_GNU_HASH`.
 - **PE32+ (`x86_64-windows`)**:
   `--staticlib` emits a COFF `.lib` archive wrapping an x86-64 COFF `.obj`.

@@ -1,6 +1,6 @@
 ---
 name: dunder
-description: Write, review, and debug Dunder (.ddr) programs. Use for Dunder 2.0 syntax, ownership and borrowing, standard library and packages, concurrency, FFI, compiler diagnostics, and local tests.
+description: Write, review, and debug Dunder (.ddr) programs. Use for Dunder syntax, ownership and borrowing, standard library and packages, concurrency, FFI, compiler diagnostics, and local tests.
 ---
 
 # Dunder
@@ -13,8 +13,8 @@ Dunder is a statically typed, compiled systems and application language with the
 2. **Look up unfamiliar error codes**: run `dunder explain <CODE>` (e.g. `dunder explain E4003`) or `dunder explain --list`.
 3. **Run targeted tests**: `dunder test` (uses `test_root` in `dunder.toml`), `dunder test --all [dir]` (discovers `@test` files recursively), `dunder test path/to/file.ddr`, `dunder test -f <pattern>`, or `dunder test --workspace` / `-p <pkg>` inside a `[workspace]`. In offline/locked checkouts, add `--offline --locked`.
 4. **Format before finishing**: `dunder fmt` (or `dunder fmt --check` / `dunder fmt --workspace`).
-5. **Fuzz, profile & verify IR**: `dunder build --verify-ssa` runs pre/post-opt SSA verification; `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase & top-20 per-function timings on stderr; `dunder build tools/fuzz/main.ddr --fuzz-cov -o <dir>/dunder-fuzz` enables 64 KiB edge-coverage-guided `dunder fuzz` (including `diff` and `diff-wasm`) with ddmin shrinking.
-6. **Read deeper references when needed**: run `dunder --skill <topic>` (or `dunder --skill --list` / `dunder --skill --all`).
+5. **Verify IR & profile when optimizing**: `dunder build --verify-ssa` runs pre/post-opt SSA verification; `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase & top-20 per-function timings on stderr; `--runtime-profile` instruments runtime allocation profiling.
+6. **Read & sync built-in references**: run `dunder skill <topic>` (or `dunder --skill <topic>`), `dunder skill --list`, `dunder skill --all`, `dunder skill --check [dir]`, or `dunder skill --write [dir]`.
 
 ## Core guidelines (preventing the most common mistakes)
 
@@ -25,16 +25,16 @@ Dunder is a statically typed, compiled systems and application language with the
 - **Explicit conversions & checked math**: Numeric types never convert implicitly — cast explicitly with `i64(x)`, `f64(n)`, `u8(v)`. Arithmetic is overflow-checked (traps with exit `101`); widen before overflow or use `.wrapping_add` / `.saturating_add`. Bitwise operations are methods (`.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`), not infix `|`/`&`/`<<`.
 - **Ownership & parameters**: Plain parameters (`fn f(s: string)`, `fn f(xs: []i32)`) **borrow for reading** without moving the caller's value. Taking ownership requires `move` in **both** the parameter and call site (`fn keep(move xs: []i32)` / `keep(move items)`), except for fresh temporaries/literals. Struct literals support `move` field shorthand (`Holder { move items, count }`). Use `&mut` for exclusive borrows (existing `&mut` bindings auto-reborrow on calls) and `.clone()` for explicit copies.
 - **Arrays, strings, and slices**:
-  - Built-ins (`string`, `&str`, `[]T`, `[T; N]`) have an `i32` `.len` field (`.len()` also works). Library/opaque types (`Map`, `Set`, `ResultSet`, `StringBuilder`) use `.len()`.
-  - Slicing an array requires `&`: `&arr[a..b]` yields `&[]T`; bare `arr[a..b]` is rejected. For `string`, `s[a..b]` allocates a new `string` while `&s[a..b]` and `s.as_str()` yield a zero-copy `&str`.
+  - Built-ins (`string`, `&str`, `[]T`, `[T; N]`, `&[]T`) have an `i32` `.len` field (or `len(x)`) — calling `.len()` on built-ins is rejected (`E2003`). Library/opaque types (`Map`, `Set`, `ResultSet`, `StringBuilder`, `CStr`, `WStr`) use `.len()`.
+  - Slicing an array requires `&`: `&arr[a..b]` yields `&[]T`; bare `arr[a..b]` is rejected. For `string`, `s[a..b]` allocates a new `string` while `&s[a..b]` and `s.as_str()` yield a zero-copy `&str` (use `text.is_char_boundary` / `floor_char_boundary` / `slice_floor` to avoid UTF-8 mid-char traps `106`, and `s.as_ptr()` for `*const u8`).
   - For a `&[]T` parameter, bind an array literal with an explicit type (`items: []i32 = [1, 2]`) and pass `&items`, or pass `&[1, 2]` directly.
   - Do not `for` directly over `string`/`&str`; iterate `s.bytes()`, `s.runes()`, `text.lines(s.as_str())`, or `text.graphemes(s.as_str())`.
-- **Enums, pattern binding, associated functions & `?`**: Enum variants use a dot (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`, or bare `.Ok`/`.Err` when payload is `()`), and `e.discriminant() -> i32` reads the tag without moving payloads. Pattern matching supports nested `&T`/`&mut T` payloads (e.g. `.Some(.Text(v))` on `Option<&Val>`) as well as `if .Some(v) := opt { ... }` and `while .Some(item) := next() { ... }`. Associated functions use `::` (`Map<string, i32>::new()`, `Box::new(v)`). A function's final expression without `;` is its return value. `?` propagates `Option` or `Result`, automatically converting error types when `impl From<InnerErr> for OuterErr` exists (otherwise use `.map_err(...)`).
-- **Closures**: Non-capturing function values have type `fn(A) -> B`. Capturing closures **require an explicit capture list**: `fn[base](x: i32) -> i32 { x + base }` (`Fn`), `fn[mut acc](x: i32) { acc += x }` (`FnMut`), `move fn[h]() { ... }` (`FnOnce`).
+- **Enums, pattern binding, associated functions & `?`**: Enum variants use a dot (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`, or bare `.Ok`/`.Err` when payload is `()`), and `e.discriminant() -> i32` reads the tag without moving payloads. Pattern matching supports integer ranges (`0..10`, `0..=9`), nested `&T`/`&mut T` payloads (e.g. `.Some(.Text(v))` on `Option<&Val>`), and `if .Some(v) := opt { ... }` / `while .Some(item) := next() { ... }`. Associated functions use `::` (`Map<string, i32>::new()`, `Box::new(v)`). A function's final expression without `;` is its return value. `?` propagates `Option` or `Result`, automatically converting error types when `impl From<InnerErr> for OuterErr` exists (otherwise use `.map_err(...)`).
+- **Closures**: Non-capturing function values have type `fn(A) -> B`. Capturing closures **require an explicit capture list**: `fn[base](x: i32) -> i32 { x + base }` (`Fn`), `fn[mut acc](x: i32) { acc += x }` (`FnMut`), `move fn[h]() { ... }` (`FnOnce`). Parameter and return types are inferred from call contexts and combinators when unambiguous.
 - **Capabilities, `@cfg` & modules**: `capability filesystem, network, process, stdio, unsafe` must appear at the very top of any file using those effects (capabilities are never inherited through imports; dependency `capabilities`/`native_libs` grants are checked per reachable symbol on the active target). Imports omit `.ddr` and quotes (`import .sibling`, `import ..shared.{A, b as c}`, `pub import .sub.Foo`, `import std.fs as fs`). Use `@cfg(os = "linux")`, `@cfg(target = "wasm32")`, `@cfg(test)`, `@cfg(not(...))`, `any(...)`, `all(...)` on declarations, imports, fields, and variants.
 - **RAII `@resource(dispose)`**: `fs.File*`, `fs.FileLock`, `io.BufWriter`, `net.Tcp*`, `process.Child` (use `.detach()` to transfer to OS), `process.ChildSet`, `sync.MutexGuard`, `sqlite.Database`/`Transaction`/`Statement`, and `http_client.Client` are `@resource(dispose)` (non-`Clone`, auto-disposed on scope exit). Call explicit `.close()`/`.flush()`/`.commit()`/`.unlock()` when you need to handle cleanup errors.
 
-## Idiomatic Dunder 2.0 example
+## Idiomatic Dunder example
 
 ```dunder
 import std.text.view as tv
@@ -90,17 +90,17 @@ fn make_entry_cases(raw_label: &str, index: i32) -> Result<Entry, ParseError> {
 
 ## Built-in reference guides
 
-Run `dunder --skill <topic>` to read any reference guide offline directly from the compiler binary, or open the corresponding file under `references/`:
+Run `dunder skill <topic>` (or `dunder --skill <topic>`) to read any reference guide offline directly from the compiler binary, or open the corresponding file under `references/`:
 
 | Topic | Command | Covers |
 | --- | --- | --- |
-| `syntax` | `dunder --skill syntax` | Declarations, primitives, strings, traits, `@derive`, generics, closures, control flow, modules, `@test` |
-| `ownership` | `dunder --skill ownership` | Copy/move, borrows, auto-reborrowing, disjoint fields, returned borrows (`from`), `@resource`, `region`, `@no_alloc`, DOD |
-| `stdlib` | `dunder --skill stdlib` | Prelude (`Option`, `Result`, `Map`, `Set`), `std.*` modules, `sys`, `&str` vs `string` conventions |
-| `concurrency-ffi` | `dunder --skill concurrency-ffi` | `task scope`, `Task<T>`, `Sendable`/`Sync`, `std.sync`, `unsafe`, `*const`/`*mut`, `@repr(C)`, `@link`, `@export`, `extern "C"`, `--dylib`/`--staticlib`, `-L`/`--link` |
-| `packages-tooling` | `dunder --skill packages-tooling` | `dunder.toml`, bundled packages (`http`, `http_client`, `sqlite`, `cli`, `log`, `zlib`), CLI flags, error & trap codes |
+| `syntax` | `dunder skill syntax` | Declarations, primitives, strings, traits, `@derive`, generics, closures, control flow, modules, `@test` |
+| `ownership` | `dunder skill ownership` | Copy/move, borrows, auto-reborrowing, disjoint fields, returned borrows (`from`), `@resource`, `region`, `@no_alloc`, DOD |
+| `stdlib` | `dunder skill stdlib` | Prelude (`Option`, `Result`, `Map`, `Set`), `std.*` modules, `sys`, `&str` vs `string` conventions |
+| `concurrency-ffi` | `dunder skill concurrency-ffi` | `task scope`, `std.thread`, `std.sync`, `Sendable`/`Sync`, `unsafe`, `*const`/`*mut`, `@repr(C)`, `@link`, `@export`, `extern "C"`, `--dylib`/`--staticlib`, `-L`/`--link` |
+| `packages-tooling` | `dunder skill packages-tooling` | `dunder.toml`, bundled packages (`http`, `http_client`, `sqlite`, `cli`, `log`, `zlib`), CLI flags, error & trap codes |
 
-Use `dunder --skill --list` to list topics, `dunder --skill --all` to print the entire skill and all references together, or `dunder --skill --write [dir]` to write `SKILL.md` and `references/` to disk (defaults to `.agents/skills/dunder`).
+Use `dunder skill --list` to list topics and aliases, `dunder skill --all` to print the entire skill and all references together, `dunder skill --check [dir]` to verify a local skill directory matches the compiler, or `dunder skill --write [dir]` to write or sync `SKILL.md` and `references/` to disk (defaults to `.agents/skills/dunder`). `dunder --skill ...` is accepted as an alias for `dunder skill ...`.
 
 ## Upstream documentation (v2.7.4)
 

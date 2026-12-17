@@ -46,7 +46,8 @@ five-second busy timeout and `FULLMUTEX`.
 
 Parameters are `&[]SqlValue` with the enum variants `Null`, `Int(i64)`,
 `Real(f64)`, `Text(string)` and `Blob([]u8)` (with `is_null` returning `bool`,
-and `as_i64`/`as_f64`/`as_text`/`as_blob` returning `Option`). `Text` binding
+and `as_i64`/`as_f64`/`as_text`/`as_blob` returning `Option`; `SqlParam` is
+also available for borrowed parameter views). `Text` binding
 uses explicit byte lengths and `SQLITE_TRANSIENT`, while `Blob` copies into
 `sqlite3_malloc` storage freed by `sqlite3_free`; an empty `Blob` still binds
 an empty BLOB rather than SQL NULL. Parameter counts must match exactly, and
@@ -83,7 +84,8 @@ explicitly via `.finalize()`). It exposes `.param_count()`, `.column_count()`,
 `.bind_str(index, value: &str)`, `.bind_bytes(index, data: &[]u8)`,
 `.bind_value(index, val: &SqlValue)`, and `.bind_all(params: &[]SqlValue)`;
 execution via `.exec()`, `.query_set()`, or `.step() -> Result<bool, SqliteError>`
-with `.is_null(col)`, `.col_i64(col)`, `.col_f64(col)`, and `.col_value(col)`;
+with `.is_null(col)`, `.col_i64(col)`, `.col_f64(col)`, `.col_text(col)`,
+`.col_blob(col)`, and `.col_value(col)`;
 and lifecycle controls `.reset()` and `.clear_bindings()`.
 
 Rows are read directly as typed values: `Row::len`, `column_name`,

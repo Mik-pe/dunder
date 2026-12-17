@@ -1,6 +1,7 @@
 capability unsafe, network
 import .monitored as monitored
 import std.ffi as ffi
+import std.sync as sync
 import std.text as text
 import sys
 
@@ -310,11 +311,11 @@ extern "C" fn receive(data: *const ffi.c_char, size: usize, count: usize, contex
 }
 
 @thread_safe
-unsafe fn raw_matches_content_length(data: *const u8, count: usize) -> bool {
-    if count < usize(15) { return false }
+fn matches_content_length(data: &[]u8) -> bool {
+    if data.len < 15 { return false }
     expected := "content-length:"
     for i in 0..15 {
-        mut b := data.add(usize(i)).read()
+        mut b := data[i]
         if b >= u8(65) && b <= u8(90) { b = b + u8(32) }
         if b != u8(expected[i]) { return false }
     }
@@ -322,19 +323,19 @@ unsafe fn raw_matches_content_length(data: *const u8, count: usize) -> bool {
 }
 
 @thread_safe
-unsafe fn receive_header_into(ctx: &mut CallbackContext, data: *const u8, count: usize) -> usize {
-    if ctx.head != 0 || count == usize(0) || count > usize(16384) { return count }
-    if data.is_null() { return usize(0) }
-    if !raw_matches_content_length(data, count) { return count }
-    mut start := usize(15)
+fn receive_header_into(ctx: &mut CallbackContext, data: &[]u8) -> usize {
+    count := data.len
+    if ctx.head != 0 || count == 0 || count > 16384 { return usize(count) }
+    if !matches_content_length(&data) { return usize(count) }
+    mut start := 15
     while start < count {
-        b := data.add(start).read()
+        b := data[start]
         if b != u8(32) && b != u8(9) { break }
-        start += usize(1)
+        start += 1
     }
     mut size: i64 = 0
     while start < count {
-        b := data.add(start).read()
+        b := data[start]
         if b < u8(48) || b > u8(57) { break }
         digit := i64(b - u8(48))
         if size > (ctx.max_bytes - digit) / 10 || size * 10 + digit > ctx.max_bytes {
@@ -342,19 +343,23 @@ unsafe fn receive_header_into(ctx: &mut CallbackContext, data: *const u8, count:
             return usize(0)
         }
         size = size * 10 + digit
-        start += usize(1)
+        start += 1
     }
-    count
+    usize(count)
 }
 
 @thread_safe
 extern "C" fn receive_header(data: *const ffi.c_char, size: usize, count: usize, context: *mut ffi.c_void) -> usize {
     if context.is_null() { return usize(0) }
     if size > usize(2147483647) || (size != usize(0) && count > usize(2147483647) / size) { return usize(0) }
+    total := size * count
+    if total == usize(0) { return usize(0) }
+    if data.is_null() { return usize(0) }
     unsafe {
         ctx_ptr := context.cast<CallbackContext>()
         mut ctx := ctx_ptr.read()
-        written := receive_header_into(&mut ctx, data.cast<u8>(), size * count)
+        view := bytes_view(&ctx, ptr(data), total)
+        written := receive_header_into(&mut ctx, &view)
         ctx_ptr.write(ctx)
         written
     }
@@ -364,42 +369,26 @@ extern "C" fn receive_header(data: *const ffi.c_char, size: usize, count: usize,
 fn always_continue() -> bool { true }
 
 // Process-wide atomic once-guard for libcurl global initialization.
-// States: 0 = uninitialized, 1 = initializing, 2 = initialized.
 // Never calls curl_global_cleanup() mid-flight so concurrent or nested
 // requests cannot tear down shared libcurl state.
-@thread_safe
-unsafe fn curl_init_slot() -> *mut i64 {
-    if target_is("macos") || target_is("linux") {
-        return ffi.from_ptr_mut<i64>(static_bytes("native", 8))
-    }
-    ffi.null_mut<i64>()
-}
+static CURL_INIT: sync.StaticOnce = sync.StaticOnce::new()
 
 @thread_safe
-unsafe fn ensure_global_init() -> i32 {
+fn ensure_global_init() -> i32 {
     if target_is("macos") || target_is("linux") {
-        slot := curl_init_slot()
-        if sys.atomic_load_i64(ptr(slot)) == 2 { return 0 }
-        mut spins := 0
-        while true {
-            state := sys.atomic_load_i64(ptr(slot))
-            if state == 2 { return 0 }
-            if state == 0 {
-                if sys.atomic_cas_i64(ptr(slot), 0, 1) == 0 {
-                    code := c_global_init(3)
-                    if code == 0 {
-                        sys.atomic_store_i64(ptr(slot), 2)
-                    } else {
-                        sys.atomic_store_i64(ptr(slot), 0)
-                    }
-                    return i32(code)
+        match CURL_INIT.call_once_try(fn() -> Result<(), string> {
+            code := unsafe { c_global_init(3) }
+            if code == 0 { return .Ok }
+            .Err(i32(code).str())
+        }) {
+            .Ok => { return 0 },
+            .Err(code_str) => {
+                mut parsed := 0
+                for b in code_str.bytes() {
+                    if b >= u8(48) && b <= u8(57) { parsed = parsed * 10 + i32(b - u8(48)) }
                 }
-            }
-            spins += 1
-            if spins >= 64 {
-                sys.sleep_ms(1)
-                spins = 0
-            }
+                return if parsed > 0 { parsed } else { 2 }
+            },
         }
     }
     4
@@ -770,18 +759,29 @@ unsafe fn perform_with_easy(easy: *mut Curl, reset_on_exit: bool, method: &str, 
         header_bytes += name.len + value.len + 4
         if header_bytes > 65536 { return failure("HTTP headers exceed their limit") }
     }
+    mut header_cstrs: []ffi.CString = []
+    header_cstrs.reserve(header_names.len)
+    for i in 0..header_names.len {
+        header := match ffi.CString::new(f"{header_names[i]}: {header_values[i]}") {
+            .Ok(c) => c,
+            .Err(_) => { return failure("invalid HTTP header") },
+        }
+        header_cstrs.push(move header)
+    }
+    mut code: i32 = 0
+    mut status: i32 = 0
+    mut out_body: []u8 = []
+    mut declared_limited: i32 = 0
+    mut limited: i32 = 0
+    mut alloc_failed: i32 = 0
     unsafe {
         if reset_on_exit {
             defer { easy_reset(easy) }
         }
         mut headers := ffi.null_mut<CurlSlist>()
         defer { slist_free(headers) }
-        for i in 0..header_names.len {
-            header := match ffi.CString::new(f"{header_names[i]}: {header_values[i]}") {
-                .Ok(c) => c,
-                .Err(_) => { return failure("invalid HTTP header") },
-            }
-            header_ptr := header.as_bytes_with_nul().as_ptr().cast<ffi.c_char>()
+        for i in 0..header_cstrs.len {
+            header_ptr := header_cstrs[i].as_bytes_with_nul().as_ptr().cast<ffi.c_char>()
             next := slist_append(headers, header_ptr)
             if next.is_null() { return failure("cannot allocate HTTP headers") }
             headers = next
@@ -811,24 +811,27 @@ unsafe fn perform_with_easy(easy: *mut Curl, reset_on_exit: bool, method: &str, 
             configured = set_long(easy, 30120, i64(body.len)) && configured
         }
         if !configured { return failure("cannot configure HTTP client") }
-        code := if observe { monitored.perform(easy, monitor) } else { perform(easy) }
-        status := response_code(easy)
-        out_body := copy_context_body(&ctx)
-        if observe && code == monitored.CANCELLED {
-            return Response { ok: false, status: status, transport_code: code, body: out_body, error: "HTTP request cancelled" }
-        }
-        if ctx.declared_limited != 0 {
-            return Response { ok: false, status: status, transport_code: code, body: out_body, error: "declared HTTP response exceeds size limit" }
-        }
-        if ctx.limited != 0 {
-            return Response { ok: false, status: status, transport_code: code, body: out_body, error: "HTTP response exceeds its byte limit" }
-        }
-        if ctx.alloc_failed != 0 {
-            return Response { ok: false, status: status, transport_code: code, body: out_body, error: "cannot allocate HTTP response buffer" }
-        }
-        if code != 0 {
-            return Response { ok: false, status: status, transport_code: code, body: out_body, error: transport_error(code) }
-        }
-        Response { ok: true, status: status, transport_code: 0, body: out_body, error: "" }
+        code = if observe { monitored.perform(easy, monitor) } else { perform(easy) }
+        status = response_code(easy)
+        out_body = copy_context_body(&ctx)
+        declared_limited = ctx.declared_limited
+        limited = ctx.limited
+        alloc_failed = ctx.alloc_failed
     }
+    if observe && code == monitored.CANCELLED {
+        return Response { ok: false, status: status, transport_code: code, body: out_body, error: "HTTP request cancelled" }
+    }
+    if declared_limited != 0 {
+        return Response { ok: false, status: status, transport_code: code, body: out_body, error: "declared HTTP response exceeds size limit" }
+    }
+    if limited != 0 {
+        return Response { ok: false, status: status, transport_code: code, body: out_body, error: "HTTP response exceeds its byte limit" }
+    }
+    if alloc_failed != 0 {
+        return Response { ok: false, status: status, transport_code: code, body: out_body, error: "cannot allocate HTTP response buffer" }
+    }
+    if code != 0 {
+        return Response { ok: false, status: status, transport_code: code, body: out_body, error: unsafe { transport_error(code) } }
+    }
+    Response { ok: true, status: status, transport_code: 0, body: out_body, error: "" }
 }

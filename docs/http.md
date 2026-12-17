@@ -5,7 +5,7 @@ copy of the packages, a project can add them to its `dunder.toml`.
 
 ```toml
 [dependencies]
-http = { path = "../dunder/packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http = { path = "../dunder/packages/http", capabilities = ["network"] }
 http_client = { path = "../dunder/packages/http_client", capabilities = ["network", "unsafe"], native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"] }
 ```
 
@@ -69,13 +69,20 @@ with `Header`, `connection_wants_close`, `connection_wants_keep_alive`,
 (ordered half-close drain).
 
 For multi-user servers, `packages/http` provides a multiplexed HTTP/1.1
-keep-alive server via `http.serve(&listener, &config, &cancel, &handler)` (where
-`handler` implements `Handler + Clone + Sendable`; `http.serve_channel` is also
-available), built on `std.net.PollSet`/`Waker`, `std.sync.channel`
-(`Sender`/`Receiver`, `CancelToken`), and a `task scope` worker pool: an event
-loop multiplexes idle connections and hands active requests to worker threads
-that implement the `http.Handler` trait. In addition, web primitives are
-provided without a built-in router: `percent_encode` / `percent_decode` /
+keep-alive server built on `std.net.PollSet`/`Waker`, `std.sync.channel`
+(`Sender`/`Receiver`, `CancelToken`), and a `task scope` worker pool:
+
+- `http.serve(&listener, &config, &cancel, &handler)` dispatches buffered
+  requests to workers implementing `Handler + Clone + Sendable`.
+- `http.serve_fn(&listener, handler)` (plus `serve_fn_with_cancel` and
+  `serve_fn_with_config`) serves requests directly from a plain function
+  `fn(&Request) -> Response` with no trait boilerplate.
+- `http.serve_stream(&listener, &config, &cancel, &handler)` dispatches
+  head-first streaming connections to a `StreamHandler + Clone + Sendable`
+  for large uploads or custom response streaming.
+- `http.serve_channel(...)` exposes the raw request/response channels directly.
+
+In addition, web primitives are provided without a built-in router: `percent_encode` / `percent_decode` /
 `percent_decode_bytes`, `form_encode_component` / `form_decode`,
 `target_path` / `target_query`, `parse_query` / `parse_form_urlencoded` /
 `encode_form_urlencoded` / `param_get` / `param_get_all` (`FormParam`), `Cookie`

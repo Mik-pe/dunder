@@ -27,6 +27,7 @@ trap 'exit 1' HUP INT TERM
 
 if [ -n "$target" ]; then
     "$compiler" run selfhost/embed.ddr -o "$work/embed" -- --check
+    "$compiler" skill --check >/dev/null
     mkdir "$work/linux"
     "$compiler" build selfhost/main.ddr --target "$target" -o "$work/linux/$target"
     if [ "$target" != x86_64-linux ]; then
@@ -81,11 +82,15 @@ IMAGE
 else
     "$compiler" run selfhost/embed.ddr --mir=off -o "$work/embed" -- --check &
     embed_pid=$!
+    "$compiler" skill --check >/dev/null &
+    skill_pid=$!
     "$compiler" build tools/verify.ddr --mir=off -o "$work/verify" >&2 &
     verify_pid=$!
     embed_rc=0; wait "$embed_pid" || embed_rc=$?
+    skill_rc=0; wait "$skill_pid" || skill_rc=$?
     verify_rc=0; wait "$verify_pid" || verify_rc=$?
     [ "$embed_rc" -eq 0 ]
+    [ "$skill_rc" -eq 0 ]
     [ "$verify_rc" -eq 0 ]
-    "$work/verify" "$compiler" --mir-reports "$work/mir-reports" "$@"
+    "$work/verify" "$compiler" "$@"
 fi

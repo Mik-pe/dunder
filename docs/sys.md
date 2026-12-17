@@ -62,6 +62,7 @@ implemented in the
 | `sys.decode_u8(&bytes)` / `decode_u8_range(&bytes, start, length)` | `sys.TextResult` | Validates the byte range (`start` + `length: i64`) in `[]u8` and decodes valid UTF-8. |
 | `sys.arg_count()` | `i32` | Number of program arguments, including the program name. |
 | `sys.arg(index)` | `string` | Copies and UTF-8-validates an argument; `arg(0)` is the program name. |
+| `sys.exit(code)` | `()` | Terminates the current process immediately with exit status `code` (`i32`). |
 | `sys.same_file(first, second)` | `bool` | Compares device/inode, following links. False if stat or path check fails. |
 | `sys.make_executable(path)` | `sys.Status` | Sets mode 0755; used for built executables. |
 | `sys.now_ms()` | `i64` | Monotonic clock in milliseconds. |
@@ -76,6 +77,7 @@ implemented in the
 | `unsafe sys.atomic_fence()` | `()` | Full hardware memory barrier. |
 | `unsafe sys.icache_invalidate(p, count)` | `()` | Invalidates instruction cache for `[p, p + count)` (required for JIT code on ARM64; no-op on x86-64). |
 | `unsafe sys.fp_get_*`, `fp_set_*` | `u64` / `bool` / `FpRounding` / `()` | Hardware floating-point control (ARM64 FPCR / x86-64 MXCSR): `fp_get_control`, `fp_set_control`, `fp_get_flush_to_zero`, `fp_set_flush_to_zero`, `fp_get_rounding`, and `fp_set_rounding` (`FpRounding`: `NearestEven`, `TowardPosInf`, `TowardNegInf`, `TowardZero`). |
+| `sys.fuzz_cov_ptr()`, `fuzz_cov_len()`, `fuzz_cov_reset()` | `ptr` / `i32` / `()` | Inspects and resets the 64 KiB edge-coverage bitmap when built with `--fuzz-cov` (returns `(ptr(0), 0)` / no-op otherwise); see [Fuzzing](fuzzing.md). |
 
 All paths and text arguments have type `string`:
 
@@ -355,7 +357,7 @@ dependency libraries cannot silently acquire privileges.
 | Module / API | Required capability | Example operations |
 | --- | --- | --- |
 | `sys` (file I/O) | `capability filesystem` | `sys.read`, `sys.read_text`, `sys.write_text`, `sys.append_text`, `sys.metadata`, `sys.mkdir`, `sys.rename`, `sys.remove_file`, `sys.remove_dir`, `sys.same_file`, `sys.read_u8`, `sys.write_u8`, `sys.make_executable` |
-| `sys` (stderr, clock, arguments) | `capability stdio` for `write_stderr`/`eprint`; none for clock/arguments | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count` |
+| `sys` (stderr, clock, arguments, exit) | `capability stdio` for `write_stderr`/`eprint`; none for clock/arguments/exit | `sys.write_stderr`, `sys.eprint`, `sys.now_ms`, `sys.sleep_ms`, `sys.pid`, `sys.arg`, `sys.arg_count`, `sys.exit` |
 | `sys` & `std.io` (raw FDs, raw memory, atomics, FP control & syscalls) | `capability unsafe` | `sys.fd_read`/`fd_write`/`fd_close`/`fd_poll`/`fd_poll_ptr`/`fd_set_nonblocking`, `io.fd_read_chunk`/`fd_write_chunk`, `sys.envp`, `sys.linux_syscall`, `sys.memory_copy`, `sys.memory_equal`, `sys.memory_zero`, `sys.pool_alloc_try`, `sys.pool_free`, `sys.atomic_*_i64`, `sys.atomic_*_u32`, `sys.atomic_fence`, `sys.icache_invalidate`, `sys.fp_get_*`/`fp_set_*` |
 | `sys` (low-level sockets) | `capability network` (plus `capability unsafe` for `net_read`/`net_write`/`net_poll`/`net_set_nonblocking`/`net_set_nodelay`/`net_shutdown_write`/`net_close`) | `sys.net_listen`, `sys.net_accept`, `sys.net_connect`, `sys.net_read`, `sys.net_peek`, `sys.net_write`, `sys.net_poll`, `sys.net_set_nonblocking`, `sys.net_set_nodelay`, `sys.net_local_port`, `sys.net_shutdown_write`, `sys.net_close` |
 | `std.fs` | `capability filesystem` | `fs.list_dir`, `fs.mkdir_all`, `fs.remove_all`, `fs.temp_dir`, `fs.cwd`, `fs.realpath`, `fs.symlink`, `fs.hard_link`, `fs.is_symlink`, and creating handles `ReadFile::grant`, `WriteFile::grant`, `ReadDir::grant`, `FileWriter::create`, `File::create`, and `File::open` |

@@ -74,7 +74,11 @@ if [ "$publish" -eq 1 ]; then
 fi
 
 mkdir "$work/source" "$work/images" "$work/assets"
-git archive --format=tar --output="$work/source.tar" "$commit" bootstrap selfhost stdlib runtime 'tools/bootstrap*.sh'
+if git -C "$root" cat-file -e "$commit:.agents/skills/dunder/SKILL.md" 2>/dev/null; then
+    git archive --format=tar --output="$work/source.tar" "$commit" bootstrap selfhost stdlib runtime .agents/skills/dunder 'tools/bootstrap*.sh'
+else
+    git archive --format=tar --output="$work/source.tar" "$commit" bootstrap selfhost stdlib runtime 'tools/bootstrap*.sh'
+fi
 tar -xf "$work/source.tar" -C "$work/source"
 cd "$work/source"
 compiler=$(./tools/bootstrap.sh)
@@ -86,6 +90,10 @@ case "$(uname -s):$(uname -m)" in
 esac
 reported=$("$compiler" --version)
 [ "$reported" = "dunder $version ($host)" ] || fail "tag $tag does not match compiler: $reported"
+if [ -f .agents/skills/dunder/SKILL.md ]; then
+    "$compiler" skill --check >/dev/null || fail "bundled skill does not match .agents/skills/dunder"
+    "$compiler" run selfhost/embed.ddr --mir=off -o "$work/embed" -- --check || fail "selfhost/bundled.ddr or skill freshness check failed"
+fi
 
 if git -C "$root" cat-file -e "$commit:tools/release-targets.txt" 2>/dev/null; then
     artifacts=$(git -C "$root" show "$commit:tools/release-targets.txt")

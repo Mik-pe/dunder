@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.7.4", subdir = "packages/http", capabilities = ["network", "unsafe"], native_libs = ["c"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.7.4", subdir = "packages/http", capabilities = ["network"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`
@@ -34,7 +34,7 @@ rpath = ["$ORIGIN/../lib"]
 stage = true                    # default true; set false or override per lib in [native.libs.<key>]
 
 [target.x86_64-linux.native]
-libc = "glibc"                  # "glibc" | "musl" | "bionic"
+libc = "glibc"                  # "glibc" | "musl" | "bionic" (CLI `--libc` uses `gnu` | `musl` | `bionic`)
 
 [target.arm64-macos.native.libs.vulkan]
 path = "@rpath/libMoltenVK.dylib"
@@ -45,6 +45,7 @@ subsystem = "console"           # "console" | "gui" (Windows)
 bundle_id = "org.example.myapp" # macOS / iOS `--app`
 entitlements = "macos/entitlements.plist"
 frameworks = ["vendor/Foo.framework"]
+
 [workspace]
 members = ["crates/*"]          # multi-package workspace: shared dunder.lock & build/ cache; use --workspace or -p <name>
 ```
@@ -58,10 +59,10 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 
 | Package | `dunder.toml` grants | Key APIs |
 | --- | --- | --- |
-| **`http`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["c"]` | **2.0 `opaque struct Request`** (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Servers: plain function `serve_fn` / `serve_fn_with_cancel` / `serve_fn_with_config` (`fn(&Request) -> Response`, zero dummy struct), `Handler` + `serve(&listener, &cfg, &cancel, &handler)`, and head-first streaming `StreamHandler` + `serve_stream(...)` (with `BodyReader::set_max_bytes`, early rejection before body / `100 Continue`). `&str` helpers: `header`, `target_path`, `target_query`, `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`. |
+| **`http`** | `capabilities = ["network"]` | `opaque struct Request` (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Servers: plain function `serve_fn` / `serve_fn_with_cancel` / `serve_fn_with_config` (`fn(&Request) -> Response`, zero dummy struct), `Handler` + `serve(&listener, &cfg, &cancel, &handler)`, and head-first streaming `StreamHandler` + `serve_stream(...)` (with `BodyReader::set_max_bytes`, early rejection before body / `100 Continue`). `&str` helpers: `header`, `target_path`, `target_query`, `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`. |
 | **`http_client`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"]` | `@resource(dispose) Client` (`Client::new()`, `.request(&Request)`, `.request_monitored(...)`, `.send_ref(&RequestRef)`, `.send_ref_monitored(...)`, `.request_bytes(...)`, `.get(&str)`, `.post(&str, &[]u8)`, `.close()`). `Request` (owned) and `RequestRef` (borrowing `&[]u8` body). One-shot `get`, `post`, `request`, `request_monitored_with_ca`. Uses system libcurl, verifies TLS, no auto-redirects. |
 | **`sqlite`** | `capabilities = ["filesystem", "unsafe"]`, `native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"]` | `@resource(dispose)` `Database` (`open(path, read_only)`, `exec`, `query`, `query_one`, `query_set`/`execute_set -> Result<ResultSet, SqliteError>`, `prepare(&str) -> Result<Statement, SqliteError>`, `begin(&mut self)`/`begin_immediate(&mut self) -> Result<Transaction, SqliteError> from self`, plus zero-copy `*_params(&str, &[]SqlParam)`). `Transaction` (`commit`, `rollback`; auto-rollback on drop). `ResultSet` + borrowing `RowView` (`as_i64`, `as_f64`, `as_str -> Option<&str>`, `as_bytes -> Option<&[]u8>`, `get_text`/`get_blob`, `field_str`/`field_text`/`field_blob`, `value`). `Statement` (`bind_null/i64/f64/str/bytes/value/all/param/params`, `step`, `reset`, `col_i64/f64/text/blob/value`, `exec`, `query_set`). `SqlValue` (owned) and `SqlParam` (borrowed `.Text(&str)` / `.Blob(&[]u8)`). |
-| **`cli`** | none | `App::new(name, version, about)`, `Command::new(name, about)` (fluent `flag`/`count_flag`/`option`/`arg`/`subcommand` taking `&str`), `parse(&app, &args)` / `parse_argv(&app) -> Result<Matches, ParseError>`, `render_help(&app)`. `Matches`: `has_flag`, `flag_count`, `get`, `get_or`, `get_i64`, `positionals()`, `subcommand_name()`, **2.0 `subcommand(&self) -> Option<&Matches> from self`**. |
+| **`cli`** | none | `App::new(name, version, about)`, `Command::new(name, about)` (fluent `flag`/`count_flag`/`option`/`arg`/`subcommand` taking `&str`), `parse(&app, &args)` / `parse_argv(&app) -> Result<Matches, ParseError>`, `render_help(&app)`. `Matches`: `has_flag`, `flag_count`, `get`, `get_or`, `get_i64`, `positionals()`, `subcommand_name()`, `subcommand(&self) -> Option<&Matches> from self`. |
 | **`log`** | none | `Level` (`.Debug`, `.Info`, `.Warn`, `.Error`), `Format` (`.Text`, `.Json`), `Field` (`str_field`, `int_field`, `float_field`, `bool_field`), `Logger::new(min_level, format)` (`.with_target`, `.with_timestamps`, `.with_field`, `.child`, `.debug/info/warn/error` to any `io.Write`), `BufferWriter`. |
 | **`zlib`** | none | `zlib.decompress(src: &[]u8, max_bytes: i32) -> Result<[]u8, string>`, `zlib.compress(&[]u8) -> []u8`, `zlib.compress_stored(&[]u8) -> []u8`, `zlib.crc32(&[]u8) -> u32`, `zlib.adler32(&[]u8) -> u32`. |
 
@@ -70,11 +71,13 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 - **Check**: `dunder check [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--profile-compiler] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`), omitting `<stdlib/*>` bindings by default (`--include-stdlib` opts in; `--diagnostics-only` emits only diagnostics and status).
   - `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase timings and top-20 per-function SSA timings/code sizes on stderr.
-- **Test**: `dunder test [file.ddr | --all [dir]] [--workspace | -p <pkg>] [-f|--filter <pat>] [--affected] [--isolate] [--verify-ssa] [--fuzz-cov] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
+- **Test**:
+  - `dunder test [file.ddr | --all [dir]] [--workspace | -p <pkg>] [-o dir] [-f|--filter <pat>] [--affected] [--isolate] [--incremental] [--verify-ssa] [--fuzz-cov] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
+  - `dunder build-tests [file.ddr] [--list | --group ID] [-o path] [--target T]`
 - **Build & run**:
-  - `dunder build [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent]`
+  - `dunder build [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--mir=off|--mir=on] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--runtime-profile] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent] [--diagnostics-only]`
   - `dunder run [file.ddr | --bin name | --example name] [-p <pkg>] [options] [-- program-args...]`
-  - `dunder install [file.ddr | --bin name | --example name] [--dir D | --prefix D] [-L|--lib-dir D] [--link P] [--no-stage]`
+  - `dunder install [file.ddr | --bin name | --example name] [--dir D | --prefix D] [-g|--debug] [--symbols] [--incremental] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked]`
 - **Project & tools**:
   - `dunder init [name] [--lib]`
   - `dunder fmt [--check | --stdout] [--workspace | -p <pkg>] [path...]`
@@ -83,7 +86,7 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
   - `dunder upgrade [--check] [--version tag] [--force]`
   - `dunder lsp [--stdio]`
   - `dunder shim zsh`
-  - `dunder fuzz <list|run|repro|shrink>` (extension `dunder-fuzz`, build with `--fuzz-cov` from `tools/fuzz/main.ddr` for 64 KiB edge coverage across `lexer`/`parser`/`fmt`/`frontend`/`ssa`/`stdlib`/`diff`/`diff-wasm`)
+  - `dunder fuzz <list|run|repro|shrink>` (external `dunder-fuzz` extension; build with `--fuzz-cov` for 64 KiB SSA edge-coverage-guided fuzzing across `lexer`/`parser`/`fmt`/`frontend`/`ssa`/`stdlib`/`diff`/`diff-wasm` with ddmin shrinking)
 - **Packages & registries**:
   - `dunder add <pkg>[@<req>] [--registry <name>] [--as <alias>] [--cap <cap>]... [--native-lib <lib>]... [--offline] [--locked]`
   - `dunder pack [-o <path>]`
@@ -92,13 +95,14 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
   - `dunder login [--registry <name>] [--token <tok>]`
   - `dunder search [query] [--registry <name>]`
   - `dunder store init <dir> [--public-url <url>]` / `dunder store serve --dir <dir> [--addr <host:port>] [--token <tok>] [--public-url <url>] [--read-only]` (alias: `dunder registry`)
-- **Discovery & help**:
+- **Discovery, skill & help**:
+  - `dunder help [command]`
   - `dunder --version`
   - `dunder --list-targets` (`arm64-macos`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `wasm32-wasi`, `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, `esp32`)
   - `dunder --list-bins`
   - `dunder --list-examples`
   - `dunder explain <CODE>` / `dunder explain --list`
-  - `dunder --skill [topic | --list | --all | --write [dir]]`
+  - `dunder skill [<topic>... | --list | --all | --check [dir] | --write [dir] | --help]` (alias: `dunder --skill ...`)
 
 ## Diagnostic codes (`dunder explain <CODE>`)
 
