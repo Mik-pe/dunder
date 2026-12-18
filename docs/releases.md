@@ -2,6 +2,22 @@
 
 ## Dunder 2.8
 
+### 2.8.1
+
+- **Interprocedural `@no_alloc` inference, `stdlib` annotations & on-demand allocator imports (`selfhost/hir/`, `selfhost/backend/`, `stdlib/sys.ddr`, `stdlib/simd.ddr`)**:
+  - Added fixed-point interprocedural `@no_alloc` inference so leaf and helper functions no longer need manual coloring while `@no_alloc` enforces allocation-free contracts at boundaries.
+  - Annotated `stdlib/sys.ddr` intrinsics (`linux_syscall`, `atomic_*`, `fp_*`, `envp`) and all 7 `stdlib/simd.ddr` impl blocks with `@no_alloc`.
+  - Omitted `calloc`/`free` host imports in `--staticlib`/`--dylib` outputs whenever no heap allocation is reachable, and added direct ARM64/x86-64 Dunder-to-`extern "C"` HFA/SSE struct call ABI support.
+- **ARM64 & x86-64 SIMD codegen, `.mul_hi` intrinsic, and vectorized memory stubs (`selfhost/backend/arm64_enc.ddr`, `arm64_isel.ddr`, `x86_isel.ddr`, `selfhost/ssa/ssa_opt.ddr`, `selfhost/hir/`)**:
+  - Added ARM64 paired `ldp q`/`stp q` NEON fusion and upgraded `__dunder_rt_memcpy`, `__dunder_rt_memzero`, and `__dunder_rt_mem_eq` with 128B/64B NEON loops + branchless `<=64B` handling.
+  - Enabled SysV x86-64 `REPR_VEC128` register allocation (`XMM0..XMM13`) and SSA SROA promotion, register-only SSE2 splats, and 128B/64B + branchless `<=64B` SSE2 memory stubs (`__dunder_mem_copy`, `__dunder_mem_zero`, backward `mem_copy`, 64B `mem_equal`).
+  - Added the widening-multiply `.mul_hi` intrinsic (`umulh`/`mul`) across HIR, const-eval, ARM64, x86-64, and Wasm32.
+- **Frameless tail-calls, 1-instruction export thunks, SysV x86-64 leaf frames, pure-inline ARM64 `atomic_cas`, and Linux x86-64 syscalls (`selfhost/backend/arm64_isel.ddr`, `x86_isel.ddr`, `regalloc.ddr`)**:
+  - Added frameless sibling tail-calls (`b _callee` / `jmp callee`) and 1-instruction direct pass-through tail-call thunks for `extern "C"` exports on ARM64 and SysV x86-64, plus tail-call regalloc liveness (`term_is_tail_return_call`) so cold-path helper calls no longer spill callee-saved registers on hot fast paths.
+  - Added SysV x86-64 leaf-frame elision (`can_elide_leaf_frame_x64`), eliminating `push rbp`/`sub rsp` frames on pure register/SIMD/pointer leaf functions.
+  - Switched ARM64 `atomic_cas`/`atomic_cas_u32` to non-allocatable scratch registers (`X0`/`X1`/`X2`/`X16`/`X17`) and marked them pure-inline in `regalloc.ddr`.
+  - Added 17 missing Linux x86-64 POSIX syscall translations (`getdents64`, `getcwd`, `faccessat`, `readlinkat`, `clock_getres`, `getuid`/`gettid`, etc.) to `__dunder_xlat_syscall`.
+
 ### 2.8.0
 
 - **x86-64 persistent `task scope` worker thread pool & faster clean self-builds (`selfhost/backend/x86_isel.ddr`, `selfhost/frontend/lexer.ddr`, `selfhost/hir/`, `selfhost/mir2/`, `selfhost/ssa/`)**:
@@ -936,7 +952,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.8.0`. The script verifies the
+for example, `sh install-dunder.sh --release v2.8.1`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -981,10 +997,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.8.0/`.
+the built files land in `build/release/v2.8.1/`.
 
 ```sh
-./tools/release.sh v2.8.0
+./tools/release.sh v2.8.1
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -1016,31 +1032,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.8.0 --publish
+./tools/release.sh v2.8.1 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.8.0 "$(sed -n 's/^commit=//p' build/release/v2.8.0/release.txt)"
+git tag v2.8.1 "$(sed -n 's/^commit=//p' build/release/v2.8.1/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.8.0-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.8.1-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.8.0/notes.md` and updated separately:
+placed in `build/release/v2.8.1/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.8.0 --repo Mik-pe/dunder --notes-file build/release/v2.8.0/notes.md
+gh release edit v2.8.1 --repo Mik-pe/dunder --notes-file build/release/v2.8.1/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1058,7 +1074,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.8.0` selects the named release. `--check` checks
+`dunder upgrade --version v2.8.1` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 

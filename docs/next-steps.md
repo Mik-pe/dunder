@@ -1,6 +1,6 @@
 # Next Steps for Dunder
 
-This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.8.0`. Shipped milestones and release notes live in [Releases](releases.md).
+This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.8.1`. Shipped milestones and release notes live in [Releases](releases.md).
 
 ## Path to 1M LOC/s clean builds (complementary codegen + compile time)
 
@@ -30,8 +30,8 @@ Native Windows host verification of the cross-compiled `x86_64-windows` compiler
 
 Measure wall-clock time, `Deadline`, and `Raw` across the same system sleep interval and document the operating system and measured time spent asleep. [Clock contract](standard.md)
 
-## C-library and codegen findings (`dunder-libc`, Dunder 2.8.0+)
+## C-library and codegen findings (`dunder-libc`, Dunder 2.8.1+)
 
-Building and benchmarking the public [`dunder-libc`](https://github.com/Mik-pe/dunder-libc) library on Dunder `2.8.0` surfaced concrete compiler, runtime, and language gaps. Interprocedural `@no_alloc` inference, `stdlib/sys.ddr` `@no_alloc` annotations, frameless/arena-free `@export` codegen (plus direct FP destination allocation and trailing epilogue fallthrough), on-demand host allocator (`calloc`/`free`) imports in `--staticlib`/`--dylib`, and ARM64/x86-64 direct Dunder-to-`extern "C"` HFA/SSE struct call ABI have now landed. Remaining pure-Dunder libc gaps:
+Building and benchmarking the public [`dunder-libc`](https://github.com/Mik-pe/dunder-libc) library surfaced concrete compiler, runtime, and language gaps. Interprocedural `@no_alloc` inference, `stdlib/sys.ddr` & `stdlib/simd.ddr` `@no_alloc` annotations, frameless/arena-free `@export` codegen (including ARM64/SysV x86-64 sibling tail-calls, 1-instruction export thunks, and SysV x86-64 leaf-frame elision), on-demand host allocator (`calloc`/`free`) imports, ARM64 paired-Q NEON fusion + x86-64 XMM SIMD regalloc/SROA, `.mul_hi`, and 17 Linux x86-64 POSIX syscall translations shipped in `v2.8.1`. Remaining pure-Dunder libc gaps:
 
-1. **Pure-Dunder libc gaps (currently requiring thin `.c`/`.S` shims)**: C variadic function definitions and `va_list` (`printf`/`scanf`/`open`/`fcntl`), `thread_local` storage (`errno`/`strtok`/`localtime`), `u128`/`i128` (double-double, `fma`, and decimal float formatting), `setjmp`/`longjmp` (or inline asm), and SIMD/vectorization intrinsics for memory and string loops (`memcpy`/`memmove`/`memset`/`memcmp`/`strlen` hit 23–36 GB/s scalar/8-byte SWAR vs 53–141 GB/s NEON on Apple M5).
+1. **Pure-Dunder libc gaps (currently requiring thin `.c`/`.S` shims)**: C variadic function definitions and `va_list` (`printf`/`scanf`/`open`/`fcntl`), `thread_local` storage (`errno`/`strtok`/`localtime`/lock-free allocator caches), `u128`/`i128` (double-double and decimal float formatting), `setjmp`/`longjmp` (or inline asm), and 256-bit AVX2/AVX-512 SIMD width on x86-64 for large string/memory scans.
