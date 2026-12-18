@@ -704,10 +704,14 @@ the matching type on all paths according to the rule above.
   functions and `impl` methods.
 - `@no_alloc` statically enforces (`E5005`) that a function, method, or `impl`
   block performs no heap allocation: non-empty `[]T` literals, string `+`,
-  escaping capturing closures, allocating intrinsics/methods, `task scope`,
-  unverified indirect calls, and calls to functions or `dispose` cleanups not
-  also marked `@no_alloc` are rejected at compile time (pre-reserved buffers
-  with `.try_push(val)` are permitted).
+  escaping capturing closures, allocating intrinsics/methods, `region`,
+  `task scope`, unverified indirect calls, unannotated `extern` calls, and
+  calls to functions or `dispose` cleanups that transitively allocate are
+  rejected at compile time. Non-allocating Dunder helpers are inferred
+  automatically across the call graph, so `@no_alloc` acts as a boundary
+  contract without requiring manual coloring of every helper (pre-reserved
+  buffers with `.try_push(val)` are permitted, and non-allocating `@export`
+  functions elide arena-register setup and unused host allocator imports).
 - `@export("c_symbol")` exports a concrete `extern "C" fn` or
   `extern "system" fn` with C-ABI compatible parameters and return type for
   `--staticlib` and `--dylib` builds (requires `capability unsafe`).

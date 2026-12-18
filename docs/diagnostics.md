@@ -77,7 +77,7 @@ The compiler provides built-in help at three levels:
 | `E5002` | Capabilities | Use of `filesystem`, `network`, `process`, or `stdio` without module capability, manifest grant, or `with (...)`. |
 | `E5003` | FFI & target platform | Invalid C ABI type, `@repr(C)` error, missing `@link` binding, target-dependent restriction, or local shared-library mismatch / missing exported symbol. |
 | `E5004` | Tasks & concurrency | Violation of `Sendable`, `Sync`, `Storable`, or task isolation in `spawn` / `Published<T>`. |
-| `E5005` | `@no_alloc` | Heap allocation or call to a non-`@no_alloc` function inside a `@no_alloc` function or `impl` block. |
+| `E5005` | `@no_alloc` | Heap allocation or call to an allocating or unannotated `extern` function inside a `@no_alloc` function or `impl` block. |
 | `E9001` | Internal MIR2 verification | Internal invariant failure in `mir_verify` (compiler bug, not a user error). |
 | `E9100` | Internal SSA lowering | Internal pipeline precondition failure in `ssa_lower` (compiler bug). |
 | `E9101` | Internal SSA verification | Internal SSA IR invariant failure in `ssa_verify` (e.g. with `--verify-ssa`; compiler bug). |

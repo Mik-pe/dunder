@@ -108,7 +108,7 @@ region bounded(4096) {              // explicit byte budget: traps 109 if alloca
 
 ## Allocation-free verification & inlining (`@no_alloc`, `@inline`)
 
-- **`@no_alloc`** (on `fn` or `impl`): statically rejects any heap allocation inside the function (`E5005`) — including `f"..."`, `string +`, `.str()`, `.push()`, `.reserve()`, non-empty `[]T` literals, non-`Copy` `.clone()`, `Map`/`Set` growth, escaping closures, and calling non-`@no_alloc` functions.
+- **`@no_alloc`** (on `fn`, `impl`, or `extern`): statically rejects any heap allocation inside the boundary (`E5005`) — including `f"..."`, `string +`, `.str()`, `.push()`, `.reserve()`, non-empty `[]T` literals, non-`Copy` `.clone()`, `Map`/`Set` growth, escaping closures, `region`, unannotated `extern` calls, and calls to functions that transitively allocate. Non-allocating Dunder helpers are inferred automatically across the call graph (including recursion), and non-allocating `@export` functions automatically elide arena-register setup and unused host allocator imports.
   - Inside `@no_alloc`, use `[T; N]`, pre-reserved buffers with `.try_push()`, `&str`, `&[]T`, and `.as_bytes()`.
 - **`@inline`**, **`@inline(always)`**, **`@inline(never)`**: inlining hints for hot paths or cold error paths.
 
