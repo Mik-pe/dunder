@@ -5,7 +5,7 @@ description: Write, review, and debug Dunder (.ddr) programs. Use for Dunder syn
 
 # Dunder
 
-Dunder is a statically typed, compiled systems and application language with the `.ddr` file extension. Check the installed compiler version with `dunder --version` (this guide targets **2.7.4**) and inspect nearby `.ddr` files and `dunder.toml` to match local project conventions and capabilities.
+Dunder is a statically typed, compiled systems and application language with the `.ddr` file extension. Check the installed compiler version with `dunder --version` (this guide targets **2.8.0**) and inspect nearby `.ddr` files and `dunder.toml` to match local project conventions and capabilities.
 
 ## Agent workflow
 
@@ -13,7 +13,7 @@ Dunder is a statically typed, compiled systems and application language with the
 2. **Look up unfamiliar error codes**: run `dunder explain <CODE>` (e.g. `dunder explain E4003`) or `dunder explain --list`.
 3. **Run targeted tests**: `dunder test` (uses `test_root` in `dunder.toml`), `dunder test --all [dir]` (discovers `@test` files recursively), `dunder test path/to/file.ddr`, `dunder test -f <pattern>`, or `dunder test --workspace` / `-p <pkg>` inside a `[workspace]`. In offline/locked checkouts, add `--offline --locked`.
 4. **Format before finishing**: `dunder fmt` (or `dunder fmt --check` / `dunder fmt --workspace`).
-5. **Verify IR & profile when optimizing**: `dunder build --verify-ssa` runs pre/post-opt SSA verification; `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase & top-20 per-function timings on stderr; `--runtime-profile` instruments runtime allocation profiling.
+5. **Verify IR & profile when optimizing**: `dunder build --verify-ssa` runs pre/post-opt SSA verification; `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase & top-20 per-function timings on stderr; `--time-passes` prints lock-free per-pass SSA optimizer timings and stragglers on stderr; `--runtime-profile` instruments runtime allocation profiling.
 6. **Read & sync built-in references**: run `dunder skill <topic>` (or `dunder --skill <topic>`), `dunder skill --list`, `dunder skill --all`, `dunder skill --check [dir]`, or `dunder skill --write [dir]`.
 
 ## Core guidelines (preventing the most common mistakes)
@@ -102,6 +102,6 @@ Run `dunder skill <topic>` (or `dunder --skill <topic>`) to read any reference g
 
 Use `dunder skill --list` to list topics and aliases, `dunder skill --all` to print the entire skill and all references together, `dunder skill --check [dir]` to verify a local skill directory matches the compiler, or `dunder skill --write [dir]` to write or sync `SKILL.md` and `references/` to disk (defaults to `.agents/skills/dunder`). `dunder --skill ...` is accepted as an alias for `dunder skill ...`.
 
-## Upstream documentation (v2.7.4)
+## Upstream documentation (v2.8.0)
 
-[Syntax](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/syntax.md) · [Ownership](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/memory.md) · [Standard library](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/standard.md) · [Tasks](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/tasks.md) · [FFI](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/ffi.md) · [Dependencies](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/dependencies.md) · [Diagnostics](https://github.com/Mik-pe/dunder/blob/v2.7.4/docs/diagnostics.md)
+[Syntax](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/syntax.md) · [Ownership](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/memory.md) · [Standard library](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/standard.md) · [Tasks](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/tasks.md) · [FFI](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/ffi.md) · [Dependencies](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/dependencies.md) · [Diagnostics](https://github.com/Mik-pe/dunder/blob/v2.8.0/docs/diagnostics.md)

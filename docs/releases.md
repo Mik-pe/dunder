@@ -1,5 +1,26 @@
 # Distributing Dunder
 
+## Dunder 2.8
+
+### 2.8.0
+
+- **x86-64 persistent `task scope` worker thread pool & faster clean self-builds (`selfhost/backend/x86_isel.ddr`, `selfhost/frontend/lexer.ddr`, `selfhost/hir/`, `selfhost/mir2/`, `selfhost/ssa/`)**:
+  - Ported the persistent `task scope` worker thread pool to Linux x86-64 (`pthread`) and Win64 (`SRWLOCK`/`CONDITION_VARIABLE`) with warm `ThreadArena` recycling across scopes.
+  - Added table-driven lexing + `extend_range` interning, parallel HIR arena remapping, per-worker `MirBody`/`Builder` reuse with wave-parallel lazy `mir_escape`, ARM64 SP-relative addressing with O(N) stack slot reuse, and zero-churn `ArmBuf`/`FnCodegen` + `memcpy` code emission — bringing clean 10-worker self-builds down to **~289–302 ms** and cutting peak RSS by **−254 MB** (−26.4%).
+- **Dead-strippable static libraries (`selfhost/backend/macho.ddr`, `selfhost/backend/elf.ddr`, `selfhost/backend/object_module.ddr`)**:
+  - Enabled dead-strippable `.a` static libraries via Mach-O `MH_SUBSECTIONS_VIA_SYMBOLS` and ELF per-function `.text.<fn>` sections so linkers can strip unreferenced functions cleanly.
+- **ARM64 TBI/MTE tagged pointer safety & iOS/Android fixes (`stdlib/`, `packages/sqlite/`, `selfhost/`)**:
+  - Switched pointer-to-`i64` conversions across stdlib, `packages/sqlite`, and the compiler to unchecked bitwise conversions so bit-63-set tagged pointers (e.g. ARM64 Android Scudo TBI/MTE) never trigger trap `101` overflow checks, and fixed Linux `mmap` error checks to test the `-4095..-1` `-errno` range.
+  - Fixed iOS `std.sync` public POSIX futex + `ios_futex_wait` parameter-escape false positive (`E4005`) and Android `std.thread` `_SC_NPROCESSORS_ONLN` CPU detection.
+- **Safe standard library expansion, `dunder skill` CLI & unsafe reduction (`stdlib/`, `selfhost/driver/skill.ddr`, `selfhost/embed.ddr`, `tools/`)**:
+  - Added `str.as_ptr()`, safe `std.thread.spawn`, `std.time.local_utc_offset_secs()`, UDP multicast/reuse options, UTF-8 char-boundary helpers (`is_char_boundary`, `floor_char_boundary`, `slice_floor`), `sys.exit(code)`, safe `fs.temp_dir_in`, `fs.copy_file` (CoW fast path + streaming fallback), `fs.read_link`, `process.current_exe`, `process.signal_pid`, and `sys.fuzz_cov_word(word_index) -> u64`.
+  - Added the built-in `dunder skill` subcommand (`--list`, `--all`, `--check`, `--write`) backed by embedded docs in `selfhost/bundled.ddr`, with automated freshness verification in `dev.sh`, `verify-selfhost.sh`, and `release.sh`.
+  - Eliminated `capability unsafe` from 14+ files across `tools/` (0 `capability unsafe` files remaining in `tools/`), `packages/http`, `selfhost/`, and `tests/`, and pruned obsolete legacy code and fixtures.
+- **Lock-free `--time-passes` SSA pass profiler & fuzz-driven soundness fixes (`selfhost/ssa/ssa_opt.ddr`, `ssa_runtime.ddr`, `selfhost/mir2/mir_build.ddr`, `selfhost/hir/`, `selfhost/backend/`)**:
+  - Added `--time-passes` with lock-free per-worker accumulators in `OptStageCScratch` reporting per-pass CPU time, invocation/change counts, instruction/block deltas, worst straggler function, and `dom_rebuild` counts/time with zero overhead when disabled and byte-identical output.
+  - Fixed a borrowed-callable drop soundness bug discovered by differential fuzzing (`--mir=on` vs `--mir=off`): borrowed `ClosureEnv` types (`&Fn(...)` / `&mut FnMut(...)`, `TF_CLOSURE_BORROWED`) are now excluded from MIR2/SSA/backend drop eligibility so dropping borrowing structs never reads adjacent stack memory as a closure refcount (`SIGBUS`) or prematurely releases an owned closure.
+  - Fixed nested generic closure monomorphization/substitution and `E4005`/`E5002` false positives, with regression tests in `tests/suites/test_dod_lang.ddr` and `tests/suites/test_profile_and_incremental.ddr`.
+
 ## Dunder 2.7
 
 ### 2.7.4
@@ -915,7 +936,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.7.4`. The script verifies the
+for example, `sh install-dunder.sh --release v2.8.0`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -960,10 +981,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.7.4/`.
+the built files land in `build/release/v2.8.0/`.
 
 ```sh
-./tools/release.sh v2.7.4
+./tools/release.sh v2.8.0
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -995,31 +1016,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.7.4 --publish
+./tools/release.sh v2.8.0 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.7.4 "$(sed -n 's/^commit=//p' build/release/v2.7.4/release.txt)"
+git tag v2.8.0 "$(sed -n 's/^commit=//p' build/release/v2.8.0/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.7.4-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.8.0-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.7.4/notes.md` and updated separately:
+placed in `build/release/v2.8.0/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.7.4 --repo Mik-pe/dunder --notes-file build/release/v2.7.4/notes.md
+gh release edit v2.8.0 --repo Mik-pe/dunder --notes-file build/release/v2.8.0/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1037,7 +1058,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.7.4` selects the named release. `--check` checks
+`dunder upgrade --version v2.8.0` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 

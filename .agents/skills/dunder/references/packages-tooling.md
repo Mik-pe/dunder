@@ -1,11 +1,11 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.7.4)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.8.0)
 
 ## Project manifest (`dunder.toml`)
 
 ```toml
 name = "myapp"
 version = "0.1.0"
-dunder = "2.7"                  # optional minimum compiler version (>= 2.7.0)
+dunder = "2.8"                  # optional minimum compiler version (>= 2.7.0)
 kind = "bin"                    # "bin" (default) | "staticlib" | "dylib"
 root = "src/main.ddr"           # optional when [bins] is non-empty
 default_bin = "myapp"           # default binary for bare `dunder run` / `install`
@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.7.4", subdir = "packages/http", capabilities = ["network"] }
+http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.8.0", subdir = "packages/http", capabilities = ["network"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`
@@ -71,11 +71,12 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 - **Check**: `dunder check [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [--tests] [--unused-functions] [--agent] [--diagnostics-only] [--include-stdlib] [--timings[=json]] [--profile-compiler] [--target T] [-L|--lib-dir D] [--link P] [--offline] [--locked] [--jobs N]`
   - `--agent` emits NDJSON lines (`kind: "binding" | "error" | "warning" | "ok" | "failed"`), omitting `<stdlib/*>` bindings by default (`--include-stdlib` opts in; `--diagnostics-only` emits only diagnostics and status).
   - `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase timings and top-20 per-function SSA timings/code sizes on stderr.
+  - `--time-passes` emits a lock-free per-pass SSA optimizer breakdown (`time_ms`, `calls`, `changed`, instruction/block deltas, worst straggler function, and `dom_rebuild` stats) on stderr without altering generated code.
 - **Test**:
   - `dunder test [file.ddr | --all [dir]] [--workspace | -p <pkg>] [-o dir] [-f|--filter <pat>] [--affected] [--isolate] [--incremental] [--verify-ssa] [--fuzz-cov] [--timeout-ms N] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked] [--jobs N]`
   - `dunder build-tests [file.ddr] [--list | --group ID] [-o path] [--target T]`
 - **Build & run**:
-  - `dunder build [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--mir=off|--mir=on] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--runtime-profile] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent] [--diagnostics-only]`
+  - `dunder build [file.ddr | --bin name | --example name] [--workspace | -p <pkg>] [-o path] [--target T] [--kind bin|staticlib|dylib | --staticlib | --dylib] [-g|--debug] [--symbols] [--incremental] [--verify-ssa] [--mir=off|--mir=on] [--fuzz-cov] [--timings[=json]] [--profile-compiler] [--time-passes] [--runtime-profile] [--app] [--subsystem console|gui] [--libc gnu|musl|bionic] [--rpath P] [-L|--lib-dir D] [--link P] [--no-stage] [--agent] [--diagnostics-only]`
   - `dunder run [file.ddr | --bin name | --example name] [-p <pkg>] [options] [-- program-args...]`
   - `dunder install [file.ddr | --bin name | --example name] [--dir D | --prefix D] [-g|--debug] [--symbols] [--incremental] [-L|--lib-dir D] [--link P] [--no-stage] [--offline] [--locked]`
 - **Project & tools**:
