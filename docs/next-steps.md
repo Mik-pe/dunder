@@ -29,3 +29,13 @@ Native Windows host verification of the cross-compiled `x86_64-windows` compiler
 ## Measure deadlines across system sleep
 
 Measure wall-clock time, `Deadline`, and `Raw` across the same system sleep interval and document the operating system and measured time spent asleep. [Clock contract](standard.md)
+
+## C-library and codegen findings (`dunder-libc`, Dunder 2.8.0)
+
+Building and benchmarking the public [`dunder-libc`](https://github.com/Mik-pe/dunder-libc) library on Dunder `2.8.0` surfaced concrete compiler, runtime, and language gaps:
+
+1. **Elide `@export` arena-register prologue/epilogue for `@no_alloc` leaf functions**: `_dlibc_sqrt` (`x.sqrt()`) currently emits `stp x29, x30`, `sub sp, #0x20`, save/zero/restore `x19–x21`, `fsqrt d16, d0`, `fmov d0, d16`, a redundant `b .+4`, `ldp`, and `ret` — running in `1.69 ns` vs `0.50 ns` inline `fsqrt` on Apple M5 (3.4× slower purely from call + frame + arena-register save/zero/restore). Also eliminate the redundant `d16 → d0` move and fallthrough `b .+4` branch.
+2. **Avoid unconditional `calloc`/`free` imports in `--staticlib`/`--dylib` when no heap allocation is reachable**: `arm64_isel.ddr` and `x86_isel.ddr` unconditionally emit host `calloc`/`free` imports in library mode, blocking collision-free replacement or freestanding C libraries in unprefixed mode (`--std`).
+3. **Fix ARM64 Dunder-to-Dunder calls to `extern "C"` functions returning 16-byte `{f64, f64}` structs**: C callers receive the right value, whereas internal Dunder callers corrupt the return value on ARM64.
+4. **Mark non-allocating `stdlib/sys.ddr` intrinsics as `@no_alloc`**: Annotate `linux_syscall`, `envp`, `atomic_*`, `fp_*`, and memory primitives (`memory_copy`/`memory_zero`) as `@no_alloc` so `@no_alloc` libraries and custom allocators do not have to drop `@no_alloc` at OS, atomic, or `fenv` boundaries.
+5. **Pure-Dunder libc gaps (currently requiring thin `.c`/`.S` shims)**: C variadic function definitions and `va_list` (`printf`/`scanf`/`open`/`fcntl`), `thread_local` storage (`errno`/`strtok`/`localtime`), `u128`/`i128` (double-double, `fma`, and decimal float formatting), `setjmp`/`longjmp` (or inline asm), and SIMD/vectorization intrinsics for memory and string loops (`memcpy`/`memmove`/`memset`/`memcmp`/`strlen` hit 23–36 GB/s scalar/8-byte SWAR vs 53–141 GB/s NEON on Apple M5).
