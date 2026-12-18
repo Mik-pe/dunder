@@ -132,7 +132,8 @@ zero exits with 102. Out-of-bounds array indices exit with 103, and a failed
 declared values and exits with 108 for unknown values; see
 [enums and match](enums.md). These rules also apply to optimized builds. For
 explicit wrapping or saturating arithmetic, the methods `.wrapping_add`,
-`.wrapping_sub`, `.wrapping_mul`, `.saturating_add`, `.saturating_sub`, and
+`.wrapping_sub`, `.wrapping_mul`, `.mul_hi` (upper half of the widening
+product, e.g. `umulh`/`smulh`), `.saturating_add`, `.saturating_sub`, and
 `.saturating_mul` are provided (there are no wraparound infix operators). Bit
 operations use `.bit_and`, `.bit_or`, `.bit_xor`, `.bit_not`, `.shl`, `.shr`
 (logical right shift on all targets), and `.ashr` (arithmetic sign-extending

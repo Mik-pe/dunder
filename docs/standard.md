@@ -560,8 +560,9 @@ shift count is converted to the receiver's integer type and masked directly by
 hardware (no 103 trap); `.shr` is a logical (unsigned) right shift across all
 targets (including WebAssembly), whereas `.ashr` performs an explicit arithmetic
 (sign-extending) right shift on signed integers. `.wrapping_add`,
-`.wrapping_sub`, `.wrapping_mul` (as well as `.saturating_add`,
-`.saturating_sub`, `.saturating_mul`) select wrapping and saturating semantics
+`.wrapping_sub`, `.wrapping_mul` (as well as `.mul_hi` for the upper half of
+the widening product, and `.saturating_add`, `.saturating_sub`,
+`.saturating_mul`) select wrapping, widening-high, and saturating semantics
 explicitly; ordinary arithmetic retains its overflow checks. Byte encoding and
 SHA-256 use these operations.
 
