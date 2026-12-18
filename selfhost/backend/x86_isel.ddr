@@ -14117,6 +14117,196 @@ fn analyze_task_scope_shared_x86(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, bb
     ra.analyze_task_scope_shared(&types, &f, bb, &summary)
 }
 
+fn is_sibling_tail_call_x64(ctx: &IselSharedCtx, f: &ssa.SsaFunc, ra: &RegAllocResult,
+    tm: &ssa.SsaTerm, is_extern_c: bool, emit_debug: bool) -> bool {
+    types := &ctx.types
+    if emit_debug || ctx.is_win64 || f.is_closure_body || !is_extern_c || tm.env_val >= 0 ||
+        ra.saved_fp_regs.len != 0 || tm.target_a < 0 || tm.target_a >= f.blocks.len {
+        return false
+    }
+    if tm.callee < 0 || tm.callee >= ctx.fn_id_to_idx.len || tm.callee >= ctx.fn_arena_free.len ||
+        !ctx.fn_arena_free[tm.callee] {
+        return false
+    }
+    c_idx := ctx.fn_id_to_idx[tm.callee]
+    if c_idx < 0 || c_idx >= ctx.fn_syms.len { return false }
+    is_ext_dir := (tm.sig_ty >= 0 && tm.sig_ty < types.entries.len && types.entries[tm.sig_ty].kind == .ExternFn) ||
+        (tm.callee < ctx.fn_sigs.len && ctx.fn_sigs[tm.callee].sig_ty >= 0 &&
+            ctx.fn_sigs[tm.callee].sig_ty < types.entries.len && types.entries[ctx.fn_sigs[tm.callee].sig_ty].kind == .ExternFn)
+    if is_ext_dir { return false }
+    if tm.dest_val >= 0 && is_sret_return(&types, f.vals[tm.dest_val].ty, false) { return false }
+    tbb := f.blocks[tm.target_a]
+    if tbb.params_len != 0 || tbb.term_id < 0 { return false }
+    for bi in 0..tbb.inst_len {
+        if f.insts[f.block_insts[tbb.inst_start + bi]].kind != .Nop { return false }
+    }
+    rtm := &f.terms[tbb.term_id]
+    if rtm.kind != .Return { return false }
+    if tm.dest_val >= 0 {
+        drep := classify_repr(&types, f.vals[tm.dest_val].ty, false)
+        if rtm.cond_val != tm.dest_val || f.vals[tm.dest_val].ty != f.ret_ty ||
+            (drep != REPR_GP && drep != REPR_FP && drep != REPR_VOID) {
+            return false
+        }
+    } else if rtm.cond_val >= 0 || (f.ret_ty != ht.TY_UNIT && f.ret_ty != ht.TY_ERROR) {
+        return false
+    }
+    mut gp_c := 0
+    mut fp_c := 0
+    for ai in 0..tm.arg_len {
+        av := f.val_args[tm.arg_start + ai]
+        arep := classify_repr(&types, f.vals[av].ty, false)
+        if arep == REPR_VOID { continue }
+        if arep == REPR_GP { gp_c += 1; if gp_c > x64.SYSV_GP_ARG_COUNT { return false } }
+        else if arep == REPR_FP { fp_c += 1; if fp_c > x64.SYSV_XMM_ARG_COUNT { return false } }
+        else { return false }
+    }
+    true
+}
+
+fn can_elide_leaf_frame_x64(ctx: &IselSharedCtx, f: &ssa.SsaFunc, ra: &RegAllocResult,
+    is_extern_c: bool, is_arena_free: bool, emit_debug: bool, has_vec_cand: bool) -> bool {
+    types := &ctx.types
+    if emit_debug || ctx.is_win64 || !is_arena_free || f.is_closure_body || has_vec_cand { return false }
+    if ra.saved_gp_regs.len != 0 || ra.saved_fp_regs.len != 0 ||
+        ra.sret_save_off != 0 || ra.env_save_off != 0 || ra.region_save_off != 0 || ra.max_outgoing_bytes != 0 {
+        return false
+    }
+    for si in 0..ra.slot_rbp_off.len {
+        if ra.slot_rbp_off[si] != 0 { return false }
+    }
+    for vi in 0..ra.cl_stack_offs.len {
+        if ra.cl_stack_offs[vi] != 0 { return false }
+    }
+    for vi in 0..ra.locs.len {
+        lk := ra.locs[vi].kind
+        if ra.locs[vi].rbp_off != 0 { return false }
+        if lk != LOC_NONE && lk != LOC_GP_REG && lk != LOC_FP_REG && lk != LOC_VEC_REG &&
+            lk != LOC_CONST_INT {
+            return false
+        }
+    }
+    if f.ret_ty != ht.TY_UNIT && f.ret_ty != ht.TY_ERROR {
+        rrep := classify_repr(&types, f.ret_ty, false)
+        if rrep != REPR_VOID && rrep != REPR_FP &&
+            !(rrep == REPR_GP && (!is_extern_c || sysv_sse_classes(&types, f.ret_ty) == 0)) {
+            return false
+        }
+    }
+    mut gp_i := 0
+    mut fp_i := 0
+    for pi in 0..f.param_vals.len {
+        pv := f.param_vals[pi]
+        pty := f.vals[pv].ty
+        prep := classify_repr(&types, pty, false)
+        if prep == REPR_VOID { continue }
+        if prep == REPR_FP {
+            fp_i += 1
+            if fp_i > x64.SYSV_XMM_ARG_COUNT { return false }
+        } else if prep == REPR_GP && (!is_extern_c || sysv_sse_classes(&types, pty) == 0) {
+            gp_i += 1
+            if gp_i > x64.SYSV_GP_ARG_COUNT { return false }
+        } else {
+            return false
+        }
+    }
+    for ri in 0..ra.rpo_order.len {
+        bb := ra.rpo_order[ri]
+        blk := f.blocks[bb]
+        for bi in 0..blk.inst_len {
+            iid := f.block_insts[blk.inst_start + bi]
+            ins := &f.insts[iid]
+            k := ins.kind
+            if k == .Nop || k == .ConstInt || k == .ConstFloat || k == .ConstCStr ||
+                k == .ConstBlob || k == .ConstFn || k == .Copy || k == .Unary ||
+                k == .Cast || k == .FieldAddr || k == .IndexAddr || k == .Select ||
+                k == .BoundsCheck || k == .OverflowCheck {
+                continue
+            }
+            if k == .Binary {
+                aty := f.vals[ins.op_a].ty
+                if aty < 0 || aty >= types.entries.len { return false }
+                ak := types.entries[aty].kind
+                if ak == .String || ak == .FatStr || ak == .Struct || ak == .Tuple || ak == .Enum || ak == .FixedArr {
+                    return false
+                }
+                continue
+            }
+            if k == .Load || k == .Store {
+                lrep := classify_repr(&types, ins.ty, false)
+                lsz := if ins.ty >= 0 && ins.ty < types.entries.len { types.entries[ins.ty].size } else { 0 }
+                if lrep == REPR_FP || (lrep == REPR_GP && (lsz == 1 || lsz == 2 || lsz == 4 || lsz == 8)) {
+                    continue
+                }
+                return false
+            }
+            return false
+        }
+        if blk.term_id >= 0 {
+            tm := &f.terms[blk.term_id]
+            tk := tm.kind
+            if tk == .Goto || tk == .Branch || tk == .Switch || tk == .Return || tk == .Trap {
+                continue
+            }
+            if tk == .Call {
+                if !is_sibling_tail_call_x64(&ctx, &f, &ra, &tm, is_extern_c, emit_debug) { return false }
+                continue
+            }
+            if tk == .IntrinsicCall {
+                id := tm.callee
+                if id == hb.INTRINSIC_INT_BIT_OR || id == hb.INTRINSIC_INT_BIT_AND || id == hb.INTRINSIC_INT_BIT_XOR ||
+                    id == hb.INTRINSIC_INT_BIT_NOT || id == hb.INTRINSIC_INT_WRAPPING_ADD ||
+                    id == hb.INTRINSIC_INT_WRAPPING_SUB || id == hb.INTRINSIC_INT_WRAPPING_MUL ||
+                    id == hb.INTRINSIC_INT_MIN || id == hb.INTRINSIC_INT_MAX || id == hb.INTRINSIC_INT_CLAMP ||
+                    id == hb.INTRINSIC_INT_SHL || id == hb.INTRINSIC_INT_SHR || id == hb.INTRINSIC_INT_ASHR ||
+                    id == hb.INTRINSIC_INT_CAST_SIGN || id == hb.INTRINSIC_INT_SWAP_BYTES ||
+                    id == hb.INTRINSIC_INT_CLZ || id == hb.INTRINSIC_INT_CTZ ||
+                    id == hb.INTRINSIC_INT_ROT_L || id == hb.INTRINSIC_INT_ROT_R ||
+                    id == hb.INTRINSIC_FLOAT_TO_BITS || id == hb.INTRINSIC_FLOAT_TO_U_BITS ||
+                    id == hb.INTRINSIC_FLOAT_FROM_BITS || id == hb.INTRINSIC_FLOAT_FROM_U_BITS ||
+                    id == hb.INTRINSIC_FLOAT_SQRT || id == hb.INTRINSIC_FLOAT_IS_NAN ||
+                    id == hb.INTRINSIC_FLOAT_IS_INFINITE || id == hb.INTRINSIC_FLOAT_IS_FINITE ||
+                    id == hb.INTRINSIC_FLOAT_IS_SIGN_NEG || id == hb.INTRINSIC_FLOAT_FLOOR ||
+                    id == hb.INTRINSIC_FLOAT_CEIL || id == hb.INTRINSIC_FLOAT_TRUNC ||
+                    id == hb.INTRINSIC_FLOAT_ROUND_EVEN ||
+                    (id >= hb.INTRINSIC_LOAD_U64 && id <= hb.INTRINSIC_LOAD_PTR) ||
+                    (id >= hb.INTRINSIC_STORE_U64 && id <= hb.INTRINSIC_STORE_PTR) ||
+                    id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_SUB || id == hb.INTRINSIC_PTR_OFFSET ||
+                    id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_SUB || id == hb.INTRINSIC_PTR_BYTE_OFFSET ||
+                    id == hb.INTRINSIC_SIMD_V128_LOAD || id == hb.INTRINSIC_SIMD_V128_STORE ||
+                    id == hb.INTRINSIC_SIMD_V128_ZERO || id == hb.INTRINSIC_SIMD_V128_BITCAST ||
+                    id == hb.INTRINSIC_SIMD_V128_AND || id == hb.INTRINSIC_SIMD_V128_OR ||
+                    id == hb.INTRINSIC_SIMD_V128_XOR || id == hb.INTRINSIC_SIMD_V128_NOT ||
+                    id == hb.INTRINSIC_SIMD_U8X16_SPLAT || id == hb.INTRINSIC_SIMD_U8X16_EQ ||
+                    id == hb.INTRINSIC_SIMD_U8X16_GT || id == hb.INTRINSIC_SIMD_U8X16_MOVEMASK ||
+                    id == hb.INTRINSIC_SIMD_U8X16_ANY_NONZERO || id == hb.INTRINSIC_SIMD_U8X16_ADD ||
+                    id == hb.INTRINSIC_SIMD_U8X16_SUB || id == hb.INTRINSIC_SIMD_U8X16_SAT_ADD ||
+                    id == hb.INTRINSIC_SIMD_U8X16_SAT_SUB ||
+                    id == hb.INTRINSIC_MATH_ABS || id == hb.INTRINSIC_SIZE_OF ||
+                    id == hb.INTRINSIC_ALIGN_OF || id == hb.INTRINSIC_TARGET_IS {
+                    continue
+                }
+                if (id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED) &&
+                    tm.dest_val >= 0 && tm.dest_val < f.vals.len {
+                    drep := classify_repr(&types, f.vals[tm.dest_val].ty, false)
+                    if drep == REPR_GP || drep == REPR_FP { continue }
+                }
+                if (id == hb.INTRINSIC_PTR_WRITE || id == hb.INTRINSIC_PTR_WRITE_UNALIGNED) && tm.arg_len >= 2 {
+                    vty := f.vals[f.val_args[tm.arg_start + 1]].ty
+                    vrep := classify_repr(&types, vty, false)
+                    vsz := if vty >= 0 && vty < types.entries.len { types.entries[vty].size } else { 0 }
+                    if vrep == REPR_FP || (vrep == REPR_GP && (vsz == 1 || vsz == 2 || vsz == 4 || vsz == 8)) {
+                        continue
+                    }
+                }
+                return false
+            }
+            return false
+        }
+    }
+    true
+}
+
 pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_debug: bool,
     sc: &mut ra.RegAllocScratch) -> obj.ChunkOutput {
     mut fc := FnEmitCtx {
@@ -14139,42 +14329,107 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     mut cold_bm_stubs: []ColdBitmaskStubX86 = []
     mut cold_jtables: []ColdJumpTableX86 = []
 
-    // 1. Native Prologue (16-byte aligned RSP!)
-    x64.push_r(&mut b, x64.RBP)
-    x64.mov_rr(&mut b, true, x64.RBP, x64.RSP)
-    for i in 0..ra.saved_gp_regs.len {
-        x64.push_r(&mut b, ra.saved_gp_regs[i])
-    }
-    if ra.frame_sub_bytes > 0 {
-        if ctx.is_win64 && ra.frame_sub_bytes >= 4096 {
-            // Win64 stack guard-page probing (__chkstk equivalent) preserving all arg regs (RCX/RDX/R8/R9/RAX)
-            x64.mov_imm(&mut b, true, SCRATCH_A, i64(ra.frame_sub_bytes))
-            chk_lp := x64.label(&mut b)
-            x64.mark(&mut b, chk_lp)
-            x64.sub_ri(&mut b, true, x64.RSP, 4096)
-            x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 0, 8, false)
-            x64.sub_ri(&mut b, true, SCRATCH_A, 4096)
-            x64.cmp_ri(&mut b, true, SCRATCH_A, 4096)
-            _ := x64.jcc_lbl(&mut b, x64.CC_AE, chk_lp)
-            x64.sub_rr(&mut b, true, x64.RSP, SCRATCH_A)
-            x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 0, 8, false)
-        } else {
-            x64.sub_ri(&mut b, true, x64.RSP, i64(ra.frame_sub_bytes))
-        }
-    }
-    // Save callee-saved XMMs on Win64
-    for i in 0..ra.saved_fp_regs.len {
-        x64.movaps_store(&mut b, x64.RBP, ra.xmm_save_off + i * XMM_SAVE_BYTES, ra.saved_fp_regs[i])
-    }
-
-    // 2. Unpack incoming SysV / Win64 parameters (and hidden sret / closure env_ptr)
     is_extern_c := (f.sig_ty >= 0 && f.sig_ty < types.entries.len && types.entries[f.sig_ty].kind == .ExternFn) ||
         (f.fn_id >= 0 && f.fn_id < ctx.fn_sigs.len && ctx.fn_sigs[f.fn_id].sig_ty >= 0 &&
             ctx.fn_sigs[f.fn_id].sig_ty < types.entries.len && types.entries[ctx.fn_sigs[f.fn_id].sig_ty].kind == .ExternFn)
-    if is_extern_c && !is_arena_free {
-        x64.xor_rr(&mut b, false, ARENA_REG, ARENA_REG)
+
+    mut has_vec_cand := false
+    if !emit_debug && f.blocks.len >= 3 {
+        for bbi in 1..f.blocks.len {
+            if x86_sse.is_vec_candidate_header(&f, bbi) {
+                has_vec_cand = true
+                break
+            }
+        }
     }
-    emit_incoming_params(&mut b, &types, &f, &ra, is_extern_c)
+    is_frameless_x64 := can_elide_leaf_frame_x64(&ctx, &f, &ra, is_extern_c, is_arena_free, emit_debug, has_vec_cand)
+
+    // 0. Direct pass-through tail-call thunk on SysV x86-64: emit `jmp callee` (plus in-place narrow-int norm)
+    mut is_direct_tail_thunk_x64 := false
+    if is_frameless_x64 && is_extern_c && f.blocks.len >= 1 && f.blocks[0].term_id >= 0 {
+        b0 := f.blocks[0]
+        mut b0_empty := true
+        for bi in 0..b0.inst_len {
+            if f.insts[f.block_insts[b0.inst_start + bi]].kind != .Nop { b0_empty = false; break }
+        }
+        if b0_empty {
+            tm0 := &f.terms[b0.term_id]
+            if tm0.kind == .Call && is_sibling_tail_call_x64(&ctx, &f, &ra, &tm0, is_extern_c, emit_debug) &&
+                tm0.arg_len == f.param_vals.len {
+                mut args_match := true
+                for pi in 0..tm0.arg_len {
+                    if f.val_args[tm0.arg_start + pi] != f.param_vals[pi] { args_match = false; break }
+                }
+                if args_match {
+                    is_direct_tail_thunk_x64 = true
+                    mut gp_i := 0
+                    for pi in 0..f.param_vals.len {
+                        pv := f.param_vals[pi]
+                        pty := f.vals[pv].ty
+                        prep := classify_repr(&types, pty, false)
+                        if prep == REPR_GP {
+                            ar := x64.sysv_gp_arg(gp_i)
+                            if pty >= 0 && pty < types.entries.len {
+                                pk := types.entries[pty].kind
+                                if pk == .Bool {
+                                    x64.and_ri(&mut b, false, ar, 255)
+                                    x64.test_rr(&mut b, false, ar, ar)
+                                    x64.setcc_bool(&mut b, x64.CC_NE, ar)
+                                } else if pk == .I8 { x64.shl_imm(&mut b, true, ar, 56); x64.sar_imm(&mut b, true, ar, 56) }
+                                else if pk == .I16 { x64.shl_imm(&mut b, true, ar, 48); x64.sar_imm(&mut b, true, ar, 48) }
+                                else if pk == .I32 { x64.movsxd_rr(&mut b, ar, ar) }
+                                else if pk == .U8 { x64.and_ri(&mut b, false, ar, 255) }
+                                else if pk == .U16 { x64.and_ri(&mut b, false, ar, 65535) }
+                                else if pk == .U32 { x64.mov_rr(&mut b, false, ar, ar) }
+                            }
+                            gp_i += 1
+                        }
+                    }
+                    c_idx := ctx.fn_id_to_idx[tm0.callee]
+                    jo := x64.jmp_lbl(&mut b, -1)
+                    relocs.push(PendingReloc { local_off: jo, kind: .X86Rel32, target: .Global(ctx.fn_syms[c_idx]), addend: 0 })
+                }
+            }
+        }
+    }
+
+    // 1. Native Prologue (16-byte aligned RSP!)
+    if !is_frameless_x64 {
+        x64.push_r(&mut b, x64.RBP)
+        x64.mov_rr(&mut b, true, x64.RBP, x64.RSP)
+        for i in 0..ra.saved_gp_regs.len {
+            x64.push_r(&mut b, ra.saved_gp_regs[i])
+        }
+        if ra.frame_sub_bytes > 0 {
+            if ctx.is_win64 && ra.frame_sub_bytes >= 4096 {
+                // Win64 stack guard-page probing (__chkstk equivalent) preserving all arg regs (RCX/RDX/R8/R9/RAX)
+                x64.mov_imm(&mut b, true, SCRATCH_A, i64(ra.frame_sub_bytes))
+                chk_lp := x64.label(&mut b)
+                x64.mark(&mut b, chk_lp)
+                x64.sub_ri(&mut b, true, x64.RSP, 4096)
+                x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 0, 8, false)
+                x64.sub_ri(&mut b, true, SCRATCH_A, 4096)
+                x64.cmp_ri(&mut b, true, SCRATCH_A, 4096)
+                _ := x64.jcc_lbl(&mut b, x64.CC_AE, chk_lp)
+                x64.sub_rr(&mut b, true, x64.RSP, SCRATCH_A)
+                x64.mov_load(&mut b, SCRATCH_B, x64.RSP, 0, 8, false)
+            } else {
+                x64.sub_ri(&mut b, true, x64.RSP, i64(ra.frame_sub_bytes))
+            }
+        }
+        // Save callee-saved XMMs on Win64
+        for i in 0..ra.saved_fp_regs.len {
+            x64.movaps_store(&mut b, x64.RBP, ra.xmm_save_off + i * XMM_SAVE_BYTES, ra.saved_fp_regs[i])
+        }
+    }
+
+    // 2. Unpack incoming SysV / Win64 parameters (and hidden sret / closure env_ptr)
+    if !is_direct_tail_thunk_x64 {
+        if is_extern_c && !is_arena_free {
+            x64.xor_rr(&mut b, false, ARENA_REG, ARENA_REG)
+        }
+        emit_incoming_params(&mut b, &types, &f, &ra, is_extern_c)
+    }
 
     // 2b. Load closure captures from [env + 16..] into capture slots if closure body
     mut cap_cnt := 0
@@ -14210,15 +14465,6 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     epilogue_lbl := x64.label(&mut b)
 
     // Precompute incoming edge counts & scalar loop backedge labels only when a vector loop candidate exists.
-    mut has_vec_cand := false
-    if !emit_debug && f.blocks.len >= 3 {
-        for bbi in 1..f.blocks.len {
-            if x86_sse.is_vec_candidate_header(&f, bbi) {
-                has_vec_cand = true
-                break
-            }
-        }
-    }
     mut pred_cnt: []i32 = []
     mut scalar_back_lbl: []i32 = []
     if has_vec_cand {
@@ -14472,7 +14718,7 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
     }
 
     // 3. Emit reachable blocks in hot-first RPO order
-    emit_len := if use_custom_order { emit_order_buf.len } else { ra.rpo_order.len }
+    emit_len := if is_direct_tail_thunk_x64 { 0 } else if use_custom_order { emit_order_buf.len } else { ra.rpo_order.len }
     for ri in 0..emit_len {
         bb := if use_custom_order { emit_order_buf[ri] } else { ra.rpo_order[ri] }
         next_bb := if ri + 1 < emit_len {
@@ -15570,58 +15816,21 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
             if tm.callee >= 0 && tm.callee < ctx.fn_id_to_idx.len {
                 c_idx := ctx.fn_id_to_idx[tm.callee]
                 if c_idx >= 0 && c_idx < ctx.fn_syms.len {
-                    // Sibling tail call for extern "C" exports on SysV x86-64: pop frame and jmp directly to callee
-                    mut is_tail_x64 := !emit_debug && !ctx.is_win64 && !f.is_closure_body &&
-                        is_extern_c && !is_ext_dir && sret_off == 0 && tm.env_val < 0 &&
-                        ra.saved_fp_regs.len == 0 && tm.target_a >= 0 && tm.target_a < f.blocks.len &&
-                        tm.callee < ctx.fn_arena_free.len && ctx.fn_arena_free[tm.callee]
-                    if is_tail_x64 {
-                        tbb := f.blocks[tm.target_a]
-                        if tbb.params_len != 0 || tbb.term_id < 0 { is_tail_x64 = false }
-                        if is_tail_x64 {
-                            for bi in 0..tbb.inst_len {
-                                if f.insts[f.block_insts[tbb.inst_start + bi]].kind != .Nop { is_tail_x64 = false; break }
-                            }
-                        }
-                        if is_tail_x64 {
-                            rtm := &f.terms[tbb.term_id]
-                            if rtm.kind != .Return {
-                                is_tail_x64 = false
-                            } else if tm.dest_val >= 0 {
-                                drep := classify_repr(&types, f.vals[tm.dest_val].ty, false)
-                                if rtm.cond_val != tm.dest_val || f.vals[tm.dest_val].ty != f.ret_ty ||
-                                    (drep != REPR_GP && drep != REPR_FP && drep != REPR_VOID) {
-                                    is_tail_x64 = false
+                    // Sibling tail call for extern "C" exports on SysV x86-64: pop frame (if any) and jmp directly to callee
+                    if is_sibling_tail_call_x64(&ctx, &f, &ra, &tm, is_extern_c, emit_debug) {
+                        if !is_frameless_x64 {
+                            if ra.saved_gp_regs.len > 0 {
+                                x64.lea_disp(&mut b, x64.RSP, x64.RBP, -ra.saved_gp_regs.len * 8)
+                                mut pi := ra.saved_gp_regs.len - 1
+                                while pi >= 0 {
+                                    x64.pop_r(&mut b, ra.saved_gp_regs[pi])
+                                    pi -= 1
                                 }
-                            } else if rtm.cond_val >= 0 || (f.ret_ty != ht.TY_UNIT && f.ret_ty != ht.TY_ERROR) {
-                                is_tail_x64 = false
+                            } else {
+                                x64.mov_rr(&mut b, true, x64.RSP, x64.RBP)
                             }
+                            x64.pop_r(&mut b, x64.RBP)
                         }
-                        if is_tail_x64 {
-                            mut gp_c := 0
-                            mut fp_c := 0
-                            for ai in 0..tm.arg_len {
-                                av := f.val_args[tm.arg_start + ai]
-                                arep := classify_repr(&types, f.vals[av].ty, false)
-                                if arep == REPR_VOID { continue }
-                                if arep == REPR_GP { gp_c += 1; if gp_c > x64.SYSV_GP_ARG_COUNT { is_tail_x64 = false; break } }
-                                else if arep == REPR_FP { fp_c += 1; if fp_c > x64.SYSV_XMM_ARG_COUNT { is_tail_x64 = false; break } }
-                                else { is_tail_x64 = false; break }
-                            }
-                        }
-                    }
-                    if is_tail_x64 {
-                        if ra.saved_gp_regs.len > 0 {
-                            x64.lea_disp(&mut b, x64.RSP, x64.RBP, -ra.saved_gp_regs.len * 8)
-                            mut pi := ra.saved_gp_regs.len - 1
-                            while pi >= 0 {
-                                x64.pop_r(&mut b, ra.saved_gp_regs[pi])
-                                pi -= 1
-                            }
-                        } else {
-                            x64.mov_rr(&mut b, true, x64.RSP, x64.RBP)
-                        }
-                        x64.pop_r(&mut b, x64.RBP)
                         jo := x64.jmp_lbl(&mut b, -1)
                         relocs.push(PendingReloc { local_off: jo, kind: .X86Rel32, target: .Global(ctx.fn_syms[c_idx]), addend: 0 })
                         continue
@@ -16128,48 +16337,62 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                 }
             }
             if ri + 1 < emit_len {
-                _ := x64.jmp_lbl(&mut b, epilogue_lbl)
+                if is_frameless_x64 {
+                    x64.ret(&mut b)
+                } else {
+                    _ := x64.jmp_lbl(&mut b, epilogue_lbl)
+                }
             }
         } else if tk == .Trap {
             code := if tm.callee > 0 { tm.callee } else { hb.TRAP_UNREACHABLE }
+            if is_frameless_x64 {
+                x64.push_r(&mut b, x64.RBP)
+                x64.mov_rr(&mut b, true, x64.RBP, x64.RSP)
+            }
             emit_debug_trap_x86(&mut b, &ctx, &mut fc, &f, &mut relocs, tm.span_start, tm.span_end, 0, code, obj.trap_reason_label(code))
         }
     }
 
     // 4. Native Epilogue (write back FnMut captures using SCRATCH_A/B before restoring frame)
-    x64.mark(&mut b, epilogue_lbl)
-    if f.is_closure_body && ra.env_save_off != 0 && f.sig_ty >= 0 && f.sig_ty < types.entries.len {
-        cte := &types.entries[f.sig_ty]
-        if cte.flags.bit_and(ht.TF_CLOSURE_MUT) != 0 && cte.count > 0 {
-            mut wb_off := 16
-            for ci in 0..cte.count {
-                loc_id := 1 + f.param_count + ci
-                cty := ht.field_type(&types, f.sig_ty, ci)
-                csz := types.entries[cty].size
-                step := if csz < 8 { 8 } else { align_up_i32(csz, 8) }
-                if loc_id < f.slots.len && !f.slots[loc_id].dead && ra.slot_rbp_off[loc_id] != 0 && csz > 0 {
-                    x64.mov_load(&mut b, SCRATCH_A, x64.RBP, ra.env_save_off, 8, false)
-                    emit_inline_copy_regs(&mut b, SCRATCH_A, wb_off, x64.RBP, ra.slot_rbp_off[loc_id], csz, SCRATCH_B)
+    if !is_direct_tail_thunk_x64 {
+        x64.mark(&mut b, epilogue_lbl)
+        if is_frameless_x64 {
+            x64.ret(&mut b)
+        } else {
+            if f.is_closure_body && ra.env_save_off != 0 && f.sig_ty >= 0 && f.sig_ty < types.entries.len {
+                cte := &types.entries[f.sig_ty]
+                if cte.flags.bit_and(ht.TF_CLOSURE_MUT) != 0 && cte.count > 0 {
+                    mut wb_off := 16
+                    for ci in 0..cte.count {
+                        loc_id := 1 + f.param_count + ci
+                        cty := ht.field_type(&types, f.sig_ty, ci)
+                        csz := types.entries[cty].size
+                        step := if csz < 8 { 8 } else { align_up_i32(csz, 8) }
+                        if loc_id < f.slots.len && !f.slots[loc_id].dead && ra.slot_rbp_off[loc_id] != 0 && csz > 0 {
+                            x64.mov_load(&mut b, SCRATCH_A, x64.RBP, ra.env_save_off, 8, false)
+                            emit_inline_copy_regs(&mut b, SCRATCH_A, wb_off, x64.RBP, ra.slot_rbp_off[loc_id], csz, SCRATCH_B)
+                        }
+                        wb_off += step
+                    }
                 }
-                wb_off += step
             }
+            for i in 0..ra.saved_fp_regs.len {
+                x64.movaps_load(&mut b, ra.saved_fp_regs[i], x64.RBP, ra.xmm_save_off + i * XMM_SAVE_BYTES)
+            }
+            if ra.saved_gp_regs.len > 0 {
+                x64.lea_disp(&mut b, x64.RSP, x64.RBP, -ra.saved_gp_regs.len * 8)
+                mut pi := ra.saved_gp_regs.len - 1
+                while pi >= 0 {
+                    x64.pop_r(&mut b, ra.saved_gp_regs[pi])
+                    pi -= 1
+                }
+            } else {
+                x64.mov_rr(&mut b, true, x64.RSP, x64.RBP)
+            }
+            x64.pop_r(&mut b, x64.RBP)
+            x64.ret(&mut b)
         }
     }
-    for i in 0..ra.saved_fp_regs.len {
-        x64.movaps_load(&mut b, ra.saved_fp_regs[i], x64.RBP, ra.xmm_save_off + i * XMM_SAVE_BYTES)
-    }
-    if ra.saved_gp_regs.len > 0 {
-        x64.lea_disp(&mut b, x64.RSP, x64.RBP, -ra.saved_gp_regs.len * 8)
-        mut pi := ra.saved_gp_regs.len - 1
-        while pi >= 0 {
-            x64.pop_r(&mut b, ra.saved_gp_regs[pi])
-            pi -= 1
-        }
-    } else {
-        x64.mov_rr(&mut b, true, x64.RSP, x64.RBP)
-    }
-    x64.pop_r(&mut b, x64.RBP)
-    x64.ret(&mut b)
 
     // 5. Out-of-line cold stubs (traps, Mersenne mod slow-paths, deferred bitmask switches, jump tables)
     can_share_traps := ctx.sources.files.len == 0 || f.owner_mod < 0 ||
@@ -16186,11 +16409,19 @@ pub fn emit_single_func_with_scratch(ctx: &IselSharedCtx, f: &ssa.SsaFunc, emit_
                     emitted_trap[tj] = true
                 }
             }
+            if is_frameless_x64 {
+                x64.push_r(&mut b, x64.RBP)
+                x64.mov_rr(&mut b, true, x64.RBP, x64.RSP)
+            }
             emit_trap_call(&mut b, &ctx, &mut relocs, code_t)
         }
     } else {
         for ti in 0..ool_traps.len {
             x64.mark(&mut b, ool_traps[ti].lbl)
+            if is_frameless_x64 {
+                x64.push_r(&mut b, x64.RBP)
+                x64.mov_rr(&mut b, true, x64.RBP, x64.RSP)
+            }
             emit_debug_trap_x86(&mut b, &ctx, &mut fc, &f, &mut relocs,
                 ool_traps[ti].span_start, ool_traps[ti].span_end,
                 ool_traps[ti].op_b, ool_traps[ti].code, ool_traps[ti].msg.clone())
