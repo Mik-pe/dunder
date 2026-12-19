@@ -1,6 +1,6 @@
 # Next Steps for Dunder
 
-This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.8.1`. Shipped milestones and release notes live in [Releases](releases.md).
+This document tracks open, unimplemented engineering work and hardware verification items beyond `v2.8.2`. Shipped milestones and release notes live in [Releases](releases.md).
 
 ## Path to 1M LOC/s clean builds (complementary codegen + compile time)
 

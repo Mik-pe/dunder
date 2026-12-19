@@ -2,6 +2,12 @@
 
 ## Dunder 2.8
 
+### 2.8.2
+
+- **SysV x86-64 leaf-frame elision soundness fix (`selfhost/backend/x86_isel.ddr`, `tests/suites/test_no_alloc.ddr`)**:
+  - Fixed a regression in `v2.8.1` where `can_elide_leaf_frame_x64` elided `push rbp; mov rbp, rsp` on SysV x86-64 leaf functions whose instructions or intrinsics still wrote to `[RBP + ra.scratch_save_off]` (variable shifts/rotates saving `RCX`, integer div/mod saving `RAX`/`RDX`, unsigned checked multiplication, pointer-mode SIMD, and pair `Select`/`Copy`/`ConstBlob`), adjusted `RSP` (`FnPtr -> ClosureEnv` / `RegionSlice -> Array` casts), or emitted inline traps without establishing a frame (signed `abs`, missing terminator). Because `RBP` still pointed to the caller's frame, those scratch saves corrupted callers' spilled locals on Linux x86-64 (manifesting as out-of-bounds trap `103` in `gvn_fold_binary` and segfaults).
+  - Added `check_leaf_frame_caller_preservation` in `tests/suites/test_no_alloc.ddr` exercising leaf helpers with variable shifts/rotates, div/mod, unsigned checked multiplication, and signed `abs` called from a high-register-pressure spilling caller.
+
 ### 2.8.1
 
 - **Interprocedural `@no_alloc` inference, `stdlib` annotations & on-demand allocator imports (`selfhost/hir/`, `selfhost/backend/`, `stdlib/sys.ddr`, `stdlib/simd.ddr`)**:
@@ -952,7 +958,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.8.1`. The script verifies the
+for example, `sh install-dunder.sh --release v2.8.2`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -997,10 +1003,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.8.1/`.
+the built files land in `build/release/v2.8.2/`.
 
 ```sh
-./tools/release.sh v2.8.1
+./tools/release.sh v2.8.2
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -1032,31 +1038,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.8.1 --publish
+./tools/release.sh v2.8.2 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.8.1 "$(sed -n 's/^commit=//p' build/release/v2.8.1/release.txt)"
+git tag v2.8.2 "$(sed -n 's/^commit=//p' build/release/v2.8.2/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.8.1-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.8.2-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.8.1/notes.md` and updated separately:
+placed in `build/release/v2.8.2/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.8.1 --repo Mik-pe/dunder --notes-file build/release/v2.8.1/notes.md
+gh release edit v2.8.2 --repo Mik-pe/dunder --notes-file build/release/v2.8.2/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1074,7 +1080,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.8.1` selects the named release. `--check` checks
+`dunder upgrade --version v2.8.2` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 
