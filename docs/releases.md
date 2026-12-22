@@ -2,6 +2,12 @@
 
 ## Dunder 2.8
 
+### 2.8.3
+
+- **HIR `.MethodCall` borrow-check false-positive fix (`selfhost/hir/hir_builtins.ddr`, `tests/hir_units.ddr`)**:
+  - Removed two erroneous recursive checks in `hir_expr_mutates_place` and `hir_expr_mutates_local` that treated `e.a` on `.MethodCall` nodes as a caller `expr_id` rather than a global `fn_id` (or negative `INTRINSIC_ARR_*` ID). When a method's `fn_id` happened to equal an unrelated mutating `expr_id` in the caller, indexed array assignments and borrowed call arguments could falsely fail with `E4003` (`compute mutations before assigning an array element`). Receiver and argument expressions are already traversed via `buf.expr_list[e.arg_start..e.arg_start + e.arg_len]`.
+  - Added `hir_method_call_fn_id_never_treated_as_expr_id` in `tests/hir_units.ddr` verifying that a `.MethodCall` whose `fn_id` collides with a mutating `expr_id` is not misclassified while real mutations in arguments and mutating array intrinsics are still detected.
+
 ### 2.8.2
 
 - **SysV x86-64 leaf-frame elision soundness fix (`selfhost/backend/x86_isel.ddr`, `tests/suites/test_no_alloc.ddr`)**:
@@ -958,7 +964,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.8.2`. The script verifies the
+for example, `sh install-dunder.sh --release v2.8.3`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -1003,10 +1009,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.8.2/`.
+the built files land in `build/release/v2.8.3/`.
 
 ```sh
-./tools/release.sh v2.8.2
+./tools/release.sh v2.8.3
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -1038,31 +1044,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.8.2 --publish
+./tools/release.sh v2.8.3 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.8.2 "$(sed -n 's/^commit=//p' build/release/v2.8.2/release.txt)"
+git tag v2.8.3 "$(sed -n 's/^commit=//p' build/release/v2.8.3/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.8.2-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.8.3-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.8.2/notes.md` and updated separately:
+placed in `build/release/v2.8.3/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.8.2 --repo Mik-pe/dunder --notes-file build/release/v2.8.2/notes.md
+gh release edit v2.8.3 --repo Mik-pe/dunder --notes-file build/release/v2.8.3/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1080,7 +1086,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.8.2` selects the named release. `--check` checks
+`dunder upgrade --version v2.8.3` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 
