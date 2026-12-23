@@ -1,4 +1,4 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.8.3)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.8.4)
 
 ## Project manifest (`dunder.toml`)
 
@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-netkit = { git = "https://github.com/your-team/dunder-netkit.git", tag = "v2.8.3", subdir = "packages/net", capabilities = ["network"] }
+netkit = { git = "https://github.com/your-team/dunder-netkit.git", tag = "v2.8.4", subdir = "packages/net", capabilities = ["network"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`

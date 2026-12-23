@@ -2,6 +2,17 @@
 
 ## Dunder 2.8
 
+### 2.8.4
+
+- **Token-efficient, LLM-actionable compiler diagnostics (`selfhost/frontend/`, `selfhost/hir/`, `selfhost/mir2/`, `selfhost/driver/`, `selfhost/backend/`, `docs/diagnostics.md`)**:
+  - Improved diagnostics across lexing, parsing, HIR, MIR2, driver, and LSP with clearer messages, secondary `note:` locations, and targeted `help:` fixes.
+  - Added 1-based `line`/`col` (and `note_line`/`note_col`) fields to `--agent` NDJSON diagnostics, capped stderr output at 50 errors with a `dunder explain` summary line, and expanded `W1001`–`W1008` warnings (`W1004` unreachable code, `W1005` unused `mut`, `W1006` discarded `Result`/`Option`/`@resource`, reserved `W1007`, and `W1008` suspicious self-assign/self-compare).
+- **Pure-Dunder `std.crypto` without `dlopen` & fuzz-driven stdlib fixes (`stdlib/crypto.ddr`, `stdlib/crypto/`, `stdlib/{array,io,set,time}.ddr`, `selfhost/driver/tar.ddr`, `tools/fuzz/targets.ddr`)**:
+  - Replaced OpenSSL and `libargon2` `dlopen` dependencies in `std.crypto` with constant-time pure-Dunder implementations under `stdlib/crypto/` (SHA-512, BLAKE2b, bitsliced AES-256-GCM, ChaCha20-Poly1305, Argon2id v19, Ed25519 over 5×51-bit GF(2^255-19)), exposing `sha512`, `sha512_hex`, `hmac_sha512`, `blake2b`, `blake2b_keyed`, `chacha20_poly1305_seal`/`open`, and `argon2id_hash_with_params` with static Linux ELF and `wasm32-wasi` support.
+  - Fixed `i64`/`i32` overflow traps in `std.io` `Cursor::seek` and `std.time` (`UnixTime::as_millis`/`sub_millis`, `utc_from_unix`, `pad4`, `format_rfc3339_ms`), guarded `std.array` `partition`/`partition_by` against OOB on non-strict-weak comparators, cleaned tombstones after `std.set` `Set::retain`, made the `tar.ddr` archive unit test independent of `readdir` order, and expanded `tools/fuzz/targets.ddr` `eval_stdlib` oracles.
+- **Repository cleanup (`packages/`, `docs/`, `tests/`, `tools/`)**:
+  - Removed in-repo `packages/` (`cli`, `http`, `http_client`, `log`, `sqlite`, `zlib`), their dedicated docs/test suites, and unused C dev dependencies from `tools/verify-selfhost.sh` to keep the repository focused on the compiler and standard library.
+
 ### 2.8.3
 
 - **HIR `.MethodCall` borrow-check false-positive fix (`selfhost/hir/hir_builtins.ddr`, `tests/hir_units.ddr`)**:
@@ -964,7 +975,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.8.3`. The script verifies the
+for example, `sh install-dunder.sh --release v2.8.4`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -1009,10 +1020,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.8.3/`.
+the built files land in `build/release/v2.8.4/`.
 
 ```sh
-./tools/release.sh v2.8.3
+./tools/release.sh v2.8.4
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -1044,31 +1055,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.8.3 --publish
+./tools/release.sh v2.8.4 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.8.3 "$(sed -n 's/^commit=//p' build/release/v2.8.3/release.txt)"
+git tag v2.8.4 "$(sed -n 's/^commit=//p' build/release/v2.8.4/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.8.3-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.8.4-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.8.3/notes.md` and updated separately:
+placed in `build/release/v2.8.4/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.8.3 --repo Mik-pe/dunder --notes-file build/release/v2.8.3/notes.md
+gh release edit v2.8.4 --repo Mik-pe/dunder --notes-file build/release/v2.8.4/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1086,7 +1097,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.8.3` selects the named release. `--check` checks
+`dunder upgrade --version v2.8.4` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 
