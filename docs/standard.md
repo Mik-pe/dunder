@@ -361,22 +361,27 @@ Invalid UTF-8 within a valid range returns `.InvalidUtf8`, even when a
 boundary splits a multi-byte character. The end index is exclusive.
 
 `std.net` provides capability-gated TCP and UDP for IPv4 and IPv6 on top of
-`capability network` with the address types `IpAddr` (`parse`, `Eq`, `Hash`, `Display`,
+`capability network` (including full Windows Winsock2 support) with the address types `IpAddr` (`parse`, `Eq`, `Hash`, `Display`,
 `Sendable`, `Copy`) and `SocketAddr` (`parse`, `Eq`, `Hash`, `Display`, `Sendable`,
-`Copy`), the resource handles `TcpListener` (`listen`, `listen_addr`, `accept`,
-`local_addr`, `local_port`, `close`), `TcpStream` (`connect`, `connect_addr`,
-`connect_timeout`, `connect_host`, `local_addr`, `peer_addr`, `read_append`,
-`peek_append`, `write_range`, `write_all`, `shutdown_read`, `shutdown_write`,
-`shutdown_both`, `set_read_timeout`, `set_write_timeout`, `close`),
+`Copy`), the resource handles `TcpListener` (`listen`, `listen_addr`, `listen_reuse`, `accept`,
+`accept_addr`, `local_addr`, `local_port`, `set_nonblocking`, `set_nodelay`, `set_reuse_addr`, `close`), `TcpStream` (`connect`, `connect_addr`,
+`connect_timeout`, `connect_host`, `local_addr`, `peer_addr`, `read_append`, `read_into`,
+`peek_append`, `write_range`, `write_vectored2`, `write_all`, `shutdown_read`, `shutdown_write`,
+`shutdown_both`, `set_read_timeout`, `set_write_timeout`, `set_nodelay`, `close`),
 `UdpSocket` (`bind`, `bind_reuse`, `connect`, `local_addr`, `peer_addr`, `send_to`,
 `send_to_range`, `send`, `recv_from_append`, `peek_from_append`, `recv_append`,
 `set_read_timeout`, `set_write_timeout`, `set_reuse_addr`, `set_reuse_port`,
 `join_multicast_v4`, `leave_multicast_v4`, `set_multicast_loop_v4`,
-`set_multicast_if_v4`, `close`), as well as `PollSet` (`new`/`Default`)
-and `StreamSet` (`new`/`Default`, `peek_append`, `shutdown_read`, `shutdown_both`,
-`local_addr`, `peer_addr`, timeouts). `peek_append` and
-`peek_from_append` leave the read bytes in the socket's queue. The TCP and
-UDP operations use direct syscalls on Linux and preserve static
+`set_multicast_if_v4`, `close`), as well as `PollSet` (`new`/`Default`, `WSAPoll` on Windows),
+`Poller` (`new`, `waker`, `add`, `add_read`, `modify`, `arm_write`, `disarm_write`, `remove`,
+`flush`, `wait`, `wait_max`, `close` backed by `kqueue` on macOS, direct-syscall `epoll` +
+`eventfd2` on Linux/Android, and `WSAPoll` on Windows), `PollerWaker` (`Sendable + Sync`,
+`clone_handle`, `wake`), `PollEvent` (`EVENT_READ`, `EVENT_WRITE`, `EVENT_EOF`, `EVENT_ERR`,
+`EVENT_WAKE`, `POLLER_WAKE_TOKEN`), and `StreamSet` (`new`/`Default`, `read_into`,
+`write_vectored2`, `set_nonblocking`, `set_nodelay`, `peek_append`, `shutdown_read`,
+`shutdown_both`, `local_addr`, `peer_addr`, timeouts). `peek_append` and
+`peek_from_append` leave the read bytes in the socket's queue. The TCP, UDP, and
+`Poller` operations use direct syscalls on Linux and preserve static
 ELF binaries; `net.resolve` and `TcpStream::connect_host` use `getaddrinfo`.
 
 ## Generic collections
