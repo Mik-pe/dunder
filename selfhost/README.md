@@ -103,9 +103,8 @@ the compiler. Regenerate [bundled.ddr](bundled.ddr) before rebuilding the compil
 The Dunder test tools run Node.js for Wasm and a C compiler for the
 ABI tests, among others. The DWARF tests use `/usr/bin/dwarfdump` on macOS and
 `/usr/bin/llvm-dwarfdump` on Linux (the Debian `llvm` package).
-Git, curl, gzip, and openssl are also used. The library tests
-use libcurl, SQLite, OpenSSL 3, and Argon2. [HTTP](../docs/http.md) · [SQLite](../docs/sqlite.md)
-· [Crypto libraries per platform](../docs/crypto.md)
+Git, curl, gzip, and openssl (optional `sha256sum` fallback on macOS) are also used.
+`std.crypto` is implemented in pure Dunder with no external cryptographic libraries. [Cryptography](../docs/crypto.md)
 
 ```sh
 ./tools/dev.sh --filter isel

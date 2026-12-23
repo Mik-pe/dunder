@@ -74,7 +74,7 @@ linking):
 
 ```toml
 [dependencies]
-sqlite = { path = "../dunder/packages/sqlite", capabilities = ["filesystem", "unsafe"], native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"] }
+sqlite = { path = "../sqlite-pkg", capabilities = ["filesystem", "unsafe"], native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"] }
 ```
 
 Projects that link local native shared libraries can also list search
@@ -620,10 +620,5 @@ from `dunder shim zsh`.
   file. Tests in imported third-party packages are included and reported with
   their path. The standard library's own tests run when the library is tested
   directly.
-- The `packages/zlib` package provides capability-free zlib compression,
-  decompression, and checksums (`compress`, `compress_stored`, `decompress(input, max_bytes) -> Result<[]u8, string>`, `adler32`/`adler32_update`, and `crc32`/`crc32_update`). For `decompress`, the limit applies to
-  the number of uncompressed bytes (an empty result fits at limit zero), and the
-  decoder checks Adler-32 and rejects preset dictionaries.
-  [Package and tests](../packages/zlib)
 
 [`Manifest parser`](../selfhost/driver/manifest.ddr) · [`CLI`](../selfhost/driver/cli.ddr)

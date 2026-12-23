@@ -83,5 +83,5 @@ Prefer `std.*` for streaming I/O, networking, processes, clocks, threads, and sy
 
 ## Key `&str` vs `string` conventions
 
-- Call sites coerce `string` (and `&string`) to `&str` automatically; most borrowed-text APIs (`std.json`, `std.wire.put_str`, `std.text` predicates/searches, `std.text.view`, `std.bytes`, `std.sha256`, `std.fs` predicates/locks, `std.process` env, `std.ffi`, `packages/{cli,log,http,http_client,sqlite}`) accept `&str` directly without cloning.
+- Call sites coerce `string` (and `&string`) to `&str` automatically; most borrowed-text APIs (`std.json`, `std.wire.put_str`, `std.text` predicates/searches, `std.text.view`, `std.bytes`, `std.sha256`, `std.fs` predicates/locks, `std.process` env, `std.ffi`) accept `&str` directly without cloning.
 - Convert `string -> &str` explicitly with `s.as_str()` (O(1)) and `&str -> string` with `v.clone()` or `v.str()`.

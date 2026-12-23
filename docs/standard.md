@@ -16,7 +16,7 @@ relative path, for example `import .std.map as local`.
 | Store dense entity/component data or bitmasks (DOD) | `[]T`, `std.alloc.Pool<T>` / `Id<T>`, `std.sparse.SparseSet<T>` / `BitSet`, `Arena`, lexical `region` scratch buffers, and `std.simd`. |
 | Read or write a stream | `std.io.Read`, `Write`, and `BufRead`. The same function can accept a file, stdin, or a `Cursor` in a test. `std.fs`, `std.net`, and `std.process` open resources with their respective capabilities. |
 | Work with file descriptors, system status codes, or FFI | `sys`, `std.ffi`, and `std.dl`. These provide C types, string helpers, and the primitives used by the typed standard modules. |
-| Use a database, speak HTTP, decode zlib, or build a CLI program | Choose `sqlite`, `http`, `http_client`, `zlib`, `cli`, or `log` in the project's `[dependencies]`. Packages can have their own system dependencies and are upgraded via the manifest. |
+| Add third-party libraries (databases, HTTP, compression, CLI, etc.) | Declare external source packages under `[dependencies]` in `dunder.toml`. Packages declare their own capabilities and native library allowlists and are versioned via the manifest and lockfile. |
 
 For JSON with a known schema, `json.from_str<T>(text)?` returns a typed value.
 For dynamic content, `json.Doc::parse(text)?` and
@@ -24,7 +24,7 @@ For dynamic content, `json.Doc::parse(text)?` and
 a byte offset. A lookup call such as `doc.get_str(...)` returns `Option<string>`.
 For numeric text, `parse.value<i64>(text)?` can likewise propagate the error to the caller.
 
-[Project dependencies](dependencies.md) · [SQLite](sqlite.md) · [HTTP and TLS](http.md) · [CLI](../packages/cli/) · [Logging](../packages/log/) · [Zlib](../packages/zlib/)
+[Project dependencies](dependencies.md) · [Cryptography](crypto.md) · [FFI](ffi.md) · [TOML](toml.md)
 
 ```dunder
 import std.map as map
@@ -315,7 +315,6 @@ access both the payload in `.Ok(value)` and the error in `.Err(error)`.
 | `std.dl` | Resource-safe dynamic loading of system libraries (`Library`, `LoadMode`) and unified symbol and proc lookup (`ProcResolver`, `ProcChain`, `load_required_symbols`, `load_optional_symbols`); see [FFI](ffi.md). |
 | `std.fs` | Delegated read/write/directory handles with `impl` (`ReadFile::grant`/`.read`/`.open`, `WriteFile::grant`/`.write`/`.create`/`.open_append`, `ReadDir::grant`/`.resolve_read`/`.list`), streaming `@resource(dispose)` handles (`OpenOptions` with `set_nofollow`, `FileReader`, `FileWriter`, `File` with `io.Read`/`io.Write`/`io.Seek`, `Sendable`, `FileLock`, `TempFile`), and filesystem helpers (`cwd`, `realpath`, `mkdir_all`, `temp_dir`, `temp_dir_in`, `temp_file`, `list_dir`, `remove_all`, `copy_file`, `symlink`, `read_link`, `hard_link`, `is_symlink`, `metadata`, `lstat`, `chmod`, `sync_dir`, `write_private_atomic`, `write_private_text_atomic`). See [filesystem capabilities](ffi.md). |
 | `std.process` | Capability-gated process execution (`capability process`): `Command::new` / `.exec` / `.spawn` / `.add_arg`, `Output::succeeded` / `.stdout_text`, `Executable::grant` / `.exec` / `.run` / `.spawn`, `Child` (`.wait`, `.try_wait`, `.detach`, `.read_stdout`, `.write_stdin`, `.take_stdin`, `.take_stdout`, `.take_stderr`, `.terminate`, `.kill`), the stream handles `ChildStdin`/`ChildStdout`/`ChildStderr`, `ChildSet::new`, and module functions and environment/host queries (`env`, `current_exe`, `signal_pid`, `host_os`, `host_arch`, `host_target`, `host_cpus`). On Linux it runs via direct syscalls (`sys.linux_syscall`) and startup `envp` (`sys.envp`) completely without `libc` or `libdl` (static ELF). |
-| `packages/http`, `packages/http_client`, `packages/sqlite`, `packages/cli`, `packages/log`, `packages/zlib` | Standalone ecosystem packages in the repo's `packages/`: HTTP/1.1 keep-alive server (`serve`, `serve_fn`, `serve_fn_with_cancel`, `serve_fn_with_config`, `serve_stream`, `Handler`, `StreamHandler`) & web primitives, TLS HTTP client, SQLite bindings, capability-free CLI parser (`cli.App`/`Command`/`parse`/`parse_argv`/`render_help`), structured logging to any `io.Write` (`log.Logger`, `Text`/`Json`, `Field`), and capability-free zlib compression/decompression & checksums (`zlib.compress`, `compress_stored`, `decompress`, `adler32`, `crc32`). |
 
 In `std.bytes`, `u16_le` and `u16_be` return an `i32` that holds the full
 unsigned 16-bit value. The corresponding `u32` readers return `i64`.

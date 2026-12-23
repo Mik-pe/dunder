@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-http  = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.8.3", subdir = "packages/http", capabilities = ["network"] }
+netkit = { git = "https://github.com/your-team/dunder-netkit.git", tag = "v2.8.3", subdir = "packages/net", capabilities = ["network"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`
@@ -54,17 +54,6 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 - `[registries]` accepts `https://`, `http://`, or `file://` URLs (`default` when `registry` is omitted) and is inherited by workspace members; global defaults and auth live in `$DUNDER_HOME/config.toml` and `credentials.toml`, overridable by `DUNDER_REGISTRY_DEFAULT`, `DUNDER_REGISTRIES_<NAME>_INDEX`, `DUNDER_REGISTRIES_<NAME>_TOKEN`, and `DUNDER_TOKEN`.
 - Git dependencies accept at most one of `branch`, `tag`, or `rev` (plus optional `subdir`), pinned in `dunder.lock`. `dunder.lock` uses `version = 1` (`[[git]]`-only) or `version = 2` (`[[git]]` + `[[package]]`), preserving locked yanked versions, unifying compatible versions per major group, and letting distinct major versions coexist.
 - Capabilities (`filesystem`, `network`, `process`, `stdio`, `unsafe`) and `native_libs` must be explicitly granted at every hop in the dependency graph, and are enforced **only for symbols reachable on the active target** (respecting `@cfg(...)` and `target_is(...)`).
-
-## Bundled packages (`packages/`)
-
-| Package | `dunder.toml` grants | Key APIs |
-| --- | --- | --- |
-| **`http`** | `capabilities = ["network"]` | `opaque struct Request` (`method_str() -> &str`, `target_str() -> &str`, `body() -> &[]u8`, `header_str(&str)`, `header(&str)`, `headers(&str)`, `header_count()`). `Response` builder (`.ok()`, `.text()`, `.html()`, `.json()`, `.bytes()`, `.redirect()`, `.with_header()`, `.with_cookie()`, `.with_keep_alive()`). Servers: plain function `serve_fn` / `serve_fn_with_cancel` / `serve_fn_with_config` (`fn(&Request) -> Response`, zero dummy struct), `Handler` + `serve(&listener, &cfg, &cancel, &handler)`, and head-first streaming `StreamHandler` + `serve_stream(...)` (with `BodyReader::set_max_bytes`, early rejection before body / `100 Continue`). `&str` helpers: `header`, `target_path`, `target_query`, `parse_query`, `parse_form_urlencoded`, `percent_encode/decode`, `Cookie`/`SetCookie`, `parse_bearer`/`parse_basic`, `escape_html`. |
-| **`http_client`** | `capabilities = ["network", "unsafe"]`, `native_libs = ["/usr/lib/libcurl.dylib", "libcurl.so.4"]` | `@resource(dispose) Client` (`Client::new()`, `.request(&Request)`, `.request_monitored(...)`, `.send_ref(&RequestRef)`, `.send_ref_monitored(...)`, `.request_bytes(...)`, `.get(&str)`, `.post(&str, &[]u8)`, `.close()`). `Request` (owned) and `RequestRef` (borrowing `&[]u8` body). One-shot `get`, `post`, `request`, `request_monitored_with_ca`. Uses system libcurl, verifies TLS, no auto-redirects. |
-| **`sqlite`** | `capabilities = ["filesystem", "unsafe"]`, `native_libs = ["/usr/lib/libsqlite3.dylib", "libsqlite3.so.0"]` | `@resource(dispose)` `Database` (`open(path, read_only)`, `exec`, `query`, `query_one`, `query_set`/`execute_set -> Result<ResultSet, SqliteError>`, `prepare(&str) -> Result<Statement, SqliteError>`, `begin(&mut self)`/`begin_immediate(&mut self) -> Result<Transaction, SqliteError> from self`, plus zero-copy `*_params(&str, &[]SqlParam)`). `Transaction` (`commit`, `rollback`; auto-rollback on drop). `ResultSet` + borrowing `RowView` (`as_i64`, `as_f64`, `as_str -> Option<&str>`, `as_bytes -> Option<&[]u8>`, `get_text`/`get_blob`, `field_str`/`field_text`/`field_blob`, `value`). `Statement` (`bind_null/i64/f64/str/bytes/value/all/param/params`, `step`, `reset`, `col_i64/f64/text/blob/value`, `exec`, `query_set`). `SqlValue` (owned) and `SqlParam` (borrowed `.Text(&str)` / `.Blob(&[]u8)`). |
-| **`cli`** | none | `App::new(name, version, about)`, `Command::new(name, about)` (fluent `flag`/`count_flag`/`option`/`arg`/`subcommand` taking `&str`), `parse(&app, &args)` / `parse_argv(&app) -> Result<Matches, ParseError>`, `render_help(&app)`. `Matches`: `has_flag`, `flag_count`, `get`, `get_or`, `get_i64`, `positionals()`, `subcommand_name()`, `subcommand(&self) -> Option<&Matches> from self`. |
-| **`log`** | none | `Level` (`.Debug`, `.Info`, `.Warn`, `.Error`), `Format` (`.Text`, `.Json`), `Field` (`str_field`, `int_field`, `float_field`, `bool_field`), `Logger::new(min_level, format)` (`.with_target`, `.with_timestamps`, `.with_field`, `.child`, `.debug/info/warn/error` to any `io.Write`), `BufferWriter`. |
-| **`zlib`** | none | `zlib.decompress(src: &[]u8, max_bytes: i32) -> Result<[]u8, string>`, `zlib.compress(&[]u8) -> []u8`, `zlib.compress_stored(&[]u8) -> []u8`, `zlib.crc32(&[]u8) -> u32`, `zlib.adler32(&[]u8) -> u32`. |
 
 ## CLI commands & flags
 
