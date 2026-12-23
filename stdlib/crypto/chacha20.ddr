@@ -1,6 +1,10 @@
 // Pure-Dunder constant-time RFC 8439 ChaCha20-Poly1305 AEAD.
+// Uses U32x4 / U8x16 SIMD acceleration on native ARM64 (NEON) and x86-64 (SSE),
+// with a portable scalar fallback for Wasm and Xtensa.
 
 import std.bytes as bytes
+import std.crypto.mem as cmem
+import std.simd as simd
 
 @inline
 fn load_le_u32(data: &[]u8, at: i32) -> u32 {
@@ -11,6 +15,14 @@ fn load_le_u32(data: &[]u8, at: i32) -> u32 {
 }
 
 @inline
+fn store_le_u32(out: &mut [u8; 64], at: i32, w: u32) {
+    out[at] = u8(w.bit_and(u32(255)))
+    out[at + 1] = u8(w.shr(8).bit_and(u32(255)))
+    out[at + 2] = u8(w.shr(16).bit_and(u32(255)))
+    out[at + 3] = u8(w.shr(24).bit_and(u32(255)))
+}
+
+@inline
 fn quarter_round(s: &mut [u32; 16], a: i32, b: i32, c: i32, d: i32) {
     s[a] = s[a].wrapping_add(s[b]); s[d] = s[d].bit_xor(s[a]).rotate_left(16)
     s[c] = s[c].wrapping_add(s[d]); s[b] = s[b].bit_xor(s[c]).rotate_left(12)
@@ -18,7 +30,7 @@ fn quarter_round(s: &mut [u32; 16], a: i32, b: i32, c: i32, d: i32) {
     s[c] = s[c].wrapping_add(s[d]); s[b] = s[b].bit_xor(s[c]).rotate_left(7)
 }
 
-fn chacha20_block(key: &[]u8, counter: u32, nonce: &[]u8) -> [u8; 64] {
+fn chacha20_block_scalar(key: &[]u8, counter: u32, nonce: &[]u8) -> [u8; 64] {
     init: [u32; 16] = [
         u32(0x61707865), u32(0x3320646e), u32(0x79622d32), u32(0x6b206574),
         load_le_u32(key, 0), load_le_u32(key, 4), load_le_u32(key, 8), load_le_u32(key, 12),
@@ -38,17 +50,87 @@ fn chacha20_block(key: &[]u8, counter: u32, nonce: &[]u8) -> [u8; 64] {
     }
     mut out: [u8; 64] = [u8(0); 64]
     for i in 0..16 {
-        w := x[i].wrapping_add(init[i])
-        out[i * 4] = u8(w.bit_and(u32(255)))
-        out[i * 4 + 1] = u8(w.shr(8).bit_and(u32(255)))
-        out[i * 4 + 2] = u8(w.shr(16).bit_and(u32(255)))
-        out[i * 4 + 3] = u8(w.shr(24).bit_and(u32(255)))
+        store_le_u32(&mut out, i * 4, x[i].wrapping_add(init[i]))
     }
     out
 }
 
-fn chacha20_xor(key: &[]u8, nonce: &[]u8, start_counter: u32, input: &[]u8) -> []u8 {
-    mut out: []u8 = []
+@inline
+fn rotl_bytes(v: simd.U32x4, mask: simd.U8x16) -> simd.U32x4 {
+    simd.U32x4::from_u8x16(v.to_u8x16().swizzle(mask))
+}
+
+@inline
+fn simd_round(
+    r0: &mut simd.U32x4,
+    r1: &mut simd.U32x4,
+    r2: &mut simd.U32x4,
+    r3: &mut simd.U32x4,
+    rot16: simd.U8x16,
+    rot8: simd.U8x16
+) {
+    r0 = r0.add(r1)
+    r3 = rotl_bytes(r3.bit_xor(r0), rot16)
+    r2 = r2.add(r3)
+    r1 = r1.bit_xor(r2).rotate_left(u32(12))
+    r0 = r0.add(r1)
+    r3 = rotl_bytes(r3.bit_xor(r0), rot8)
+    r2 = r2.add(r3)
+    r1 = r1.bit_xor(r2).rotate_left(u32(7))
+}
+
+fn chacha20_block_simd(key: &[]u8, counter: u32, nonce: &[]u8) -> [u8; 64] {
+    rot16 := simd.U8x16::from_bytes([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
+    rot8 := simd.U8x16::from_bytes([3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14])
+    diag1 := simd.U8x16::from_bytes([4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3])
+    diag2 := simd.U8x16::from_bytes([8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7])
+    diag3 := simd.U8x16::from_bytes([12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+    i0 := simd.U32x4::new(u32(0x61707865), u32(0x3320646e), u32(0x79622d32), u32(0x6b206574))
+    i1 := simd.U32x4::new(load_le_u32(key, 0), load_le_u32(key, 4), load_le_u32(key, 8), load_le_u32(key, 12))
+    i2 := simd.U32x4::new(load_le_u32(key, 16), load_le_u32(key, 20), load_le_u32(key, 24), load_le_u32(key, 28))
+    i3 := simd.U32x4::new(counter, load_le_u32(nonce, 0), load_le_u32(nonce, 4), load_le_u32(nonce, 8))
+
+    mut r0 := i0
+    mut r1 := i1
+    mut r2 := i2
+    mut r3 := i3
+
+    for _ in 0..10 {
+        simd_round(&mut r0, &mut r1, &mut r2, &mut r3, rot16, rot8)
+        r1 = rotl_bytes(r1, diag1)
+        r2 = rotl_bytes(r2, diag2)
+        r3 = rotl_bytes(r3, diag3)
+        simd_round(&mut r0, &mut r1, &mut r2, &mut r3, rot16, rot8)
+        r1 = rotl_bytes(r1, diag3)
+        r2 = rotl_bytes(r2, diag2)
+        r3 = rotl_bytes(r3, diag1)
+    }
+
+    r0 = r0.add(i0)
+    r1 = r1.add(i1)
+    r2 = r2.add(i2)
+    r3 = r3.add(i3)
+
+    mut out: [u8; 64] = [u8(0); 64]
+    for i in 0..4 {
+        store_le_u32(&mut out, i * 4, r0.get(usize(i)))
+        store_le_u32(&mut out, 16 + i * 4, r1.get(usize(i)))
+        store_le_u32(&mut out, 32 + i * 4, r2.get(usize(i)))
+        store_le_u32(&mut out, 48 + i * 4, r3.get(usize(i)))
+    }
+    out
+}
+
+fn chacha20_block(key: &[]u8, counter: u32, nonce: &[]u8) -> [u8; 64] {
+    if target_is("wasm") || target_is("xtensa") {
+        return chacha20_block_scalar(key, counter, nonce)
+    }
+    chacha20_block_simd(key, counter, nonce)
+}
+
+fn chacha20_xor_into(key: &[]u8, nonce: &[]u8, start_counter: u32, input: &[]u8, out: &mut []u8) {
+    out.clear()
     out.reserve(input.len)
     mut ctr := start_counter
     mut pos := 0
@@ -62,7 +144,21 @@ fn chacha20_xor(key: &[]u8, nonce: &[]u8, start_counter: u32, input: &[]u8) -> [
         }
         pos += take
     }
-    out
+}
+
+fn chacha20_xor_in_place_raw(key: &[]u8, nonce: &[]u8, start_counter: u32, buf: &mut []u8, offset: i32, len: i32) {
+    mut ctr := start_counter
+    mut pos := 0
+    while pos < len {
+        ks := chacha20_block(key, ctr, nonce)
+        ctr = ctr.wrapping_add(u32(1))
+        rem := len - pos
+        take := if rem < 64 { rem } else { 64 }
+        for i in 0..take {
+            buf[offset + pos + i] = buf[offset + pos + i].bit_xor(ks[i])
+        }
+        pos += take
+    }
 }
 
 // Constant-time Poly1305 (5 x 26-bit limbs, Donna layout).
@@ -124,15 +220,33 @@ impl Poly1305 {
         self.h0 = nh0; self.h1 = nh1; self.h2 = nh2; self.h3 = nh3; self.h4 = nh4
     }
 
-    fn update_padded(&mut self, data: &[]u8) {
+    fn update_padded_range(&mut self, data: &[]u8, offset: i32, len: i32) {
+        mut pos := 0
+        while pos < len {
+            mut blk: [u8; 16] = [u8(0); 16]
+            rem := len - pos
+            take := if rem < 16 { rem } else { 16 }
+            for i in 0..take { blk[i] = data[offset + pos + i] }
+            self.block(&blk, u64(1).shl(24))
+            pos += 16
+        }
+    }
+
+    fn update_raw(&mut self, data: &[]u8) {
         mut pos := 0
         while pos < data.len {
             mut blk: [u8; 16] = [u8(0); 16]
             rem := data.len - pos
-            take := if rem < 16 { rem } else { 16 }
-            for i in 0..take { blk[i] = data[pos + i] }
-            self.block(&blk, u64(1).shl(24))
-            pos += 16
+            if rem >= 16 {
+                for i in 0..16 { blk[i] = data[pos + i] }
+                self.block(&blk, u64(1).shl(24))
+                pos += 16
+            } else {
+                for i in 0..rem { blk[i] = data[pos + i] }
+                blk[rem] = u8(1)
+                self.block(&blk, u64(0))
+                pos = data.len
+            }
         }
     }
 
@@ -145,14 +259,12 @@ impl Poly1305 {
         h0 += c * u64(5); c = h0.shr(26); h0 = h0.bit_and(u64(0x03ffffff))
         h1 += c
 
-        // Compute h - p = h + 5 - 2^130
         mut g0 := h0 + u64(5); c = g0.shr(26); g0 = g0.bit_and(u64(0x03ffffff))
         mut g1 := h1 + c; c = g1.shr(26); g1 = g1.bit_and(u64(0x03ffffff))
         mut g2 := h2 + c; c = g2.shr(26); g2 = g2.bit_and(u64(0x03ffffff))
         mut g3 := h3 + c; c = g3.shr(26); g3 = g3.bit_and(u64(0x03ffffff))
         g4 := h4.wrapping_add(c).wrapping_sub(u64(1).shl(26))
 
-        // Select g if h >= p (bit 63 of g4 == 0), else h
         mask := g4.shr(63).wrapping_sub(u64(1))
         nmask := mask.bit_not()
         h0 = h0.bit_and(nmask).bit_or(g0.bit_and(mask))
@@ -161,7 +273,6 @@ impl Poly1305 {
         h3 = h3.bit_and(nmask).bit_or(g3.bit_and(mask))
         h4 = h4.bit_and(nmask).bit_or(g4.bit_and(mask))
 
-        // Assemble 4 x 32-bit words and add s = pad
         f0 := h0.bit_or(h1.shl(26)).bit_and(u64(0xffffffff)) + self.pad0
         f1 := h1.shr(6).bit_or(h2.shl(20)).bit_and(u64(0xffffffff)) + self.pad1 + f0.shr(32)
         f2 := h2.shr(12).bit_or(h3.shl(14)).bit_and(u64(0xffffffff)) + self.pad2 + f1.shr(32)
@@ -180,13 +291,13 @@ impl Poly1305 {
     }
 }
 
-fn compute_aead_tag(otk: &[u8; 64], aad: &[]u8, ct: &[]u8) -> [u8; 16] {
+fn compute_aead_tag_range(otk: &[u8; 64], aad: &[]u8, ct: &[]u8, ct_off: i32, ct_len: i32) -> [u8; 16] {
     mut poly := Poly1305::new(otk)
-    poly.update_padded(aad)
-    poly.update_padded(ct)
+    poly.update_padded_range(aad, 0, aad.len)
+    poly.update_padded_range(ct, ct_off, ct_len)
     mut lens: [u8; 16] = [u8(0); 16]
     al := u64(aad.len)
-    cl := u64(ct.len)
+    cl := u64(ct_len)
     for i in 0..8 {
         lens[i] = u8(al.shr(i * 8).bit_and(u64(255)))
         lens[8 + i] = u8(cl.shr(i * 8).bit_and(u64(255)))
@@ -195,21 +306,88 @@ fn compute_aead_tag(otk: &[u8; 64], aad: &[]u8, ct: &[]u8) -> [u8; 16] {
     poly.finish()
 }
 
-fn ct_eq_16(a: &[u8; 16], b: &[]u8) -> bool {
-    if b.len != 16 { return false }
-    mut diff: u32 = u32(0)
-    for i in 0..16 { diff = diff.bit_or(u32(a[i]).bit_xor(u32(b[i]))) }
-    diff == u32(0)
+fn valid_range(buf_len: i32, offset: i32, len: i32) -> bool {
+    offset >= 0 && len >= 0 && offset <= buf_len && len <= buf_len - offset && len <= 16777216
 }
 
-pub fn seal(key: &[]u8, nonce: &[]u8, aad: &[]u8, plaintext: &[]u8) -> Result<([]u8, []u8), string> {
+// ============================================================================
+// Public ChaCha20, Poly1305, and ChaCha20-Poly1305 API
+// ============================================================================
+
+pub fn xor_in_place(key: &[]u8, nonce: &[]u8, start_counter: u32, buf: &mut []u8, offset: i32, len: i32) -> Result<(), string> {
+    if key.len != 32 || nonce.len != 12 || !valid_range(buf.len, offset, len) {
+        return .Err("invalid ChaCha20 inputs")
+    }
+    chacha20_xor_in_place_raw(key, nonce, start_counter, buf, offset, len)
+    .Ok
+}
+
+pub fn poly1305_mac(key_32: &[]u8, data: &[]u8) -> Result<[u8; 16], string> {
+    if key_32.len != 32 {
+        return .Err("Poly1305 key must be 32 bytes")
+    }
+    mut key64: [u8; 64] = [u8(0); 64]
+    for i in 0..32 { key64[i] = key_32[i] }
+    mut poly := Poly1305::new(&key64)
+    poly.update_raw(data)
+    tag := poly.finish()
+    cmem.zeroize_64(&mut key64)
+    .Ok(tag)
+}
+
+pub fn seal_into(key: &[]u8, nonce: &[]u8, aad: &[]u8, plaintext: &[]u8, out: &mut []u8) -> Result<[u8; 16], string> {
     if key.len != 32 || nonce.len != 12 || plaintext.len > 16777216 || aad.len > 1048576 {
         return .Err("invalid ChaCha20-Poly1305 inputs")
     }
     mut otk := chacha20_block(key, u32(0), nonce)
-    ct := chacha20_xor(key, nonce, u32(1), plaintext)
-    tag_arr := compute_aead_tag(&otk, aad, &ct)
-    for i in 0..64 { otk[i] = u8(0) }
+    chacha20_xor_into(key, nonce, u32(1), plaintext, out)
+    tag_arr := compute_aead_tag_range(&otk, aad, out, 0, out.len)
+    cmem.zeroize_64(&mut otk)
+    .Ok(tag_arr)
+}
+
+pub fn open_into(key: &[]u8, nonce: &[]u8, aad: &[]u8, ciphertext: &[]u8, tag: &[]u8, out: &mut []u8) -> Result<(), string> {
+    if key.len != 32 || nonce.len != 12 || tag.len != 16 || ciphertext.len > 16777216 || aad.len > 1048576 {
+        return .Err("invalid ChaCha20-Poly1305 inputs")
+    }
+    mut otk := chacha20_block(key, u32(0), nonce)
+    expected := compute_aead_tag_range(&otk, aad, ciphertext, 0, ciphertext.len)
+    cmem.zeroize_64(&mut otk)
+    if !cmem.ct_eq_16_slice(&expected, tag) {
+        return .Err("ChaCha20-Poly1305 authentication failed")
+    }
+    chacha20_xor_into(key, nonce, u32(1), ciphertext, out)
+    .Ok
+}
+
+pub fn seal_in_place(key: &[]u8, nonce: &[]u8, aad: &[]u8, buf: &mut []u8, offset: i32, len: i32) -> Result<[u8; 16], string> {
+    if key.len != 32 || nonce.len != 12 || aad.len > 1048576 || !valid_range(buf.len, offset, len) {
+        return .Err("invalid ChaCha20-Poly1305 inputs")
+    }
+    mut otk := chacha20_block(key, u32(0), nonce)
+    chacha20_xor_in_place_raw(key, nonce, u32(1), buf, offset, len)
+    tag_arr := compute_aead_tag_range(&otk, aad, buf, offset, len)
+    cmem.zeroize_64(&mut otk)
+    .Ok(tag_arr)
+}
+
+pub fn open_in_place(key: &[]u8, nonce: &[]u8, aad: &[]u8, buf: &mut []u8, offset: i32, len: i32, tag: &[]u8) -> Result<(), string> {
+    if key.len != 32 || nonce.len != 12 || tag.len != 16 || aad.len > 1048576 || !valid_range(buf.len, offset, len) {
+        return .Err("invalid ChaCha20-Poly1305 inputs")
+    }
+    mut otk := chacha20_block(key, u32(0), nonce)
+    expected := compute_aead_tag_range(&otk, aad, buf, offset, len)
+    cmem.zeroize_64(&mut otk)
+    if !cmem.ct_eq_16_slice(&expected, tag) {
+        return .Err("ChaCha20-Poly1305 authentication failed")
+    }
+    chacha20_xor_in_place_raw(key, nonce, u32(1), buf, offset, len)
+    .Ok
+}
+
+pub fn seal(key: &[]u8, nonce: &[]u8, aad: &[]u8, plaintext: &[]u8) -> Result<([]u8, []u8), string> {
+    mut ct: []u8 = []
+    tag_arr := seal_into(key, nonce, aad, plaintext, &mut ct)?
     mut tag: []u8 = []
     tag.reserve(16)
     for i in 0..16 { tag.push(tag_arr[i]) }
@@ -217,16 +395,9 @@ pub fn seal(key: &[]u8, nonce: &[]u8, aad: &[]u8, plaintext: &[]u8) -> Result<([
 }
 
 pub fn open(key: &[]u8, nonce: &[]u8, aad: &[]u8, ciphertext: &[]u8, tag: &[]u8) -> Result<[]u8, string> {
-    if key.len != 32 || nonce.len != 12 || tag.len != 16 || ciphertext.len > 16777216 || aad.len > 1048576 {
-        return .Err("invalid ChaCha20-Poly1305 inputs")
-    }
-    mut otk := chacha20_block(key, u32(0), nonce)
-    expected := compute_aead_tag(&otk, aad, ciphertext)
-    for i in 0..64 { otk[i] = u8(0) }
-    if !ct_eq_16(&expected, tag) {
-        return .Err("ChaCha20-Poly1305 authentication failed")
-    }
-    .Ok(chacha20_xor(key, nonce, u32(1), ciphertext))
+    mut pt: []u8 = []
+    open_into(key, nonce, aad, ciphertext, tag, &mut pt)?
+    .Ok(pt)
 }
 
 fn hex_decode_test(s: string) -> []u8 {
@@ -241,7 +412,22 @@ fn hex_decode_test(s: string) -> []u8 {
     out
 }
 
-@test fn chacha20_poly1305_matches_rfc8439_section_2_8_2() {
+@test fn chacha20_poly1305_matches_rfc8439_and_simd_parity() {
+    // 1. RFC 8439 §2.3.2 block vector + SIMD == scalar parity
+    bk := hex_decode_test("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    bn := hex_decode_test("000000090000004a00000000")
+    s_blk := chacha20_block_scalar(&bk, u32(1), &bn)
+    v_blk := chacha20_block_simd(&bk, u32(1), &bn)
+    assert(cmem.ct_eq_64(&s_blk, &v_blk))
+    assert(bytes.hex_u8(&s_blk[0..16]) == "10f1e7e4d13b5915500fdd1fa32071c4")
+
+    // 2. RFC 8439 §2.5.2 Poly1305 vector
+    pk := hex_decode_test("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    pm := bytes.from_text("Cryptographic Forum Research Group")
+    ptag := poly1305_mac(&pk, &pm).unwrap()
+    assert(bytes.hex_u8(&ptag) == "a8061dc1305136c6c22b8baf0c0127a9")
+
+    // 3. RFC 8439 §2.8.2 AEAD vector
     key := hex_decode_test("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
     nonce := hex_decode_test("070000004041424344454647")
     aad := hex_decode_test("50515253c0c1c2c3c4c5c6c7")
@@ -257,4 +443,26 @@ fn hex_decode_test(s: string) -> []u8 {
     assert(bytes.equal(&opened, &pt))
     mut bad_tag := tag.clone(); bad_tag[0] = bad_tag[0].bit_xor(u8(1))
     assert(open(&key, &nonce, &aad, &ct, &bad_tag).is_err())
+
+    // 4. In-place round-trip & untouched buffer on auth failure
+    mut buf: []u8 = [u8(0x11), u8(0x22), u8(0x33)]
+    bytes.extend(&mut buf, &pt)
+    buf.push(u8(0x44))
+    tag_ip := seal_in_place(&key, &nonce, &aad, &mut buf, 3, pt.len).unwrap()
+    assert(cmem.ct_eq_16_slice(&tag_ip, &tag))
+    assert(bytes.equal(&buf[3..(3 + pt.len)], &ct))
+    snap := buf.clone()
+    assert(open_in_place(&key, &nonce, &aad, &mut buf, 3, pt.len, &bad_tag).is_err())
+    assert(bytes.equal(&buf, &snap))
+    assert(open_in_place(&key, &nonce, &aad, &mut buf, 3, pt.len, &tag_ip).is_ok())
+    assert(bytes.equal(&buf[3..(3 + pt.len)], &pt))
+    assert(buf[0] == u8(0x11) && buf[buf.len - 1] == u8(0x44))
+
+    // 5. Raw ChaCha20 xor_in_place round-trip
+    mut raw := bytes.from_text("stream cipher round-trip")
+    raw_orig := raw.clone()
+    assert(xor_in_place(&key, &nonce, u32(1), &mut raw, 0, raw.len).is_ok())
+    assert(!bytes.equal(&raw, &raw_orig))
+    assert(xor_in_place(&key, &nonce, u32(1), &mut raw, 0, raw.len).is_ok())
+    assert(bytes.equal(&raw, &raw_orig))
 }
