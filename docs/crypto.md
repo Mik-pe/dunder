@@ -71,8 +71,10 @@ generate fresh entropy (`random`, `x25519_keygen`, `ed25519_keygen`,
 ## Authenticated encryption (AEAD)
 
 - `aes128_gcm_{seal,open}` and `aes256_gcm_{seal,open}` implement FIPS 197 +
-  NIST SP 800-38D AES-128-GCM and AES-256-GCM using a constant-time bitsliced
-  AES core (zero lookup tables) and constant-time GHASH. Zero-allocation
+  NIST SP 800-38D AES-128-GCM and AES-256-GCM with runtime-dispatched hardware
+  acceleration (ARMv8-A AES/PMULL via Darwin guarantees or Linux `AT_HWCAP`;
+  x86-64 AES-NI/PCLMULQDQ via `CPUID`) and a constant-time bitsliced AES +
+  constant-time GHASH fallback (zero lookup tables). Zero-allocation
   variants `*_into` and `*_in_place` verify tags before modifying the caller's
   output buffer.
 - `chacha20_poly1305_{seal,open,seal_into,open_into,seal_in_place,open_in_place}`

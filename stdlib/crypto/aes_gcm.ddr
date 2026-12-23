@@ -1,9 +1,11 @@
 // Pure-Dunder constant-time AES-128-GCM and AES-256-GCM (FIPS 197 + NIST SP 800-38D).
-// Uses Boyar-Peralta bitsliced S-box (zero secret-indexed lookup tables) and
-// constant-time GF(2^128) GHASH multiplication.
+// Dispatches to ARMv8-A AES/PMULL or x86-64 AES-NI/PCLMULQDQ when available,
+// with Boyar-Peralta bitsliced S-box and constant-time GF(2^128) GHASH fallbacks.
+capability unsafe
 
 import std.bytes as bytes
 import std.crypto.mem as cmem
+import std.simd as simd
 
 fn gf256_sq_bs(a: &[u32; 8]) -> [u32; 8] {
     a46 := a[4].bit_xor(a[6])
@@ -193,7 +195,46 @@ fn expand_key_256(key: &[]u8) -> [u32; 60] {
     rk
 }
 
-fn aes_encrypt_block(rk: &[]u32, rounds: i32, input: &[u8; 16]) -> [u8; 16] {
+fn rk_to_u8x16(rk: &[]u32, round: i32) -> simd.U8x16 {
+    mut b: [u8; 16] = [u8(0); 16]
+    base := round * 4
+    for c in 0..4 {
+        w := rk[base + c]
+        i := c * 4
+        b[i] = u8(w.shr(24).bit_and(u32(255)))
+        b[i + 1] = u8(w.shr(16).bit_and(u32(255)))
+        b[i + 2] = u8(w.shr(8).bit_and(u32(255)))
+        b[i + 3] = u8(w.bit_and(u32(255)))
+    }
+    simd.U8x16::from_bytes(b)
+}
+
+fn pack_round_keys(rk: &[]u32, rounds: i32) -> [simd.U8x16; 15] {
+    mut rks: [simd.U8x16; 15] = [simd.U8x16::zero(); 15]
+    for r in 0..(rounds + 1) {
+        rks[r] = rk_to_u8x16(rk, r)
+    }
+    rks
+}
+
+fn aes_encrypt_block_hw(rks: &[simd.U8x16; 15], rounds: i32, input: &[u8; 16]) -> [u8; 16] {
+    if target_is("arm64") {
+        mut s := simd.U8x16::from_bytes(input.clone())
+        for r in 0..(rounds - 1) {
+            s = unsafe { s.arm_aese_mc(rks[r]) }
+        }
+        s = unsafe { s.arm_aese(rks[rounds - 1]) }.bit_xor(rks[rounds])
+        return s.to_bytes()
+    }
+    mut s := simd.U8x16::from_bytes(input.clone()).bit_xor(rks[0])
+    for r in 1..rounds {
+        s = unsafe { s.aes_enc(rks[r]) }
+    }
+    s = unsafe { s.aes_enc_last(rks[rounds]) }
+    s.to_bytes()
+}
+
+fn aes_encrypt_block_sw(rk: &[]u32, rounds: i32, input: &[u8; 16]) -> [u8; 16] {
     mut s: [u8; 16] = input.clone()
     add_round_key_slice(&mut s, rk, 0)
     for round in 1..rounds {
@@ -206,6 +247,23 @@ fn aes_encrypt_block(rk: &[]u32, rounds: i32, input: &[u8; 16]) -> [u8; 16] {
     shift_rows(&mut s)
     add_round_key_slice(&mut s, rk, rounds)
     s
+}
+
+fn aes_encrypt_block_with(rk: &[]u32, rks: &[simd.U8x16; 15], use_hw: bool, rounds: i32, input: &[u8; 16]) -> [u8; 16] {
+    if use_hw {
+        return aes_encrypt_block_hw(rks, rounds, input)
+    }
+    aes_encrypt_block_sw(rk, rounds, input)
+}
+
+fn aes_encrypt_block(rk: &[]u32, rounds: i32, input: &[u8; 16]) -> [u8; 16] {
+    if (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_aes() {
+        mut rks := pack_round_keys(rk, rounds)
+        out := aes_encrypt_block_hw(&rks, rounds, input)
+        cmem.zeroize_val(&mut rks)
+        return out
+    }
+    aes_encrypt_block_sw(rk, rounds, input)
 }
 
 fn load_be_u64_arr(b: &[u8; 16], at: i32) -> u64 {
@@ -225,7 +283,7 @@ fn store_be_u64_arr(out: &mut [u8; 16], at: i32, v: u64) {
     }
 }
 
-fn gf128_mul(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> (u64, u64) {
+fn gf128_mul_sw(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> (u64, u64) {
     mut z_hi: u64 = u64(0)
     mut z_lo: u64 = u64(0)
     mut v_hi := y_hi
@@ -253,7 +311,36 @@ fn gf128_mul(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> (u64, u64) {
     (z_hi, z_lo)
 }
 
+fn gf128_mul_clmul(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> (u64, u64) {
+    vx := simd.V128::from_u64x2(x_lo, x_hi)
+    vy := simd.V128::from_u64x2(y_lo, y_hi)
+    p0 := unsafe { vx.clmul_lo(vy) }
+    p3 := unsafe { vx.clmul_hi(vy) }
+    p1 := unsafe { vx.clmul_lh(vy) }.bit_xor(unsafe { vx.clmul_hl(vy) })
+    c0 := p0.lo_u64()
+    c1 := p0.hi_u64().bit_xor(p1.lo_u64())
+    c2 := p3.lo_u64().bit_xor(p1.hi_u64())
+    c3 := p3.hi_u64()
+    h1 := c3.shl(1).bit_or(c2.shr(63))
+    h0 := c2.shl(1).bit_or(c1.shr(63))
+    l1 := c1.shl(1).bit_or(c0.shr(63))
+    l0 := c0.shl(1)
+    rl1 := l1.bit_xor(l0.shl(63)).bit_xor(l0.shl(62)).bit_xor(l0.shl(57))
+    rh0 := h0.bit_xor(l0).bit_xor(l0.shr(1)).bit_xor(l0.shr(2)).bit_xor(l0.shr(7))
+    out_hi := h1.bit_xor(rl1).bit_xor(rl1.shr(1)).bit_xor(rl1.shr(2)).bit_xor(rl1.shr(7))
+    out_lo := rh0.bit_xor(rl1.shl(63)).bit_xor(rl1.shl(62)).bit_xor(rl1.shl(57))
+    (out_hi, out_lo)
+}
+
+fn gf128_mul(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> (u64, u64) {
+    if (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_clmul() {
+        return gf128_mul_clmul(x_hi, x_lo, y_hi, y_lo)
+    }
+    gf128_mul_sw(x_hi, x_lo, y_hi, y_lo)
+}
+
 fn ghash_update_range(x_hi: &mut u64, x_lo: &mut u64, h_hi: u64, h_lo: u64, data: &[]u8, offset: i32, len: i32) {
+    use_clmul := (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_clmul()
     mut pos := 0
     while pos < len {
         mut blk: [u8; 16] = [u8(0); 16]
@@ -262,7 +349,11 @@ fn ghash_update_range(x_hi: &mut u64, x_lo: &mut u64, h_hi: u64, h_lo: u64, data
         for i in 0..take { blk[i] = data[offset + pos + i] }
         b_hi := load_be_u64_arr(&blk, 0)
         b_lo := load_be_u64_arr(&blk, 8)
-        (nhi, nlo) := gf128_mul(x_hi.bit_xor(b_hi), x_lo.bit_xor(b_lo), h_hi, h_lo)
+        (nhi, nlo) := if use_clmul {
+            gf128_mul_clmul(x_hi.bit_xor(b_hi), x_lo.bit_xor(b_lo), h_hi, h_lo)
+        } else {
+            gf128_mul_sw(x_hi.bit_xor(b_hi), x_lo.bit_xor(b_lo), h_hi, h_lo)
+        }
         x_hi = nhi
         x_lo = nlo
         pos += 16
@@ -281,7 +372,7 @@ fn inc32_ctr(ctr: &mut [u8; 16]) {
     ctr[15] = u8(c.bit_and(u32(255)))
 }
 
-fn gcm_compute_tag(rk: &[]u32, rounds: i32, h_hi: u64, h_lo: u64, j0: &[u8; 16], aad: &[]u8, ct: &[]u8, ct_off: i32, ct_len: i32) -> [u8; 16] {
+fn gcm_compute_tag(rk: &[]u32, rks: &[simd.U8x16; 15], use_hw: bool, rounds: i32, h_hi: u64, h_lo: u64, j0: &[u8; 16], aad: &[]u8, ct: &[]u8, ct_off: i32, ct_len: i32) -> [u8; 16] {
     mut x_hi: u64 = u64(0)
     mut x_lo: u64 = u64(0)
     ghash_update_range(&mut x_hi, &mut x_lo, h_hi, h_lo, aad, 0, aad.len)
@@ -289,7 +380,7 @@ fn gcm_compute_tag(rk: &[]u32, rounds: i32, h_hi: u64, h_lo: u64, j0: &[u8; 16],
     aad_bits := u64(aad.len).shl(3)
     ct_bits := u64(ct_len).shl(3)
     (f_hi, f_lo) := gf128_mul(x_hi.bit_xor(aad_bits), x_lo.bit_xor(ct_bits), h_hi, h_lo)
-    s_block := aes_encrypt_block(rk, rounds, j0)
+    s_block := aes_encrypt_block_with(rk, rks, use_hw, rounds, j0)
     s_hi := load_be_u64_arr(&s_block, 0)
     s_lo := load_be_u64_arr(&s_block, 8)
     mut tag: [u8; 16] = [u8(0); 16]
@@ -298,14 +389,14 @@ fn gcm_compute_tag(rk: &[]u32, rounds: i32, h_hi: u64, h_lo: u64, j0: &[u8; 16],
     tag
 }
 
-fn ctr_crypt_into(rk: &[]u32, rounds: i32, j0: &[u8; 16], input: &[]u8, out: &mut []u8) {
+fn ctr_crypt_into(rk: &[]u32, rks: &[simd.U8x16; 15], use_hw: bool, rounds: i32, j0: &[u8; 16], input: &[]u8, out: &mut []u8) {
     out.clear()
     out.reserve(input.len)
     mut ctr: [u8; 16] = j0.clone()
     mut pos := 0
     while pos < input.len {
         inc32_ctr(&mut ctr)
-        ks := aes_encrypt_block(rk, rounds, &ctr)
+        ks := aes_encrypt_block_with(rk, rks, use_hw, rounds, &ctr)
         rem := input.len - pos
         take := if rem < 16 { rem } else { 16 }
         for i in 0..take {
@@ -315,12 +406,12 @@ fn ctr_crypt_into(rk: &[]u32, rounds: i32, j0: &[u8; 16], input: &[]u8, out: &mu
     }
 }
 
-fn ctr_crypt_in_place(rk: &[]u32, rounds: i32, j0: &[u8; 16], buf: &mut []u8, offset: i32, len: i32) {
+fn ctr_crypt_in_place(rk: &[]u32, rks: &[simd.U8x16; 15], use_hw: bool, rounds: i32, j0: &[u8; 16], buf: &mut []u8, offset: i32, len: i32) {
     mut ctr: [u8; 16] = j0.clone()
     mut pos := 0
     while pos < len {
         inc32_ctr(&mut ctr)
-        ks := aes_encrypt_block(rk, rounds, &ctr)
+        ks := aes_encrypt_block_with(rk, rks, use_hw, rounds, &ctr)
         rem := len - pos
         take := if rem < 16 { rem } else { 16 }
         for i in 0..take {
@@ -342,50 +433,66 @@ fn valid_range(buf_len: i32, offset: i32, len: i32) -> bool {
 }
 
 fn gcm_seal_into_rk(rk: &[]u32, rounds: i32, nonce: &[]u8, aad: &[]u8, plaintext: &[]u8, out: &mut []u8) -> [u8; 16] {
+    use_hw := (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_aes()
+    mut rks: [simd.U8x16; 15] = if use_hw { pack_round_keys(rk, rounds) } else { [simd.U8x16::zero(); 15] }
     zero_blk: [u8; 16] = [u8(0); 16]
-    h_blk := aes_encrypt_block(rk, rounds, &zero_blk)
+    h_blk := aes_encrypt_block_with(rk, &rks, use_hw, rounds, &zero_blk)
     h_hi := load_be_u64_arr(&h_blk, 0)
     h_lo := load_be_u64_arr(&h_blk, 8)
     j0 := make_j0(nonce)
-    ctr_crypt_into(rk, rounds, &j0, plaintext, out)
-    gcm_compute_tag(rk, rounds, h_hi, h_lo, &j0, aad, out, 0, out.len)
+    ctr_crypt_into(rk, &rks, use_hw, rounds, &j0, plaintext, out)
+    tag := gcm_compute_tag(rk, &rks, use_hw, rounds, h_hi, h_lo, &j0, aad, out, 0, out.len)
+    if use_hw { cmem.zeroize_val(&mut rks) }
+    tag
 }
 
 fn gcm_open_into_rk(rk: &[]u32, rounds: i32, nonce: &[]u8, aad: &[]u8, ct: &[]u8, tag: &[]u8, out: &mut []u8) -> bool {
+    use_hw := (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_aes()
+    mut rks: [simd.U8x16; 15] = if use_hw { pack_round_keys(rk, rounds) } else { [simd.U8x16::zero(); 15] }
     zero_blk: [u8; 16] = [u8(0); 16]
-    h_blk := aes_encrypt_block(rk, rounds, &zero_blk)
+    h_blk := aes_encrypt_block_with(rk, &rks, use_hw, rounds, &zero_blk)
     h_hi := load_be_u64_arr(&h_blk, 0)
     h_lo := load_be_u64_arr(&h_blk, 8)
     j0 := make_j0(nonce)
-    expected := gcm_compute_tag(rk, rounds, h_hi, h_lo, &j0, aad, ct, 0, ct.len)
+    expected := gcm_compute_tag(rk, &rks, use_hw, rounds, h_hi, h_lo, &j0, aad, ct, 0, ct.len)
     if !cmem.ct_eq_16_slice(&expected, tag) {
+        if use_hw { cmem.zeroize_val(&mut rks) }
         return false
     }
-    ctr_crypt_into(rk, rounds, &j0, ct, out)
+    ctr_crypt_into(rk, &rks, use_hw, rounds, &j0, ct, out)
+    if use_hw { cmem.zeroize_val(&mut rks) }
     true
 }
 
 fn gcm_seal_in_place_rk(rk: &[]u32, rounds: i32, nonce: &[]u8, aad: &[]u8, buf: &mut []u8, offset: i32, len: i32) -> [u8; 16] {
+    use_hw := (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_aes()
+    mut rks: [simd.U8x16; 15] = if use_hw { pack_round_keys(rk, rounds) } else { [simd.U8x16::zero(); 15] }
     zero_blk: [u8; 16] = [u8(0); 16]
-    h_blk := aes_encrypt_block(rk, rounds, &zero_blk)
+    h_blk := aes_encrypt_block_with(rk, &rks, use_hw, rounds, &zero_blk)
     h_hi := load_be_u64_arr(&h_blk, 0)
     h_lo := load_be_u64_arr(&h_blk, 8)
     j0 := make_j0(nonce)
-    ctr_crypt_in_place(rk, rounds, &j0, buf, offset, len)
-    gcm_compute_tag(rk, rounds, h_hi, h_lo, &j0, aad, buf, offset, len)
+    ctr_crypt_in_place(rk, &rks, use_hw, rounds, &j0, buf, offset, len)
+    tag := gcm_compute_tag(rk, &rks, use_hw, rounds, h_hi, h_lo, &j0, aad, buf, offset, len)
+    if use_hw { cmem.zeroize_val(&mut rks) }
+    tag
 }
 
 fn gcm_open_in_place_rk(rk: &[]u32, rounds: i32, nonce: &[]u8, aad: &[]u8, buf: &mut []u8, offset: i32, len: i32, tag: &[]u8) -> bool {
+    use_hw := (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_aes()
+    mut rks: [simd.U8x16; 15] = if use_hw { pack_round_keys(rk, rounds) } else { [simd.U8x16::zero(); 15] }
     zero_blk: [u8; 16] = [u8(0); 16]
-    h_blk := aes_encrypt_block(rk, rounds, &zero_blk)
+    h_blk := aes_encrypt_block_with(rk, &rks, use_hw, rounds, &zero_blk)
     h_hi := load_be_u64_arr(&h_blk, 0)
     h_lo := load_be_u64_arr(&h_blk, 8)
     j0 := make_j0(nonce)
-    expected := gcm_compute_tag(rk, rounds, h_hi, h_lo, &j0, aad, buf, offset, len)
+    expected := gcm_compute_tag(rk, &rks, use_hw, rounds, h_hi, h_lo, &j0, aad, buf, offset, len)
     if !cmem.ct_eq_16_slice(&expected, tag) {
+        if use_hw { cmem.zeroize_val(&mut rks) }
         return false
     }
-    ctr_crypt_in_place(rk, rounds, &j0, buf, offset, len)
+    ctr_crypt_in_place(rk, &rks, use_hw, rounds, &j0, buf, offset, len)
+    if use_hw { cmem.zeroize_val(&mut rks) }
     true
 }
 
@@ -623,4 +730,20 @@ fn hex_decode_test(s: string) -> []u8 {
     assert(open(&k16, &iv_gcm, &aad_gcm, &bad_ct, &t16).is_err())
     mut bad_aad := aad_gcm.clone(); bad_aad[0] = bad_aad[0].bit_xor(u8(1))
     assert(open(&k16, &iv_gcm, &bad_aad, &c16, &t16).is_err())
+
+    // Hardware vs software parity checks when CPU supports AES / CLMUL
+    if (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_aes() {
+        rks128 := pack_round_keys(&fips_rk128, 10)
+        assert(bytes.equal(&aes_encrypt_block_hw(&rks128, 10, &fips_pt), &aes_encrypt_block_sw(&fips_rk128, 10, &fips_pt)))
+        rks256 := pack_round_keys(&fips_rk256, 14)
+        assert(bytes.equal(&aes_encrypt_block_hw(&rks256, 14, &fips_pt), &aes_encrypt_block_sw(&fips_rk256, 14, &fips_pt)))
+    }
+    if (target_is("arm64") || target_is("x86_64")) && simd.cpu_has_clmul() {
+        (sh, sl) := gf128_mul_sw(u64(0x66e94bd4ef8a2c3b), u64(0x884cfa59ca342b2e), u64(0x0388dace60b6a392), u64(0xf328c2b971b2fe78))
+        (hh, hl) := gf128_mul_clmul(u64(0x66e94bd4ef8a2c3b), u64(0x884cfa59ca342b2e), u64(0x0388dace60b6a392), u64(0xf328c2b971b2fe78))
+        assert(sh == hh && sl == hl)
+        (sh2, sl2) := gf128_mul_sw(u64(0xffffffffffffffff), u64(0xffffffffffffffff), u64(0xffffffffffffffff), u64(0xffffffffffffffff))
+        (hh2, hl2) := gf128_mul_clmul(u64(0xffffffffffffffff), u64(0xffffffffffffffff), u64(0xffffffffffffffff), u64(0xffffffffffffffff))
+        assert(sh2 == hh2 && sl2 == hl2)
+    }
 }

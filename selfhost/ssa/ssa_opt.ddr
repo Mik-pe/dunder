@@ -13500,6 +13500,512 @@ fn pass_fixed_array_sroa(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &
     true
 }
 
+fn sroa_is_cand_pod_agg(types: &ht.SealedTypeTable, ty: i32) -> (bool, i32, i32) {
+    if ty < 0 || ty >= types.entries.len { return (false, -1, 0) }
+    te := &types.entries[ty]
+    if te.kind != .Struct && te.kind != .Tuple { return (false, -1, 0) }
+    if ht.has_flag(&types, ty, ht.TF_SIMD128) { return (false, -1, 0) }
+    if te.count < 1 || te.count > 8 || te.size <= 0 { return (false, -1, 0) }
+    f_start := te.inner_a
+    if f_start < 0 || f_start + te.count > types.fields.len { return (false, -1, 0) }
+    for k in 0..te.count {
+        fld := &types.fields[f_start + k]
+        fty := fld.ty
+        if !ssa.is_int_ty(&types, fty) && fty != ht.TY_BOOL { return (false, -1, 0) }
+        if fty < 0 || fty >= types.entries.len { return (false, -1, 0) }
+        fsz := types.entries[fty].size
+        fal := types.entries[fty].align
+        if fsz <= 0 || fal <= 0 || fld.offset < 0 || fld.offset + fsz > te.size {
+            return (false, -1, 0)
+        }
+        for j in 0..k {
+            prev := &types.fields[f_start + j]
+            psz := types.entries[prev.ty].size
+            if !(fld.offset + fsz <= prev.offset || prev.offset + psz <= fld.offset) {
+                return (false, -1, 0)
+            }
+        }
+    }
+    (true, f_start, te.count)
+}
+
+fn sroa_find_field_at(types: &ht.SealedTypeTable, f_start: i32, f_count: i32, off: i64, ty: i32) -> i32 {
+    for k in 0..f_count {
+        fld := &types.fields[f_start + k]
+        if i64(fld.offset) == off && fld.ty == ty { return k }
+    }
+    -1
+}
+
+fn sroa_canon_pod_agg_copies(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    mut any_agg_load := false
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        il0 := f.blocks[bb].inst_len
+        for ii in 0..il0 {
+            ins := &f.insts[f.block_insts[is0 + ii]]
+            if ins.kind == .Load && ins.imm_or_aux_ty == 0 && ins.res >= 0 {
+                (ok_p, _, _) := sroa_is_cand_pod_agg(&types, ins.ty)
+                if ok_p {
+                    any_agg_load = true
+                    break
+                }
+            }
+        }
+        if any_agg_load { break }
+    }
+    if !any_agg_load { return false }
+
+    nv := f.vals.len
+    mut agg_use_cnt: []i32 = []
+    agg_use_cnt.reserve(nv)
+    for _ in 0..nv { agg_use_cnt.push(0) }
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        il0 := f.blocks[bb].inst_len
+        for ii in 0..il0 {
+            ins := &f.insts[f.block_insts[is0 + ii]]
+            ik := ins.kind
+            if ik == .Nop { continue }
+            if ins.op_a >= 0 && ins.op_a < nv { agg_use_cnt[ins.op_a] += 1 }
+            if ins.op_b >= 0 && ins.op_b < nv { agg_use_cnt[ins.op_b] += 1 }
+            if ik == .Select && ins.aux >= 0 && ins.aux < nv { agg_use_cnt[ins.aux] += 1 }
+            if ik == .ClosureMake {
+                as0 := ssa.inst_arg_start(ins)
+                al0 := ssa.inst_arg_len(ins)
+                for ci in 0..al0 {
+                    cv := f.val_args[as0 + ci]
+                    if cv >= 0 && cv < nv { agg_use_cnt[cv] += 1 }
+                }
+            }
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 && tid < f.terms.len {
+            tm := &f.terms[tid]
+            if tm.cond_val >= 0 && tm.cond_val < nv { agg_use_cnt[tm.cond_val] += 1 }
+            if tm.env_val >= 0 && tm.env_val < nv { agg_use_cnt[tm.env_val] += 1 }
+            for ai in 0..tm.arg_len {
+                av := f.val_args[tm.arg_start + ai]
+                if av >= 0 && av < nv { agg_use_cnt[av] += 1 }
+            }
+            for ai in 0..tm.arg2_len {
+                av := f.val_args[tm.arg2_start + ai]
+                if av >= 0 && av < nv { agg_use_cnt[av] += 1 }
+            }
+            if tm.kind == .Switch {
+                for ci in 0..tm.case_len {
+                    as1 := f.switch_arg_starts[tm.case_start + ci]
+                    al1 := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..al1 {
+                        av := f.val_args[as1 + ai]
+                        if av >= 0 && av < nv { agg_use_cnt[av] += 1 }
+                    }
+                }
+            }
+        }
+    }
+
+    mut changed := false
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        il0 := f.blocks[bb].inst_len
+        for p in 0..il0 {
+            ld_iid := f.block_insts[is0 + p]
+            if f.insts[ld_iid].kind != .Load || f.insts[ld_iid].imm_or_aux_ty != 0 { continue }
+            ld_res := f.insts[ld_iid].res
+            if ld_res < 0 || ld_res >= nv || agg_use_cnt[ld_res] != 1 { continue }
+            ld_ty := f.insts[ld_iid].ty
+            ld_addr := f.insts[ld_iid].op_a
+            if ld_addr < 0 || ld_addr >= nv || ld_addr == ld_res { continue }
+            (ok_p, _, _) := sroa_is_cand_pod_agg(&types, ld_ty)
+            if !ok_p { continue }
+            sz := i64(types.entries[ld_ty].size)
+            if sz <= 0 { continue }
+
+            mut q := p + 1
+            while q < il0 {
+                q_iid := f.block_insts[is0 + q]
+                qk := f.insts[q_iid].kind
+                if qk == .Store && f.insts[q_iid].op_b == ld_res &&
+                    f.insts[q_iid].ty == ld_ty && f.insts[q_iid].imm_or_aux_ty == 0 &&
+                    f.insts[q_iid].op_a >= 0 && f.insts[q_iid].op_a < nv {
+                    st_dst := f.insts[q_iid].op_a
+                    f.insts[q_iid].kind = .MemCopy
+                    f.insts[q_iid].res = -1
+                    f.insts[q_iid].ty = ht.TY_UNIT
+                    f.insts[q_iid].op_a = st_dst
+                    f.insts[q_iid].op_b = ld_addr
+                    f.insts[q_iid].aux = 0
+                    f.insts[q_iid].imm_or_aux_ty = sz
+                    sroa_make_nop(&mut f, ld_iid)
+                    changed = true
+                    break
+                }
+                if qk == .Store || qk == .MemCopy || qk == .MemZero || qk == .SetDiscriminant {
+                    break
+                }
+                q += 1
+            }
+        }
+    }
+    changed
+}
+
+fn pass_pod_struct_sroa(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch) -> bool {
+    n_slots := f.slots.len
+    if n_slots == 0 || f.blocks.len == 0 { return false }
+
+    mut has_cand := false
+    for si in 0..n_slots {
+        sl := &f.slots[si]
+        if sl.dead || sl.is_param || sl.is_sret { continue }
+        (ok_p, _, _) := sroa_is_cand_pod_agg(&types, sl.ty)
+        if ok_p && sl.size == types.entries[sl.ty].size {
+            has_cand = true
+            break
+        }
+    }
+    if !has_cand { return false }
+
+    _ := sroa_canon_pod_agg_copies(&types, &mut f)
+
+    mut cand: []bool = []
+    mut slot_fstart: []i32 = []
+    mut slot_fcount: []i32 = []
+    cand.reserve(n_slots)
+    slot_fstart.reserve(n_slots)
+    slot_fcount.reserve(n_slots)
+    for si in 0..n_slots {
+        sl := &f.slots[si]
+        (ok_p, fs, fc) := if !sl.dead && !sl.is_param && !sl.is_sret {
+            sroa_is_cand_pod_agg(&types, sl.ty)
+        } else {
+            (false, -1, 0)
+        }
+        cand.push(ok_p && sl.size == types.entries[sl.ty].size)
+        slot_fstart.push(fs)
+        slot_fcount.push(fc)
+    }
+
+    nv := f.vals.len
+    mut val_slot: []i32 = []
+    mut val_off: []i64 = []
+    val_slot.reserve(nv)
+    val_off.reserve(nv)
+    for _ in 0..nv { val_slot.push(-1); val_off.push(0) }
+
+    mut alias_iids: []i32 = []
+    mut any_sa := false
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        il0 := f.blocks[bb].inst_len
+        for ii in 0..il0 {
+            iid := f.block_insts[is0 + ii]
+            ins := &f.insts[iid]
+            ik := ins.kind
+            if ik == .SlotAddr {
+                si := ins.aux
+                if si >= 0 && si < n_slots && cand[si] && ins.res >= 0 && ins.res < nv {
+                    any_sa = true
+                    val_slot[ins.res] = si
+                    val_off[ins.res] = ins.imm_or_aux_ty
+                }
+            } else if ik == .Copy || ik == .FieldAddr ||
+                (ik == .Cast && (ins.ty == ht.TY_PTR || ssa.is_addr_ty(&types, ins.ty))) {
+                alias_iids.push(iid)
+            }
+        }
+    }
+    if !any_sa { return false }
+
+    if alias_iids.len > 0 {
+        for _ in 0..6 {
+            mut ch := false
+            for ai in 0..alias_iids.len {
+                iid := alias_iids[ai]
+                ins := &f.insts[iid]
+                rv := ins.res
+                oa := ins.op_a
+                if rv < 0 || rv >= nv || oa < 0 || oa >= nv { continue }
+                if val_slot[rv] >= 0 { continue }
+                sl := val_slot[oa]
+                if sl < 0 || !cand[sl] { continue }
+                ik := ins.kind
+                if ik == .Copy || ik == .Cast {
+                    val_slot[rv] = sl
+                    val_off[rv] = val_off[oa]
+                    ch = true
+                } else if ik == .FieldAddr {
+                    val_slot[rv] = sl
+                    val_off[rv] = val_off[oa] + ssa.inst_imm(ins)
+                    ch = true
+                }
+            }
+            if !ch { break }
+        }
+    }
+
+    for bb in 0..f.blocks.len {
+        is0 := f.blocks[bb].inst_start
+        il0 := f.blocks[bb].inst_len
+        for ii in 0..il0 {
+            ins := &f.insts[f.block_insts[is0 + ii]]
+            ik := ins.kind
+            if ik == .Nop { continue }
+            oa := ins.op_a
+            ob := ins.op_b
+            asl := if oa >= 0 && oa < nv { val_slot[oa] } else { -1 }
+            bsl := if ob >= 0 && ob < nv { val_slot[ob] } else { -1 }
+
+            if ik == .Load {
+                if asl >= 0 && cand[asl] {
+                    tot := val_off[oa] + ins.imm_or_aux_ty
+                    if sroa_find_field_at(&types, slot_fstart[asl], slot_fcount[asl], tot, ins.ty) < 0 {
+                        cand[asl] = false
+                    }
+                }
+            } else if ik == .Store {
+                if asl >= 0 && cand[asl] {
+                    tot := val_off[oa] + ins.imm_or_aux_ty
+                    if sroa_find_field_at(&types, slot_fstart[asl], slot_fcount[asl], tot, ins.ty) < 0 {
+                        cand[asl] = false
+                    }
+                }
+                if bsl >= 0 { cand[bsl] = false }
+            } else if ik == .MemZero {
+                if asl >= 0 && cand[asl] {
+                    if val_off[oa] != 0 || ins.imm_or_aux_ty != i64(f.slots[asl].size) {
+                        cand[asl] = false
+                    }
+                }
+            } else if ik == .MemCopy {
+                c_a := if asl >= 0 { cand[asl] } else { false }
+                c_b := if bsl >= 0 { cand[bsl] } else { false }
+                if c_a {
+                    if val_off[oa] != 0 || ins.imm_or_aux_ty != i64(f.slots[asl].size) { cand[asl] = false }
+                }
+                if c_b {
+                    if val_off[ob] != 0 || ins.imm_or_aux_ty != i64(f.slots[bsl].size) { cand[bsl] = false }
+                }
+                if c_a && c_b && f.slots[asl].ty != f.slots[bsl].ty {
+                    cand[asl] = false
+                    cand[bsl] = false
+                }
+            } else if asl >= 0 && (ik == .Copy || ik == .FieldAddr ||
+                (ik == .Cast && (ins.ty == ht.TY_PTR || ssa.is_addr_ty(&types, ins.ty)))) {
+                if ins.res < 0 || ins.res >= nv || val_slot[ins.res] != asl {
+                    cand[asl] = false
+                }
+                if bsl >= 0 { cand[bsl] = false }
+            } else {
+                if asl >= 0 { cand[asl] = false }
+                if bsl >= 0 { cand[bsl] = false }
+                if ik == .Select && ins.aux >= 0 && ins.aux < nv && val_slot[ins.aux] >= 0 {
+                    cand[val_slot[ins.aux]] = false
+                } else if ik == .ClosureMake {
+                    as0 := ssa.inst_arg_start(ins)
+                    al0 := ssa.inst_arg_len(ins)
+                    for ci in 0..al0 {
+                        v := f.val_args[as0 + ci]
+                        if v >= 0 && v < nv && val_slot[v] >= 0 { cand[val_slot[v]] = false }
+                    }
+                }
+            }
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 && tid < f.terms.len {
+            tm := &f.terms[tid]
+            if tm.cond_val >= 0 && tm.cond_val < nv && val_slot[tm.cond_val] >= 0 { cand[val_slot[tm.cond_val]] = false }
+            if tm.env_val >= 0 && tm.env_val < nv && val_slot[tm.env_val] >= 0 { cand[val_slot[tm.env_val]] = false }
+            for ai in 0..tm.arg_len {
+                v := f.val_args[tm.arg_start + ai]
+                if v >= 0 && v < nv && val_slot[v] >= 0 { cand[val_slot[v]] = false }
+            }
+            for ai in 0..tm.arg2_len {
+                v := f.val_args[tm.arg2_start + ai]
+                if v >= 0 && v < nv && val_slot[v] >= 0 { cand[val_slot[v]] = false }
+            }
+            if tm.kind == .Switch {
+                for ci in 0..tm.case_len {
+                    cs0 := f.switch_arg_starts[tm.case_start + ci]
+                    cl0 := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..cl0 {
+                        v := f.val_args[cs0 + ai]
+                        if v >= 0 && v < nv && val_slot[v] >= 0 { cand[val_slot[v]] = false }
+                    }
+                }
+            }
+        }
+    }
+
+    mut any_surv := false
+    mut slot_field_base: []i32 = []
+    slot_field_base.reserve(n_slots)
+    mut field_slots: []i32 = []
+    for si in 0..n_slots {
+        if cand[si] {
+            any_surv = true
+            slot_field_base.push(field_slots.len)
+            fs := slot_fstart[si]
+            fc := slot_fcount[si]
+            for k in 0..fc {
+                fty := types.fields[fs + k].ty
+                fsz := types.entries[fty].size
+                fal := types.entries[fty].align
+                field_slots.push(ssa.add_slot(&mut f, fty, fsz, fal, false, false, false, ""))
+            }
+            f.slots[si].dead = true
+        } else {
+            slot_field_base.push(-1)
+        }
+    }
+    if !any_surv { return false }
+
+    nbb := f.blocks.len
+    for bb in 0..nbb {
+        is0 := f.blocks[bb].inst_start
+        il0 := f.blocks[bb].inst_len
+        mut touches := false
+        for ii in 0..il0 {
+            iid := f.block_insts[is0 + ii]
+            ins := &f.insts[iid]
+            if ins.res >= 0 && ins.res < nv {
+                rsl := val_slot[ins.res]
+                if rsl >= 0 && cand[rsl] { touches = true; break }
+            }
+            if ins.op_a >= 0 && ins.op_a < nv {
+                asl := val_slot[ins.op_a]
+                if asl >= 0 && cand[asl] { touches = true; break }
+            }
+            if ins.op_b >= 0 && ins.op_b < nv {
+                bsl := val_slot[ins.op_b]
+                if bsl >= 0 && cand[bsl] { touches = true; break }
+            }
+        }
+        if !touches { continue }
+
+        mut new_iids: []i32 = []
+        new_iids.reserve(il0 + 16)
+        for ii in 0..il0 {
+            iid := f.block_insts[is0 + ii]
+            ik := f.insts[iid].kind
+            rv := f.insts[iid].res
+            if rv >= 0 && rv < nv && val_slot[rv] >= 0 && cand[val_slot[rv]] {
+                sroa_make_nop(&mut f, iid)
+                continue
+            }
+            oa := f.insts[iid].op_a
+            ob := f.insts[iid].op_b
+            asl0 := if oa >= 0 && oa < nv { val_slot[oa] } else { -1 }
+            bsl0 := if ob >= 0 && ob < nv { val_slot[ob] } else { -1 }
+            asl := if asl0 >= 0 && cand[asl0] { asl0 } else { -1 }
+            bsl := if bsl0 >= 0 && cand[bsl0] { bsl0 } else { -1 }
+            if asl < 0 && bsl < 0 {
+                new_iids.push(iid)
+                continue
+            }
+            sp_s := ssa.inst_span_start(&f, iid)
+            sp_e := ssa.inst_span_end(&f, iid)
+            if (ik == .Load || ik == .Store) && asl >= 0 {
+                tot := val_off[oa] + f.insts[iid].imm_or_aux_ty
+                fidx := sroa_find_field_at(&types, slot_fstart[asl], slot_fcount[asl], tot, f.insts[iid].ty)
+                fslot := field_slots[slot_field_base[asl] + fidx]
+                (sa_iid, sa_v) := sroa_new_inst(&mut f, bb,
+                    ssa.make_inst(.SlotAddr, ht.TY_PTR, -1, -1, -1, fslot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                f.insts[iid].op_a = sa_v
+                f.insts[iid].imm_or_aux_ty = 0
+                f.insts[iid].aux = fslot
+                new_iids.push(sa_iid)
+                new_iids.push(iid)
+            } else if ik == .MemZero && asl >= 0 {
+                fs := slot_fstart[asl]
+                fc := slot_fcount[asl]
+                base_idx := slot_field_base[asl]
+                for k in 0..fc {
+                    fty := types.fields[fs + k].ty
+                    fslot := field_slots[base_idx + k]
+                    (z_iid, z_v) := sroa_new_inst(&mut f, bb,
+                        ssa.make_inst(.ConstInt, fty, -1, -1, -1, 0, -1, 0, -1, 0, 0), sp_s, sp_e)
+                    (sa_iid, sa_v) := sroa_new_inst(&mut f, bb,
+                        ssa.make_inst(.SlotAddr, ht.TY_PTR, -1, -1, -1, fslot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                    (st_iid, _) := sroa_new_inst(&mut f, bb,
+                        ssa.make_inst(.Store, fty, sa_v, z_v, -1, fslot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                    new_iids.push(z_iid)
+                    new_iids.push(sa_iid)
+                    new_iids.push(st_iid)
+                }
+                sroa_make_nop(&mut f, iid)
+            } else if ik == .MemCopy {
+                if asl >= 0 && asl == bsl {
+                    sroa_make_nop(&mut f, iid)
+                    continue
+                }
+                ref_sl := if asl >= 0 { asl } else { bsl }
+                fs := slot_fstart[ref_sl]
+                fc := slot_fcount[ref_sl]
+                mut ext_src_ptr := -1
+                if bsl < 0 {
+                    (c_iid, c_v) := sroa_new_inst(&mut f, bb,
+                        ssa.make_inst(.Cast, ht.TY_PTR, ob, -1, -1, 1, ht.TY_PTR, 0, -1, 0, 0), sp_s, sp_e)
+                    new_iids.push(c_iid)
+                    ext_src_ptr = c_v
+                }
+                mut ext_dst_ptr := -1
+                if asl < 0 {
+                    (c_iid, c_v) := sroa_new_inst(&mut f, bb,
+                        ssa.make_inst(.Cast, ht.TY_PTR, oa, -1, -1, 1, ht.TY_PTR, 0, -1, 0, 0), sp_s, sp_e)
+                    new_iids.push(c_iid)
+                    ext_dst_ptr = c_v
+                }
+                for k in 0..fc {
+                    fty := types.fields[fs + k].ty
+                    foff := i64(types.fields[fs + k].offset)
+                    mut val_k := -1
+                    if bsl >= 0 {
+                        sk_slot := field_slots[slot_field_base[bsl] + k]
+                        (sa_iid, sa_v) := sroa_new_inst(&mut f, bb,
+                            ssa.make_inst(.SlotAddr, ht.TY_PTR, -1, -1, -1, sk_slot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                        (ld_iid, ld_v) := sroa_new_inst(&mut f, bb,
+                            ssa.make_inst(.Load, fty, sa_v, -1, -1, sk_slot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                        new_iids.push(sa_iid)
+                        new_iids.push(ld_iid)
+                        val_k = ld_v
+                    } else {
+                        (ld_iid, ld_v) := sroa_new_inst(&mut f, bb,
+                            ssa.make_inst(.Load, fty, ext_src_ptr, -1, -1, -1, -1, foff, -1, 0, 0), sp_s, sp_e)
+                        new_iids.push(ld_iid)
+                        val_k = ld_v
+                    }
+                    if asl >= 0 {
+                        dk_slot := field_slots[slot_field_base[asl] + k]
+                        (sa_iid, sa_v) := sroa_new_inst(&mut f, bb,
+                            ssa.make_inst(.SlotAddr, ht.TY_PTR, -1, -1, -1, dk_slot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                        (st_iid, _) := sroa_new_inst(&mut f, bb,
+                            ssa.make_inst(.Store, fty, sa_v, val_k, -1, dk_slot, -1, 0, -1, 0, 0), sp_s, sp_e)
+                        new_iids.push(sa_iid)
+                        new_iids.push(st_iid)
+                    } else {
+                        (st_iid, _) := sroa_new_inst(&mut f, bb,
+                            ssa.make_inst(.Store, fty, ext_dst_ptr, val_k, -1, -1, -1, foff, -1, 0, 0), sp_s, sp_e)
+                        new_iids.push(st_iid)
+                    }
+                }
+                sroa_make_nop(&mut f, iid)
+            } else {
+                new_iids.push(iid)
+            }
+        }
+        new_start := f.block_insts.len
+        f.block_insts.reserve(new_start + new_iids.len)
+        for ni in 0..new_iids.len { f.block_insts.push(new_iids[ni]) }
+        f.blocks[bb].inst_start = new_start
+        f.blocks[bb].inst_len = new_iids.len
+    }
+
+    _ := pass_mem2reg_with_scratch_ex(&types, &mut f, &mut msc, false)
+    true
+}
+
 // =========================================================================
 // Unified Pass Manager Entry Points (`optimize_func`, `optimize_program`)
 // =========================================================================
@@ -14894,7 +15400,9 @@ pub fn optimize_func_with_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFun
                     known_live = sc.cfg.last_live_insts
                     if verify_each && !ssa_verify.verify_func(&types, &f, &mut diags) { ok = false }
                 }
-                sroa_changed := pass_fixed_array_sroa(&types, &mut f, &mut sc.msc)
+                sroa_arr_changed := pass_fixed_array_sroa(&types, &mut f, &mut sc.msc)
+                sroa_pod_changed := pass_pod_struct_sroa(&types, &mut f, &mut sc.msc)
+                sroa_changed := sroa_arr_changed || sroa_pod_changed
                 if verify_each && !ssa_verify.verify_func(&types, &f, &mut diags) { ok = false }
                 if sroa_changed {
                     ssa.ensure_preds(&mut f)
@@ -15308,7 +15816,9 @@ fn opt_stage_c_one_in_place(funcs_addr: i64, nf: i32, idx: i32, was_inlined: boo
                         t_sr := if tp { time.monotonic_ns() } else { 0 }
                         i_sr := if tp { pt_live_insts(&f) } else { 0 }
                         b_sr := if tp { i64(f.blocks.len) } else { 0 }
-                        sroa_changed := pass_fixed_array_sroa(&types, &mut f, &mut sc.msc)
+                        sroa_arr_changed := pass_fixed_array_sroa(&types, &mut f, &mut sc.msc)
+                        sroa_pod_changed := pass_pod_struct_sroa(&types, &mut f, &mut sc.msc)
+                        sroa_changed := sroa_arr_changed || sroa_pod_changed
                         if tp { pt_record(&mut sc.pt, PASS_FIXED_ARRAY_SROA, fid, time.monotonic_ns() - t_sr, sroa_changed, pt_live_insts(&f) - i_sr, i64(f.blocks.len) - b_sr) }
                         if sroa_changed {
                             pt_dom_rebuild(&mut f, &mut sc, true)
@@ -15840,7 +16350,9 @@ fn optimize_program_jobs_ex(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgra
                         t_sr := if tp { time.monotonic_ns() } else { 0 }
                         i_sr := if tp { pt_live_insts(&prog.funcs[i]) } else { 0 }
                         b_sr := if tp { i64(prog.funcs[i].blocks.len) } else { 0 }
-                        sroa_changed := pass_fixed_array_sroa(&types, &mut prog.funcs[i], &mut sc_c.msc)
+                        sroa_arr_changed := pass_fixed_array_sroa(&types, &mut prog.funcs[i], &mut sc_c.msc)
+                        sroa_pod_changed := pass_pod_struct_sroa(&types, &mut prog.funcs[i], &mut sc_c.msc)
+                        sroa_changed := sroa_arr_changed || sroa_pod_changed
                         if tp { pt_record(&mut sc_c.pt, PASS_FIXED_ARRAY_SROA, fid, time.monotonic_ns() - t_sr, sroa_changed, pt_live_insts(&prog.funcs[i]) - i_sr, i64(prog.funcs[i].blocks.len) - b_sr) }
                         if verify_each && !ssa_verify.verify_func(&types, &prog.funcs[i], &mut diags) { ok = false }
                         if sroa_changed {
