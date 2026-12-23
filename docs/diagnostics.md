@@ -24,7 +24,7 @@ with any related cause via `note:`), and **how** to fix the problem (`help:` and
    - Classify every diagnostic consistently (`E1xxx` syntax/lexer/encoding, `E2xxx` modules/names/visibility, `E3xxx` types/traits/generics/patterns, `E4xxx` ownership/borrows/resources/regions, `E5xxx` `unsafe`/capabilities/FFI/tasks, `E9xxx` internal IR verification, `W1xxx` warnings).
    - Never emit a generic unclassified error code (such as `E1000`), and minimize follow-on errors after parsing or type lowering (for example, recover `let x = 1` as a local binding after reporting `E1002`).
 5. **Machine-readable parity (`--agent` and `dunder lsp`)**:
-   - `dunder check --agent` and `dunder build --agent` emit NDJSON records with `code`, `path`, `start`, `end`, `message`, plus optional `note_path`, `note_start`, `note_end`, `note`, and `help`.
+   - `dunder check --agent` and `dunder build --agent` emit NDJSON records with `code`, `path`, `start`, `end`, `message`, plus optional 1-based `line`, `col`, `note_path`, `note_start`, `note_end`, `note_line`, `note_col`, `note`, and `help`.
    - `dunder check --agent` excludes `<stdlib/*>` binding records by default to keep output concise; pass `--include-stdlib` to include standard-library bindings, or `--diagnostics-only` to omit all `"kind":"binding"` records and emit only diagnostics and the final status record.
    - `dunder lsp` shares the same analysis pipeline as `dunder check`, includes `note:` and `help:` in diagnostic text, emits LSP `relatedInformation` with a clickable source location for secondary `note:` spans, and uses exact `immutable_binding_note` to offer an automatic `mut` code action only on local bindings where `mut` is valid.
 
@@ -42,7 +42,7 @@ The compiler provides built-in help at three levels:
 - **In-depth error code explanation (`dunder explain`)**:
   - `dunder explain <CODE>` (e.g., `dunder explain E4003` or case-insensitive `dunder explain e4003`) displays an explanation, broken vs. fixed code examples, and resolution advice.
   - `dunder explain --list` lists all diagnostic codes with a short summary.
-  - When printing human-readable errors to `stderr`, the compiler ends with a reference: `For more information about this error, try 'dunder explain <CODE>'.`
+  - When printing human-readable errors to `stderr`, the compiler caps output at 50 errors (`... (+N more errors omitted)`) and ends with `For more information about this error, try 'dunder explain <CODE>'.` (or `For more information about these errors, try 'dunder explain <CODE>' (+K other codes).` when multiple error codes occur).
 
 ## Diagnostic codes
 
@@ -52,7 +52,7 @@ The compiler provides built-in help at three levels:
 | `E1002` | Syntax | Unexpected or missing token, such as `let`/`var`, `func`/`def`, or missing `}`/`else`. |
 | `E1003` | Limits | Expression or type parsing exceeds maximum nesting depth (128). |
 | `E1004` | Declaration placement | Misplaced `capability` declaration, invalid attributes, or `pub impl`. |
-| `E1005` | Control flow | `break`/`continue` outside a loop or jump (`return`/`?`/`break`) inside `defer`. |
+| `E1005` | Control flow | `break`/`continue` outside a loop or jump (`return`/`?`/`break`/`continue`) inside `defer`. |
 | `E1099` | Embedded text & encoding | Embedded text asset (e.g. `@embed_file(...)`) is not valid UTF-8. |
 | `E2001` | Modules & imports | Missing module, file extension in `import`, import cycle, or invalid import path. |
 | `E2002` | Unknown name | Unknown local variable, function, constant, or borrow source. |
@@ -81,6 +81,11 @@ The compiler provides built-in help at three levels:
 | `E9001` | Internal MIR2 verification | Internal invariant failure in `mir_verify` (compiler bug, not a user error). |
 | `E9100` | Internal SSA lowering | Internal pipeline precondition failure in `ssa_lower` (compiler bug). |
 | `E9101` | Internal SSA verification | Internal SSA IR invariant failure in `ssa_verify` (e.g. with `--verify-ssa`; compiler bug). |
-| `W1001` | Warning | Unused local variable. |
+| `W1001` | Warning | Unused local variable, parameter, or pattern/loop binding. |
 | `W1002` | Warning | Unused import name (exempt for `@test`-contributing imports in test mode). |
 | `W1003` | Warning | Unused private top-level function (with `dunder check --unused-functions`). |
+| `W1004` | Warning | Unreachable code after a diverging statement or expression. |
+| `W1005` | Warning | Unused `mut` on a local binding or parameter. |
+| `W1006` | Warning | Discarded `Result`, `Option`, or `@resource` value. |
+| `W1007` | Warning | Reserved: unused module `capability` declaration (not yet emitted to avoid false positives). |
+| `W1008` | Warning | Suspicious operation (self-assignment or non-float self-comparison). |

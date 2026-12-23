@@ -61,7 +61,7 @@ pub fn attach_mono_notes(prog: &hb.HirProgram, fn_id: i32, diags: &mut []diag.Di
     hf := &prog.fns[fn_id]
     if hf.mono_call_mod < 0 || hf.mono_call_mod >= prog.mod_paths.len { return }
     if start_idx >= diags.len { return }
-    mut sig_s := "instantiated at call site; specialized signature: fn("
+    mut sig_s := "specialized signature: fn("
     for pi in 0..hf.param_count {
         if pi > 0 { sig_s += ", " }
         if pi < hf.local_len {
@@ -73,13 +73,209 @@ pub fn attach_mono_notes(prog: &hb.HirProgram, fn_id: i32, diags: &mut []diag.Di
     rname := if hf.ret_ty >= 0 && hf.ret_ty < prog.types.entries.len { ht.type_name(&prog.types, hf.ret_ty) } else { "()" }
     sig_s += ") -> " + rname
     for di in start_idx..diags.len {
+        if diags[di].severity != .Error { continue }
         if diags[di].note_file < 0 {
             diags[di].note_file = hf.mono_call_mod
             diags[di].note_start = hf.mono_call_start
             diags[di].note_end = hf.mono_call_end
             diags[di].note_message = sig_s.clone()
             diags[di].message = diags[di].message + " (instantiated at call site)"
+        } else if diags[di].note_file == diags[di].file && diags[di].file != hf.mono_call_mod {
+            orig_note := diags[di].note_message.clone()
+            diags[di].note_file = hf.mono_call_mod
+            diags[di].note_start = hf.mono_call_start
+            diags[di].note_end = hf.mono_call_end
+            if orig_note.len > 0 {
+                diags[di].note_message = sig_s.clone() + " (" + orig_note + ")"
+            } else {
+                diags[di].note_message = sig_s.clone()
+            }
+            diags[di].message = diags[di].message + " (instantiated at call site)"
+        } else {
+            diags[di].message = diags[di].message + " [in " + hf.name + "]"
+            if diags[di].note_message.len > 0 {
+                diags[di].note_message = diags[di].note_message + "; instantiated in " + hf.name + " (" + sig_s + ")"
+            } else {
+                diags[di].note_message = "instantiated in " + hf.name + " (" + sig_s + ")"
+            }
         }
+    }
+}
+
+fn is_mutating_intrinsic_mc(callee: i32) -> bool {
+    callee == hb.INTRINSIC_MAP_PUT || callee == hb.INTRINSIC_MAP_PUT_NEW ||
+        callee == hb.INTRINSIC_MAP_ENTRY_OR_INSERT || callee == hb.INTRINSIC_MAP_PROBE_SLOT ||
+        callee == hb.INTRINSIC_MAP_INSERT_SLOT || callee == hb.INTRINSIC_MAP_REMOVE ||
+        callee == hb.INTRINSIC_MAP_TAKE || callee == hb.INTRINSIC_MAP_TAKE_AT ||
+        callee == hb.INTRINSIC_MAP_CLEAR || callee == hb.INTRINSIC_MAP_RESERVE ||
+        callee == hb.INTRINSIC_SET_INSERT || callee == mb.INTRINSIC_REPLACE ||
+        callee == mb.INTRINSIC_SWAP
+}
+
+fn is_fnmut_place_mc(types: &ht.SealedTypeTable, body: &mb.MirBody, place_id: i32) -> bool {
+    if place_id < 0 || place_id >= body.places.len { return false }
+    ty := body.places[place_id].ty
+    ty >= 0 && ty < types.entries.len &&
+        types.entries[ty].kind == .ClosureEnv &&
+        ht.has_flag(&types, ty, ht.TF_CLOSURE_MUT)
+}
+
+fn check_unused_mut_warnings(prog: &hb.HirProgram, fn_id: i32, body: &mb.MirBody, init: &mir_init.InitState, diags: &mut []diag.Diagnostic) {
+    if fn_id < 0 || fn_id >= prog.fns.len { return }
+    hf := &prog.fns[fn_id]
+    if hf.mono_call_mod >= 0 { return }
+    n_locs := body.locals.len
+    if n_locs <= 1 { return }
+    mut has_candidate := false
+    for l in 1..n_locs {
+        fl := mb.local_flags(&body, l)
+        if fl.bit_and(mb.LF_USER) != 0 && fl.bit_and(mb.LF_MUT) != 0 &&
+            fl.bit_and(mb.LF_TEMP.bit_or(mb.LF_DROP_FLAG).bit_or(mb.LF_DEFER_FLAG)) == 0 {
+            lname := mb.local_name(&body, l)
+            if lname.len > 0 && lname[0] != 95 {
+                has_candidate = true
+                break
+            }
+        }
+    }
+    if !has_candidate { return }
+
+    // Detect basic blocks that belong to a loop (reachable from a backedge target) conservatively:
+    // if a non-param local is assigned inside a loop block, treat it as mutated to avoid FPs.
+    n_bbs := body.blocks.len
+    mut is_loop_bb: []bool = []
+    is_loop_bb.reserve(n_bbs)
+    for _ in 0..n_bbs { is_loop_bb.push(false) }
+    mut succs: []i32 = []
+    for bb in 0..n_bbs {
+        if bb >= init.reachable.len || !init.reachable[bb] { continue }
+        mb.term_succs(&body, bb, &mut succs)
+        bp := if bb < init.rpo_pos.len { init.rpo_pos[bb] } else { -1 }
+        for si in 0..succs.len {
+            s := succs[si]
+            sp := if s >= 0 && s < init.rpo_pos.len { init.rpo_pos[s] } else { -1 }
+            if sp >= 0 && bp >= 0 && sp <= bp {
+                is_loop_bb[bb] = true
+                is_loop_bb[s] = true
+            }
+        }
+    }
+
+    mut mutated: []bool = []
+    mut assign_cnt: []i32 = []
+    mutated.reserve(n_locs)
+    assign_cnt.reserve(n_locs)
+    for _ in 0..n_locs {
+        mutated.push(false)
+        assign_cnt.push(0)
+    }
+
+    for li in 0..body.loans.len {
+        ln := &body.loans[li]
+        if ln.kind != .Shared && ln.place >= 0 && ln.place < body.places.len {
+            mutated[body.places[ln.place].local] = true
+        }
+    }
+
+    for bb in 0..n_bbs {
+        blk := &body.blocks[bb]
+        in_loop := is_loop_bb[bb]
+        for si in blk.stmt_start..blk.stmt_end {
+            st := &body.stmts[si]
+            if st.kind == .Assign {
+                if st.place >= 0 && st.place < body.places.len {
+                    pl := &body.places[st.place]
+                    if pl.proj_len > 0 {
+                        mutated[pl.local] = true
+                    } else {
+                        assign_cnt[pl.local] += 1
+                        if in_loop { mutated[pl.local] = true }
+                    }
+                }
+                if st.rvalue >= 0 && st.rvalue < body.rvalues.len {
+                    rv := &body.rvalues[st.rvalue]
+                    if rv.kind == .AddrOf && rv.a >= 0 && rv.a < body.places.len {
+                        mutated[body.places[rv.a].local] = true
+                    } else if rv.kind == .Closure {
+                        for oi in 0..rv.op_len {
+                            op_id := body.call_args[rv.op_start + oi]
+                            if op_id >= 0 && op_id < body.ops.len && body.ops[op_id].kind != .Const {
+                                cap_pl := &body.places[body.ops[op_id].id]
+                                cty := cap_pl.ty
+                                if cty >= 0 && cty < prog.types.entries.len {
+                                    ck := prog.types.entries[cty].kind
+                                    if ck == .MutRef || (ck == .ClosureEnv && ht.has_flag(&prog.types, cty, ht.TF_CLOSURE_MUT)) {
+                                        mutated[cap_pl.local] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if st.kind == .SetDiscriminant {
+                if st.place >= 0 && st.place < body.places.len {
+                    mutated[body.places[st.place].local] = true
+                }
+            }
+        }
+        tid := blk.term_id
+        if tid >= 0 && tid < body.terms.len {
+            tm := &body.terms[tid]
+            if tm.kind == .Call {
+                if tm.place_or_op >= 0 && tm.place_or_op < body.places.len {
+                    dpl := &body.places[tm.place_or_op]
+                    if dpl.proj_len > 0 {
+                        mutated[dpl.local] = true
+                    } else {
+                        assign_cnt[dpl.local] += 1
+                        if in_loop { mutated[dpl.local] = true }
+                    }
+                }
+                if tm.call_kind == .Indirect && tm.callee >= 0 && tm.callee < body.ops.len &&
+                    body.ops[tm.callee].kind != .Const && is_fnmut_place_mc(&prog.types, &body, body.ops[tm.callee].id) {
+                    mutated[body.places[body.ops[tm.callee].id].local] = true
+                }
+                if tm.call_kind == .Intrinsic && is_mutating_intrinsic_mc(tm.callee) {
+                    for ai in 0..tm.arg_len {
+                        op_id := body.call_args[tm.arg_start + ai]
+                        if op_id >= 0 && op_id < body.ops.len && body.ops[op_id].kind != .Const {
+                            mutated[body.places[body.ops[op_id].id].local] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for l in 1..n_locs {
+        fl := mb.local_flags(&body, l)
+        if fl.bit_and(mb.LF_USER) == 0 || fl.bit_and(mb.LF_MUT) == 0 { continue }
+        if fl.bit_and(mb.LF_TEMP.bit_or(mb.LF_DROP_FLAG).bit_or(mb.LF_DEFER_FLAG)) != 0 { continue }
+        lname := mb.local_name(&body, l)
+        if lname.len == 0 || lname[0] == 95 { continue }
+        ty := body.locals[l].ty
+        if ty < 0 || ty == ht.TY_ERROR { continue }
+        if mutated[l] { continue }
+        is_param := fl.bit_and(mb.LF_PARAM) != 0
+        if is_param {
+            if assign_cnt[l] > 0 { continue }
+        } else {
+            if assign_cnt[l] != 1 { continue }
+        }
+        ss := mb.local_span_start(&body, l)
+        se := mb.local_span_end(&body, l)
+        if ss < 0 || se < ss { continue }
+        msg := if is_param {
+            "parameter '" + lname + "' does not need 'mut'"
+        } else {
+            "variable '" + lname + "' does not need 'mut'"
+        }
+        help := if is_param {
+            "remove 'mut' from parameter '" + lname + "'"
+        } else {
+            "remove 'mut' from '" + lname + "'"
+        }
+        diags.push(diag.make_warning_help(body.owner_mod, ss, se, .W1005, msg, help))
     }
 }
 
@@ -134,10 +330,15 @@ fn check_steal_worker(move win: CheckStealIn, prog: &hb.HirProgram) -> CheckStea
             }
             mir_init.check_init_into(&prog.types, &body, &mut diags, &mut i_scratch, &mut init)
             if !init.ok { ok = false }
-            if !frozen_std && v1 && !mir_borrowck.check_borrows_with_scratch(&prog.types, &body, &init, &mut diags, &mut b_scratch) {
-                ok = false
+            mut bc_ok := true
+            if !frozen_std && v1 {
+                bc_ok = mir_borrowck.check_borrows_with_scratch(&prog.types, &body, &init, &mut diags, &mut b_scratch)
+                if !bc_ok { ok = false }
             }
             attach_mono_notes(&prog, fn_id, &mut diags, d_start)
+            if !frozen_std && v1 && init.ok && bc_ok {
+                check_unused_mut_warnings(&prog, fn_id, &body, &init, &mut diags)
+            }
             if !win.check_only {
                 mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
             }
@@ -425,10 +626,15 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
             }
             mir_init.check_init_into(&prog.types, &body, &mut diags, &mut i_scratch, &mut init)
             if !init.ok { ok = false }
-            if !frozen_std && v1 && !mir_borrowck.check_borrows_with_scratch(&prog.types, &body, &init, &mut diags, &mut b_scratch) {
-                ok = false
+            mut bc_ok := true
+            if !frozen_std && v1 {
+                bc_ok = mir_borrowck.check_borrows_with_scratch(&prog.types, &body, &init, &mut diags, &mut b_scratch)
+                if !bc_ok { ok = false }
             }
             attach_mono_notes(&prog, fn_id, &mut diags, d_start)
+            if !frozen_std && v1 && init.ok && bc_ok {
+                check_unused_mut_warnings(&prog, fn_id, &body, &init, &mut diags)
+            }
             if !check_only {
                 mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
             }
@@ -600,11 +806,5 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
             }
         }
         return CheckResult { ok: ok, bodies: move bodies, diagnostics: move diags }
-    }
-
-    CheckResult {
-        ok: ok,
-        bodies: move bodies,
-        diagnostics: move diags,
     }
 }
