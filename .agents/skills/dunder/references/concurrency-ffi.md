@@ -51,6 +51,7 @@ When you need independent thread lifetimes outside a lexical `task scope`, use s
 
 - `thread.spawn<T: Sendable, R: Sendable>(entry: fn(move T) -> R, move arg: T) -> Result<JoinHandle<R>, i32>` (and `spawn_with_stack(stack_bytes, entry, move arg)`)
 - `thread.spawn_detached<T: Sendable>(entry: fn(move T), move arg: T) -> Result<(), i32>` (and `spawn_detached_with_stack`)
+- Structured scoped threads (auto-joined on scope exit): `thread.scope(fn(s: &mut Scope) -> R)`, `thread.scope_ref(&shared, fn(s: &mut RefScope<T>) -> R)` (borrows `&T` where `T: Sync + Storable` across threads), `thread.scope_bytes(&data, fn(s: &mut BytesScope) -> R)` (borrows `&[]u8` / `spawn_range` / `run_range`), returning `@resource(dispose) ScopedJoinHandle<R>`
 - `JoinHandle<R>`: `.join(move self) -> Result<R, i32>`, `.detach(move self) -> Result<(), i32>`
 - Utilities: `thread.yield_now()`, `thread.sleep_ms(ms)`, `thread.sleep_us(us)`, `thread.current_id() -> u64`, `thread.available_parallelism() -> usize`
 - Low-level raw threads (`capability unsafe`): `thread.spawn_raw` / `spawn_raw_with_stack` returning `ThreadHandle`.
@@ -70,6 +71,7 @@ m := sync.Mutex<i64>::new(0)
 } // unlocked automatically on scope exit (or call g.unlock())
 ```
 
+- **`Arc<T: Sendable + Sync + Storable>`**: lock-free atomic-refcounted immutable shared ownership (`Arc<T>::new(move v)`, `.clone_handle()`, `.as_ref() -> &T from self`, `.get()`, `.strong_count()`, `.ptr_eq(&other)`, `.get_mut() -> Option<&mut T> from self`, `.try_unwrap(move self) -> Result<T, Self>`).
 - **`Mutex<T>` / `MutexGuard<T>`**: `Mutex<T>::new(move v)`, `.clone_handle()`, `.lock() -> MutexGuard<T> from self`, `.try_lock() -> Option<MutexGuard<T>> from self`; guard methods `.get() -> &T`, `.get_mut() -> &mut T`, `.unlock(move self)`.
 - **`Condvar`** (non-generic struct with generic wait methods): `Condvar::new()`, `.clone_handle()`, `.wait<T>(&mut guard)`, `.wait_timeout_ms<T>(&mut guard, ms) -> bool`, `.notify_one()`, `.notify_all()`.
 - **Channels (`channel<T: Sendable>(cap) -> (Sender<T>, Receiver<T>)`)**:

@@ -453,3 +453,534 @@ fn detached_signal(flag_addr: usize) {
     }
     assert(unsafe { sys.atomic_load_u32(ptr(done_addr)) } == u32(1))
 }
+
+// =========================================================================
+// Structured scoped threads: scope, scope_ref, scope_bytes
+// =========================================================================
+
+struct ScopedJoinEntry {
+    refs: i64,
+    joined: i64,
+    handle: ThreadHandle,
+}
+
+@thread_safe
+unsafe fn scoped_entry_join(entry_raw: ptr) -> Result<(), i32> {
+    if usize(entry_raw) == usize(0) { return .Ok(()) }
+    entry := ffi.from_addr_mut<ScopedJoinEntry>(usize(entry_raw))
+    joined_p := ptr(addr_of_mut((*entry).joined).addr())
+    if sys.atomic_cas_i64(joined_p, 0, 1) == 0 {
+        return match (*entry).handle.join() {
+            .Ok(_) => .Ok(()),
+            .Err(rc) => .Err(rc),
+        }
+    }
+    .Ok(())
+}
+
+@thread_safe
+unsafe fn scoped_entry_release(entry_raw: ptr) {
+    if usize(entry_raw) == usize(0) { return }
+    entry := ffi.from_addr_mut<ScopedJoinEntry>(usize(entry_raw))
+    refs_p := ptr(addr_of_mut((*entry).refs).addr())
+    if sys.atomic_fetch_add_i64(refs_p, -1) == 1 {
+        _ := Box::from_raw(entry)
+    }
+}
+
+@thread_safe
+unsafe fn join_all_entries(entries: &mut []ptr) {
+    mut i := entries.len - 1
+    while i >= 0 {
+        entry_raw := entries[i]
+        _ := scoped_entry_join(entry_raw)
+        scoped_entry_release(entry_raw)
+        i -= 1
+    }
+    entries.clear()
+}
+
+@resource(dispose)
+pub opaque struct ScopedJoinHandle<R> {
+    entry: ptr,
+    slot: ptr,
+    active: bool,
+}
+
+impl ScopedJoinHandle<R> {
+    @thread_safe
+    pub fn join(move self) -> Result<R, i32> {
+        mut h := self
+        if !h.active { return .Err(22) }
+        h.active = false
+        entry_raw := h.entry
+        slot_raw := h.slot
+        h.entry = unsafe { ptr(0) }
+        h.slot = unsafe { ptr(0) }
+        join_res := unsafe { scoped_entry_join(entry_raw) }
+        unsafe { scoped_entry_release(entry_raw) }
+        match join_res {
+            .Ok(_) => {},
+            .Err(rc) => {
+                unsafe {
+                    if usize(slot_raw) != usize(0) {
+                        slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+                        refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+                        if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+                            _ := Box::from_raw(slot)
+                        }
+                    }
+                }
+                return .Err(rc)
+            },
+        }
+        unsafe {
+            slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+            refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+            _ := sys.atomic_fetch_add_i64(refs_ptr, -1)
+            mut state := Box::into_inner(Box::from_raw(slot))
+            match replace(&mut state.result, .None) {
+                .Some(val) => { return .Ok(val) },
+                .None => { return .Err(5) },
+            }
+        }
+        .Err(5)
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        if !self.active { return }
+        self.active = false
+        entry_raw := self.entry
+        slot_raw := self.slot
+        self.entry = unsafe { ptr(0) }
+        self.slot = unsafe { ptr(0) }
+        unsafe {
+            scoped_entry_release(entry_raw)
+            if usize(slot_raw) != usize(0) {
+                slot := ffi.from_addr_mut<SpawnState<R>>(usize(slot_raw))
+                refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+                if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+                    _ := Box::from_raw(slot)
+                }
+            }
+        }
+    }
+}
+
+@thread_safe
+unsafe fn push_scoped_spawn<R: Sendable>(
+    entries: &mut []ptr,
+    stack_bytes: usize,
+    run_fn: fn(ptr),
+    payload: ptr,
+    slot_ptr: *mut SpawnState<R>
+) -> Result<ScopedJoinHandle<R>, i32> {
+    tramp_ptr := Box::into_raw(Box::new(ThreadTrampoline {
+        run: run_fn,
+        payload: payload,
+    }))
+    match spawn_raw_with_stack(thread_trampoline, ptr(tramp_ptr.addr()), stack_bytes) {
+        .Ok(handle) => {
+            entry_ptr := Box::into_raw(Box::new(ScopedJoinEntry {
+                refs: 2,
+                joined: 0,
+                handle: move handle,
+            }))
+            entry_raw := ptr(entry_ptr.addr())
+            entries.push(entry_raw)
+            return .Ok(ScopedJoinHandle<R> {
+                entry: entry_raw,
+                slot: ptr(slot_ptr.addr()),
+                active: true,
+            })
+        },
+        .Err(rc) => {
+            _ := Box::from_raw(tramp_ptr)
+            return .Err(rc)
+        },
+    }
+}
+
+@thread_safe
+unsafe fn push_scoped_run(
+    entries: &mut []ptr,
+    stack_bytes: usize,
+    run_fn: fn(ptr),
+    payload: ptr
+) -> Result<(), i32> {
+    tramp_ptr := Box::into_raw(Box::new(ThreadTrampoline {
+        run: run_fn,
+        payload: payload,
+    }))
+    match spawn_raw_with_stack(thread_trampoline, ptr(tramp_ptr.addr()), stack_bytes) {
+        .Ok(handle) => {
+            entry_ptr := Box::into_raw(Box::new(ScopedJoinEntry {
+                refs: 1,
+                joined: 0,
+                handle: move handle,
+            }))
+            entries.push(ptr(entry_ptr.addr()))
+            return .Ok(())
+        },
+        .Err(rc) => {
+            _ := Box::from_raw(tramp_ptr)
+            return .Err(rc)
+        },
+    }
+}
+
+@resource(dispose)
+pub opaque struct Scope {
+    entries: []ptr,
+}
+
+impl Scope {
+    @thread_safe
+    pub fn spawn_with_stack<T: Sendable, R: Sendable>(&mut self, stack_bytes: usize, entry: fn(move T) -> R, move arg: T) -> Result<ScopedJoinHandle<R>, i32> {
+        unsafe {
+            slot_ptr := Box::into_raw(Box::new(SpawnState<R> { refs: 2, result: .None }))
+            pkt_ptr := Box::into_raw(Box::new(SpawnPacket<T, R> { entry: entry, arg: move arg, slot: slot_ptr }))
+            match push_scoped_spawn<R>(&mut self.entries, stack_bytes, run_spawn_packet<T, R>, ptr(pkt_ptr.addr()), slot_ptr) {
+                .Ok(h) => { return .Ok(move h) },
+                .Err(rc) => {
+                    _ := Box::from_raw(pkt_ptr)
+                    _ := Box::from_raw(slot_ptr)
+                    return .Err(rc)
+                },
+            }
+        }
+        .Err(22)
+    }
+
+    @thread_safe
+    pub fn spawn<T: Sendable, R: Sendable>(&mut self, entry: fn(move T) -> R, move arg: T) -> Result<ScopedJoinHandle<R>, i32> {
+        self.spawn_with_stack(usize(8 * 1024 * 1024), entry, move arg)
+    }
+
+    @thread_safe
+    pub fn run_with_stack<T: Sendable>(&mut self, stack_bytes: usize, entry: fn(move T), move arg: T) -> Result<(), i32> {
+        unsafe {
+            pkt_ptr := Box::into_raw(Box::new(DetachedPacket<T> { entry: entry, arg: move arg }))
+            match push_scoped_run(&mut self.entries, stack_bytes, run_detached_packet<T>, ptr(pkt_ptr.addr())) {
+                .Ok(_) => { return .Ok(()) },
+                .Err(rc) => {
+                    _ := Box::from_raw(pkt_ptr)
+                    return .Err(rc)
+                },
+            }
+        }
+        .Err(22)
+    }
+
+    @thread_safe
+    pub fn run<T: Sendable>(&mut self, entry: fn(move T), move arg: T) -> Result<(), i32> {
+        self.run_with_stack(usize(8 * 1024 * 1024), entry, move arg)
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        unsafe { join_all_entries(&mut self.entries) }
+    }
+}
+
+pub fn scope<R>(body: &mut FnMut(&mut Scope) -> R) -> R {
+    mut s := Scope { entries: [] }
+    body(&mut s)
+}
+
+struct RefSpawnPacket<T, A, R> {
+    shared: *const T,
+    entry: fn(&T, move A) -> R,
+    arg: A,
+    slot: *mut SpawnState<R>,
+}
+
+struct RefRunPacket<T, A> {
+    shared: *const T,
+    entry: fn(&T, move A),
+    arg: A,
+}
+
+@thread_safe
+fn run_ref_spawn_packet<T: Sync + Storable, A: Sendable, R: Sendable>(raw: ptr) {
+    unsafe {
+        pkt := Box::into_inner(Box::from_raw(ffi.from_addr_mut<RefSpawnPacket<T, A, R>>(usize(raw))))
+        f := pkt.entry
+        slot := pkt.slot
+        anchor := 0
+        shared_ref := pkt.shared.as_ref(&anchor).unwrap()
+        res := f(shared_ref, move pkt.arg)
+        (*slot).result = .Some(move res)
+        refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+        if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+            _ := Box::from_raw(slot)
+        }
+    }
+}
+
+@thread_safe
+fn run_ref_run_packet<T: Sync + Storable, A: Sendable>(raw: ptr) {
+    unsafe {
+        pkt := Box::into_inner(Box::from_raw(ffi.from_addr_mut<RefRunPacket<T, A>>(usize(raw))))
+        f := pkt.entry
+        anchor := 0
+        shared_ref := pkt.shared.as_ref(&anchor).unwrap()
+        f(shared_ref, move pkt.arg)
+    }
+}
+
+@resource(dispose)
+pub opaque struct RefScope<T> where T: Sync + Storable {
+    shared: *const T,
+    entries: []ptr,
+}
+
+impl RefScope<T> where T: Sync + Storable {
+    @thread_safe
+    pub fn spawn_with_stack<A: Sendable, R: Sendable>(&mut self, stack_bytes: usize, entry: fn(&T, move A) -> R, move arg: A) -> Result<ScopedJoinHandle<R>, i32> {
+        unsafe {
+            slot_ptr := Box::into_raw(Box::new(SpawnState<R> { refs: 2, result: .None }))
+            pkt_ptr := Box::into_raw(Box::new(RefSpawnPacket<T, A, R> { shared: self.shared, entry: entry, arg: move arg, slot: slot_ptr }))
+            match push_scoped_spawn<R>(&mut self.entries, stack_bytes, run_ref_spawn_packet<T, A, R>, ptr(pkt_ptr.addr()), slot_ptr) {
+                .Ok(h) => { return .Ok(move h) },
+                .Err(rc) => {
+                    _ := Box::from_raw(pkt_ptr)
+                    _ := Box::from_raw(slot_ptr)
+                    return .Err(rc)
+                },
+            }
+        }
+        .Err(22)
+    }
+
+    @thread_safe
+    pub fn spawn<A: Sendable, R: Sendable>(&mut self, entry: fn(&T, move A) -> R, move arg: A) -> Result<ScopedJoinHandle<R>, i32> {
+        self.spawn_with_stack(usize(8 * 1024 * 1024), entry, move arg)
+    }
+
+    @thread_safe
+    pub fn run_with_stack<A: Sendable>(&mut self, stack_bytes: usize, entry: fn(&T, move A), move arg: A) -> Result<(), i32> {
+        unsafe {
+            pkt_ptr := Box::into_raw(Box::new(RefRunPacket<T, A> { shared: self.shared, entry: entry, arg: move arg }))
+            match push_scoped_run(&mut self.entries, stack_bytes, run_ref_run_packet<T, A>, ptr(pkt_ptr.addr())) {
+                .Ok(_) => { return .Ok(()) },
+                .Err(rc) => {
+                    _ := Box::from_raw(pkt_ptr)
+                    return .Err(rc)
+                },
+            }
+        }
+        .Err(22)
+    }
+
+    @thread_safe
+    pub fn run<A: Sendable>(&mut self, entry: fn(&T, move A), move arg: A) -> Result<(), i32> {
+        self.run_with_stack(usize(8 * 1024 * 1024), entry, move arg)
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        unsafe { join_all_entries(&mut self.entries) }
+    }
+}
+
+pub fn scope_ref<T: Sync + Storable, R>(shared: &T, body: &mut FnMut(&mut RefScope<T>) -> R) -> R {
+    mut s := RefScope<T> { shared: unsafe { addr_of(&shared) }, entries: [] }
+    body(&mut s)
+}
+
+struct BytesSpawnPacket<A, R> {
+    data_ptr: ptr,
+    data_len: i32,
+    entry: fn(&[]u8, move A) -> R,
+    arg: A,
+    slot: *mut SpawnState<R>,
+}
+
+struct BytesRunPacket<A> {
+    data_ptr: ptr,
+    data_len: i32,
+    entry: fn(&[]u8, move A),
+    arg: A,
+}
+
+@thread_safe
+fn run_bytes_spawn_packet<A: Sendable, R: Sendable>(raw: ptr) {
+    unsafe {
+        pkt := Box::into_inner(Box::from_raw(ffi.from_addr_mut<BytesSpawnPacket<A, R>>(usize(raw))))
+        f := pkt.entry
+        slot := pkt.slot
+        anchor := 0
+        view := bytes_view(&anchor, pkt.data_ptr, usize(pkt.data_len))
+        res := f(view, move pkt.arg)
+        (*slot).result = .Some(move res)
+        refs_ptr := ptr(addr_of_mut((*slot).refs).addr())
+        if sys.atomic_fetch_add_i64(refs_ptr, -1) == 1 {
+            _ := Box::from_raw(slot)
+        }
+    }
+}
+
+@thread_safe
+fn run_bytes_run_packet<A: Sendable>(raw: ptr) {
+    unsafe {
+        pkt := Box::into_inner(Box::from_raw(ffi.from_addr_mut<BytesRunPacket<A>>(usize(raw))))
+        f := pkt.entry
+        anchor := 0
+        view := bytes_view(&anchor, pkt.data_ptr, usize(pkt.data_len))
+        f(view, move pkt.arg)
+    }
+}
+
+@resource(dispose)
+pub opaque struct BytesScope {
+    data_ptr: ptr,
+    data_len: i32,
+    entries: []ptr,
+}
+
+impl BytesScope {
+    @thread_safe
+    pub fn len(&self) -> i32 { self.data_len }
+
+    @thread_safe
+    pub fn spawn_range_with_stack<A: Sendable, R: Sendable>(&mut self, start: i32, end: i32, stack_bytes: usize, entry: fn(&[]u8, move A) -> R, move arg: A) -> Result<ScopedJoinHandle<R>, i32> {
+        if start < 0 || end < start || end > self.data_len { return .Err(22) }
+        unsafe {
+            sub_ptr := if end > start { ptr(usize(self.data_ptr) + usize(start)) } else { ptr(0) }
+            slot_ptr := Box::into_raw(Box::new(SpawnState<R> { refs: 2, result: .None }))
+            pkt_ptr := Box::into_raw(Box::new(BytesSpawnPacket<A, R> { data_ptr: sub_ptr, data_len: end - start, entry: entry, arg: move arg, slot: slot_ptr }))
+            match push_scoped_spawn<R>(&mut self.entries, stack_bytes, run_bytes_spawn_packet<A, R>, ptr(pkt_ptr.addr()), slot_ptr) {
+                .Ok(h) => { return .Ok(move h) },
+                .Err(rc) => {
+                    _ := Box::from_raw(pkt_ptr)
+                    _ := Box::from_raw(slot_ptr)
+                    return .Err(rc)
+                },
+            }
+        }
+        .Err(22)
+    }
+
+    @thread_safe
+    pub fn spawn_range<A: Sendable, R: Sendable>(&mut self, start: i32, end: i32, entry: fn(&[]u8, move A) -> R, move arg: A) -> Result<ScopedJoinHandle<R>, i32> {
+        self.spawn_range_with_stack(start, end, usize(8 * 1024 * 1024), entry, move arg)
+    }
+
+    @thread_safe
+    pub fn spawn_with_stack<A: Sendable, R: Sendable>(&mut self, stack_bytes: usize, entry: fn(&[]u8, move A) -> R, move arg: A) -> Result<ScopedJoinHandle<R>, i32> {
+        self.spawn_range_with_stack(0, self.data_len, stack_bytes, entry, move arg)
+    }
+
+    @thread_safe
+    pub fn spawn<A: Sendable, R: Sendable>(&mut self, entry: fn(&[]u8, move A) -> R, move arg: A) -> Result<ScopedJoinHandle<R>, i32> {
+        self.spawn_range(0, self.data_len, entry, move arg)
+    }
+
+    @thread_safe
+    pub fn run_range_with_stack<A: Sendable>(&mut self, start: i32, end: i32, stack_bytes: usize, entry: fn(&[]u8, move A), move arg: A) -> Result<(), i32> {
+        if start < 0 || end < start || end > self.data_len { return .Err(22) }
+        unsafe {
+            sub_ptr := if end > start { ptr(usize(self.data_ptr) + usize(start)) } else { ptr(0) }
+            pkt_ptr := Box::into_raw(Box::new(BytesRunPacket<A> { data_ptr: sub_ptr, data_len: end - start, entry: entry, arg: move arg }))
+            match push_scoped_run(&mut self.entries, stack_bytes, run_bytes_run_packet<A>, ptr(pkt_ptr.addr())) {
+                .Ok(_) => { return .Ok(()) },
+                .Err(rc) => {
+                    _ := Box::from_raw(pkt_ptr)
+                    return .Err(rc)
+                },
+            }
+        }
+        .Err(22)
+    }
+
+    @thread_safe
+    pub fn run_range<A: Sendable>(&mut self, start: i32, end: i32, entry: fn(&[]u8, move A), move arg: A) -> Result<(), i32> {
+        self.run_range_with_stack(start, end, usize(8 * 1024 * 1024), entry, move arg)
+    }
+
+    @thread_safe
+    pub fn run<A: Sendable>(&mut self, entry: fn(&[]u8, move A), move arg: A) -> Result<(), i32> {
+        self.run_range(0, self.data_len, entry, move arg)
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        unsafe { join_all_entries(&mut self.entries) }
+    }
+}
+
+pub fn scope_bytes<R>(data: &[]u8, body: &mut FnMut(&mut BytesScope) -> R) -> R {
+    base := if data.len > 0 { unsafe { addr(&data[0]) } } else { unsafe { ptr(0) } }
+    mut s := BytesScope { data_ptr: base, data_len: data.len, entries: [] }
+    body(&mut s)
+}
+
+struct SharedDoc {
+    label: string,
+    nums: []i32,
+}
+
+fn sum_doc_scaled(doc: &SharedDoc, scale: i32) -> i32 {
+    mut acc := doc.label.len
+    for n in &doc.nums { acc += n * scale }
+    acc
+}
+
+fn sum_bytes_biased(view: &[]u8, bias: i32) -> i32 {
+    mut acc := bias
+    for b in view { acc += i32(b) }
+    acc
+}
+
+fn bump_after_sleep(flag_addr: usize) {
+    sleep_us(5000)
+    unsafe { _ := sys.atomic_fetch_add_u32(ptr(flag_addr), u32(1)) }
+}
+
+fn drop_job_returning_i32(flag_addr: usize) -> i32 {
+    sleep_us(5000)
+    unsafe { _ := sys.atomic_fetch_add_u32(ptr(flag_addr), u32(1)) }
+    99
+}
+
+@test fn scoped_threads_and_borrows_join_before_return() {
+    if !target_is("native") { return }
+
+    // 1. scope joins both unjoined run() and dropped ScopedJoinHandle before returning
+    mut flag: u32 = u32(0)
+    flag_addr := unsafe { usize(addr(&mut flag)) }
+    out := scope(fn[flag_addr](s: &mut Scope) -> i32 {
+        assert(s.run(bump_after_sleep, flag_addr).is_ok())
+        if true { _ := s.spawn(drop_job_returning_i32, flag_addr).unwrap() }
+        h := s.spawn(drop_job_returning_i32, flag_addr).unwrap()
+        h.join().unwrap()
+    })
+    assert(out == 99)
+    assert(unsafe { sys.atomic_load_u32(ptr(flag_addr)) } == u32(3))
+
+    // 2. scope_ref borrows a stack struct across concurrent threads with zero cloning
+    doc := SharedDoc { label: "dunder", nums: [1, 2, 3, 4] }
+    ref_sum := scope_ref(&doc, fn(s: &mut RefScope<SharedDoc>) -> i32 {
+        h1 := s.spawn(sum_doc_scaled, 1).unwrap()
+        h2 := s.spawn(sum_doc_scaled, 2).unwrap()
+        h3 := s.spawn(sum_doc_scaled, 3).unwrap()
+        h1.join().unwrap() + h2.join().unwrap() + h3.join().unwrap()
+    })
+    assert(ref_sum == (6 + 10) + (6 + 20) + (6 + 30))
+
+    // 3. scope_bytes borrows a byte buffer and subranges concurrently
+    data: []u8 = [u8(1), u8(2), u8(3), u8(4), u8(5), u8(6)]
+    byte_sum := scope_bytes(&data, fn(s: &mut BytesScope) -> i32 {
+        assert(s.len() == 6)
+        assert(s.spawn_range(-1, 2, sum_bytes_biased, 0).is_err())
+        assert(s.spawn_range(4, 3, sum_bytes_biased, 0).is_err())
+        assert(s.spawn_range(0, 7, sum_bytes_biased, 0).is_err())
+        ha := s.spawn_range(0, 3, sum_bytes_biased, 10).unwrap()
+        hb := s.spawn_range(3, 6, sum_bytes_biased, 20).unwrap()
+        hc := s.spawn(sum_bytes_biased, 0).unwrap()
+        ha.join().unwrap() + hb.join().unwrap() + hc.join().unwrap()
+    })
+    assert(byte_sum == 16 + 35 + 21)
+}

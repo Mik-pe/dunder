@@ -68,7 +68,8 @@ currently acts as an advisory clause (each worker thread allocates its own
 `ThreadArena` on demand instead). For in-memory coordination across threads,
 [`std.sync`](standard.md#modules) provides bounded channels via
 `channel<T>(capacity)` (`Sender<T>`/`Receiver<T>` and `select2`/`select2_cancel`),
-`Mutex<T>` / `@resource(dispose) MutexGuard<T>` and `Condvar`, updatable frozen
+`Mutex<T>` / `@resource(dispose) MutexGuard<T>` and `Condvar`, `Arc<T>`
+(lock-free atomic-refcounted immutable shared ownership), updatable frozen
 snapshots (`Published<T>` and `ReadGuard<T>`), `Semaphore`, `CancelToken`
 (integrated with [`std.signal`](standard.md#modules)), `AtomicI64`,
 `AtomicU32`, `AtomicBool`, and one-time initialization (`Once`, `OnceU64`,
@@ -76,8 +77,10 @@ snapshots (`Published<T>` and `ReadGuard<T>`), `Semaphore`, `CancelToken`
 and `StaticOncePtr`). For standalone OS threads (e.g., custom worker pools,
 long-lived background threads, or FFI callbacks),
 [`std.thread`](standard.md#modules) provides safe `spawn` / `spawn_with_stack`
-(returning `Result<JoinHandle<R>, i32>`) and `spawn_detached` /
-`spawn_detached_with_stack`, alongside low-level `spawn_raw`,
+(returning `Result<JoinHandle<R>, i32>`), `spawn_detached` /
+`spawn_detached_with_stack`, and structured scoped threads (`scope`,
+`scope_ref`, `scope_bytes`, `ScopedJoinHandle<R>`), alongside low-level
+`spawn_raw`,
 `@resource(dispose) ThreadHandle` (`join`/`detach`), `yield_now`, `sleep_ms`,
 `sleep_us`, `current_id`, and `available_parallelism`.
 
