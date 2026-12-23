@@ -1,0 +1,335 @@
+// Cross-platform system CA root certificate loader returning ASN.1 DER certificates.
+// macOS: Security.framework (with /etc/ssl/cert.pem fallback).
+// Linux/Android: static-ELF zero-libc bundle/directory scan + SSL_CERT_FILE/SSL_CERT_DIR via sys.envp().
+// Windows: crypt32.dll ROOT system certificate store.
+capability filesystem, unsafe
+
+import std.bytes as bytes
+import std.crypto.pem as pem
+import std.ffi as ffi
+import std.fs as fs
+import std.path as path
+import std.sha256 as sha256
+import std.text as text
+import std.utf16 as utf16
+import sys
+
+@link(darwin = "c")
+extern "C" {
+    @link_name("dlopen") @thread_safe
+    fn darwin_dlopen(path: *const ffi.c_char, flags: i32) -> ptr
+    @link_name("dlsym") @thread_safe
+    fn darwin_dlsym(handle: ptr, sym: *const ffi.c_char) -> ptr
+    @link_name("dlclose") @thread_safe
+    fn darwin_dlclose(handle: ptr) -> i32
+    @link_name("getenv") @thread_safe
+    fn darwin_getenv(name: *const ffi.c_char) -> ptr
+}
+
+@link(windows = "crypt32")
+extern "system" {
+    @link_name("CertOpenSystemStoreW") @thread_safe
+    fn win_cert_open_system_store(prov: ptr, name: ptr) -> ptr
+    @link_name("CertEnumCertificatesInStore") @thread_safe
+    fn win_cert_enum_certs(store: ptr, prev: ptr) -> ptr
+    @link_name("CertCloseStore") @thread_safe
+    fn win_cert_close_store(store: ptr, flags: u32) -> i32
+}
+
+fn is_valid_der_cert(der: &[]u8) -> bool {
+    der.len >= 4 && der[0] == u8(0x30)
+}
+
+fn dedup_append(certs: &mut [][]u8, seen: &mut Set<string>, move der: []u8) {
+    if !is_valid_der_cert(&der) { return }
+    fp := sha256.hex_bytes(&der)
+    if seen.insert(move fp) {
+        certs.push(move der)
+    }
+}
+
+unsafe fn linux_lookup_env(envp: ptr, key: &str) -> ptr {
+    if usize(envp) == usize(0) || key.len == 0 { return ptr(0) }
+    mut i: usize = 0
+    while i < 4096 {
+        entry := load_ptr(ptr(usize(envp) + i * usize(8)))
+        if usize(entry) == usize(0) { break }
+        mut matched := true
+        for k in 0..key.len {
+            if load_u8(ptr(usize(entry) + usize(k))) != key[k] {
+                matched = false
+                break
+            }
+        }
+        if matched && load_u8(ptr(usize(entry) + usize(key.len))) == b'=' {
+            return ptr(usize(entry) + usize(key.len) + usize(1))
+        }
+        i += 1
+    }
+    ptr(0)
+}
+
+fn posix_env_var(name: &str) -> string {
+    mut out: []u8 = []
+    unsafe {
+        mut p := ptr(0)
+        if target_is("linux") || target_is("android") {
+            p = linux_lookup_env(sys.envp(), name)
+        } else if target_is("darwin") {
+            mut ckey: []u8 = []
+            bytes.append_str(&mut ckey, name)
+            ckey.push(0)
+            p = darwin_getenv(addr(&ckey[0]).cast<ffi.c_char>())
+        } else {
+            return ""
+        }
+        if usize(p) == usize(0) { return "" }
+        mut i: usize = 0
+        while i < 4096 {
+            b := load_u8(ptr(usize(p) + i))
+            if b == 0 { break }
+            out.push(b)
+            i += 1
+        }
+    }
+    bytes.decode(&out).unwrap_or("")
+}
+
+fn has_cert_ext(name: &str) -> bool {
+    lower := text.lower(name.clone())
+    text.ends_with(lower, ".pem") || text.ends_with(lower, ".crt") || text.ends_with(lower, ".cer")
+}
+
+@requires(filesystem)
+pub fn load_pem_file(file_path: &str) -> Result<[][]u8, string> {
+    raw := match sys.read_bytes(file_path.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("cannot read CA file " + file_path.clone() + ": " + e.message()),
+    }
+    content := match bytes.decode(&raw) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("CA file is not valid UTF-8: " + file_path.clone()),
+    }
+    blocks := pem.parse_certs(content)?
+    mut certs: [][]u8 = []
+    mut seen := Set<string>::new()
+    for der in move blocks {
+        dedup_append(&mut certs, &mut seen, move der)
+    }
+    .Ok(certs)
+}
+
+@requires(filesystem)
+pub fn load_pem_dir(dir_path: &str) -> Result<[][]u8, string> {
+    entries := match fs.read_dir(dir_path) {
+        .Ok(list) => list,
+        .Err(e) => return .Err("cannot read CA directory " + dir_path.clone() + ": " + e.message()),
+    }
+    mut certs: [][]u8 = []
+    mut seen := Set<string>::new()
+    for entry in move entries {
+        if !(entry.is_file() || entry.is_symlink()) { continue }
+        if !has_cert_ext(entry.name) { continue }
+        full := path.join(dir_path.clone(), entry.name)
+        match load_pem_file(full) {
+            .Ok(list) => {
+                for der in move list {
+                    dedup_append(&mut certs, &mut seen, move der)
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    .Ok(certs)
+}
+
+fn load_macos_keychain_roots() -> Result<[][]u8, string> {
+    if !target_is("macos") { return .Err("not macOS") }
+    mut certs: [][]u8 = []
+    mut seen := Set<string>::new()
+    unsafe {
+        sec := darwin_dlopen(c"/System/Library/Frameworks/Security.framework/Security".as_ptr(), 1)
+        if usize(sec) == usize(0) { return .Err("cannot load Security.framework") }
+        cf := darwin_dlopen(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(), 1)
+        if usize(cf) == usize(0) {
+            _ := darwin_dlclose(sec)
+            return .Err("cannot load CoreFoundation.framework")
+        }
+        p_copy_anchors := darwin_dlsym(sec, c"SecTrustCopyAnchorCertificates".as_ptr())
+        p_cert_data := darwin_dlsym(sec, c"SecCertificateCopyData".as_ptr())
+        p_arr_count := darwin_dlsym(cf, c"CFArrayGetCount".as_ptr())
+        p_arr_get := darwin_dlsym(cf, c"CFArrayGetValueAtIndex".as_ptr())
+        p_data_len := darwin_dlsym(cf, c"CFDataGetLength".as_ptr())
+        p_data_ptr := darwin_dlsym(cf, c"CFDataGetBytePtr".as_ptr())
+        p_cf_release := darwin_dlsym(cf, c"CFRelease".as_ptr())
+        if usize(p_copy_anchors) == usize(0) || usize(p_cert_data) == usize(0) ||
+            usize(p_arr_count) == usize(0) || usize(p_arr_get) == usize(0) ||
+            usize(p_data_len) == usize(0) || usize(p_data_ptr) == usize(0) ||
+            usize(p_cf_release) == usize(0) {
+            _ := darwin_dlclose(cf)
+            _ := darwin_dlclose(sec)
+            return .Err("missing Security/CoreFoundation symbols")
+        }
+        copy_anchors: extern fn(ptr) -> i32 = ffi_fn(p_copy_anchors)
+        cert_data: extern fn(ptr) -> ptr = ffi_fn(p_cert_data)
+        arr_count: extern fn(ptr) -> i64 = ffi_fn(p_arr_count)
+        arr_get: extern fn(ptr, i64) -> ptr = ffi_fn(p_arr_get)
+        data_len: extern fn(ptr) -> i64 = ffi_fn(p_data_len)
+        data_ptr: extern fn(ptr) -> ptr = ffi_fn(p_data_ptr)
+        cf_release: extern fn(ptr) = ffi_fn(p_cf_release)
+
+        mut arr := ptr(0)
+        status := copy_anchors(addr(&mut arr))
+        if status == 0 && usize(arr) != usize(0) {
+            count := arr_count(arr)
+            mut i: i64 = 0
+            while i < count {
+                cert_ref := arr_get(arr, i)
+                if usize(cert_ref) != usize(0) {
+                    cf_bytes := cert_data(cert_ref)
+                    if usize(cf_bytes) != usize(0) {
+                        n := data_len(cf_bytes)
+                        raw_p := data_ptr(cf_bytes)
+                        if n >= 4 && n <= 1048576 && usize(raw_p) != usize(0) {
+                            mut der := bytes.zeroed(i32(n))
+                            sys.memory_copy(addr(&mut der[0]), raw_p, usize(n))
+                            dedup_append(&mut certs, &mut seen, move der)
+                        }
+                        cf_release(cf_bytes)
+                    }
+                }
+                i += 1
+            }
+            cf_release(arr)
+        }
+        _ := darwin_dlclose(cf)
+        _ := darwin_dlclose(sec)
+    }
+    if certs.len == 0 { return .Err("Security.framework returned no root certificates") }
+    .Ok(certs)
+}
+
+fn load_windows_store_roots() -> Result<[][]u8, string> {
+    if !target_is("windows") { return .Err("not Windows") }
+    mut certs: [][]u8 = []
+    mut seen := Set<string>::new()
+    store_name := utf16.terminated("ROOT")
+    unsafe {
+        store := win_cert_open_system_store(ptr(0), addr(&store_name[0]))
+        if usize(store) == usize(0) {
+            return .Err("cannot open Windows ROOT certificate store")
+        }
+        mut ctx := ptr(0)
+        while true {
+            ctx = win_cert_enum_certs(store, ctx)
+            if usize(ctx) == usize(0) { break }
+            enc_ty := load_u32(ctx)
+            pb := load_ptr(ptr(usize(ctx) + usize(8)))
+            cb := load_u32(ptr(usize(ctx) + usize(16)))
+            if enc_ty.bit_and(u32(1)) != u32(0) && usize(pb) != usize(0) && cb >= u32(4) && cb <= u32(1048576) {
+                mut der := bytes.zeroed(i32(cb))
+                sys.memory_copy(addr(&mut der[0]), pb, usize(cb))
+                dedup_append(&mut certs, &mut seen, move der)
+            }
+        }
+        _ := win_cert_close_store(store, u32(0))
+    }
+    if certs.len == 0 { return .Err("Windows ROOT certificate store is empty") }
+    .Ok(certs)
+}
+
+@requires(filesystem)
+pub fn load_system_roots() -> Result<[][]u8, string> {
+    if target_is("darwin") || target_is("linux") || target_is("android") {
+        env_file := posix_env_var("SSL_CERT_FILE")
+        if env_file.len > 0 {
+            match load_pem_file(env_file) {
+                .Ok(c) => { if c.len > 0 { return .Ok(c) } },
+                .Err(_) => {},
+            }
+        }
+        env_dir := posix_env_var("SSL_CERT_DIR")
+        if env_dir.len > 0 {
+            match load_pem_dir(env_dir) {
+                .Ok(c) => { if c.len > 0 { return .Ok(c) } },
+                .Err(_) => {},
+            }
+        }
+    }
+
+    if target_is("macos") {
+        match load_macos_keychain_roots() {
+            .Ok(c) => { if c.len > 0 { return .Ok(c) } },
+            .Err(_) => {},
+        }
+        match load_pem_file("/etc/ssl/cert.pem") {
+            .Ok(c) => { if c.len > 0 { return .Ok(c) } },
+            .Err(_) => {},
+        }
+    }
+
+    if target_is("ios") || target_is("linux") || target_is("android") {
+        bundles: []string = [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/tls/cacert.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ]
+        for b in &bundles {
+            match load_pem_file(b) {
+                .Ok(c) => { if c.len > 0 { return .Ok(c) } },
+                .Err(_) => {},
+            }
+        }
+        dirs: []string = ["/etc/ssl/certs", "/system/etc/security/cacerts"]
+        for d in &dirs {
+            match load_pem_dir(d) {
+                .Ok(c) => { if c.len > 0 { return .Ok(c) } },
+                .Err(_) => {},
+            }
+        }
+    }
+
+    if target_is("windows") {
+        return load_windows_store_roots()
+    }
+
+    .Err("no system CA root certificates found")
+}
+
+@test
+fn pem_file_and_dir_loading_deduplicates_and_filters() {
+    dir := fs.temp_dir("dunder-ca-roots-").value
+    defer { _ := fs.remove_all(dir) }
+    cert_pem := "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n" +
+        "-----END CERTIFICATE-----\n"
+    bundle_path := path.join(dir, "bundle.pem")
+    assert(sys.write_text(bundle_path, cert_pem + cert_pem).ok)
+    other_path := path.join(dir, "ignore.txt")
+    assert(sys.write_text(other_path, cert_pem).ok)
+    not_der_path := path.join(dir, "bad.crt")
+    assert(sys.write_text(not_der_path, "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n").ok)
+
+    f_certs := load_pem_file(bundle_path).unwrap()
+    assert(f_certs.len == 1 && f_certs[0][0] == u8(0x30))
+    d_certs := load_pem_dir(dir).unwrap()
+    assert(d_certs.len == 1 && d_certs[0][0] == u8(0x30))
+    assert(load_pem_file(path.join(dir, "missing.pem")).is_err())
+    assert(load_pem_dir(path.join(dir, "missing-dir")).is_err())
+}
+
+@test
+fn system_roots_loads_valid_der_on_macos() {
+    if target_is("macos") {
+        roots := load_system_roots().unwrap()
+        assert(roots.len > 10)
+        mut seen := Set<string>::new()
+        for r in &roots {
+            assert(is_valid_der_cert(r))
+            assert(seen.insert(sha256.hex_bytes(r)))
+        }
+    }
+}

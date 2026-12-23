@@ -74,6 +74,15 @@ extern "C" {
     @link_name("__error")
     @thread_safe
     fn darwin_errno_ptr() -> ptr
+    @link_name("mmap")
+    @thread_safe
+    fn darwin_mmap(addr: ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> ptr
+    @link_name("munmap")
+    @thread_safe
+    fn darwin_munmap(addr: ptr, len: usize) -> i32
+    @link_name("madvise")
+    @thread_safe
+    fn darwin_madvise(addr: ptr, len: usize, advice: i32) -> i32
 }
 
 @link(macos = "c")
@@ -516,6 +525,208 @@ impl ReadDir {
         if self.root.len == 0 { return .Err(.InvalidArgument) }
         list_dir_internal(self.root)
     }
+
+    pub fn read_dir(&self) -> Result<[]DirEntry, sys.IoError> {
+        if self.root.len == 0 { return .Err(.InvalidArgument) }
+        read_dir_internal(self.root)
+    }
+}
+
+pub enum MmapAdvice {
+    Normal = 0,
+    Random = 1,
+    Sequential = 2,
+    WillNeed = 3,
+    DontNeed = 4,
+}
+
+fn mmap_advice_code(advice: MmapAdvice) -> i32 {
+    match advice {
+        .Normal => 0,
+        .Random => 1,
+        .Sequential => 2,
+        .WillNeed => 3,
+        .DontNeed => 4,
+    }
+}
+
+@resource(dispose)
+pub opaque struct Mmap {
+    base: ptr,
+    size: usize,
+    win_handle: ptr,
+}
+unsafe impl Sendable for Mmap {}
+unsafe impl Sync for Mmap {}
+
+@thread_safe
+fn os_mmap_fd(fd: i32, size: usize) -> Result<Mmap, sys.IoError> {
+    if size == usize(0) {
+        unsafe { return .Ok(Mmap { base: ptr(0), size: usize(0), win_handle: ptr(0) }) }
+    }
+    if fd < 0 { return .Err(.BadDescriptor) }
+    if target_is("windows") {
+        unsafe {
+            (base, mapping, err) := winfs.map_file_ro(fd, size)
+            if err != 0 { return .Err(sys.IoError::from_code(err)) }
+            return .Ok(Mmap { base: base, size: size, win_handle: mapping })
+        }
+    }
+    if target_is("linux") || target_is("android") {
+        unsafe {
+            // mmap(NULL, size, PROT_READ=1, MAP_PRIVATE=2, fd, 0) = ARM64 syscall 222 (mapped on x86_64)
+            r := sys.linux_syscall(222, 0, u64(size).cast_signed(), 1, 2, i64(fd), 0)
+            if r < 0 && r >= -4095 { return .Err(fs_err_from_errno(i32(-r))) }
+            return .Ok(Mmap { base: ptr(usize(r.cast_unsigned())), size: size, win_handle: ptr(0) })
+        }
+    }
+    if target_is("darwin") {
+        unsafe {
+            p := darwin_mmap(ptr(0), size, 1, 2, fd, 0)
+            failed := usize(0).wrapping_sub(usize(1))
+            if usize(p) == failed { return .Err(fs_err_from_errno(load_i32(c_errno_ptr()))) }
+            return .Ok(Mmap { base: p, size: size, win_handle: ptr(0) })
+        }
+    }
+    .Err(.Unsupported)
+}
+
+impl Mmap {
+    @requires(filesystem)
+    @thread_safe
+    pub fn open(file_path: &str) -> Result<Self, sys.IoError> {
+        fd := os_open_fd(file_path, OpenOptions::read_only())?
+        meta := match os_fstat(fd) {
+            .Ok(m) => m,
+            .Err(e) => { _ := os_close_fd(fd); return .Err(e) },
+        }
+        if meta.is_dir {
+            _ := os_close_fd(fd)
+            return .Err(.IsDirectory)
+        }
+        if !meta.is_file {
+            _ := os_close_fd(fd)
+            return .Err(.InvalidArgument)
+        }
+        res := os_mmap_fd(fd, usize(meta.size))
+        _ := os_close_fd(fd)
+        res
+    }
+
+    @thread_safe
+    pub fn from_file(file: &FileReader) -> Result<Self, sys.IoError> {
+        meta := os_fstat(file.fd())?
+        if meta.is_dir { return .Err(.IsDirectory) }
+        if !meta.is_file { return .Err(.InvalidArgument) }
+        os_mmap_fd(file.fd(), usize(meta.size))
+    }
+
+    pub fn len(&self) -> usize { self.size }
+    pub fn is_empty(&self) -> bool { self.size == usize(0) }
+    pub fn as_ptr(&self) -> *const u8 { self.base.cast<u8>() }
+
+    pub fn byte_at(&self, index: usize) -> u8 {
+        assert(index < self.size)
+        unsafe { load_u8(ptr(usize(self.base) + index)) }
+    }
+
+    pub fn copy_to(&self, src_offset: usize, dst: &mut []u8, dst_offset: i32, count: i32) {
+        assert(count >= 0 && dst_offset >= 0 && dst_offset <= dst.len && count <= dst.len - dst_offset)
+        assert(src_offset <= self.size && usize(count) <= self.size - src_offset)
+        if count == 0 { return }
+        unsafe {
+            sys.memory_copy(addr(&mut dst[dst_offset]), ptr(usize(self.base) + src_offset), usize(count))
+        }
+    }
+
+    pub fn read_range(&self, start: usize, end: usize) -> []u8 {
+        assert(start <= end && end <= self.size)
+        n := end - start
+        if n == usize(0) { return [] }
+        mut out := bytes.zeroed(i32(n))
+        unsafe {
+            sys.memory_copy(addr(&mut out[0]), ptr(usize(self.base) + start), n)
+        }
+        out
+    }
+
+    pub fn to_bytes(&self) -> []u8 {
+        self.read_range(usize(0), self.size)
+    }
+
+    @thread_safe
+    pub fn advise(&self, advice: MmapAdvice) -> Result<(), sys.IoError> {
+        if self.size == usize(0) || usize(self.base) == usize(0) { return .Ok }
+        if target_is("windows") { return .Ok }
+        code := mmap_advice_code(advice)
+        if target_is("linux") || target_is("android") {
+            unsafe {
+                // madvise(addr, len, advice) = ARM64 syscall 233 (mapped on x86_64 -> 28)
+                r := sys.linux_syscall(233, u64(usize(self.base)).cast_signed(), u64(self.size).cast_signed(), i64(code), 0, 0, 0)
+                if r < 0 { return .Err(fs_err_from_errno(i32(-r))) }
+                return .Ok
+            }
+        }
+        if target_is("darwin") {
+            unsafe {
+                if darwin_madvise(self.base, self.size, code) != 0 {
+                    return .Err(fs_err_from_errno(load_i32(c_errno_ptr())))
+                }
+                return .Ok
+            }
+        }
+        .Err(.Unsupported)
+    }
+
+    @thread_safe
+    pub fn close(&mut self) {
+        if usize(self.base) == usize(0) && usize(self.win_handle) == usize(0) {
+            self.size = usize(0)
+            return
+        }
+        b := self.base
+        sz := self.size
+        wh := self.win_handle
+        unsafe {
+            self.base = ptr(0)
+            self.size = usize(0)
+            self.win_handle = ptr(0)
+        }
+        if target_is("windows") {
+            unsafe { winfs.unmap_file_ro(b, wh) }
+        } else if target_is("linux") || target_is("android") {
+            unsafe {
+                // munmap(addr, len) = ARM64 syscall 215 (mapped on x86_64 -> 11)
+                _ := sys.linux_syscall(215, u64(usize(b)).cast_signed(), u64(sz).cast_signed(), 0, 0, 0, 0)
+            }
+        } else if target_is("darwin") {
+            unsafe { _ := darwin_munmap(b, sz) }
+        }
+    }
+
+    @thread_safe
+    fn dispose(&mut self) {
+        self.close()
+    }
+}
+
+pub struct DirEntry {
+    name: string,
+    kind: sys.FileKind,
+}
+
+impl DirEntry {
+    pub fn is_file(&self) -> bool { self.kind == .File }
+    pub fn is_dir(&self) -> bool { self.kind == .Directory }
+    pub fn is_symlink(&self) -> bool { self.kind == .Symlink }
+}
+
+impl Eq for DirEntry {
+    fn eq(&self, other: &Self) -> bool { self.name == other.name && self.kind == other.kind }
+}
+
+impl Ord for DirEntry {
+    fn cmp(&self, other: &Self) -> Ordering { self.name.cmp(&other.name) }
 }
 
 fn c_path(path: &str, out: &mut []u8) -> i32 {
@@ -975,69 +1186,171 @@ fn posix_temp_dir(prefix: string) -> sys.TextResult {
 }
 
 @thread_safe
-fn list_dir_internal(path: string) -> Result<[]string, sys.IoError> {
-    if target_is("windows") {
-        (values, err) := winfs.list(path)
-        if err != 0 { return .Err(sys.IoError::from_code(err)) }
-        mut names := move values
-        array.sort<string>(&mut names)
-        return .Ok(names)
-    } else { return posix_list_dir_internal(path) }
+fn dtype_to_file_kind(d_type: u8, dir_path: &str, name: &str) -> sys.FileKind {
+    if d_type == u8(8) { return .File }
+    if d_type == u8(4) { return .Directory }
+    if d_type == u8(10) { return .Symlink }
+    if d_type == u8(0) {
+        child := path.join(dir_path.clone(), name.clone())
+        match os_stat(child, false) {
+            .Ok(m) => {
+                if m.is_symlink { return .Symlink }
+                if m.is_dir { return .Directory }
+                if m.is_file { return .File }
+                return .Other
+            },
+            .Err(_) => { return .Other },
+        }
+    }
+    .Other
 }
 
 @thread_safe
-fn posix_list_dir_internal(path: string) -> Result<[]string, sys.IoError> {
-    if target_is("darwin") || target_is("linux") || target_is("android") {
-        mut raw: []u8 = []
-        perr := c_path(path, &mut raw)
-        if perr != 0 { return .Err(sys.IoError::from_code(perr)) }
-        mut names: []string = []
+fn linux_read_dir_internal(dir_path: &str) -> Result<[]DirEntry, sys.IoError> {
+    mut raw: []u8 = []
+    perr := c_path(dir_path, &mut raw)
+    if perr != 0 { return .Err(sys.IoError::from_code(perr)) }
+    o_dir := if target_is("arm64") { 16384 } else { 65536 }
+    flags := 524288 + o_dir // O_RDONLY | O_CLOEXEC | O_DIRECTORY
+    mut fd := -1
+    unsafe {
+        rc := sys.linux_syscall(56, -100, u64(usize(addr(&raw[0]))).cast_signed(), i64(flags), 0, 0, 0)
+        if rc < 0 { return .Err(fs_err_from_errno(i32(-rc))) }
+        fd = i32(rc)
+    }
+    defer { _ := os_close_fd(fd) }
+    mut entries: []DirEntry = []
+    mut buf := bytes.zeroed(32768)
+    mut raw_name: []u8 = []
+    while true {
+        mut nread: i64 = 0
         unsafe {
-            is_darwin := target_is("darwin")
-            name_at := if is_darwin { 21 } else { 19 }
-            errno_ptr := c_errno_ptr()
+            // getdents64(fd, buf, 32768) = ARM64 syscall 61 (mapped on x86_64 -> 217)
+            nread = sys.linux_syscall(61, i64(fd), u64(usize(addr(&mut buf[0]))).cast_signed(), 32768, 0, 0, 0)
+        }
+        if nread == 0 { break }
+        if nread < 0 {
+            e := i32(-nread)
+            if e == 4 { continue }
+            return .Err(fs_err_from_errno(e))
+        }
+        mut off := 0
+        limit := i32(nread)
+        while off < limit {
+            if off + 19 > limit { break }
+            rec_len := bytes.u16_le(&buf, off + 16)
+            if rec_len < 19 || off + rec_len > limit { break }
+            d_type := buf[off + 18]
+            raw_name.clear()
+            for p in (off + 19)..(off + rec_len) {
+                b := buf[p]
+                if b == 0 { break }
+                raw_name.push(b)
+            }
+            dec := match bytes.decode(&raw_name) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.InvalidUtf8),
+            }
+            if dec != "" && dec != "." && dec != ".." {
+                kind := dtype_to_file_kind(d_type, dir_path, dec)
+                entries.push(DirEntry { name: move dec, kind: kind })
+            }
+            off += rec_len
+        }
+    }
+    array.sort<DirEntry>(&mut entries)
+    .Ok(entries)
+}
 
-            dir := c_opendir(addr(&raw[0]))
-            if usize(dir) == 0 {
-                err := portable_errno(load_i32(errno_ptr), is_darwin)
-                return .Err(sys.IoError::from_code(err))
+@thread_safe
+fn darwin_read_dir_internal(dir_path: &str) -> Result<[]DirEntry, sys.IoError> {
+    mut raw: []u8 = []
+    perr := c_path(dir_path, &mut raw)
+    if perr != 0 { return .Err(sys.IoError::from_code(perr)) }
+    mut entries: []DirEntry = []
+    unsafe {
+        errno_ptr := c_errno_ptr()
+        dir := c_opendir(addr(&raw[0]))
+        if usize(dir) == 0 {
+            return .Err(sys.IoError::from_code(portable_errno(load_i32(errno_ptr), true)))
+        }
+        mut raw_name: []u8 = []
+        mut read_err := 0
+        while true {
+            store_i32(errno_ptr, 0)
+            entry := c_readdir(dir)
+            if usize(entry) == 0 {
+                e := load_i32(errno_ptr)
+                if e != 0 { read_err = portable_errno(e, true) }
+                break
             }
-            mut raw_name: []u8 = []
-            mut read_err := 0
-            while true {
-                store_i32(errno_ptr, 0)
-                entry := c_readdir(dir)
-                if usize(entry) == 0 {
-                    e := load_i32(errno_ptr)
-                    if e != 0 { read_err = portable_errno(e, is_darwin) }
-                    break
-                }
-                rec_len := i32(load_u16(ptr(usize(entry) + 16)))
-                raw_name.clear()
-                for off in name_at..rec_len {
-                    b := load_u8(ptr(usize(entry) + usize(off)))
-                    if b == 0 { break }
-                    raw_name.push(b)
-                }
-                dec := match bytes.decode(&raw_name) {
-                    .Ok(value) => value,
-                    .Err(_) => { read_err = 92; break },
-                }
-                if dec != "" && dec != "." && dec != ".." {
-                    names.push(move dec)
-                }
+            rec_len := i32(load_u16(ptr(usize(entry) + 16)))
+            d_type := load_u8(ptr(usize(entry) + 20))
+            raw_name.clear()
+            for off in 21..rec_len {
+                b := load_u8(ptr(usize(entry) + usize(off)))
+                if b == 0 { break }
+                raw_name.push(b)
             }
-            closed := c_closedir(dir)
-            if read_err != 0 { return .Err(sys.IoError::from_code(read_err)) }
-            if closed != 0 {
-                return .Err(sys.IoError::from_code(portable_errno(load_i32(errno_ptr), is_darwin)))
+            dec := match bytes.decode(&raw_name) {
+                .Ok(value) => value,
+                .Err(_) => { read_err = 92; break },
+            }
+            if dec != "" && dec != "." && dec != ".." {
+                kind := dtype_to_file_kind(d_type, dir_path, dec)
+                entries.push(DirEntry { name: move dec, kind: kind })
             }
         }
-        array.sort<string>(&mut names)
-        return .Ok(names)
+        closed := c_closedir(dir)
+        if read_err != 0 { return .Err(sys.IoError::from_code(read_err)) }
+        if closed != 0 {
+            return .Err(sys.IoError::from_code(portable_errno(load_i32(errno_ptr), true)))
+        }
+    }
+    array.sort<DirEntry>(&mut entries)
+    .Ok(entries)
+}
+
+@thread_safe
+fn read_dir_internal(dir_path: &str) -> Result<[]DirEntry, sys.IoError> {
+    if target_is("windows") {
+        (names, kinds, err) := winfs.list_entries(dir_path.clone())
+        if err != 0 { return .Err(sys.IoError::from_code(err)) }
+        mut entries: []DirEntry = []
+        entries.reserve(names.len)
+        for i in 0..names.len {
+            k: sys.FileKind = if kinds[i] == 1 { .File }
+                else if kinds[i] == 2 { .Directory }
+                else if kinds[i] == 3 { .Symlink }
+                else { .Other }
+            entries.push(DirEntry { name: names[i].clone(), kind: k })
+        }
+        array.sort<DirEntry>(&mut entries)
+        return .Ok(entries)
+    }
+    if target_is("linux") || target_is("android") {
+        return linux_read_dir_internal(dir_path)
+    }
+    if target_is("darwin") {
+        return darwin_read_dir_internal(dir_path)
     }
     .Err(.Unsupported)
 }
+
+@thread_safe
+fn list_dir_internal(dir_path: string) -> Result<[]string, sys.IoError> {
+    entries := read_dir_internal(dir_path)?
+    mut names: []string = []
+    names.reserve(entries.len)
+    for e in move entries {
+        names.push(move e.name)
+    }
+    .Ok(names)
+}
+
+@requires(filesystem)
+@thread_safe
+pub fn read_dir(dir_path: &str) -> Result<[]DirEntry, sys.IoError> { read_dir_internal(dir_path) }
 
 @requires(filesystem)
 pub fn list_dir(path: string) -> Result<[]string, sys.IoError> { list_dir_internal(path) }
