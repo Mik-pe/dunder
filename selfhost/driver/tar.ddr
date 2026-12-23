@@ -8,6 +8,8 @@ import std.bytes as bytes
 import std.process as std_proc
 import std.text as text
 import std.array as array
+import ...stdlib.compress.flate as flate
+import ...stdlib.hash.crc32 as crc32
 
 // Deterministic USTAR archives with strict, security-validating decoding, plus
 // gzip/tar.gz helpers for packaging and installing source packages.
@@ -22,7 +24,6 @@ const MAX_FILES: i32 = 65536
 const MODE_REGULAR: i32 = 0x1a4 // 0o644
 const MODE_EXECUTABLE: i32 = 0x1ed // 0o755
 const EXEC_BITS: i32 = 0x49 // 0o111
-const GZIP_TIMEOUT_MS: i64 = 120000
 
 const TYPE_REGULAR: u8 = 48 // '0'
 const TYPE_HARDLINK: u8 = 49 // '1'
@@ -351,43 +352,120 @@ pub fn decode_tar(raw: &[]u8, max_total_bytes: i64, max_files: i32) -> Result<[]
     .Ok(out)
 }
 
-fn gzip_program(platform: i32) -> string {
-    // macOS ships gzip in /usr/bin; elsewhere rely on PATH lookup.
-    if platform == 0 && sys.metadata("/usr/bin/gzip").is_file { return "/usr/bin/gzip" }
-    "gzip"
+// Pure-Dunder RFC 1952 gzip wrapper over `stdlib/compress/flate.ddr` and
+// `stdlib/hash/crc32.ddr` (relative imports preserve Stage 0 compatibility
+// with the frozen bootstrap seed, whose bundled stdlib predates std.compress).
+fn gz_read_u16_le(data: &[]u8, off: i32) -> i32 {
+    i32(u32(data[off]).bit_or(u32(data[off + 1]).shl(8)))
 }
 
-fn run_gzip(move args: []string, input: &[]u8, max_output_bytes: i64, platform: i32) -> Result<std_proc.Output, string> {
-    program := gzip_program(platform)
-    mut cmd := std_proc.Command::new(program.clone(), move args)
-    cmd.set_stdin(input.clone())
-    cmd.max_output_bytes = max_output_bytes
-    cmd.timeout_ms = GZIP_TIMEOUT_MS
-    out := cmd.exec()
-    if out.succeeded() { return .Ok(out) }
-    if out.error == 27 { return .Err("gzip output exceeds " + max_output_bytes.str() + " bytes") }
-    if out.timed_out { return .Err("gzip timed out") }
-    if !out.ok { return .Err("cannot run " + program + ": " + sys.error_message(out.error)) }
-    mut detail := text.trim(out.stderr_text())
-    if detail == "" { detail = "gzip exited with status " + out.code.str() }
-    .Err("gzip failed: " + detail)
+fn gz_read_u32_le(data: &[]u8, off: i32) -> u32 {
+    u32(data[off])
+        .bit_or(u32(data[off + 1]).shl(8))
+        .bit_or(u32(data[off + 2]).shl(16))
+        .bit_or(u32(data[off + 3]).shl(24))
 }
 
-// Compresses `raw` with `gzip -cn` (no file name or timestamp, so output is reproducible).
-pub fn gzip_compress(raw: &[]u8, platform: i32) -> Result<[]u8, string> {
-    match run_gzip(["-cn"], raw, MAX_ARCHIVE_BYTES, platform) {
-        .Ok(out) => .Ok(out.stdout),
-        .Err(err) => .Err(err),
+fn gz_push_u32_le(out: &mut []u8, v: u32) {
+    out.push(u8(v.bit_and(u32(0xFF))))
+    out.push(u8(v.shr(8).bit_and(u32(0xFF))))
+    out.push(u8(v.shr(16).bit_and(u32(0xFF))))
+    out.push(u8(v.shr(24).bit_and(u32(0xFF))))
+}
+
+// Compresses `raw` as a reproducible RFC 1952 gzip stream (no file name or timestamp).
+pub fn gzip_compress(raw: &[]u8, _platform: i32) -> Result<[]u8, string> {
+    mut out: []u8 = [
+        u8(0x1F), u8(0x8B), u8(8), u8(0),
+        u8(0), u8(0), u8(0), u8(0),
+        u8(0), u8(255),
+    ]
+    match flate.compress_level_into(raw, 6, &mut out) {
+        .Ok(_) => {},
+        .Err(err) => return .Err("gzip failed: " + err),
     }
+    gz_push_u32_le(&mut out, crc32.crc32(raw))
+    gz_push_u32_le(&mut out, u32(i64(raw.len).bit_and(i64(0xFFFFFFFF))))
+    if i64(out.len) > MAX_ARCHIVE_BYTES {
+        return .Err("gzip output exceeds " + MAX_ARCHIVE_BYTES.str() + " bytes")
+    }
+    .Ok(out)
 }
 
-// Expands `gz` with `gzip -dc`, failing when the output would exceed `max_bytes` or the stream is corrupt.
-pub fn gzip_decompress(gz: &[]u8, max_bytes: i64, platform: i32) -> Result<[]u8, string> {
+// Expands `gz` (single- or multi-member RFC 1952 gzip), failing when output would
+// exceed `max_bytes` or the stream is corrupt.
+pub fn gzip_decompress(gz: &[]u8, max_bytes: i64, _platform: i32) -> Result<[]u8, string> {
     if max_bytes <= 0 { return .Err("invalid decompression limit") }
-    match run_gzip(["-dc"], gz, max_bytes, platform) {
-        .Ok(out) => .Ok(out.stdout),
-        .Err(err) => .Err(err),
+    if gz.len < 18 { return .Err("gzip failed: stream truncated") }
+    mut out: []u8 = []
+    mut pos := 0
+    while pos < gz.len {
+        member_start := pos
+        if pos + 18 > gz.len { return .Err("gzip failed: stream truncated") }
+        if gz[pos] != u8(0x1F) || gz[pos + 1] != u8(0x8B) {
+            return .Err("gzip failed: invalid gzip magic bytes")
+        }
+        if gz[pos + 2] != u8(8) {
+            return .Err("gzip failed: unsupported compression method")
+        }
+        flg := gz[pos + 3]
+        if flg.bit_and(u8(0xE0)) != u8(0) {
+            return .Err("gzip failed: invalid reserved flag bits")
+        }
+        pos += 10
+        trailer_limit := gz.len - 8
+        if flg.bit_and(u8(0x04)) != u8(0) {
+            if pos + 2 > trailer_limit { return .Err("gzip failed: truncated FEXTRA length") }
+            xlen := gz_read_u16_le(gz, pos)
+            pos += 2
+            if pos + xlen > trailer_limit { return .Err("gzip failed: truncated FEXTRA data") }
+            pos += xlen
+        }
+        if flg.bit_and(u8(0x08)) != u8(0) {
+            mut found := false
+            while pos < trailer_limit {
+                b := gz[pos]; pos += 1
+                if b == u8(0) { found = true; break }
+            }
+            if !found { return .Err("gzip failed: unterminated FNAME") }
+        }
+        if flg.bit_and(u8(0x10)) != u8(0) {
+            mut found := false
+            while pos < trailer_limit {
+                b := gz[pos]; pos += 1
+                if b == u8(0) { found = true; break }
+            }
+            if !found { return .Err("gzip failed: unterminated FCOMMENT") }
+        }
+        if flg.bit_and(u8(0x02)) != u8(0) {
+            if pos + 2 > trailer_limit { return .Err("gzip failed: truncated FHCRC") }
+            expected_hcrc := u32(gz_read_u16_le(gz, pos))
+            actual_hcrc := crc32.range(gz, member_start, pos).bit_and(u32(0xFFFF))
+            if actual_hcrc != expected_hcrc { return .Err("gzip failed: header CRC-16 mismatch") }
+            pos += 2
+        }
+        if pos >= trailer_limit { return .Err("gzip failed: missing deflate payload") }
+        member_out_start := out.len
+        rem_cap := max_bytes - i64(member_out_start)
+        end_pos := match flate.decompress_range_into(gz, pos, trailer_limit, &mut out, rem_cap) {
+            .Ok(p) => p,
+            .Err(err) => {
+                if text.contains(err, "max_bytes") {
+                    return .Err("gzip output exceeds " + max_bytes.str() + " bytes")
+                }
+                return .Err("gzip failed: " + err)
+            },
+        }
+        if end_pos + 8 > gz.len { return .Err("gzip failed: truncated trailer") }
+        expected_crc := gz_read_u32_le(gz, end_pos)
+        expected_size := gz_read_u32_le(gz, end_pos + 4)
+        actual_crc := crc32.range(&out, member_out_start, out.len)
+        if actual_crc != expected_crc { return .Err("gzip failed: CRC-32 mismatch") }
+        actual_size := u32(i64(out.len - member_out_start).bit_and(i64(0xFFFFFFFF)))
+        if actual_size != expected_size { return .Err("gzip failed: ISIZE mismatch") }
+        pos = end_pos + 8
     }
+    .Ok(out)
 }
 
 // Writes `data` to `name` through a sibling temporary file so readers never see a partial file.
@@ -1028,6 +1106,44 @@ fn run_tar(move args: []string) -> std_proc.Output {
                 assert(saw_toml && saw_hello)
             },
             .Err(message) => { print("cannot decode the system ustar archive: " + message); assert(false) },
+        }
+    }
+}
+
+@test fn system_gzip_reads_our_streams_and_we_read_theirs() {
+    platform := if target_is("macos") { 0 } else { 1 }
+    program := if platform == 0 && sys.metadata("/usr/bin/gzip").is_file { "/usr/bin/gzip" } else { "gzip" }
+    mut sample := bytes.zeroed(100000)
+    for i in 0..100000 { sample[i] = u8((i * 11 + i / 97) % 251) }
+    ours := gzip_compress(&sample, platform).unwrap()
+
+    mut dec_cmd := std_proc.Command::new(program.clone(), ["-dc"])
+    dec_cmd.set_stdin(ours)
+    dec_cmd.max_output_bytes = 200000
+    dec_cmd.timeout_ms = 60000
+    dec_out := dec_cmd.exec()
+    if dec_out.ok {
+        assert(dec_out.succeeded(), dec_out.stderr_text())
+        assert(bytes.equal(&dec_out.stdout, &sample))
+
+        // Compress with system gzip (including FNAME header via temp file) and decode with ours.
+        tmp := temp_dir_name("dunder-gzip-interop-")
+        defer { _ := fs.remove_all(tmp.clone()) }
+        src_path := paths.join(tmp.clone(), "sample.bin")
+        assert(sys.write_u8(src_path.clone(), &sample).ok)
+        mut enc_cmd := std_proc.Command::new(program.clone(), ["-c", src_path])
+        enc_cmd.max_output_bytes = 200000
+        enc_cmd.timeout_ms = 60000
+        enc_out := enc_cmd.exec()
+        if enc_out.ok {
+            assert(enc_out.succeeded(), enc_out.stderr_text())
+            assert(bytes.equal(&gzip_decompress(&enc_out.stdout, 200000, platform).unwrap(), &sample))
+            // Also verify multi-member gzip created by concatenating two system gzip streams.
+            mut multi := enc_out.stdout.clone()
+            bytes.extend(&mut multi, &enc_out.stdout)
+            mut doubled := sample.clone()
+            bytes.extend(&mut doubled, &sample)
+            assert(bytes.equal(&gzip_decompress(&multi, 300000, platform).unwrap(), &doubled))
         }
     }
 }
