@@ -1,0 +1,2087 @@
+// SSA Optimizer — Shared Utilities & Pass 1: SROA / Mem2Reg (`selfhost/ssa/ssa_opt_mem2reg.ddr`).
+
+capability unsafe
+
+import sys
+import ..target as targets
+import ..hir.hir_types as ht
+import ..hir.hir_body as hb
+import ssa_ir as ssa
+
+// =========================================================================
+// Shared SSA Rewriting & Compaction Utilities
+// =========================================================================
+
+@inline(always)
+pub fn resolve_rep(rep: &[]i32, v_in: i32) -> i32 {
+    if v_in < 0 || v_in >= rep.len { return v_in }
+    mut v := v_in
+    mut steps := 0
+    while v >= 0 && v < rep.len && rep[v] >= 0 && rep[v] != v && steps < 64 {
+        v = rep[v]
+        steps += 1
+    }
+    v
+}
+
+pub fn rewrite_inst_uses(f: &mut ssa.SsaFunc, iid: i32, rep: &[]i32) {
+    rlen := rep.len
+    oa := f.insts[iid].op_a
+    if oa >= 0 && oa < rlen && rep[oa] >= 0 { f.insts[iid].op_a = resolve_rep(&rep, oa) }
+    ob := f.insts[iid].op_b
+    if ob >= 0 && ob < rlen && rep[ob] >= 0 { f.insts[iid].op_b = resolve_rep(&rep, ob) }
+    ik := f.insts[iid].kind
+    if ik == .Select {
+        oc := f.insts[iid].aux
+        if oc >= 0 && oc < rlen && rep[oc] >= 0 { f.insts[iid].aux = resolve_rep(&rep, oc) }
+    } else if ik == .ClosureMake {
+        as0 := ssa.inst_arg_start(&f.insts[iid])
+        al0 := ssa.inst_arg_len(&f.insts[iid])
+        for i in 0..al0 {
+            idx := as0 + i
+            v := f.val_args[idx]
+            if v >= 0 && v < rlen && rep[v] >= 0 {
+                f.val_args[idx] = resolve_rep(&rep, v)
+            }
+        }
+    }
+}
+
+pub fn rewrite_term_uses(f: &mut ssa.SsaFunc, tid: i32, rep: &[]i32) {
+    if tid < 0 || tid >= f.terms.len { return }
+    rlen := rep.len
+    cv := f.terms[tid].cond_val
+    if cv >= 0 && cv < rlen && rep[cv] >= 0 { f.terms[tid].cond_val = resolve_rep(&rep, cv) }
+    ev := f.terms[tid].env_val
+    if ev >= 0 && ev < rlen && rep[ev] >= 0 { f.terms[tid].env_val = resolve_rep(&rep, ev) }
+    as1 := f.terms[tid].arg_start
+    al1 := f.terms[tid].arg_len
+    for i in 0..al1 {
+        idx := as1 + i
+        v := f.val_args[idx]
+        if v >= 0 && v < rlen && rep[v] >= 0 {
+            f.val_args[idx] = resolve_rep(&rep, v)
+        }
+    }
+    as2 := f.terms[tid].arg2_start
+    al2 := f.terms[tid].arg2_len
+    for i in 0..al2 {
+        idx := as2 + i
+        v := f.val_args[idx]
+        if v >= 0 && v < rlen && rep[v] >= 0 {
+            f.val_args[idx] = resolve_rep(&rep, v)
+        }
+    }
+    if f.terms[tid].kind == .Switch {
+        cs0 := f.terms[tid].case_start
+        cl0 := f.terms[tid].case_len
+        for ci in 0..cl0 {
+            as0 := f.switch_arg_starts[cs0 + ci]
+            al0 := f.switch_arg_lens[cs0 + ci]
+            for i in 0..al0 {
+                v := f.val_args[as0 + i]
+                if v >= 0 && v < rlen && rep[v] >= 0 {
+                    f.val_args[as0 + i] = resolve_rep(&rep, v)
+                }
+            }
+        }
+    }
+}
+
+pub fn rewrite_all_uses(f: &mut ssa.SsaFunc, rep: &[]i32) {
+    for bb in 0..f.blocks.len {
+        s := f.blocks[bb].inst_start
+        n := f.blocks[bb].inst_len
+        for i in 0..n {
+            rewrite_inst_uses(&mut f, f.block_insts[s + i], &rep)
+        }
+        rewrite_term_uses(&mut f, f.blocks[bb].term_id, &rep)
+    }
+}
+
+pub fn compact_nops(f: &mut ssa.SsaFunc) {
+    for bb in 0..f.blocks.len {
+        s := f.blocks[bb].inst_start
+        n := f.blocks[bb].inst_len
+        mut w := 0
+        for i in 0..n {
+            iid := f.block_insts[s + i]
+            if f.insts[iid].kind != .Nop {
+                f.block_insts[s + w] = iid
+                w += 1
+            }
+        }
+        f.blocks[bb].inst_len = w
+    }
+}
+
+fn alloc_entry_zero_inst(f: &mut ssa.SsaFunc, entry_prepends: &mut []i32, mut ins: ssa.SsaInst) -> i32 {
+    iid := f.insts.len
+    mut res_val := -1
+    if ssa.inst_produces_val(ins.kind) {
+        if ins.res >= 0 {
+            res_val = ins.res
+            f.vals[res_val].def_bb = 0
+            f.vals[res_val].def_inst = iid
+        } else {
+            res_val = ssa.add_val(&mut f, ins.ty, 0, iid)
+            ins.res = res_val
+        }
+    }
+    f.insts.push(ins)
+    if f.inst_spans.len > 0 {
+        ssa.set_inst_span(&mut f, iid, 0, 0)
+    }
+    entry_prepends.push(iid)
+    res_val
+}
+
+fn emit_undef_zero_deferred(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, entry_prepends: &mut []i32, ty: i32) -> i32 {
+    tk := types.entries[ty].kind
+    if tk == .FatStr || tk == .FatSlice || tk == .RegionSlice {
+        p_id := alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstInt, ht.TY_PTR, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+        l_id := alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstInt, ht.TY_I64, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+        return alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.FatMake, ty, p_id, l_id, -1, 0, -1, 0, -1, 0, 0))
+    }
+    if tk == .F32 || tk == .F64 {
+        return alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstFloat, ty, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+    }
+    if tk == .String {
+        sidx := ssa.add_const_str(&mut f, "")
+        return alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstStr, ty, -1, -1, -1, 0, -1, 0, sidx, 0, 0))
+    }
+    if tk == .CStr {
+        sidx := ssa.add_const_str(&mut f, "")
+        return alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstCStr, ty, -1, -1, -1, 0, -1, 0, sidx, 0, 0))
+    }
+    if tk == .WStr {
+        sidx := ssa.add_const_str(&mut f, "")
+        return alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstWStr, ty, -1, -1, -1, 0, -1, 0, sidx, 0, 0))
+    }
+    if tk == .FnPtr || tk == .ExternFn {
+        return alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstFn, ty, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+    }
+    alloc_entry_zero_inst(&mut f, &mut entry_prepends, ssa.make_inst(.ConstInt, ty, -1, -1, -1, 0, -1, 0, -1, 0, 0))
+}
+
+fn is_promotable_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    if k == .Unit || k == .Bool || k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize ||
+        k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize ||
+        k == .F32 || k == .F64 || k == .Rune || k == .Ptr ||
+        k == .String || k == .Array || k == .CStr || k == .WStr ||
+        k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut ||
+        k == .FnPtr || k == .ExternFn || k == .ClosureEnv || k == .Task || k == .Box ||
+        k == .FatStr || k == .FatSlice || k == .RegionSlice {
+        return true
+    }
+    if k == .Enum && types.entries[ty].size <= 4 { return true }
+    if k == .Struct && ht.find_map_inst(&types, ty) >= 0 { return true }
+    if ht.is_simd128_ty(&types, ty) && (targets.is_arm64(types.platform) || types.platform == targets.X86_64_LINUX) { return true }
+    false
+}
+
+
+@inline(always)
+pub fn is_container_handle_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 21 { return ty == ht.TY_STRING }
+    if ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    k == .Array || k == .String
+}
+
+pub fn is_scalar_unit_enum_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 21 || ty >= types.entries.len { return false }
+    te := &types.entries[ty]
+    if te.kind != .Enum || te.size <= 0 || te.size > 4 { return false }
+    if ht.is_opt_extern_fn(&types, ty) { return false }
+    for vi in 0..te.count {
+        if types.variants[te.inner_a + vi].payload_count > 0 { return false }
+    }
+    true
+}
+
+@inline
+pub fn is_scalar_load_gvn_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 21 { return ty >= ht.TY_BOOL && ty <= ht.TY_STRING }
+    if ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    k == .Ref || k == .MutRef || k == .RawConst || k == .RawMut ||
+        k == .FnPtr || k == .ExternFn || k == .Array || k == .String ||
+        is_scalar_unit_enum_ty(types, ty)
+}
+
+pub fn is_pure_intrinsic_for_bce(id: i32) -> bool {
+    (id <= hb.INTRINSIC_INT_BIT_OR && id >= hb.INTRINSIC_INT_ASHR) ||
+        (id <= hb.INTRINSIC_FLOAT_TO_BITS && id >= hb.INTRINSIC_FLOAT_MUL_ADD) ||
+        id == hb.INTRINSIC_MATH_ABS ||
+        id == hb.INTRINSIC_SIZE_OF || id == hb.INTRINSIC_ALIGN_OF || id == hb.INTRINSIC_TARGET_IS ||
+        id == hb.INTRINSIC_AS_PTR || id == hb.INTRINSIC_AS_MUT_PTR ||
+        id == hb.INTRINSIC_PTR_ADDR || id == hb.INTRINSIC_PTR_IS_NULL ||
+        id == hb.INTRINSIC_PTR_ADD || id == hb.INTRINSIC_PTR_SUB || id == hb.INTRINSIC_PTR_OFFSET ||
+        id == hb.INTRINSIC_PTR_BYTE_ADD || id == hb.INTRINSIC_PTR_BYTE_SUB || id == hb.INTRINSIC_PTR_BYTE_OFFSET ||
+        id == hb.INTRINSIC_PTR_READ || id == hb.INTRINSIC_PTR_READ_UNALIGNED ||
+        (id >= hb.INTRINSIC_LOAD_U64 && id <= hb.INTRINSIC_LOAD_PTR)
+}
+
+pub fn is_scalar_non_container_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    k == .Bool || k == .Rune ||
+        k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize ||
+        k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize ||
+        k == .F32 || k == .F64 || k == .Unit
+}
+
+// Resolve whether two SSA address values definitely name the same container storage location.
+pub fn bce_same_addr(f: &ssa.SsaFunc, a1: i32, off1: i64, a2: i32, off2: i64) -> bool {
+    if off1 != off2 { return false }
+    if a1 < 0 || a2 < 0 { return false }
+    if a1 == a2 { return true }
+    d1 := f.vals[a1].def_inst
+    d2 := f.vals[a2].def_inst
+    if d1 < 0 || d2 < 0 { return false }
+    i1 := &f.insts[d1]
+    i2 := &f.insts[d2]
+    if i1.kind == .SlotAddr && i2.kind == .SlotAddr {
+        return i1.aux == i2.aux && ssa.inst_imm(i1) == ssa.inst_imm(i2)
+    }
+    if i1.kind == .FieldAddr && i2.kind == .FieldAddr {
+        return i1.aux == i2.aux && ssa.inst_imm(i1) == ssa.inst_imm(i2) &&
+            bce_same_addr(&f, i1.op_a, 0, i2.op_a, 0)
+    }
+    false
+}
+
+// Check if `addr_v` is rooted at a local StackSlot; returns slot id or -1.
+pub fn bce_root_slot(f: &ssa.SsaFunc, addr_v: i32) -> i32 {
+    mut cur := addr_v
+    mut steps := 0
+    while cur >= 0 && cur < f.vals.len && steps < 8 {
+        di := f.vals[cur].def_inst
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        if ins.kind == .SlotAddr { return ins.aux }
+        if ins.kind == .FieldAddr { cur = ins.op_a; steps += 1; continue }
+        return -1
+    }
+    -1
+}
+
+// Check if `addr_v` is rooted at a function parameter (or FieldAddr chain on one); returns param val id or -1.
+pub fn bce_root_param(f: &ssa.SsaFunc, addr_v: i32) -> i32 {
+    mut cur := addr_v
+    mut steps := 0
+    while cur >= 0 && cur < f.vals.len && steps < 8 {
+        di := f.vals[cur].def_inst
+        if di == ssa.DEF_FN_PARAM { return cur }
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        if ins.kind == .FieldAddr { cur = ins.op_a; steps += 1; continue }
+        return -1
+    }
+    -1
+}
+
+// Check if `addr_v` is an IndexAddr (or FieldAddr chain rooted at an IndexAddr).
+pub fn bce_is_index_addr_chain(f: &ssa.SsaFunc, addr_v: i32) -> i32 {
+    mut cur := addr_v
+    mut steps := 0
+    while cur >= 0 && cur < f.vals.len && steps < 8 {
+        di := f.vals[cur].def_inst
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        if ins.kind == .IndexAddr { return di }
+        if ins.kind == .FieldAddr { cur = ins.op_a; steps += 1; continue }
+        return -1
+    }
+    -1
+}
+
+// Conservative alias check: returns true if `st_ins` (a Store) COULD overwrite the container
+// handle loaded at `(c_addr, c_off, c_slot)` or its heap length metadata.
+pub fn bce_store_may_alias(f: &ssa.SsaFunc, types: &ht.SealedTypeTable, st_ins: &ssa.SsaInst,
+    c_addr: i32, c_off: i64, c_slot: i32, c_size: i64) -> bool {
+    dst := st_ins.op_a
+    if dst < 0 || dst >= f.vals.len { return true }
+
+    // 1. Store into an array/slice element via IndexAddr:
+    //    - Safe if storing a scalar value (cannot overwrite a []T/slice handle or heap header [ptr-16]).
+    //    - Also safe if storing into an element of THIS exact container itself!
+    idx_di := bce_is_index_addr_chain(&f, dst)
+    if idx_di >= 0 {
+        if is_scalar_non_container_ty(&types, st_ins.ty) { return false }
+        // Check if IndexAddr base is Cast(Load(c_addr, c_off)) — writing own element cannot overwrite own handle/len!
+        if c_addr >= 0 {
+            mut base_p := f.insts[idx_di].op_a
+            if base_p >= 0 && f.vals[base_p].def_inst >= 0 && f.insts[f.vals[base_p].def_inst].kind == .Cast {
+                base_p = f.insts[f.vals[base_p].def_inst].op_a
+            }
+            if base_p >= 0 && f.vals[base_p].def_inst >= 0 && f.insts[f.vals[base_p].def_inst].kind == .Load {
+                li := &f.insts[f.vals[base_p].def_inst]
+                if bce_same_addr(&f, li.op_a, ssa.inst_imm(li), c_addr, c_off) { return false }
+            }
+        }
+        return true
+    }
+
+    // 2. Store into a local StackSlot that is provably disjoint from the container location:
+    dst_slot := if st_ins.aux >= 0 { st_ins.aux } else { bce_root_slot(&f, dst) }
+    if dst_slot >= 0 {
+        // Container is in a different local slot
+        if c_slot >= 0 && dst_slot != c_slot { return false }
+        // Container is reached from a caller parameter (cannot point into callee's local slot)
+        if c_addr >= 0 && bce_root_param(&f, c_addr) >= 0 { return false }
+        // Container is a pure SSA value (not loaded from memory, e.g. parameter Array handle)
+        if c_addr < 0 { return false }
+    }
+    if c_addr < 0 && is_scalar_non_container_ty(&types, st_ins.ty) {
+        p := bce_root_param(&f, dst)
+        if p >= 0 && p < f.vals.len {
+            pty := f.vals[p].ty
+            if pty >= 0 && pty < types.entries.len &&
+                (types.entries[pty].kind == .Ref || types.entries[pty].kind == .MutRef) {
+                return false
+            }
+        }
+    }
+
+    // 3. Disjoint struct fields on the same base pointer (handles both unfolded FieldAddr and folded Load/Store offsets):
+    if c_addr >= 0 {
+        mut st_base := dst
+        mut st_off := ssa.inst_imm(st_ins)
+        mut st_steps := 0
+        while st_base >= 0 && st_base < f.vals.len && st_steps < 8 {
+            di := f.vals[st_base].def_inst
+            if di >= 0 && f.insts[di].kind == .FieldAddr {
+                st_off += ssa.inst_imm(&f.insts[di])
+                st_base = f.insts[di].op_a
+                st_steps += 1
+            } else { break }
+        }
+        mut c_base := c_addr
+        mut c_tot_off := c_off
+        mut c_steps := 0
+        while c_base >= 0 && c_base < f.vals.len && c_steps < 8 {
+            di := f.vals[c_base].def_inst
+            if di >= 0 && f.insts[di].kind == .FieldAddr {
+                c_tot_off += ssa.inst_imm(&f.insts[di])
+                c_base = f.insts[di].op_a
+                c_steps += 1
+            } else { break }
+        }
+        st_sz := if st_ins.ty >= 0 && st_ins.ty < types.entries.len { i64(types.entries[st_ins.ty].size) } else { i64(8) }
+        if st_sz > 0 && c_size > 0 && bce_same_addr(&f, st_base, 0, c_base, 0) {
+            if st_off + st_sz <= c_tot_off || c_tot_off + c_size <= st_off {
+                return false
+            }
+        }
+    }
+
+    true
+}
+
+@thread_safe
+pub fn zero_i32_prefix(buf: &mut []i32, n: i32) {
+    if buf.len < n {
+        buf.reserve(n)
+        while buf.len < n { buf.push(0) }
+    }
+    if n <= 0 { return }
+    if target_is("arm64") || target_is("x86_64") {
+        unsafe { sys.memory_zero(ptr(buf.as_mut_ptr().addr()), usize(n * 4)) }
+    } else {
+        for i in 0..n { buf[i] = 0 }
+    }
+}
+
+@thread_safe
+pub fn zero_bool_prefix(buf: &mut []bool, n: i32) {
+    if buf.len < n {
+        buf.reserve(n)
+        while buf.len < n { buf.push(false) }
+    }
+    if n <= 0 { return }
+    if target_is("arm64") || target_is("x86_64") {
+        unsafe { sys.memory_zero(ptr(buf.as_mut_ptr().addr()), usize(n)) }
+    } else {
+        for i in 0..n { buf[i] = false }
+    }
+}
+
+@thread_safe
+pub fn zero_u64_prefix(buf: &mut []u64, n: i32) {
+    if buf.len < n {
+        buf.reserve(n)
+        while buf.len < n { buf.push(u64(0)) }
+    }
+    if n <= 0 { return }
+    if target_is("arm64") || target_is("x86_64") {
+        unsafe { sys.memory_zero(ptr(buf.as_mut_ptr().addr()), usize(n * 8)) }
+    } else {
+        for i in 0..n { buf[i] = u64(0) }
+    }
+}
+
+pub fn remove_unreachable_blocks_scratch(f: &mut ssa.SsaFunc, reach: &mut []bool, q: &mut []i32, bb_map: &mut []i32) -> bool {
+    n := f.blocks.len
+    if n <= 1 { return false }
+    zero_bool_prefix(&mut reach, n)
+    q.clear()
+    q.reserve(n)
+    q.push(0)
+    reach[0] = true
+    mut head := 0
+    terms_len := f.terms.len
+    while head < q.len {
+        bb := q[head]; head += 1
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= terms_len { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Branch {
+            sa := tm.target_a
+            if sa >= 0 && sa < n && !reach[sa] { reach[sa] = true; q.push(sa) }
+            sb := tm.target_b
+            if sb >= 0 && sb < n && !reach[sb] { reach[sb] = true; q.push(sb) }
+        } else if tk == .Switch {
+            cs := tm.case_start
+            cl := tm.case_len
+            for ci in 0..cl {
+                s := f.switch_bbs[cs + ci]
+                if s >= 0 && s < n && !reach[s] { reach[s] = true; q.push(s) }
+            }
+            sd := tm.target_a
+            if sd >= 0 && sd < n && !reach[sd] { reach[sd] = true; q.push(sd) }
+        } else if tk != .Return && tk != .Trap {
+            s := tm.target_a
+            if s >= 0 && s < n && !reach[s] { reach[s] = true; q.push(s) }
+        }
+    }
+    if q.len == n { f.reachable_clean = true; return false }
+
+    bb_map.clear()
+    bb_map.reserve(n)
+    mut w_bb := 0
+    mut first_dead := n
+    for bb in 0..n {
+        if reach[bb] {
+            bb_map.push(w_bb)
+            if w_bb != bb { f.blocks[w_bb] = f.blocks[bb] }
+            w_bb += 1
+        } else {
+            if bb < first_dead { first_dead = bb }
+            // Neutralize unreachable insts/terms so uncompacted linear scans in ISel never see stale ops.
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                iid := f.block_insts[is0 + i]
+                f.insts[iid].kind = .Nop
+                f.insts[iid].res = -1
+            }
+            dtid := f.blocks[bb].term_id
+            if dtid >= 0 && dtid < f.terms.len {
+                f.terms[dtid].kind = .Trap
+                f.terms[dtid].cond_val = -1
+                f.terms[dtid].env_val = -1
+                f.terms[dtid].dest_val = -1
+                f.terms[dtid].arg_len = 0
+                f.terms[dtid].arg2_len = 0
+                f.terms[dtid].case_len = 0
+            }
+            bb_map.push(-1)
+        }
+    }
+    while f.blocks.len > w_bb { _ := f.blocks.pop() }
+
+    // Remap live SsaVal.def_bb ONLY for shifted blocks [first_dead..new_nb) (avoids O(all_vals) scan!)
+    nv := f.vals.len
+    for bb in first_dead..f.blocks.len {
+        ps := f.blocks[bb].params_start
+        pn := f.blocks[bb].params_len
+        for pi in 0..pn {
+            pv := f.block_params[ps + pi]
+            if pv >= 0 && pv < nv { f.vals[pv].def_bb = bb }
+        }
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            r := f.insts[f.block_insts[is0 + i]].res
+            if r >= 0 && r < nv { f.vals[r].def_bb = bb }
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 && f.terms[tid].dest_val >= 0 && f.terms[tid].dest_val < nv {
+            f.vals[f.terms[tid].dest_val].def_bb = bb
+        }
+    }
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 { continue }
+        ta := f.terms[tid].target_a
+        tb := f.terms[tid].target_b
+        if ta >= 0 && ta < bb_map.len { f.terms[tid].target_a = bb_map[ta] }
+        if tb >= 0 && tb < bb_map.len { f.terms[tid].target_b = bb_map[tb] }
+        if f.terms[tid].kind == .Switch {
+            cs0 := f.terms[tid].case_start
+            cl0 := f.terms[tid].case_len
+            for ci in 0..cl0 {
+                old_t := f.switch_bbs[cs0 + ci]
+                if old_t >= 0 && old_t < bb_map.len {
+                    f.switch_bbs[cs0 + ci] = bb_map[old_t]
+                }
+            }
+        }
+    }
+    f.preds_dirty = true
+    f.reachable_clean = true
+    true
+}
+
+pub struct CompactScratch {
+    inst_map: []i32,
+    inst_tag: []i32,
+    cur_tag: i32,
+    val_used_tag: []i32,
+    val_map: []i32,
+    tmp_insts: []ssa.SsaInst,
+    tmp_spans: []ssa.InstSpan,
+    tmp_block_insts: []i32,
+    tmp_block_params: []i32,
+    tmp_val_args: []i32,
+    tmp_terms: []ssa.SsaTerm,
+    tmp_sw_vals: []i64,
+    tmp_sw_bbs: []i32,
+    tmp_sw_as: []i32,
+    tmp_sw_al: []i32,
+}
+
+pub fn new_compact_scratch() -> CompactScratch {
+    CompactScratch {
+        inst_map: [],
+        inst_tag: [],
+        cur_tag: 0,
+        val_used_tag: [],
+        val_map: [],
+        tmp_insts: [],
+        tmp_spans: [],
+        tmp_block_insts: [],
+        tmp_block_params: [],
+        tmp_val_args: [],
+        tmp_terms: [],
+        tmp_sw_vals: [],
+        tmp_sw_bbs: [],
+        tmp_sw_as: [],
+        tmp_sw_al: [],
+    }
+}
+
+@inline(always)
+pub fn ssa_const_int(f: &ssa.SsaFunc, v: i32) -> (bool, i64) {
+    if v >= 0 && v < f.vals.len {
+        di := f.vals[v].def_inst
+        if di >= 0 && di < f.insts.len && f.insts[di].kind == .ConstInt {
+            return (true, ssa.inst_imm(&f.insts[di]))
+        }
+    }
+    (false, 0)
+}
+
+pub fn opt_sort_desc_by_weight(order: &mut []i32, weights: &[]i32) {
+    n := order.len
+    mut gap := n / 2
+    while gap > 0 {
+        for i in gap..n {
+            tmp := order[i]
+            tw := weights[tmp]
+            mut j := i
+            while j >= gap && weights[order[j - gap]] < tw {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = tmp
+        }
+        gap = gap / 2
+    }
+}
+
+// =========================================================================
+// Pass 1 — SROA / Mem2Reg (Cytron IDF SSA Construction)
+// =========================================================================
+
+fn append_edge_args_batch(f: &mut ssa.SsaFunc, old_start: i32, old_len: i32, extra: &[]i32) -> i32 {
+    if old_len == 0 {
+        new_s := f.val_args.len
+        for k in 0..extra.len { f.val_args.push(extra[k]) }
+        return new_s
+    }
+    new_s := f.val_args.len
+    for k in 0..old_len { f.val_args.push(f.val_args[old_start + k]) }
+    for k in 0..extra.len { f.val_args.push(extra[k]) }
+    new_s
+}
+
+fn add_edge_args_to_term(f: &mut ssa.SsaFunc, pred_bb: i32, succ_bb: i32, vals: &[]i32) {
+    if vals.len == 0 { return }
+    tid := f.blocks[pred_bb].term_id
+    if tid < 0 { return }
+    tk := f.terms[tid].kind
+    if tk == .Goto && f.terms[tid].target_a == succ_bb {
+        ol := f.terms[tid].arg_len
+        ns := append_edge_args_batch(&mut f, f.terms[tid].arg_start, ol, &vals)
+        f.terms[tid].arg_start = ns
+        f.terms[tid].arg_len = ol + vals.len
+    } else if tk == .Branch {
+        if f.terms[tid].target_a == succ_bb {
+            ol := f.terms[tid].arg_len
+            ns := append_edge_args_batch(&mut f, f.terms[tid].arg_start, ol, &vals)
+            f.terms[tid].arg_start = ns
+            f.terms[tid].arg_len = ol + vals.len
+        }
+        if f.terms[tid].target_b == succ_bb {
+            ol2 := f.terms[tid].arg2_len
+            ns2 := append_edge_args_batch(&mut f, f.terms[tid].arg2_start, ol2, &vals)
+            f.terms[tid].arg2_start = ns2
+            f.terms[tid].arg2_len = ol2 + vals.len
+        }
+    } else if tk == .Switch {
+        cs0 := f.terms[tid].case_start
+        cl0 := f.terms[tid].case_len
+        for ci in 0..cl0 {
+            if f.switch_bbs[cs0 + ci] == succ_bb {
+                as0 := f.switch_arg_starts[cs0 + ci]
+                al0 := f.switch_arg_lens[cs0 + ci]
+                ns := append_edge_args_batch(&mut f, as0, al0, &vals)
+                f.switch_arg_starts[cs0 + ci] = ns
+                f.switch_arg_lens[cs0 + ci] = al0 + vals.len
+            }
+        }
+        if f.terms[tid].target_a == succ_bb {
+            ol := f.terms[tid].arg_len
+            ns := append_edge_args_batch(&mut f, f.terms[tid].arg_start, ol, &vals)
+            f.terms[tid].arg_start = ns
+            f.terms[tid].arg_len = ol + vals.len
+        }
+    }
+}
+
+fn edge_can_carry_args(f: &ssa.SsaFunc, pred_bb: i32) -> bool {
+    tid := f.blocks[pred_bb].term_id
+    if tid < 0 { return false }
+    k := f.terms[tid].kind
+    k == .Goto || k == .Branch || k == .Switch
+}
+
+pub struct Mem2RegScratch {
+    promotable: []bool,
+    val_addr_slot: []i32,
+    dirty_addr_vals: []i32,
+    alias_insts: []i32,
+    can_phi_bb: []bool,
+    val_to_slot: []i32,
+    dirty_phi_vals: []i32,
+    def_pair_slot: []i32,
+    def_pair_bb: []i32,
+    slot_def_cnt: []i32,
+    slot_last_def_bb: []i32,
+    use_pair_slot: []i32,
+    use_pair_bb: []i32,
+    slot_use_cnt: []i32,
+    slot_last_use_bb: []i32,
+    slot_def_start: []i32,
+    slot_def_len: []i32,
+    slot_use_start: []i32,
+    slot_use_len: []i32,
+    slot_def_bbs: []i32,
+    slot_use_bbs: []i32,
+    in_work_stamp: []i32,
+    has_phi_stamp: []i32,
+    live_in_stamp: []i32,
+    stamp_base: i32,
+    cand_slots: []i32,
+    live_in_w: []u64,
+    def_kill_w: []u64,
+    worklist: []i32,
+    phi_bbs: []i32,
+    slot_stacks: []i32,
+    slot_stack_prev: []i32,
+    slot_top: []i32,
+    pushed_slots: []i32,
+    rep: []i32,
+    dirty_rep_vals: []i32,
+    zero_cache: []i32,
+    entry_prepends: []i32,
+    rw_stk: []i32,
+    rw_mark_stk: []i32,
+    rw_succs: []i32,
+    rw_seen_succ: []i32,
+    rw_batch_args: []i32,
+    dom_sc: ssa.DomScratch,
+    dom: ssa.DomTree,
+    df_sc: ssa.DomFrontierScratch,
+    df: ssa.DomFrontiers,
+    unreach_reach: []bool,
+    unreach_q: []i32,
+    unreach_bb_map: []i32,
+    promoted_addr_slot: bool,
+    compact: CompactScratch,
+}
+
+pub fn new_mem2reg_scratch() -> Mem2RegScratch {
+    Mem2RegScratch {
+        promotable: [],
+        val_addr_slot: [],
+        dirty_addr_vals: [],
+        alias_insts: [],
+        can_phi_bb: [],
+        val_to_slot: [],
+        dirty_phi_vals: [],
+        def_pair_slot: [],
+        def_pair_bb: [],
+        slot_def_cnt: [],
+        slot_last_def_bb: [],
+        use_pair_slot: [],
+        use_pair_bb: [],
+        slot_use_cnt: [],
+        slot_last_use_bb: [],
+        slot_def_start: [],
+        slot_def_len: [],
+        slot_use_start: [],
+        slot_use_len: [],
+        slot_def_bbs: [],
+        slot_use_bbs: [],
+        in_work_stamp: [],
+        has_phi_stamp: [],
+        live_in_stamp: [],
+        stamp_base: 0,
+        cand_slots: [],
+        live_in_w: [],
+        def_kill_w: [],
+        worklist: [],
+        phi_bbs: [],
+        slot_stacks: [],
+        slot_stack_prev: [],
+        slot_top: [],
+        pushed_slots: [],
+        rep: [],
+        dirty_rep_vals: [],
+        zero_cache: [],
+        entry_prepends: [],
+        rw_stk: [],
+        rw_mark_stk: [],
+        rw_succs: [],
+        rw_seen_succ: [],
+        rw_batch_args: [],
+        dom_sc: ssa.new_dom_scratch(),
+        dom: ssa.empty_dom_tree(),
+        df_sc: ssa.new_dom_frontier_scratch(),
+        df: ssa.empty_dom_frontiers(),
+        unreach_reach: [],
+        unreach_q: [],
+        unreach_bb_map: [],
+        promoted_addr_slot: false,
+        compact: new_compact_scratch(),
+    }
+}
+
+fn reset_mem2reg_dirty(msc: &mut Mem2RegScratch) {
+    for i in 0..msc.dirty_addr_vals.len { msc.val_addr_slot[msc.dirty_addr_vals[i]] = -1 }
+    msc.dirty_addr_vals.clear()
+    for i in 0..msc.dirty_phi_vals.len { msc.val_to_slot[msc.dirty_phi_vals[i]] = -1 }
+    msc.dirty_phi_vals.clear()
+    for i in 0..msc.dirty_rep_vals.len { msc.rep[msc.dirty_rep_vals[i]] = -1 }
+    msc.dirty_rep_vals.clear()
+}
+
+@inline(always)
+fn push_slot_def(msc: &mut Mem2RegScratch, slot: i32, val: i32) {
+    node := msc.slot_stacks.len
+    msc.slot_stacks.push(val)
+    msc.slot_stack_prev.push(msc.slot_top[slot])
+    msc.slot_top[slot] = node
+    msc.pushed_slots.push(slot)
+}
+
+@inline
+fn get_slot_def(msc: &mut Mem2RegScratch, f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, slot: i32) -> i32 {
+    top := msc.slot_top[slot]
+    if top >= 0 { return msc.slot_stacks[top] }
+    if msc.zero_cache[slot] < 0 {
+        zv := emit_undef_zero_deferred(&mut f, &types, &mut msc.entry_prepends, f.slots[slot].ty)
+        while msc.rep.len < f.vals.len { msc.rep.push(-1) }
+        while msc.val_to_slot.len < f.vals.len { msc.val_to_slot.push(-1) }
+        while msc.val_addr_slot.len < f.vals.len { msc.val_addr_slot.push(-1) }
+        msc.zero_cache[slot] = zv
+    }
+    msc.zero_cache[slot]
+}
+
+@inline(never)
+fn rename_walk_push_edge_args(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable,
+    msc: &mut Mem2RegScratch, bb: i32, sbb: i32) {
+    sps := f.blocks[sbb].params_start
+    spn := f.blocks[sbb].params_len
+    msc.rw_batch_args.clear()
+    for pi in 0..spn {
+        pv := f.block_params[sps + pi]
+        if pv >= 0 && pv < msc.val_to_slot.len && msc.val_to_slot[pv] >= 0 {
+            sl := msc.val_to_slot[pv]
+            cur_v := get_slot_def(&mut msc, &mut f, &types, sl)
+            msc.rw_batch_args.push(cur_v)
+        }
+    }
+    if msc.rw_batch_args.len > 0 {
+        add_edge_args_to_term(&mut f, bb, sbb, &msc.rw_batch_args)
+    }
+}
+
+@inline(never)
+fn rename_walk_populate_switch_phis(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable,
+    msc: &mut Mem2RegScratch, bb: i32, tid_s: i32) {
+    msc.rw_succs.clear()
+    cl := f.terms[tid_s].case_len
+    cs := f.terms[tid_s].case_start
+    for ci in 0..cl {
+        sb := f.switch_bbs[cs + ci]
+        if sb >= 0 && f.blocks[sb].params_len > 0 { msc.rw_succs.push(sb) }
+    }
+    sd := f.terms[tid_s].target_a
+    if sd >= 0 && f.blocks[sd].params_len > 0 { msc.rw_succs.push(sd) }
+    msc.rw_seen_succ.clear()
+    for si in 0..msc.rw_succs.len {
+        sbb := msc.rw_succs[si]
+        mut dup := false
+        for k in 0..msc.rw_seen_succ.len { if msc.rw_seen_succ[k] == sbb { dup = true; break } }
+        if dup { continue }
+        msc.rw_seen_succ.push(sbb)
+        rename_walk_push_edge_args(&mut f, &types, &mut msc, bb, sbb)
+    }
+}
+
+fn rename_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTree,
+    msc: &mut Mem2RegScratch, n_slots: i32, root_bb: i32) {
+    has_phis := msc.dirty_phi_vals.len > 0
+    msc.rw_stk.clear()
+    msc.rw_mark_stk.clear()
+    msc.rw_stk.push(root_bb)
+    mut any_rep := false
+    while msc.rw_stk.len > 0 {
+        bb := msc.rw_stk.pop()
+        if bb < 0 {
+            undo_mark := msc.rw_mark_stk.pop()
+            while msc.pushed_slots.len > undo_mark {
+                sl := msc.pushed_slots.pop()
+                top := msc.slot_top[sl]
+                if top >= 0 {
+                    msc.slot_top[sl] = msc.slot_stack_prev[top]
+                }
+            }
+            continue
+        }
+
+        // Record undo log mark so we pop only slots pushed in this block in O(pushes)
+        undo_mark := msc.pushed_slots.len
+
+        // 1. Bind inserted block params of `bb`
+        if has_phis {
+            ps := f.blocks[bb].params_start
+            pn := f.blocks[bb].params_len
+            for pi in 0..pn {
+                pv := f.block_params[ps + pi]
+                if pv >= 0 && pv < msc.val_to_slot.len && msc.val_to_slot[pv] >= 0 {
+                    push_slot_def(&mut msc, msc.val_to_slot[pv], pv)
+                }
+            }
+        }
+
+        // 2. Walk instructions in `bb` & compact Nops in-place in the same pass!
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        mut w := 0
+        for idx in 0..in0 {
+            iid := f.block_insts[is0 + idx]
+            ik := f.insts[iid].kind
+            if ik == .Nop { continue }
+            if ik == .Load && f.insts[iid].imm_or_aux_ty == 0 {
+                oa := f.insts[iid].op_a
+                sl := if oa >= 0 && oa < msc.val_addr_slot.len { msc.val_addr_slot[oa] } else { -1 }
+                if sl >= 0 && msc.promotable[sl] && f.insts[iid].ty == f.slots[sl].ty {
+                    cur_v := get_slot_def(&mut msc, &mut f, &types, sl)
+                    rv := f.insts[iid].res
+                    if msc.rep[rv] < 0 { msc.dirty_rep_vals.push(rv) }
+                    msc.rep[rv] = cur_v
+                    any_rep = true
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                    continue
+                }
+            } else if ik == .Store && f.insts[iid].imm_or_aux_ty == 0 {
+                oa := f.insts[iid].op_a
+                sl := if oa >= 0 && oa < msc.val_addr_slot.len { msc.val_addr_slot[oa] } else { -1 }
+                if sl >= 0 && msc.promotable[sl] && f.insts[iid].ty == f.slots[sl].ty {
+                    ob := f.insts[iid].op_b
+                    val := if any_rep && ob >= 0 && ob < msc.rep.len && msc.rep[ob] >= 0 { resolve_rep(&msc.rep, ob) } else { ob }
+                    push_slot_def(&mut msc, sl, val)
+                    f.insts[iid].kind = .Nop
+                    continue
+                }
+            } else if ik == .SlotAddr && f.insts[iid].imm_or_aux_ty == 0 {
+                aux := f.insts[iid].aux
+                if aux >= 0 && aux < n_slots && msc.promotable[aux] {
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                    continue
+                }
+            } else if ik == .Copy || ik == .Cast {
+                res_v := f.insts[iid].res
+                sl := if res_v >= 0 && res_v < msc.val_addr_slot.len { msc.val_addr_slot[res_v] } else { -1 }
+                if sl >= 0 && msc.promotable[sl] && (ik == .Copy || ssa.is_addr_ty(&types, f.insts[iid].ty)) {
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                    continue
+                }
+            }
+            if any_rep {
+                rlen := msc.rep.len
+                oa := f.insts[iid].op_a
+                if oa >= 0 && oa < rlen {
+                    ra := msc.rep[oa]
+                    if ra >= 0 {
+                        f.insts[iid].op_a = if ra < rlen && msc.rep[ra] >= 0 { resolve_rep(&msc.rep, ra) } else { ra }
+                    }
+                }
+                ob := f.insts[iid].op_b
+                if ob >= 0 && ob < rlen {
+                    rb := msc.rep[ob]
+                    if rb >= 0 {
+                        f.insts[iid].op_b = if rb < rlen && msc.rep[rb] >= 0 { resolve_rep(&msc.rep, rb) } else { rb }
+                    }
+                }
+                if ik == .Select {
+                    oc := f.insts[iid].aux
+                    if oc >= 0 && oc < rlen && msc.rep[oc] >= 0 { f.insts[iid].aux = resolve_rep(&msc.rep, oc) }
+                } else if ik == .ClosureMake {
+                    rewrite_inst_uses(&mut f, iid, &msc.rep)
+                }
+            }
+            if w != idx { f.block_insts[is0 + w] = iid }
+            w += 1
+        }
+        f.blocks[bb].inst_len = w
+
+        // 3. Rewrite terminator uses
+        if any_rep { rewrite_term_uses(&mut f, f.blocks[bb].term_id, &msc.rep) }
+
+        // 4. Populate edge arguments for every successor's inserted block params (batched O(K))!
+        if has_phis {
+            tid_s := f.blocks[bb].term_id
+            if tid_s >= 0 && tid_s < f.terms.len {
+                tk_s := f.terms[tid_s].kind
+                if tk_s == .Branch {
+                    ta := f.terms[tid_s].target_a
+                    tb := f.terms[tid_s].target_b
+                    if ta >= 0 && f.blocks[ta].params_len > 0 {
+                        rename_walk_push_edge_args(&mut f, &types, &mut msc, bb, ta)
+                    }
+                    if tb >= 0 && tb != ta && f.blocks[tb].params_len > 0 {
+                        rename_walk_push_edge_args(&mut f, &types, &mut msc, bb, tb)
+                    }
+                } else if tk_s == .Switch {
+                    rename_walk_populate_switch_phis(&mut f, &types, &mut msc, bb, tid_s)
+                } else if tk_s != .Return && tk_s != .Trap {
+                    sbb := f.terms[tid_s].target_a
+                    if sbb >= 0 && f.blocks[sbb].params_len > 0 {
+                        rename_walk_push_edge_args(&mut f, &types, &mut msc, bb, sbb)
+                    }
+                }
+            }
+        }
+
+        // 5. Schedule exit + dominator-tree children in exact 0..cl order (leaf fast-path skips stack push/pop!)
+        cl := dom.dom_child_len[bb]
+        if cl == 0 {
+            while msc.pushed_slots.len > undo_mark {
+                sl := msc.pushed_slots.pop()
+                top := msc.slot_top[sl]
+                if top >= 0 {
+                    msc.slot_top[sl] = msc.slot_stack_prev[top]
+                }
+            }
+        } else {
+            msc.rw_stk.push(-1)
+            msc.rw_mark_stk.push(undo_mark)
+            cs := dom.dom_child_start[bb]
+            mut ci := cl - 1
+            while ci >= 0 {
+                msc.rw_stk.push(dom.dom_children[cs + ci])
+                ci -= 1
+            }
+        }
+    }
+}
+
+pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
+    mut msc := new_mem2reg_scratch()
+    pass_mem2reg_with_scratch(&types, &mut f, &mut msc)
+}
+
+@inline(never)
+fn mem2reg_local_blocks_fast(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, n_slots: i32) {
+    msc.slot_top.clear(); msc.slot_top.reserve(n_slots)
+    msc.pushed_slots.clear()
+    for _ in 0..n_slots { msc.slot_top.push(-1) }
+    if msc.rep.len < f.vals.len {
+        msc.rep.reserve(f.vals.len)
+        while msc.rep.len < f.vals.len { msc.rep.push(-1) }
+    }
+    msc.dirty_rep_vals.clear()
+    mut any_rep := false
+    mut need_fixup := false
+    nb := f.blocks.len
+    for bb in 0..nb {
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        mut w := 0
+        for idx in 0..in0 {
+            iid := f.block_insts[is0 + idx]
+            ik := f.insts[iid].kind
+            if ik == .Nop { continue }
+            if ik == .Load && f.insts[iid].imm_or_aux_ty == 0 {
+                oa := f.insts[iid].op_a
+                sl := if oa >= 0 && oa < msc.val_addr_slot.len { msc.val_addr_slot[oa] } else { -1 }
+                if sl >= 0 && msc.promotable[sl] && f.insts[iid].ty == f.slots[sl].ty {
+                    cur_v := msc.slot_top[sl]
+                    rv := f.insts[iid].res
+                    if msc.rep[rv] < 0 { msc.dirty_rep_vals.push(rv) }
+                    msc.rep[rv] = cur_v
+                    any_rep = true
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                    continue
+                }
+            } else if ik == .Store && f.insts[iid].imm_or_aux_ty == 0 {
+                oa := f.insts[iid].op_a
+                sl := if oa >= 0 && oa < msc.val_addr_slot.len { msc.val_addr_slot[oa] } else { -1 }
+                if sl >= 0 && msc.promotable[sl] && f.insts[iid].ty == f.slots[sl].ty {
+                    ob := f.insts[iid].op_b
+                    mut val := ob
+                    if any_rep && ob >= 0 && ob < msc.rep.len {
+                        rb := msc.rep[ob]
+                        if rb >= 0 {
+                            val = if rb < msc.rep.len && msc.rep[rb] >= 0 { resolve_rep(&msc.rep, rb) } else { rb }
+                        }
+                    }
+                    if !need_fixup && val >= 0 && val < f.vals.len && f.vals[val].def_bb > bb {
+                        need_fixup = true
+                    }
+                    if msc.slot_top[sl] < 0 { msc.pushed_slots.push(sl) }
+                    msc.slot_top[sl] = val
+                    f.insts[iid].kind = .Nop
+                    continue
+                }
+            } else if ik == .SlotAddr && f.insts[iid].imm_or_aux_ty == 0 {
+                aux := f.insts[iid].aux
+                if aux >= 0 && aux < n_slots && msc.promotable[aux] {
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                    continue
+                }
+            } else if ik == .Copy || ik == .Cast {
+                res_v := f.insts[iid].res
+                sl := if res_v >= 0 && res_v < msc.val_addr_slot.len { msc.val_addr_slot[res_v] } else { -1 }
+                if sl >= 0 && msc.promotable[sl] && (ik == .Copy || ssa.is_addr_ty(&types, f.insts[iid].ty)) {
+                    f.insts[iid].kind = .Nop
+                    f.insts[iid].res = -1
+                    continue
+                }
+            }
+            if any_rep {
+                rlen := msc.rep.len
+                oa := f.insts[iid].op_a
+                if oa >= 0 && oa < rlen {
+                    ra := msc.rep[oa]
+                    if ra >= 0 {
+                        f.insts[iid].op_a = if ra < rlen && msc.rep[ra] >= 0 { resolve_rep(&msc.rep, ra) } else { ra }
+                    } else if !need_fixup && f.vals[oa].def_bb > bb {
+                        need_fixup = true
+                    }
+                }
+                ob := f.insts[iid].op_b
+                if ob >= 0 && ob < rlen {
+                    rb := msc.rep[ob]
+                    if rb >= 0 {
+                        f.insts[iid].op_b = if rb < rlen && msc.rep[rb] >= 0 { resolve_rep(&msc.rep, rb) } else { rb }
+                    } else if !need_fixup && f.vals[ob].def_bb > bb {
+                        need_fixup = true
+                    }
+                }
+                if ik == .Select {
+                    oc := f.insts[iid].aux
+                    if oc >= 0 && oc < rlen {
+                        rc := msc.rep[oc]
+                        if rc >= 0 {
+                            f.insts[iid].aux = if rc < rlen && msc.rep[rc] >= 0 { resolve_rep(&msc.rep, rc) } else { rc }
+                        } else if !need_fixup && f.vals[oc].def_bb > bb {
+                            need_fixup = true
+                        }
+                    }
+                } else if ik == .ClosureMake {
+                    rewrite_inst_uses(&mut f, iid, &msc.rep)
+                    if !need_fixup {
+                        as0 := ssa.inst_arg_start(&f.insts[iid])
+                        al0 := ssa.inst_arg_len(&f.insts[iid])
+                        for ci in 0..al0 {
+                            av := f.val_args[as0 + ci]
+                            if av >= 0 && av < rlen && f.vals[av].def_bb > bb { need_fixup = true; break }
+                        }
+                    }
+                }
+            } else if !need_fixup {
+                oa := f.insts[iid].op_a
+                if oa >= 0 && oa < f.vals.len && f.vals[oa].def_bb > bb { need_fixup = true }
+                ob := f.insts[iid].op_b
+                if !need_fixup && ob >= 0 && ob < f.vals.len && f.vals[ob].def_bb > bb { need_fixup = true }
+                if !need_fixup && ik == .Select {
+                    oc := f.insts[iid].aux
+                    if oc >= 0 && oc < f.vals.len && f.vals[oc].def_bb > bb { need_fixup = true }
+                } else if !need_fixup && ik == .ClosureMake {
+                    as0 := ssa.inst_arg_start(&f.insts[iid])
+                    al0 := ssa.inst_arg_len(&f.insts[iid])
+                    for ci in 0..al0 {
+                        av := f.val_args[as0 + ci]
+                        if av >= 0 && av < f.vals.len && f.vals[av].def_bb > bb { need_fixup = true; break }
+                    }
+                }
+            }
+            if w != idx { f.block_insts[is0 + w] = iid }
+            w += 1
+        }
+        f.blocks[bb].inst_len = w
+        tid := f.blocks[bb].term_id
+        if tid >= 0 {
+            if any_rep { rewrite_term_uses(&mut f, tid, &msc.rep) }
+            if !need_fixup {
+                tm := &f.terms[tid]
+                if tm.cond_val >= 0 && tm.cond_val < f.vals.len && f.vals[tm.cond_val].def_bb > bb { need_fixup = true }
+                if !need_fixup && tm.env_val >= 0 && tm.env_val < f.vals.len && f.vals[tm.env_val].def_bb > bb { need_fixup = true }
+                if !need_fixup {
+                    for ai in 0..tm.arg_len {
+                        v := f.val_args[tm.arg_start + ai]
+                        if v >= 0 && v < f.vals.len && f.vals[v].def_bb > bb { need_fixup = true; break }
+                    }
+                }
+                if !need_fixup {
+                    for ai in 0..tm.arg2_len {
+                        v := f.val_args[tm.arg2_start + ai]
+                        if v >= 0 && v < f.vals.len && f.vals[v].def_bb > bb { need_fixup = true; break }
+                    }
+                }
+                if !need_fixup && tm.kind == .Switch {
+                    for ci in 0..tm.case_len {
+                        cs := f.switch_arg_starts[tm.case_start + ci]
+                        cl := f.switch_arg_lens[tm.case_start + ci]
+                        for ai in 0..cl {
+                            v := f.val_args[cs + ai]
+                            if v >= 0 && v < f.vals.len && f.vals[v].def_bb > bb { need_fixup = true; break }
+                        }
+                        if need_fixup { break }
+                    }
+                }
+            }
+        }
+        while msc.pushed_slots.len > 0 {
+            msc.slot_top[msc.pushed_slots.pop()] = -1
+        }
+    }
+    if any_rep && need_fixup {
+        rewrite_all_uses(&mut f, &msc.rep)
+    }
+    for s in 0..n_slots {
+        if msc.promotable[s] {
+            f.slots[s].dead = true
+            if ssa.is_addr_ty(&types, f.slots[s].ty) { msc.promoted_addr_slot = true }
+        }
+    }
+    reset_mem2reg_dirty(&mut msc)
+}
+
+@inline(never)
+fn mem2reg_single_block_fast(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, n_slots: i32) {
+    tid0 := f.blocks[0].term_id
+    msc.slot_top.clear(); msc.slot_top.reserve(n_slots)
+    msc.zero_cache.clear(); msc.zero_cache.reserve(n_slots)
+    for _ in 0..n_slots { msc.slot_top.push(-1); msc.zero_cache.push(-1) }
+    if msc.rep.len < f.vals.len {
+        msc.rep.reserve(f.vals.len)
+        while msc.rep.len < f.vals.len { msc.rep.push(-1) }
+    }
+    msc.dirty_rep_vals.clear()
+    msc.entry_prepends.clear()
+    mut any_rep := false
+    is0 := f.blocks[0].inst_start
+    in0 := f.blocks[0].inst_len
+    mut w := 0
+    for idx in 0..in0 {
+        iid := f.block_insts[is0 + idx]
+        ik := f.insts[iid].kind
+        if ik == .Nop { continue }
+        if ik == .Load && f.insts[iid].imm_or_aux_ty == 0 {
+            oa := f.insts[iid].op_a
+            sl := if oa >= 0 && oa < msc.val_addr_slot.len { msc.val_addr_slot[oa] } else { -1 }
+            if sl >= 0 && msc.promotable[sl] && f.insts[iid].ty == f.slots[sl].ty {
+                mut cur_v := msc.slot_top[sl]
+                if cur_v < 0 {
+                    if msc.zero_cache[sl] < 0 {
+                        zv := emit_undef_zero_deferred(&mut f, &types, &mut msc.entry_prepends, f.slots[sl].ty)
+                        while msc.rep.len < f.vals.len { msc.rep.push(-1) }
+                        while msc.val_addr_slot.len < f.vals.len { msc.val_addr_slot.push(-1) }
+                        msc.zero_cache[sl] = zv
+                    }
+                    cur_v = msc.zero_cache[sl]
+                }
+                rv := f.insts[iid].res
+                if msc.rep[rv] < 0 { msc.dirty_rep_vals.push(rv) }
+                msc.rep[rv] = cur_v
+                any_rep = true
+                f.insts[iid].kind = .Nop
+                f.insts[iid].res = -1
+                continue
+            }
+        } else if ik == .Store && f.insts[iid].imm_or_aux_ty == 0 {
+            oa := f.insts[iid].op_a
+            sl := if oa >= 0 && oa < msc.val_addr_slot.len { msc.val_addr_slot[oa] } else { -1 }
+            if sl >= 0 && msc.promotable[sl] && f.insts[iid].ty == f.slots[sl].ty {
+                ob := f.insts[iid].op_b
+                val := if any_rep && ob >= 0 && ob < msc.rep.len && msc.rep[ob] >= 0 { resolve_rep(&msc.rep, ob) } else { ob }
+                msc.slot_top[sl] = val
+                f.insts[iid].kind = .Nop
+                continue
+            }
+        } else if ik == .SlotAddr && f.insts[iid].imm_or_aux_ty == 0 {
+            aux := f.insts[iid].aux
+            if aux >= 0 && aux < n_slots && msc.promotable[aux] {
+                f.insts[iid].kind = .Nop
+                f.insts[iid].res = -1
+                continue
+            }
+        } else if ik == .Copy || (ik == .Cast && ssa.is_addr_ty(&types, f.insts[iid].ty)) {
+            res_v := f.insts[iid].res
+            sl := if res_v >= 0 && res_v < msc.val_addr_slot.len { msc.val_addr_slot[res_v] } else { -1 }
+            if sl >= 0 && msc.promotable[sl] {
+                f.insts[iid].kind = .Nop
+                f.insts[iid].res = -1
+                continue
+            }
+        }
+        if any_rep {
+            rlen := msc.rep.len
+            oa := f.insts[iid].op_a
+            if oa >= 0 && oa < rlen && msc.rep[oa] >= 0 { f.insts[iid].op_a = resolve_rep(&msc.rep, oa) }
+            ob := f.insts[iid].op_b
+            if ob >= 0 && ob < rlen && msc.rep[ob] >= 0 { f.insts[iid].op_b = resolve_rep(&msc.rep, ob) }
+            if ik == .Select {
+                oc := f.insts[iid].aux
+                if oc >= 0 && oc < rlen && msc.rep[oc] >= 0 { f.insts[iid].aux = resolve_rep(&msc.rep, oc) }
+            } else if ik == .ClosureMake {
+                rewrite_inst_uses(&mut f, iid, &msc.rep)
+            }
+        }
+        if w != idx { f.block_insts[is0 + w] = iid }
+        w += 1
+    }
+    f.blocks[0].inst_len = w
+    if any_rep { rewrite_term_uses(&mut f, tid0, &msc.rep) }
+    if msc.entry_prepends.len > 0 {
+        old_s := f.blocks[0].inst_start
+        old_n := f.blocks[0].inst_len
+        new_s := f.block_insts.len
+        f.block_insts.reserve(new_s + msc.entry_prepends.len + old_n)
+        for pi in 0..msc.entry_prepends.len { f.block_insts.push(msc.entry_prepends[pi]) }
+        for k in 0..old_n { f.block_insts.push(f.block_insts[old_s + k]) }
+        f.blocks[0].inst_start = new_s
+        f.blocks[0].inst_len = old_n + msc.entry_prepends.len
+    }
+    for s in 0..n_slots {
+        if msc.promotable[s] {
+            f.slots[s].dead = true
+            if ssa.is_addr_ty(&types, f.slots[s].ty) { msc.promoted_addr_slot = true }
+        }
+    }
+    reset_mem2reg_dirty(&mut msc)
+}
+
+@inline(never)
+fn mem2reg_collect_defs_and_uses(f: &ssa.SsaFunc, dom: &ssa.DomTree, msc: &mut Mem2RegScratch, n_slots: i32) {
+    msc.def_pair_slot.clear()
+    msc.def_pair_bb.clear()
+    msc.use_pair_slot.clear()
+    msc.use_pair_bb.clear()
+    msc.slot_def_cnt.clear(); msc.slot_def_cnt.reserve(n_slots)
+    msc.slot_last_def_bb.clear(); msc.slot_last_def_bb.reserve(n_slots)
+    msc.slot_use_cnt.clear(); msc.slot_use_cnt.reserve(n_slots)
+    msc.slot_last_use_bb.clear(); msc.slot_last_use_bb.reserve(n_slots)
+    for _ in 0..n_slots {
+        msc.slot_def_cnt.push(0); msc.slot_last_def_bb.push(-1)
+        msc.slot_use_cnt.push(0); msc.slot_last_use_bb.push(-1)
+    }
+    for ri in 0..dom.rpo_order.len {
+        bb := dom.rpo_order[ri]
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            ins := &f.insts[f.block_insts[is0 + i]]
+            if ins.kind == .Load && ins.op_a >= 0 {
+                s := msc.val_addr_slot[ins.op_a]
+                if s >= 0 && msc.promotable[s] && msc.slot_last_def_bb[s] != bb && msc.slot_last_use_bb[s] != bb {
+                    msc.slot_last_use_bb[s] = bb
+                    msc.use_pair_slot.push(s)
+                    msc.use_pair_bb.push(bb)
+                    msc.slot_use_cnt[s] += 1
+                }
+            } else if ins.kind == .Store && ins.op_a >= 0 {
+                s := msc.val_addr_slot[ins.op_a]
+                if s >= 0 && msc.promotable[s] && msc.slot_last_def_bb[s] != bb {
+                    msc.slot_last_def_bb[s] = bb
+                    msc.def_pair_slot.push(s)
+                    msc.def_pair_bb.push(bb)
+                    msc.slot_def_cnt[s] += 1
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+fn mem2reg_bitset_liveness_and_idf(f: &mut ssa.SsaFunc, dom: &ssa.DomTree, df: &ssa.DomFrontiers,
+    msc: &mut Mem2RegScratch, n_slots: i32) {
+    n_bbs := f.blocks.len
+    msc.slot_def_start.clear(); msc.slot_def_start.reserve(n_slots)
+    msc.slot_def_len.clear(); msc.slot_def_len.reserve(n_slots)
+    msc.slot_use_start.clear(); msc.slot_use_start.reserve(n_slots)
+    msc.slot_use_len.clear(); msc.slot_use_len.reserve(n_slots)
+    mut tot_defs := 0
+    mut tot_uses := 0
+    for s in 0..n_slots {
+        msc.slot_def_start.push(tot_defs); msc.slot_def_len.push(0); tot_defs += msc.slot_def_cnt[s]
+        msc.slot_use_start.push(tot_uses); msc.slot_use_len.push(0); tot_uses += msc.slot_use_cnt[s]
+    }
+    msc.slot_def_bbs.clear()
+    msc.slot_def_bbs.reserve(tot_defs)
+    for _ in 0..tot_defs { msc.slot_def_bbs.push(0) }
+    for pi in 0..msc.def_pair_slot.len {
+        s := msc.def_pair_slot[pi]
+        pos := msc.slot_def_start[s] + msc.slot_def_len[s]
+        msc.slot_def_bbs[pos] = msc.def_pair_bb[pi]
+        msc.slot_def_len[s] += 1
+    }
+    msc.slot_use_bbs.clear()
+    msc.slot_use_bbs.reserve(tot_uses)
+    for _ in 0..tot_uses { msc.slot_use_bbs.push(0) }
+    for pi in 0..msc.use_pair_slot.len {
+        s := msc.use_pair_slot[pi]
+        pos := msc.slot_use_start[s] + msc.slot_use_len[s]
+        msc.slot_use_bbs[pos] = msc.use_pair_bb[pi]
+        msc.slot_use_len[s] += 1
+    }
+
+    msc.cand_slots.clear()
+    for s in 0..n_slots {
+        if !msc.promotable[s] { continue }
+        dlen := msc.slot_def_len[s]
+        ulen := msc.slot_use_len[s]
+        if dlen == 0 || ulen == 0 { continue }
+        dstart := msc.slot_def_start[s]
+        ustart := msc.slot_use_start[s]
+        if dlen == 1 {
+            dbb0 := msc.slot_def_bbs[dstart]
+            if df.df_len[dbb0] == 0 { continue }
+            if ulen == 1 {
+                ubb0 := msc.slot_use_bbs[ustart]
+                if f.blocks[ubb0].pred_len == 1 && f.preds[f.blocks[ubb0].pred_start] == dbb0 {
+                    continue
+                }
+            }
+        } else {
+            mut any_df := false
+            for di in 0..dlen {
+                if df.df_len[msc.slot_def_bbs[dstart + di]] > 0 { any_df = true; break }
+            }
+            if !any_df { continue }
+        }
+        msc.cand_slots.push(s)
+    }
+
+    n_cand := msc.cand_slots.len
+    if n_cand == 0 { return }
+    if msc.in_work_stamp.len < n_bbs {
+        msc.in_work_stamp.reserve(n_bbs)
+        msc.has_phi_stamp.reserve(n_bbs)
+        msc.live_in_stamp.reserve(n_bbs)
+        while msc.in_work_stamp.len < n_bbs {
+            msc.in_work_stamp.push(0)
+            msc.has_phi_stamp.push(0)
+            msc.live_in_stamp.push(0)
+        }
+    }
+    if msc.live_in_w.len < n_bbs {
+        msc.live_in_w.reserve(n_bbs)
+        msc.def_kill_w.reserve(n_bbs)
+        while msc.live_in_w.len < n_bbs {
+            msc.live_in_w.push(u64(0))
+            msc.def_kill_w.push(u64(0))
+        }
+    }
+
+    mut chunk_start := 0
+    while chunk_start < n_cand {
+        rem := n_cand - chunk_start
+        chunk_len := if rem > 64 { 64 } else { rem }
+
+        if msc.stamp_base > 900000000 {
+            for i in 0..msc.in_work_stamp.len { msc.in_work_stamp[i] = 0 }
+            for i in 0..msc.has_phi_stamp.len { msc.has_phi_stamp[i] = 0 }
+            for i in 0..msc.live_in_stamp.len { msc.live_in_stamp[i] = 0 }
+            msc.stamp_base = 0
+        }
+        zero_u64_prefix(&mut msc.live_in_w, n_bbs)
+        zero_u64_prefix(&mut msc.def_kill_w, n_bbs)
+
+        msc.stamp_base += 1
+        mut cur_dirty := msc.stamp_base
+        mut min_ri := dom.rpo_order.len
+        mut max_ri := -1
+        for bit in 0..chunk_len {
+            s := msc.cand_slots[chunk_start + bit]
+            mask := u64(1).shl(bit)
+            dstart := msc.slot_def_start[s]
+            dlen := msc.slot_def_len[s]
+            for di in 0..dlen {
+                bb := msc.slot_def_bbs[dstart + di]
+                msc.def_kill_w[bb] = msc.def_kill_w[bb].bit_or(mask)
+            }
+            ustart := msc.slot_use_start[s]
+            ulen := msc.slot_use_len[s]
+            for ui in 0..ulen {
+                bb := msc.slot_use_bbs[ustart + ui]
+                msc.live_in_w[bb] = msc.live_in_w[bb].bit_or(mask)
+                msc.live_in_stamp[bb] = cur_dirty
+                rn := dom.rpo_num[bb]
+                if rn >= 0 {
+                    if rn < min_ri { min_ri = rn }
+                    if rn > max_ri { max_ri = rn }
+                }
+            }
+        }
+
+        while max_ri >= min_ri {
+            msc.stamp_base += 1
+            next_dirty := msc.stamp_base
+            mut next_min_ri := dom.rpo_order.len
+            mut next_max_ri := -1
+            mut ri := max_ri
+            while ri >= min_ri {
+                cur := dom.rpo_order[ri]
+                if msc.live_in_stamp[cur] == cur_dirty {
+                    bits := msc.live_in_w[cur]
+                    if bits != u64(0) {
+                        ps := f.blocks[cur].pred_start
+                        pl := f.blocks[cur].pred_len
+                        for k in 0..pl {
+                            p := f.preds[ps + k]
+                            if p >= 0 && dom.idom[p] >= 0 {
+                                add := bits.bit_and(msc.def_kill_w[p].bit_not())
+                                old := msc.live_in_w[p]
+                                nw := old.bit_or(add)
+                                if nw != old {
+                                    msc.live_in_w[p] = nw
+                                    prn := dom.rpo_num[p]
+                                    if prn < ri {
+                                        msc.live_in_stamp[p] = cur_dirty
+                                        if prn < min_ri { min_ri = prn }
+                                    } else if prn > ri {
+                                        msc.live_in_stamp[p] = next_dirty
+                                        if prn < next_min_ri { next_min_ri = prn }
+                                        if prn > next_max_ri { next_max_ri = prn }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ri -= 1
+            }
+            cur_dirty = next_dirty
+            min_ri = next_min_ri
+            max_ri = next_max_ri
+        }
+
+        idf_base := msc.stamp_base
+        msc.stamp_base += chunk_len + 1
+        for bit in 0..chunk_len {
+            s := msc.cand_slots[chunk_start + bit]
+            mask := u64(1).shl(bit)
+            stamp := idf_base + bit + 1
+            dstart := msc.slot_def_start[s]
+            dlen := msc.slot_def_len[s]
+            msc.worklist.clear()
+            msc.phi_bbs.clear()
+            for di in 0..dlen {
+                bb := msc.slot_def_bbs[dstart + di]
+                msc.in_work_stamp[bb] = stamp
+                msc.worklist.push(bb)
+            }
+
+            mut head := 0
+            mut ok_slot := true
+            while head < msc.worklist.len {
+                x := msc.worklist[head]; head += 1
+                ds := df.df_start[x]
+                dl := df.df_len[x]
+                for di in 0..dl {
+                    y := df.df_nodes[ds + di]
+                    if msc.live_in_w[y].bit_and(mask) == u64(0) { continue }
+                    if msc.has_phi_stamp[y] != stamp {
+                        if !msc.can_phi_bb[y] { ok_slot = false; break }
+                        msc.has_phi_stamp[y] = stamp
+                        msc.phi_bbs.push(y)
+                        if msc.in_work_stamp[y] != stamp {
+                            msc.in_work_stamp[y] = stamp
+                            msc.worklist.push(y)
+                        }
+                    }
+                }
+                if !ok_slot { break }
+            }
+            if !ok_slot {
+                msc.promotable[s] = false
+                continue
+            }
+            for pi in 0..msc.phi_bbs.len {
+                y := msc.phi_bbs[pi]
+                pv := ssa.add_block_param(&mut f, y, f.slots[s].ty)
+                while msc.val_to_slot.len <= pv { msc.val_to_slot.push(-1) }
+                while msc.val_addr_slot.len <= pv { msc.val_addr_slot.push(-1) }
+                if msc.val_to_slot[pv] < 0 { msc.dirty_phi_vals.push(pv) }
+                msc.val_to_slot[pv] = s
+            }
+        }
+        chunk_start += chunk_len
+    }
+}
+
+@inline
+fn mem2reg_resolve_addr_slot(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, msc: &mut Mem2RegScratch, n_slots: i32, v: i32) -> i32 {
+    if v < 0 || v >= msc.val_addr_slot.len { return -1 }
+    cached := msc.val_addr_slot[v]
+    if cached >= 0 { return cached }
+    mut cur := v
+    mut hops := 0
+    while hops < 8 {
+        if cur < 0 || cur >= f.vals.len { return -1 }
+        di := f.vals[cur].def_inst
+        if di < 0 { return -1 }
+        ins := &f.insts[di]
+        ik := ins.kind
+        if ik == .SlotAddr {
+            aux := ins.aux
+            if aux >= 0 && aux < n_slots && msc.promotable[aux] {
+                if ins.imm_or_aux_ty != 0 {
+                    msc.promotable[aux] = false
+                    return -1
+                }
+                if msc.val_addr_slot[cur] < 0 { msc.dirty_addr_vals.push(cur) }
+                msc.val_addr_slot[cur] = aux
+                if cur != v {
+                    if msc.val_addr_slot[v] < 0 { msc.dirty_addr_vals.push(v) }
+                    msc.val_addr_slot[v] = aux
+                }
+                return aux
+            }
+            return -1
+        }
+        if ik == .Copy || ik == .Cast {
+            ity := ins.ty
+            if ik == .Cast && ity != ht.TY_PTR && !(ity >= 21 && ssa.is_addr_ty(&types, ity)) {
+                // Non-address cast of a slot address escapes the slot
+                mut c2 := ins.op_a
+                mut h2 := 0
+                while h2 < 8 && c2 >= 0 && c2 < f.vals.len {
+                    d2 := f.vals[c2].def_inst
+                    if d2 < 0 { break }
+                    k2 := f.insts[d2].kind
+                    if k2 == .SlotAddr {
+                        ax := f.insts[d2].aux
+                        if ax >= 0 && ax < n_slots { msc.promotable[ax] = false }
+                        break
+                    }
+                    if k2 != .Copy && k2 != .Cast { break }
+                    c2 = f.insts[d2].op_a
+                    h2 += 1
+                }
+                return -1
+            }
+            cur = ins.op_a
+            if cur >= 0 && cur < msc.val_addr_slot.len && msc.val_addr_slot[cur] >= 0 {
+                sl := msc.val_addr_slot[cur]
+                if msc.val_addr_slot[v] < 0 { msc.dirty_addr_vals.push(v) }
+                msc.val_addr_slot[v] = sl
+                return sl
+            }
+            hops += 1
+            continue
+        }
+        return -1
+    }
+    -1
+}
+
+// Two-stage zero-random-lookup scan:
+// Pass 1 populates msc.val_addr_slot for every SlotAddr + Copy/Cast alias (skipping all other ops).
+// Pass 2 validates every operand & collects def/use pairs with a single L1-cached val_addr_slot[v] read!
+@inline(never)
+fn mem2reg_fused_scan_validate_du(types: &ht.SealedTypeTable, f: &ssa.SsaFunc,
+    msc: &mut Mem2RegScratch, n_slots: i32, collect_du: bool, all_insts_live: bool) -> bool {
+    nv0 := f.vals.len
+    if msc.val_addr_slot.len < nv0 {
+        msc.val_addr_slot.reserve(nv0)
+        while msc.val_addr_slot.len < nv0 { msc.val_addr_slot.push(-1) }
+    }
+    msc.dirty_addr_vals.clear()
+    msc.alias_insts.clear()
+    mut any_slot_addr := false
+    nb := f.blocks.len
+    // Pass 1: record all SlotAddr results and collect Copy/Cast aliases.
+    if all_insts_live {
+        ni := f.insts.len
+        for iid in 0..ni {
+            ins := &f.insts[iid]
+            ik := ins.kind
+            if ik == .SlotAddr {
+                aux := ins.aux
+                if aux >= 0 && aux < n_slots && msc.promotable[aux] {
+                    any_slot_addr = true
+                    if ins.imm_or_aux_ty != 0 {
+                        msc.promotable[aux] = false
+                    } else if ins.res >= 0 {
+                        if msc.val_addr_slot[ins.res] < 0 { msc.dirty_addr_vals.push(ins.res) }
+                        msc.val_addr_slot[ins.res] = aux
+                    }
+                }
+            } else if ik == .Copy || ik == .Cast {
+                msc.alias_insts.push(iid)
+            }
+        }
+    } else {
+        for bb in 0..nb {
+            is0 := f.blocks[bb].inst_start
+            in0 := f.blocks[bb].inst_len
+            for i in 0..in0 {
+                iid := f.block_insts[is0 + i]
+                ins := &f.insts[iid]
+                ik := ins.kind
+                if ik == .SlotAddr {
+                    aux := ins.aux
+                    if aux >= 0 && aux < n_slots && msc.promotable[aux] {
+                        any_slot_addr = true
+                        if ins.imm_or_aux_ty != 0 {
+                            msc.promotable[aux] = false
+                        } else if ins.res >= 0 {
+                            if msc.val_addr_slot[ins.res] < 0 { msc.dirty_addr_vals.push(ins.res) }
+                            msc.val_addr_slot[ins.res] = aux
+                        }
+                    }
+                } else if ik == .Copy || ik == .Cast {
+                    msc.alias_insts.push(iid)
+                }
+            }
+        }
+    }
+    if !any_slot_addr { return false }
+
+    // Resolve the small set of Copy/Cast instructions that transitively alias a SlotAddr.
+    for ai in 0..msc.alias_insts.len {
+        ins := &f.insts[msc.alias_insts[ai]]
+        oa := ins.op_a
+        if oa < 0 { continue }
+        oa_sl := mem2reg_resolve_addr_slot(&types, &f, &mut msc, n_slots, oa)
+        if oa_sl >= 0 {
+            ity := ins.ty
+            if ins.res >= 0 && (ins.kind == .Copy || ity == ht.TY_PTR || (ity >= 21 && ssa.is_addr_ty(&types, ity))) {
+                if msc.val_addr_slot[ins.res] < 0 { msc.dirty_addr_vals.push(ins.res) }
+                msc.val_addr_slot[ins.res] = oa_sl
+            } else {
+                msc.promotable[oa_sl] = false
+            }
+        }
+    }
+
+    if collect_du {
+        msc.def_pair_slot.clear()
+        msc.def_pair_bb.clear()
+        msc.use_pair_slot.clear()
+        msc.use_pair_bb.clear()
+        msc.slot_def_cnt.clear(); msc.slot_def_cnt.reserve(n_slots)
+        msc.slot_last_def_bb.clear(); msc.slot_last_def_bb.reserve(n_slots)
+        msc.slot_use_cnt.clear(); msc.slot_use_cnt.reserve(n_slots)
+        msc.slot_last_use_bb.clear(); msc.slot_last_use_bb.reserve(n_slots)
+        for _ in 0..n_slots {
+            msc.slot_def_cnt.push(0); msc.slot_last_def_bb.push(-1)
+            msc.slot_use_cnt.push(0); msc.slot_last_use_bb.push(-1)
+        }
+    }
+
+    // Pass 2: validate all uses and collect def/use pairs with O(1) direct msc.val_addr_slot[v] lookups!
+    for bb in 0..nb {
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            ins := &f.insts[f.block_insts[is0 + i]]
+            ik := ins.kind
+            if ik == .Load {
+                oa := ins.op_a
+                sl := if oa >= 0 { msc.val_addr_slot[oa] } else { -1 }
+                if sl >= 0 {
+                    if ins.imm_or_aux_ty != 0 || ins.ty != f.slots[sl].ty {
+                        msc.promotable[sl] = false
+                    } else if collect_du && msc.promotable[sl] &&
+                        msc.slot_last_def_bb[sl] != bb && msc.slot_last_use_bb[sl] != bb {
+                        msc.slot_last_use_bb[sl] = bb
+                        msc.use_pair_slot.push(sl)
+                        msc.use_pair_bb.push(bb)
+                        msc.slot_use_cnt[sl] += 1
+                    }
+                }
+            } else if ik == .Store {
+                oa := ins.op_a
+                sl := if oa >= 0 { msc.val_addr_slot[oa] } else { -1 }
+                if sl >= 0 {
+                    if ins.imm_or_aux_ty != 0 || ins.ty != f.slots[sl].ty {
+                        msc.promotable[sl] = false
+                    } else if collect_du && msc.promotable[sl] && msc.slot_last_def_bb[sl] != bb {
+                        msc.slot_last_def_bb[sl] = bb
+                        msc.def_pair_slot.push(sl)
+                        msc.def_pair_bb.push(bb)
+                        msc.slot_def_cnt[sl] += 1
+                    }
+                }
+                ob := ins.op_b
+                if ob >= 0 {
+                    slb := msc.val_addr_slot[ob]
+                    if slb >= 0 { msc.promotable[slb] = false }
+                }
+            } else if ik != .Nop && ik != .SlotAddr && ik != .Copy && ik != .Cast {
+                oa := ins.op_a
+                ob := ins.op_b
+                if oa >= 0 {
+                    sla := msc.val_addr_slot[oa]
+                    if sla >= 0 { msc.promotable[sla] = false }
+                }
+                if ob >= 0 {
+                    slb := msc.val_addr_slot[ob]
+                    if slb >= 0 { msc.promotable[slb] = false }
+                }
+                if ik == .Select && ins.aux >= 0 {
+                    slc := msc.val_addr_slot[ins.aux]
+                    if slc >= 0 { msc.promotable[slc] = false }
+                } else if ik == .ClosureMake {
+                    as0 := ssa.inst_arg_start(ins)
+                    al0 := ssa.inst_arg_len(ins)
+                    for ci in 0..al0 {
+                        v := f.val_args[as0 + ci]
+                        if v >= 0 {
+                            slv := msc.val_addr_slot[v]
+                            if slv >= 0 { msc.promotable[slv] = false }
+                        }
+                    }
+                }
+            }
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 {
+            tm := &f.terms[tid]
+            if tm.cond_val >= 0 {
+                slc := msc.val_addr_slot[tm.cond_val]
+                if slc >= 0 { msc.promotable[slc] = false }
+            }
+            if tm.env_val >= 0 {
+                sle := msc.val_addr_slot[tm.env_val]
+                if sle >= 0 { msc.promotable[sle] = false }
+            }
+            for ai in 0..tm.arg_len {
+                v := f.val_args[tm.arg_start + ai]
+                if v >= 0 {
+                    slv := msc.val_addr_slot[v]
+                    if slv >= 0 { msc.promotable[slv] = false }
+                }
+            }
+            for ai in 0..tm.arg2_len {
+                v := f.val_args[tm.arg2_start + ai]
+                if v >= 0 {
+                    slv := msc.val_addr_slot[v]
+                    if slv >= 0 { msc.promotable[slv] = false }
+                }
+            }
+            if tm.kind == .Switch {
+                for ci in 0..tm.case_len {
+                    cs := f.switch_arg_starts[tm.case_start + ci]
+                    cl := f.switch_arg_lens[tm.case_start + ci]
+                    for ai in 0..cl {
+                        v := f.val_args[cs + ai]
+                        if v >= 0 {
+                            slv := msc.val_addr_slot[v]
+                            if slv >= 0 { msc.promotable[slv] = false }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn pass_mem2reg_with_scratch(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch) -> bool {
+    pass_mem2reg_with_scratch_ex(&types, &mut f, &mut msc, true)
+}
+
+fn fold_stage_a_prepass(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, check_size_align: bool, fold_const_br: bool) -> bool {
+    if !check_size_align && !fold_const_br { return false }
+    mut folded_br := false
+    tlen := f.terms.len
+    vlen := f.vals.len
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= tlen { continue }
+        tk := f.terms[tid].kind
+        if check_size_align && tk == .IntrinsicCall {
+            callee := f.terms[tid].callee
+            if callee == hb.INTRINSIC_SIZE_OF || callee == hb.INTRINSIC_ALIGN_OF {
+                dest_val := f.terms[tid].dest_val
+                if dest_val >= 0 && f.terms[tid].target_a >= 0 {
+                    sig_ty := f.terms[tid].sig_ty
+                    aux_ty := f.terms[tid].aux_ty
+                    sp_s := f.terms[tid].span_start
+                    sp_e := f.terms[tid].span_end
+                    t_id := if sig_ty >= 0 && sig_ty < types.entries.len { sig_ty } else { aux_ty }
+                    val_i64: i64 = if callee == hb.INTRINSIC_SIZE_OF {
+                        if t_id >= 0 && t_id < types.entries.len { i64(types.entries[t_id].size) } else { 0 }
+                    } else {
+                        if t_id >= 0 && t_id < types.entries.len && types.entries[t_id].align > 0 { i64(types.entries[t_id].align) } else { 1 }
+                    }
+                    dty := f.vals[dest_val].ty
+                    mut ci := ssa.make_inst(.ConstInt, dty, -1, -1, -1, 0, -1, val_i64, -1, 0, 0)
+                    ci.res = dest_val
+                    iid := f.insts.len
+                    f.insts.push(ci)
+                    if sp_s != 0 || sp_e != 0 || f.inst_spans.len > 0 {
+                        ssa.set_inst_span(&mut f, iid, sp_s, sp_e)
+                    }
+                    f.vals[dest_val].def_bb = bb
+                    f.vals[dest_val].def_inst = iid
+                    ssa.append_block_inst_id(&mut f, bb, iid)
+                    f.terms[tid].kind = .Goto
+                    f.terms[tid].callee = -1
+                    f.terms[tid].arg_start = 0
+                    f.terms[tid].arg_len = 0
+                    f.terms[tid].dest_val = -1
+                }
+            }
+        } else if fold_const_br && tk == .Branch {
+            mut cv := f.terms[tid].cond_val
+            mut neg := false
+            mut resolved := false
+            mut cval: i64 = 0
+            ilen := f.insts.len
+            for _ in 0..4 {
+                if cv < 0 || cv >= vlen { break }
+                di := f.vals[cv].def_inst
+                if di < 0 || di >= ilen { break }
+                dins := &f.insts[di]
+                if dins.kind == .ConstInt {
+                    cval = ssa.inst_imm(dins)
+                    resolved = true
+                    break
+                }
+                if dins.kind == .Copy {
+                    cv = dins.op_a
+                    continue
+                }
+                if dins.kind == .Unary && dins.aux == hb.UNOP_NOT {
+                    neg = !neg
+                    cv = dins.op_a
+                    continue
+                }
+                break
+            }
+            if resolved {
+                take_then := if neg { cval == 0 } else { cval != 0 }
+                f.terms[tid].kind = .Goto
+                f.terms[tid].cond_val = -1
+                if !take_then {
+                    f.terms[tid].target_a = f.terms[tid].target_b
+                    f.terms[tid].arg_start = f.terms[tid].arg2_start
+                    f.terms[tid].arg_len = f.terms[tid].arg2_len
+                }
+                f.terms[tid].target_b = -1
+                f.terms[tid].arg2_start = 0
+                f.terms[tid].arg2_len = 0
+                f.preds_dirty = true
+                f.reachable_clean = false
+                folded_br = true
+            }
+        }
+    }
+    folded_br
+}
+
+pub fn pass_mem2reg_with_scratch_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, check_size_align: bool) -> bool {
+    pass_mem2reg_with_scratch_flags(&types, &mut f, &mut msc, check_size_align, true)
+}
+
+pub fn pass_mem2reg_with_scratch_flags(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, check_size_align: bool, fold_const_br: bool) -> bool {
+    msc.promoted_addr_slot = false
+    n_slots := f.slots.len
+    if f.blocks.len == 0 { return false }
+    folded_br := fold_stage_a_prepass(&types, &mut f, check_size_align, fold_const_br)
+    mut removed_unreach := false
+    if folded_br || !f.reachable_clean {
+        removed_unreach = remove_unreachable_blocks_scratch(&mut f, &mut msc.unreach_reach, &mut msc.unreach_q, &mut msc.unreach_bb_map)
+        if folded_br { ssa.ensure_preds(&mut f) }
+    }
+    if n_slots == 0 { return folded_br }
+
+    // Step 1: Identify strictly promotable slots (verify EVERY use of SlotAddr(slot)!)
+    cap_cnt := if f.is_closure_body && f.sig_ty >= 0 && f.sig_ty < types.entries.len { types.entries[f.sig_ty].count } else { 0 }
+    msc.promotable.clear()
+    msc.promotable.reserve(n_slots)
+    mut any_promo := false
+    for s in 0..n_slots {
+        sl := &f.slots[s]
+        is_cap := f.is_closure_body && s >= 1 + f.param_count && s < 1 + f.param_count + cap_cnt
+        ok := !sl.dead && !is_cap && !sl.is_sret && is_promotable_ty(&types, sl.ty)
+        if ok { any_promo = true }
+        msc.promotable.push(ok)
+    }
+    if !any_promo { return false }
+
+    mut is_single_acyclic := false
+    if f.blocks.len == 1 {
+        tid0 := f.blocks[0].term_id
+        is_single_acyclic = tid0 < 0 || (f.terms[tid0].target_a != 0 && f.terms[tid0].target_b != 0 && f.terms[tid0].kind != .Switch)
+    }
+    if !mem2reg_fused_scan_validate_du(&types, &f, &mut msc, n_slots, !is_single_acyclic, !removed_unreach && fold_const_br) {
+        reset_mem2reg_dirty(&mut msc)
+        for s in 0..n_slots {
+            if msc.promotable[s] { f.slots[s].dead = true }
+        }
+        return true
+    }
+    du_collected := !is_single_acyclic
+
+    any_promo = false
+    for s in 0..n_slots { if msc.promotable[s] { any_promo = true; break } }
+    if !any_promo {
+        reset_mem2reg_dirty(&mut msc)
+        return false
+    }
+
+    // Fast path for single-block acyclic functions: skip preds/doms/DF/IDF entirely!
+    if is_single_acyclic {
+        mem2reg_single_block_fast(&types, &mut f, &mut msc, n_slots)
+        return true
+    }
+    // Fast path for multi-block functions where EVERY promotable slot load is satisfied within the same block!
+    if du_collected && msc.use_pair_slot.len == 0 {
+        mem2reg_local_blocks_fast(&types, &mut f, &mut msc, n_slots)
+        return true
+    }
+
+    // Step 2: Compute Dominators (no Euler tour needed!) & Dominance Frontiers (reusing scratch slabs!)
+    ssa.ensure_preds(&mut f)
+    ssa.compute_doms_into_ex(&f, &mut msc.dom, &mut msc.dom_sc, false)
+    need_idf := !du_collected || (msc.def_pair_slot.len > 0 && msc.use_pair_slot.len > 0)
+    if need_idf {
+        ssa.compute_dom_frontiers_into(&f, &msc.dom, &mut msc.df, &mut msc.df_sc)
+    }
+    dom := replace(&mut msc.dom, ssa.empty_dom_tree())
+    df := replace(&mut msc.df, ssa.empty_dom_frontiers())
+    n_bbs := f.blocks.len
+
+    if msc.val_to_slot.len < f.vals.len {
+        msc.val_to_slot.reserve(f.vals.len)
+        while msc.val_to_slot.len < f.vals.len { msc.val_to_slot.push(-1) }
+    }
+    msc.dirty_phi_vals.clear()
+
+    if need_idf {
+        msc.can_phi_bb.clear()
+        msc.can_phi_bb.reserve(n_bbs)
+        for bb in 0..n_bbs {
+            mut ok := dom.idom[bb] >= 0
+            ps := f.blocks[bb].pred_start
+            pl := f.blocks[bb].pred_len
+            for k in 0..pl {
+                p := f.preds[ps + k]
+                if dom.idom[p] >= 0 && !edge_can_carry_args(&f, p) { ok = false; break }
+            }
+            msc.can_phi_bb.push(ok)
+        }
+        if !du_collected {
+            mem2reg_collect_defs_and_uses(&f, &dom, &mut msc, n_slots)
+        }
+        if msc.def_pair_slot.len > 0 && msc.use_pair_slot.len > 0 {
+            mem2reg_bitset_liveness_and_idf(&mut f, &dom, &df, &mut msc, n_slots)
+        }
+    }
+
+    // Re-check if any slot remains promotable
+    any_promo = false
+    for s in 0..n_slots { if msc.promotable[s] { any_promo = true; break } }
+    if !any_promo {
+        msc.dom = move dom
+        msc.df = move df
+        reset_mem2reg_dirty(&mut msc)
+        return false
+    }
+
+    // Step 4: Dominator-tree preorder rename walk (fuses compact_nops in-place!)
+    msc.slot_stacks.clear()
+    msc.slot_stack_prev.clear()
+    msc.pushed_slots.clear()
+    msc.entry_prepends.clear()
+    msc.slot_top.clear(); msc.slot_top.reserve(n_slots)
+    msc.zero_cache.clear(); msc.zero_cache.reserve(n_slots)
+    for _ in 0..n_slots { msc.slot_top.push(-1); msc.zero_cache.push(-1) }
+    if msc.rep.len < f.vals.len {
+        msc.rep.reserve(f.vals.len)
+        while msc.rep.len < f.vals.len { msc.rep.push(-1) }
+    }
+    msc.dirty_rep_vals.clear()
+
+    rename_walk(&mut f, &types, &dom, &mut msc, n_slots, 0)
+    msc.dom = move dom
+    msc.df = move df
+    if msc.entry_prepends.len > 0 {
+        old_s := f.blocks[0].inst_start
+        old_n := f.blocks[0].inst_len
+        new_s := f.block_insts.len
+        f.block_insts.reserve(new_s + msc.entry_prepends.len + old_n)
+        for pi in 0..msc.entry_prepends.len {
+            f.block_insts.push(msc.entry_prepends[pi])
+        }
+        for k in 0..old_n {
+            f.block_insts.push(f.block_insts[old_s + k])
+        }
+        f.blocks[0].inst_start = new_s
+        f.blocks[0].inst_len = old_n + msc.entry_prepends.len
+    }
+
+    // Mark promoted slots dead (Nops already compacted in-place during rename_walk!).
+    for s in 0..n_slots {
+        if msc.promotable[s] {
+            f.slots[s].dead = true
+            if ssa.is_addr_ty(&types, f.slots[s].ty) { msc.promoted_addr_slot = true }
+        }
+    }
+    reset_mem2reg_dirty(&mut msc)
+    true
+}
