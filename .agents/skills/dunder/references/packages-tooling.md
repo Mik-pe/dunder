@@ -104,7 +104,7 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
 | `E4xxx` | Ownership & borrows | `E4001` use after move/`?` in `defer`, `E4002` mutate immutable/shared, `E4003` borrow conflict/return borrow, `E4004` `@resource`/`Copy`/`Sync` static, `E4005` region/ptr escape |
 | `E5xxx` | Safety & effects | `E5001` missing `unsafe`, `E5002` missing `capability`/manifest grant, `E5003` FFI/`@repr(C)`/`native_libs`/missing native exports, `E5004` `task scope`/`Sendable`/`Sync`, `E5005` allocation in `@no_alloc` |
 | `E9xxx` | Internal IR | `E9001` `mir_verify` ICE, `E9100` `ssa_lower` ICE, `E9101` `ssa_verify` ICE |
-| `W1xxx` | Warnings | `W1001` unused local/param/pattern binding, `W1002` unused import (exempt for `@test` imports in test mode), `W1003` unused private fn (`--unused-functions`), `W1004` unreachable code, `W1005` unused `mut`, `W1006` discarded `Result`/`Option`/`@resource`, `W1007` reserved (unused module `capability`, not yet emitted), `W1008` suspicious op (self-assign / non-float self-compare) |
+| `W1xxx` | Warnings | `W1001` unused local/param/pattern binding, `W1002` unused import (exempt for `@test` imports in test mode), `W1003` unused private fn (`--unused-functions`), `W1004` unreachable code, `W1005` unused `mut`, `W1006` discarded `Result`/`Option`/`@resource`, `W1007` reserved (unused module `capability`, not yet emitted), `W1008` suspicious op (self-assign / non-float self-compare), `W1009` redundant `Arc<...>` around already-refcounted `std.sync` handle |
 
 ## Runtime trap exit codes (abort-only)
 

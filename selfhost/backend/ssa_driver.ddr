@@ -3,12 +3,11 @@
 // Complete target-independent SSA compilation pipeline:
 //   MirProgram + TypeTable + BuildOptions
 //     -> ssa_lower (all fns, closures, string/cstr/wstr/embed blobs, extern decls, FFI, task scope, @test entry)
+//     -> ssa_expand (target-independent region/Map/Set/drop/clone/hash/eq synthesis & intrinsic expansion)
 //     -> ssa_verify (pre-opt structural/type/dominance/scope verification)
 //     -> ssa_opt (Mem2Reg/SROA, unified SSA inliner, GVN/ConstFold/CopyProp, bounds/overflow elision, CFG/DCE)
-//     -> ssa_runtime (optional type-driven drop/clone/iso_clone/freeze, RC sentinels 0/-1/-2/<=-3,
-//                     TYPE_DESC_TABLE, TLS CallbackFrame, bump alloc, R-3 task worker entries)
-//     -> { arm64_isel | x86_isel | wasm_isel }
-//     -> ObjectModule (relocations, dynamic imports, TYPE_DESC_TABLE, DWARF -g line tables)
+//     -> { arm64_isel | x86_isel | wasm_isel | xtensa_isel }
+//     -> ObjectModule (relocations, dynamic imports, DWARF -g line tables)
 //     -> { Mach-O (arm64-macos) | ELF64 (arm64-linux, x86_64-linux) | PE32+ (x86_64-windows) | WASM32/WASI }
 //
 // Also supports incremental content-hashed per-function compilation via `ssa_fragments`
@@ -18,7 +17,7 @@
 capability filesystem, unsafe
 
 import std.sync as sync
-import ...stdlib.time as time
+import std.time as time
 import ..driver.compiler_profile as comp_prof
 import ..frontend.diagnostics as diag
 import ..frontend.sources as sources
@@ -36,7 +35,6 @@ import ..ssa.ssa_ir as ssa
 import ..ssa.ssa_verify as ssa_verify
 import ..ssa.ssa_lower as ssa_lower
 import ..ssa.ssa_opt as ssa_opt
-import ..ssa.ssa_runtime as ssa_rt
 import ..ssa.ssa_expand as ssa_expand
 import ..ssa.ssa_fuzz_cov as ssa_fuzz_cov
 import object_module as obj
@@ -68,7 +66,6 @@ pub struct BuildOptions {
     verify_ssa: bool,
     fuzz_cov: bool,
     check_leaks: bool,
-    synthesize_runtime: bool,
     debug_info: bool,
     symbols: bool,
     runtime_profile: bool,
@@ -185,7 +182,6 @@ pub struct CompileOutput {
     total_fns: i32,
     cache_hits: i32,
     cache_misses: i32,
-    type_desc_count: i32,
     recompiled_fn_ids: []i32,
     profile: SsaProfile,
 }
@@ -218,7 +214,6 @@ pub fn default_options(target: obj.TargetKind) -> BuildOptions {
         verify_ssa: false,
         fuzz_cov: false,
         check_leaks: false,
-        synthesize_runtime: false,
         debug_info: false,
         symbols: false,
         runtime_profile: false,
@@ -283,7 +278,6 @@ fn fail_output(target: obj.TargetKind, err: string, move diags: []diag.Diagnosti
         total_fns: 0,
         cache_hits: 0,
         cache_misses: 0,
-        type_desc_count: 0,
         recompiled_fn_ids: [],
         profile: empty_ssa_profile(),
     }
@@ -1646,60 +1640,7 @@ pub fn compile_mir_program_ssa_detailed(prog: &MirProgram, tt: &ht.SealedTypeTab
     }
     total_fns := sp.funcs.len
 
-    // 4. Optional structured SSA runtime synthesis + TYPE_DESC_TABLE preparation
-    if opts.synthesize_runtime {
-        start_fid := if sp.fn_id_to_idx.len > prog.hir.fns.len { sp.fn_id_to_idx.len } else { prog.hir.fns.len }
-        reg := ssa_rt.synthesize_runtime(&tt, &mut sp, start_fid)
-        if opts.verify_ssa {
-            if !ssa_rt.verify_runtime(&tt, &sp, &reg, &mut diags) || diags.len > 0 {
-                err := "ssa_runtime verification failed: " + format_diags_summary(&diags)
-                return fail_output(opts.target, err, move diags)
-            }
-        }
-        if opts.target == .Wasm32 || opts.target == .Wasm32Wasi {
-            for fi in 0..sp.funcs.len { ssa.ensure_preds(&mut sp.funcs[fi]) }
-            wasm_bin := wasm_isel.emit_wasm(&sp, &prog.hir, opts.target == .Wasm32Wasi)
-            mut wm := obj.new(opts.target)
-            _ := obj.append_text(&mut wm, &wasm_bin, 1)
-            return CompileOutput {
-                ok: true, error: "", image: move wasm_bin, module: move wm, ssa_prog: move sp,
-                diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-                type_desc_count: reg.type_descs.len, recompiled_fn_ids: [], profile: empty_ssa_profile(),
-            }
-        }
-        if opts.target == .Esp32 {
-            esp_bin := xtensa_isel.emit_esp32(&sp, &prog.hir)
-            mut em := obj.new(opts.target)
-            _ := obj.append_text(&mut em, &esp_bin, 1)
-            return CompileOutput {
-                ok: true, error: "", image: move esp_bin, module: move em, ssa_prog: move sp,
-                diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-                type_desc_count: reg.type_descs.len, recompiled_fn_ids: [], profile: empty_ssa_profile(),
-            }
-        }
-        empty_h := arm64_isel.empty_preamble_hints()
-        mut obj_mod := if obj.is_arm64(opts.target) {
-            if opts.debug_info { arm64_isel.emit_program_native_jobs_hints_lib_fuzz(&mut sp, &prog.hir, opts.target, &prog.sources, true, opts.runtime_profile, opts.jobs, false, &empty_h, is_lib, fuzz_cov_active) }
-            else {
-                empty_srcs := sources.new_store()
-                arm64_isel.emit_program_native_jobs_hints_lib_fuzz(&mut sp, &prog.hir, opts.target, &empty_srcs, false, opts.runtime_profile, opts.jobs, false, &empty_h, is_lib, fuzz_cov_active)
-            }
-        } else if opts.debug_info {
-            x86_isel.emit_program_with_sources_opts_jobs_all(&mut sp, &prog.hir, opts.target, &prog.sources, opts.runtime_profile, opts.jobs, is_lib, fuzz_cov_active, opts.check_leaks)
-        } else {
-            empty_srcs := sources.new_store()
-            x86_isel.emit_program_with_sources_opts_jobs_all(&mut sp, &prog.hir, opts.target, &empty_srcs, opts.runtime_profile, opts.jobs, is_lib, fuzz_cov_active, opts.check_leaks)
-        }
-        _ := ssa_rt.populate_type_desc_table(&mut obj_mod, &reg)
-        img := emit_native_image_for_options(&obj_mod, &opts)
-        return CompileOutput {
-            ok: true, error: "", image: move img, module: move obj_mod, ssa_prog: move sp,
-            diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: reg.type_descs.len, recompiled_fn_ids: [], profile: empty_ssa_profile(),
-        }
-    }
-
-    // 5. Direct ISel -> ObjectModule -> Native/WASM executable packaging
+    // 4. Direct ISel -> ObjectModule -> Native/WASM executable packaging
     if opts.target == .Wasm32 || opts.target == .Wasm32Wasi {
         for fi in 0..sp.funcs.len { ssa.ensure_preds(&mut sp.funcs[fi]) }
         wasm_bin := wasm_isel.emit_wasm(&sp, &prog.hir, opts.target == .Wasm32Wasi)
@@ -1708,7 +1649,7 @@ pub fn compile_mir_program_ssa_detailed(prog: &MirProgram, tt: &ht.SealedTypeTab
         return CompileOutput {
             ok: true, error: "", image: move wasm_bin, module: move wm, ssa_prog: move sp,
             diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: 0, recompiled_fn_ids: [], profile: empty_ssa_profile(),
+            recompiled_fn_ids: [], profile: empty_ssa_profile(),
         }
     }
     if opts.target == .Esp32 {
@@ -1718,7 +1659,7 @@ pub fn compile_mir_program_ssa_detailed(prog: &MirProgram, tt: &ht.SealedTypeTab
         return CompileOutput {
             ok: true, error: "", image: move esp_bin, module: move em, ssa_prog: move sp,
             diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: 0, recompiled_fn_ids: [], profile: empty_ssa_profile(),
+            recompiled_fn_ids: [], profile: empty_ssa_profile(),
         }
     }
 
@@ -1739,7 +1680,7 @@ pub fn compile_mir_program_ssa_detailed(prog: &MirProgram, tt: &ht.SealedTypeTab
     CompileOutput {
         ok: true, error: "", image: move img, module: move obj_mod, ssa_prog: move sp,
         diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-        type_desc_count: 0, recompiled_fn_ids: [], profile: empty_ssa_profile(),
+        recompiled_fn_ids: [], profile: empty_ssa_profile(),
     }
 }
 
@@ -1762,7 +1703,6 @@ pub fn compile_mir_program_ssa_cached_detailed(cache: &mut frag.FragmentCache,
             total_fns: res.total_fns,
             cache_hits: res.cache_hits,
             cache_misses: res.cache_misses,
-            type_desc_count: 0,
             recompiled_fn_ids: move res.recompiled_fn_ids,
             profile: empty_ssa_profile(),
         }
@@ -1782,7 +1722,6 @@ pub fn compile_mir_program_ssa_cached_detailed(cache: &mut frag.FragmentCache,
         total_fns: res.total_fns,
         cache_hits: res.cache_hits,
         cache_misses: res.cache_misses,
-        type_desc_count: 0,
         recompiled_fn_ids: move res.recompiled_fn_ids,
         profile: empty_ssa_profile(),
     }
@@ -1794,7 +1733,7 @@ pub fn compile_mir_program_ssa_cached_detailed(cache: &mut frag.FragmentCache,
 
 pub fn compile_mir_program_ssa(prog: &MirProgram, tt: &ht.SealedTypeTable,
     opts: &BuildOptions) -> Result<[]u8, string> {
-    if opts.cache_dir.len > 0 && !opts.synthesize_runtime {
+    if opts.cache_dir.len > 0 {
         mut cache := frag.new_cache(opts.cache_dir.clone())
         return compile_mir_program_ssa_cached(&mut cache, &prog, &tt, &opts)
     }
@@ -1912,7 +1851,7 @@ fn compile_hir_bodies_detailed_finish(hir: &hb.HirProgram, tt: &ht.SealedTypeTab
         return CompileOutput {
             ok: true, error: "", image: move wasm_bin, module: move wm, ssa_prog: move sp,
             diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: 0, recompiled_fn_ids: [], profile: empty_ssa_profile(),
+            recompiled_fn_ids: [], profile: empty_ssa_profile(),
         }
     }
     if opts.target == .Esp32 {
@@ -1922,7 +1861,7 @@ fn compile_hir_bodies_detailed_finish(hir: &hb.HirProgram, tt: &ht.SealedTypeTab
         return CompileOutput {
             ok: true, error: "", image: move esp_bin, module: move em, ssa_prog: move sp,
             diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: 0, recompiled_fn_ids: [], profile: empty_ssa_profile(),
+            recompiled_fn_ids: [], profile: empty_ssa_profile(),
         }
     }
 
@@ -1943,7 +1882,7 @@ fn compile_hir_bodies_detailed_finish(hir: &hb.HirProgram, tt: &ht.SealedTypeTab
     CompileOutput {
         ok: true, error: "", image: move img, module: move obj_mod, ssa_prog: move sp,
         diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-        type_desc_count: 0, recompiled_fn_ids: [], profile: empty_ssa_profile(),
+        recompiled_fn_ids: [], profile: empty_ssa_profile(),
     }
 }
 
@@ -2087,7 +2026,7 @@ fn compile_hir_bodies_detailed_finish_mut(hir: &mut hb.HirProgram,
         return CompileOutput {
             ok: true, error: "", image: move wasm_bin, module: move wm, ssa_prog: move sp,
             diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: 0, recompiled_fn_ids: [], profile: move prof,
+            recompiled_fn_ids: [], profile: move prof,
         }
     }
     if opts.target == .Esp32 {
@@ -2108,7 +2047,7 @@ fn compile_hir_bodies_detailed_finish_mut(hir: &mut hb.HirProgram,
         return CompileOutput {
             ok: true, error: "", image: move esp_bin, module: move em, ssa_prog: move sp,
             diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-            type_desc_count: 0, recompiled_fn_ids: [], profile: move prof,
+            recompiled_fn_ids: [], profile: move prof,
         }
     }
 
@@ -2182,7 +2121,7 @@ fn compile_hir_bodies_detailed_finish_mut(hir: &mut hb.HirProgram,
     CompileOutput {
         ok: true, error: "", image: move img, module: move obj_mod, ssa_prog: move sp,
         diagnostics: move diags, total_fns: total_fns, cache_hits: 0, cache_misses: total_fns,
-        type_desc_count: 0, recompiled_fn_ids: [], profile: move prof,
+        recompiled_fn_ids: [], profile: move prof,
     }
 }
 
@@ -2844,12 +2783,9 @@ fn compile_hir_bodies_detailed(hir: &hb.HirProgram, bodies: &[]mb.MirBody, tt: &
 
 pub fn compile_program_native(prog: &MirProgram, tt: &ht.SealedTypeTable,
     opts: &BuildOptions, sstore: &sources.SourceStore) -> Result<[]u8, string> {
-    if opts.cache_dir.len > 0 && !opts.synthesize_runtime {
+    if opts.cache_dir.len > 0 {
         mut cache := frag.new_cache(opts.cache_dir.clone())
         return compile_mir_program_ssa_cached(&mut cache, &prog, &tt, &opts)
-    }
-    if opts.synthesize_runtime {
-        return compile_mir_program_ssa(&prog, &tt, &opts)
     }
     mut tmp_src := if !opts.debug_info {
         sources.new_store()
@@ -2868,7 +2804,7 @@ pub fn compile_program_native(prog: &MirProgram, tt: &ht.SealedTypeTable,
 pub fn compile_hir_bodies_native_with_signer_mut_profiled(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBody,
     opts: &BuildOptions, sstore: &mut sources.SourceStore, signer: &macho.Signer,
     profile_out: &mut SsaProfile) -> Result<[]u8, string> {
-    if opts.cache_dir.len > 0 && !opts.synthesize_runtime {
+    if opts.cache_dir.len > 0 {
         return compile_hir_bodies_native_with_signer_mut(&mut hir, &mut bodies, &opts, &mut sstore, &signer)
     }
     out := compile_hir_bodies_detailed_with_signer_mut(&mut hir, &mut bodies, &opts, &mut sstore, &signer)
@@ -2881,7 +2817,7 @@ pub fn compile_hir_bodies_native_with_signer_mut_profiled(hir: &mut hb.HirProgra
 
 pub fn compile_hir_bodies_native_with_signer_mut(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBody,
     opts: &BuildOptions, sstore: &mut sources.SourceStore, signer: &macho.Signer) -> Result<[]u8, string> {
-    if opts.cache_dir.len > 0 && !opts.synthesize_runtime {
+    if opts.cache_dir.len > 0 {
         mut cache := frag.new_cache(opts.cache_dir.clone())
         res := frag.compile_program_cached_with_sources(&mut cache, &hir, opts.target, opts.run_opt, opts.debug_info, &sstore)
         if !res.ok { return .Err(res.error) }
@@ -2899,7 +2835,7 @@ pub fn compile_hir_bodies_native_with_signer_mut(hir: &mut hb.HirProgram, bodies
 
 pub fn compile_hir_bodies_native_with_signer(hir: &hb.HirProgram, bodies: &[]mb.MirBody,
     opts: &BuildOptions, sstore: &mut sources.SourceStore, signer: &macho.Signer) -> Result<[]u8, string> {
-    if opts.cache_dir.len > 0 && !opts.synthesize_runtime {
+    if opts.cache_dir.len > 0 {
         mut cache := frag.new_cache(opts.cache_dir.clone())
         res := frag.compile_program_cached_with_sources(&mut cache, &hir, opts.target, opts.run_opt, opts.debug_info, &sstore)
         if !res.ok { return .Err(res.error) }

@@ -1,6 +1,13 @@
 capability unsafe
 
 import sys
+import std.text as text
+import ..selfhost.driver.modules as modules
+import ..selfhost.frontend.diagnostics as diag
+import ..selfhost.hir.hir_body as hb
+import ..selfhost.hir.hir_lower as hir_lower
+import ..selfhost.hir.hir_mono as hir_mono
+import ..selfhost.mir2.mir_check as mir_check
 
 // =========================================================================
 // 1. Automatic &mut reborrowing (runtime + borrowck)
@@ -333,3 +340,262 @@ fn module_level_statics() {
         assert(MUT_COUNTER == 55)
     }
 }
+
+// =========================================================================
+// 5. W1009 redundant Arc lint, Map/Set .len hint, and ptr.write(move r)
+// =========================================================================
+
+fn check_ergo_src(src: string) -> mir_check.CheckResult {
+    overlays: []modules.FileContent = [modules.FileContent { path: "unit.ddr", content: src.clone() }]
+    mut deps := modules.empty_deps()
+    opts := modules.default_options()
+    ws := modules.load_workspace_overlays("unit.ddr", &mut deps, &overlays, &opts)
+    if !ws.ok {
+        return mir_check.CheckResult { ok: false, bodies: [], diagnostics: move ws.diagnostics }
+    }
+    mut prog := hir_lower.lower_workspace(&ws, 0, 1)
+    if !prog.ok {
+        return mir_check.CheckResult { ok: false, bodies: [], diagnostics: move prog.diagnostics }
+    }
+    hir_mono.monomorphize(&mut prog)
+    mut res := mir_check.check_program(&prog)
+    for d in move prog.diagnostics {
+        res.diagnostics.push(move d)
+    }
+    res
+}
+
+fn has_ergo_diag(diags: &[]diag.Diagnostic, code: string) -> bool {
+    for i in 0..diags.len {
+        if diag.code_str(diags[i].code) == code { return true }
+    }
+    false
+}
+
+@test
+fn w1009_redundant_arc_lint() {
+    // Positive: Arc<Mutex<i64>> warns with W1009 and mentions .clone_handle() + task scope
+    res_mutex := check_ergo_src(
+        "import std.sync as sync\n" +
+        "fn main() {\n" +
+        "    a := sync.Arc<sync.Mutex<i64>>::new(sync.Mutex<i64>::new(0))\n" +
+        "    _ := a.strong_count()\n" +
+        "}\n"
+    )
+    assert(res_mutex.ok)
+    mut saw_mutex := false
+    for d in &res_mutex.diagnostics {
+        if d.code == .W1009 {
+            assert(d.severity == .Warning)
+            assert(text.contains(d.message, "Arc<Mutex<i64>>"))
+            assert(text.contains(d.help, ".clone_handle()"))
+            assert(text.contains(d.help, "task scope"))
+            saw_mutex = true
+        }
+    }
+    assert(saw_mutex)
+
+    // Positive: Arc<AtomicI64> warns with W1009 and recommends .clone_handle()
+    res_atomic := check_ergo_src(
+        "import std.sync as sync\n" +
+        "fn main() {\n" +
+        "    a := sync.Arc<sync.AtomicI64>::new(sync.AtomicI64::new(1))\n" +
+        "    _ := a.strong_count()\n" +
+        "}\n"
+    )
+    assert(res_atomic.ok)
+    mut saw_atomic := false
+    for d in &res_atomic.diagnostics {
+        if d.code == .W1009 {
+            assert(d.severity == .Warning)
+            assert(text.contains(d.message, "Arc<AtomicI64>"))
+            assert(text.contains(d.help, ".clone_handle()"))
+            saw_atomic = true
+        }
+    }
+    assert(saw_atomic)
+
+    // Positive: Arc<Sender<i64>> & Arc<Receiver<i64>> recommend .clone_sender() / .clone_receiver()
+    res_chan := check_ergo_src(
+        "import std.sync as sync\n" +
+        "fn take_tx(_tx: sync.Arc<sync.Sender<i64>>) {}\n" +
+        "fn take_rx(_rx: sync.Arc<sync.Receiver<i64>>) {}\n" +
+        "fn main() {}\n"
+    )
+    mut saw_tx := false
+    mut saw_rx := false
+    for d in &res_chan.diagnostics {
+        if d.code == .W1009 {
+            if text.contains(d.help, ".clone_sender()") { saw_tx = true }
+            if text.contains(d.help, ".clone_receiver()") { saw_rx = true }
+        }
+    }
+    assert(saw_tx && saw_rx)
+
+    // Positive: nested Arc<Arc<i64>> warns with W1009
+    res_nested := check_ergo_src(
+        "import std.sync as sync\n" +
+        "fn main() {\n" +
+        "    a := sync.Arc<sync.Arc<i64>>::new(sync.Arc<i64>::new(7))\n" +
+        "    _ := a.strong_count()\n" +
+        "}\n"
+    )
+    assert(res_nested.ok)
+    assert(has_ergo_diag(&res_nested.diagnostics, "W1009"))
+
+    // Negative: Arc<i64>, Arc<string>, and user struct named Mutex do NOT trigger W1009
+    res_ok := check_ergo_src(
+        "import std.sync as sync\n" +
+        "struct Mutex { val: i64 }\n" +
+        "fn main() {\n" +
+        "    a := sync.Arc<i64>::new(42)\n" +
+        "    b := sync.Arc<string>::new(\"ok\")\n" +
+        "    c := sync.Arc<Mutex>::new(Mutex { val: 1 })\n" +
+        "    _ := a.strong_count() + b.strong_count() + c.strong_count()\n" +
+        "}\n"
+    )
+    assert(res_ok.ok)
+    assert(!has_ergo_diag(&res_ok.diagnostics, "W1009"))
+}
+
+@test
+fn map_and_set_len_method_hint() {
+    res_map := check_ergo_src(
+        "fn main() {\n" +
+        "    m := Map<string, i32>::new()\n" +
+        "    _ := m.len\n" +
+        "}\n"
+    )
+    assert(!res_map.ok)
+    assert(!has_ergo_diag(&res_map.diagnostics, "E2006"))
+    mut saw_map_hint := false
+    for d in &res_map.diagnostics {
+        if d.code == .E3001 && text.contains(d.message, "use '.len()'") {
+            saw_map_hint = true
+        }
+    }
+    assert(saw_map_hint)
+
+    res_set := check_ergo_src(
+        "fn main() {\n" +
+        "    s := Set<i32>::new()\n" +
+        "    _ := s.len\n" +
+        "}\n"
+    )
+    assert(!res_set.ok)
+    assert(!has_ergo_diag(&res_set.diagnostics, "E2006"))
+    mut saw_set_hint := false
+    for d in &res_set.diagnostics {
+        if d.code == .E3001 && text.contains(d.message, "use '.len()'") {
+            saw_set_hint = true
+        }
+    }
+    assert(saw_set_hint)
+
+    // Accessing an unknown/internal field on opaque Map still reports E2006
+    res_opaque := check_ergo_src(
+        "fn main() {\n" +
+        "    m := Map<i32, bool>::new()\n" +
+        "    _ := m.entries\n" +
+        "}\n"
+    )
+    assert(!res_opaque.ok)
+    assert(has_ergo_diag(&res_opaque.diagnostics, "E2006"))
+}
+
+@test
+fn ptr_write_move_resource_hir_and_mir() {
+    good_src := "capability unsafe\n" +
+        "@resource(dispose)\n" +
+        "struct OwnRes { id: i32 }\n" +
+        "impl OwnRes { fn dispose(&mut self) { _ := self.id } }\n" +
+        "fn main() {\n" +
+        "    mut raw: [u64; 4] = [u64(0); 4]\n" +
+        "    unsafe {\n" +
+        "        p := addr_of(&mut raw[0]).cast<OwnRes>()\n" +
+        "        r := OwnRes { id: 1 }\n" +
+        "        p.write(move r)\n" +
+        "        r2 := p.read()\n" +
+        "        p.write_unaligned(move r2)\n" +
+        "        r3 := p.read_unaligned()\n" +
+        "        _ := r3.id\n" +
+        "    }\n" +
+        "}\n"
+    res_good := check_ergo_src(good_src)
+    assert(res_good.ok)
+    mut saw_write_move := false
+    mut saw_unaligned_move := false
+    for body in &res_good.bodies {
+        for term in &body.terms {
+            if term.kind == .Call && term.call_kind == .Intrinsic && term.arg_len == 2 {
+                if term.callee == hb.INTRINSIC_PTR_WRITE {
+                    val_op := &body.ops[body.call_args[term.arg_start + 1]]
+                    assert(val_op.kind == .Move)
+                    saw_write_move = true
+                } else if term.callee == hb.INTRINSIC_PTR_WRITE_UNALIGNED {
+                    val_op := &body.ops[body.call_args[term.arg_start + 1]]
+                    assert(val_op.kind == .Move)
+                    saw_unaligned_move = true
+                }
+            }
+        }
+    }
+    assert(saw_write_move && saw_unaligned_move)
+
+    // Use after p.write(move r) must be rejected with E4001
+    bad_src := "capability unsafe\n" +
+        "@resource(dispose)\n" +
+        "struct OwnRes { id: i32 }\n" +
+        "impl OwnRes { fn dispose(&mut self) { _ := self.id } }\n" +
+        "fn main() {\n" +
+        "    mut raw: [u64; 4] = [u64(0); 4]\n" +
+        "    unsafe {\n" +
+        "        p := addr_of(&mut raw[0]).cast<OwnRes>()\n" +
+        "        r := OwnRes { id: 1 }\n" +
+        "        p.write(move r)\n" +
+        "        _ := r.id\n" +
+        "    }\n" +
+        "}\n"
+    res_bad := check_ergo_src(bad_src)
+    assert(!res_bad.ok)
+    assert(has_ergo_diag(&res_bad.diagnostics, "E4001"))
+}
+
+@resource(dispose)
+struct PtrWriteRes {
+    drops: *mut i32,
+    val: i32,
+}
+
+impl PtrWriteRes {
+    fn dispose(&self) {
+        unsafe { self.drops.write(self.drops.read() + 1) }
+    }
+}
+
+@test
+fn ptr_write_move_resource_runtime() {
+    mut drops: i32 = 0
+    mut raw: [u64; 4] = [u64(0); 4]
+    unsafe {
+        p := addr_of(&mut raw[0]).cast<PtrWriteRes>()
+        {
+            r := PtrWriteRes { drops: addr_of(&mut drops), val: 77 }
+            p.write(move r)
+        }
+        assert(drops == 0)
+        {
+            r2 := p.read()
+            assert(r2.val == 77)
+            p.write_unaligned(move r2)
+        }
+        assert(drops == 0)
+        {
+            r3 := p.read_unaligned()
+            assert(r3.val == 77)
+            assert(drops == 0)
+        }
+        assert(drops == 1)
+    }
+}
+

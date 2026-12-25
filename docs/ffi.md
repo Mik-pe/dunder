@@ -787,7 +787,7 @@ filenames or `/System/Library/Frameworks/...` paths.
 
 | Logical key | `arm64-macos` / `ios` | `arm64-linux` / `x86_64-linux` (`glibc`) | `arm64-linux` / `x86_64-linux` (`musl`) | `arm64-android` (`bionic`) | `x86_64-windows` |
 | --- | --- | --- | --- | --- | --- |
-| `c` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `libc.so` | `msvcrt.dll` |
+| `c` | `/usr/lib/libSystem.B.dylib` | `libc.so.6` | `libc.musl-<arch>.so.1` | `libc.so` | `ucrtbase.dll` |
 | `dl` | `/usr/lib/libSystem.B.dylib` | `libdl.so.2` | `libc.musl-<arch>.so.1` | `libdl.so` | `kernel32.dll` |
 | `m` | `/usr/lib/libSystem.B.dylib` | `libm.so.6` | `libc.musl-<arch>.so.1` | `libm.so` | `ucrtbase.dll` |
 | `pthread` | `/usr/lib/libSystem.B.dylib` | `libpthread.so.0` | `libc.musl-<arch>.so.1` | `libc.so` | `kernel32.dll` |
@@ -825,7 +825,8 @@ automatically resolves to
 (`C` for `Foundation`/`AppKit`, `B` for `Message`/`System`, otherwise `A`) and
 `/System/Library/Frameworks/<Name>.framework/<Name>` on iOS and iOS Simulator.
 On Linux, `<arch>` is replaced by `aarch64` and `x86_64`, respectively. On
-Windows, the key `"msvcrt"` is also recognized (as `msvcrt.dll`), and unknown
+Windows, `"c"` resolves to `ucrtbase.dll` (matching `"ucrt"` and `"m"`), the
+explicit legacy key `"msvcrt"` remains recognized as `msvcrt.dll`, and unknown
 keys without a dot are normalized to lowercase with the `.dll` extension. For
 MoltenVK on macOS, the `vulkan` key is overridden as needed via
 `[target.arm64-macos.native.libs.vulkan]`.

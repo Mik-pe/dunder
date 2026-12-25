@@ -8,7 +8,7 @@ target-platform emulation:
 ```text
 parser -> HIR (hir_resolve + hir_expr + hir_builtins + hir_subst + hir_lower + hir_mono)
        -> MIR2 (mir_build + mir_verify + mir_init + mir_borrowck + mir_escape + mir_drop_elab)
-       -> SSA MIR (ssa_ir + ssa_lower + ssa_expand + ssa_opt; optional ssa_verify / ssa_runtime)
+       -> SSA MIR (ssa_ir + ssa_lower + ssa_expand + ssa_runtime + ssa_opt; optional ssa_verify)
        -> Shared regalloc / loop_vec / div_magic
        -> Native ISel (arm64_isel/neon | x86_isel/sse | wasm_isel | xtensa_isel)
           + encoders (arm64_enc | x86_enc | wasm_bytes | xtensa_enc)
@@ -34,23 +34,19 @@ pipeline after drop elaboration in
    addressable or composite values. First-class 2-word `Copy` views (`&str`,
    `&[]T`) are passed and returned directly as `(ptr, len)` without 48-byte
    stack descriptors.
-2. **Intrinsic expansion ([`ssa_expand.ddr`](../selfhost/ssa/ssa_expand.ddr)):**
-   Lowers high-level `INTRINSIC_*` operations and `Map`/`Set` equality in SSA
-   MIR into regular `Call`s to synthesized runtime helpers and inline SSA CFG
-   blocks, leaving only target primitives (`SYS_*`, `SIMD_*`, bit ops, float
-   math, raw pointer loads/stores, tasks, sync, and leaf string/array ops) for
-   ISel.
+2. **Intrinsic expansion & SSA runtime synthesis ([`ssa_expand.ddr`](../selfhost/ssa/ssa_expand.ddr) + [`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr)):**
+   Synthesizes reachable target-independent SSA helpers (`region` scratch chunks,
+   SwissTable `Map`/`Set` core, structural `hash`/`eq`, and compound
+   `exp_drop`/`exp_clone` routines) and lowers high-level `INTRINSIC_*`
+   operations and `Map`/`Set` equality in SSA MIR into regular `Call`s and inline
+   SSA CFG blocks, leaving only target primitives (`SYS_*`, `SIMD_*`, bit ops,
+   float math, raw pointer loads/stores, tasks, sync, and leaf string/array ops)
+   for ISel.
 3. **Semantic verification ([`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr)):**
    Verifies CFG integrity, SSA dominance, block-parameter arity, strict type
    equality across instructions and calls, and `StackSlot` bounds when
    `--verify-ssa` is passed (and `verify_each` per pass in unit tests; regular
    CLI builds run without this extra pass).
-4. **Optional SSA-synthesized runtime ([`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr)):**
-   Synthesizes target-independent runtime helpers, `task scope` coordination,
-   and the read-only `.rodata` table `TYPE_DESC_TABLE` (for frozen composite
-   payloads with `rc <= -3`) when `BuildOptions.synthesize_runtime` is enabled
-   (for example in the SSA runtime and E2E tests). In regular CLI builds, each
-   ISel backend emits the runtime helpers directly.
 
 ## Unified SSA MIR optimizer
 

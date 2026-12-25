@@ -939,6 +939,278 @@ fn check_cross_compile_linux(journal: &mut evidence.Journal, compiler: string, w
     true
 }
 
+fn check_inline_buffers_drops_zst_and_large(journal: &mut evidence.Journal, compiler: string, work: string) -> bool {
+    prog := "capability unsafe\n" +
+        "import std.sync as sync\n" +
+        "import sys\n" +
+        "\n" +
+        "@resource(dispose)\n" +
+        "struct DropCounter {\n" +
+        "    count_ptr: usize,\n" +
+        "    tag: i64,\n" +
+        "}\n" +
+        "unsafe impl Sendable for DropCounter {}\n" +
+        "unsafe impl Sync for DropCounter {}\n" +
+        "impl DropCounter {\n" +
+        "    @thread_safe\n" +
+        "    fn dispose(&mut self) {\n" +
+        "        if self.count_ptr != usize(0) {\n" +
+        "            unsafe { _ := sys.atomic_fetch_add_i64(ptr(self.count_ptr), self.tag) }\n" +
+        "            self.count_ptr = usize(0)\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n" +
+        "\n" +
+        "struct RichPayload {\n" +
+        "    label: string,\n" +
+        "    bytes: []u8,\n" +
+        "    meta: Map<string, i64>,\n" +
+        "    guard: DropCounter,\n" +
+        "}\n" +
+        "\n" +
+        "struct EmptyZst {}\n" +
+        "\n" +
+        "struct HugeBlock {\n" +
+        "    words: [i64; 600],\n" +
+        "}\n" +
+        "\n" +
+        "struct ChanProdArgs {\n" +
+        "    tx: sync.Sender<RichPayload>,\n" +
+        "    dp: usize,\n" +
+        "    base: i64,\n" +
+        "}\n" +
+        "\n" +
+        "fn rich_producer(move a: ChanProdArgs) -> i32 {\n" +
+        "    for i in 0..20 {\n" +
+        "        mut m := Map<string, i64>::new()\n" +
+        "        m.put(\"id\", a.base + i64(i))\n" +
+        "        msg := RichPayload {\n" +
+        "            label: f\"m-{a.base + i64(i)}\",\n" +
+        "            bytes: [u8(i), u8(i + 1), u8(i + 2)],\n" +
+        "            meta: move m,\n" +
+        "            guard: DropCounter { count_ptr: a.dp, tag: 1 },\n" +
+        "        }\n" +
+        "        assert(a.tx.send(move msg))\n" +
+        "    }\n" +
+        "    0\n" +
+        "}\n" +
+        "\n" +
+        "fn zst_sender(move tx: sync.Sender<EmptyZst>) -> i32 {\n" +
+        "    for _ in 0..16 {\n" +
+        "        assert(tx.send(EmptyZst {}))\n" +
+        "    }\n" +
+        "    0\n" +
+        "}\n" +
+        "\n" +
+        "fn huge_sender(move tx: sync.Sender<HugeBlock>) -> i32 {\n" +
+        "    for i in 0..4 {\n" +
+        "        mut blk := HugeBlock { words: [0; 600] }\n" +
+        "        blk.words[0] = i64(i + 1)\n" +
+        "        blk.words[599] = i64((i + 1) * 1000)\n" +
+        "        assert(tx.send(move blk))\n" +
+        "    }\n" +
+        "    0\n" +
+        "}\n" +
+        "\n" +
+        "fn once_init_worker(move cell: sync.OnceCell<RichPayload>, dp: usize, move calls: sync.AtomicI64) -> i64 {\n" +
+        "    r := cell.get_or_init(fn[dp, &calls]() -> RichPayload {\n" +
+        "        _ := calls.fetch_add(1)\n" +
+        "        mut m := Map<string, i64>::new()\n" +
+        "        m.put(\"k\", 777)\n" +
+        "        RichPayload {\n" +
+        "            label: \"once-init\",\n" +
+        "            bytes: [u8(9), u8(8)],\n" +
+        "            meta: move m,\n" +
+        "            guard: DropCounter { count_ptr: dp, tag: 1000 },\n" +
+        "        }\n" +
+        "    })\n" +
+        "    assert(r.label == \"once-init\" && r.bytes.len == 2)\n" +
+        "    r.meta.at(\"k\")\n" +
+        "}\n" +
+        "\n" +
+        "fn main() {\n" +
+        "    mut drop_sum: i64 = 0\n" +
+        "    mut dp: usize = usize(0)\n" +
+        "    unsafe { dp = addr_of_mut(drop_sum).addr() }\n" +
+        "    // 1. Channel<RichPayload>: concurrent wraparound + Full + Closed + unreceived drop\n" +
+        "    {\n" +
+        "        ch := sync.channel<RichPayload>(4)\n" +
+        "        tx1 := ch.0.clone_sender()\n" +
+        "        tx2 := ch.0.clone_sender()\n" +
+        "        rx := move ch.1\n" +
+        "        task scope s(2) {\n" +
+        "            p1 := s.spawn(rich_producer, ChanProdArgs { tx: move tx1, dp: dp, base: 100 })\n" +
+        "            p2 := s.spawn(rich_producer, ChanProdArgs { tx: move tx2, dp: dp, base: 200 })\n" +
+        "            mut sum_ids: i64 = 0\n" +
+        "            for _ in 0..40 {\n" +
+        "                item := rx.recv().unwrap()\n" +
+        "                assert(item.bytes.len == 3)\n" +
+        "                sum_ids += item.meta.at(\"id\")\n" +
+        "            }\n" +
+        "            assert(p1.join() == 0 && p2.join() == 0)\n" +
+        "            assert(sum_ids == 6380)\n" +
+        "        }\n" +
+        "        unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 40) }\n" +
+        "        // Queue 2 items, overflow with Full, close, then drop channel with 2 unreceived items\n" +
+        "        ch2 := sync.channel<RichPayload>(2)\n" +
+        "        mut ma := Map<string, i64>::new(); ma.put(\"x\", 1)\n" +
+        "        assert(ch2.0.send(RichPayload { label: \"q1\", bytes: [u8(1)], meta: move ma, guard: DropCounter { count_ptr: dp, tag: 10 } }))\n" +
+        "        mut mb := Map<string, i64>::new(); mb.put(\"x\", 2)\n" +
+        "        assert(ch2.0.send(RichPayload { label: \"q2\", bytes: [u8(2)], meta: move mb, guard: DropCounter { count_ptr: dp, tag: 20 } }))\n" +
+        "        mut mc := Map<string, i64>::new(); mc.put(\"x\", 3)\n" +
+        "        match ch2.0.try_send(RichPayload { label: \"q3\", bytes: [u8(3)], meta: move mc, guard: DropCounter { count_ptr: dp, tag: 40 } }) {\n" +
+        "            .Full(back) => assert(back.label == \"q3\" && back.meta.at(\"x\") == 3),\n" +
+        "            _ => assert(false),\n" +
+        "        }\n" +
+        "        unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 80) }\n" +
+        "        ch2.0.close()\n" +
+        "        mut md := Map<string, i64>::new(); md.put(\"x\", 4)\n" +
+        "        match ch2.0.try_send(RichPayload { label: \"q4\", bytes: [u8(4)], meta: move md, guard: DropCounter { count_ptr: dp, tag: 5 } }) {\n" +
+        "            .Closed(back) => assert(back.label == \"q4\" && back.meta.at(\"x\") == 4),\n" +
+        "            _ => assert(false),\n" +
+        "        }\n" +
+        "        unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 85) }\n" +
+        "    }\n" +
+        "    // Unreceived q1 (+10) and q2 (+20) dropped cleanly when ch2 disposed\n" +
+        "    unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 115) }\n" +
+        "\n" +
+        "    // 2. Published<RichPayload>: pinned ReadGuard + overwrite + final dispose\n" +
+        "    {\n" +
+        "        mut mp1 := Map<string, i64>::new(); mp1.put(\"v\", 1)\n" +
+        "        pub_v := sync.Published<RichPayload>::new(RichPayload { label: \"v1\", bytes: [u8(1)], meta: move mp1, guard: DropCounter { count_ptr: dp, tag: 100 } })\n" +
+        "        {\n" +
+        "            g := pub_v.read()\n" +
+        "            assert(g.get().label == \"v1\" && g.get().meta.at(\"v\") == 1)\n" +
+        "            mut mp2 := Map<string, i64>::new(); mp2.put(\"v\", 2)\n" +
+        "            pub_v.publish(RichPayload { label: \"v2\", bytes: [u8(2), u8(3)], meta: move mp2, guard: DropCounter { count_ptr: dp, tag: 200 } })\n" +
+        "            unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 115) }\n" +
+        "            assert(g.get().label == \"v1\")\n" +
+        "        }\n" +
+        "        unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 215) }\n" +
+        "        assert(pub_v.read().get().label == \"v2\" && pub_v.read().get().meta.at(\"v\") == 2)\n" +
+        "    }\n" +
+        "    unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 415) }\n" +
+        "\n" +
+        "    // 3. OnceCell<RichPayload>: uninit drop, Err retry, set rejection, concurrent get_or_init\n" +
+        "    {\n" +
+        "        c0 := sync.OnceCell<RichPayload>::new()\n" +
+        "        assert(!c0.is_initialized() && c0.get().is_none())\n" +
+        "    }\n" +
+        "    unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 415) }\n" +
+        "    {\n" +
+        "        c1 := sync.OnceCell<RichPayload>::new()\n" +
+        "        assert(c1.get_or_try_init(fn() -> Result<RichPayload, string> { .Err(\"nope\") }).is_err())\n" +
+        "        mut mo1 := Map<string, i64>::new(); mo1.put(\"o\", 1)\n" +
+        "        assert(c1.set(RichPayload { label: \"o1\", bytes: [u8(1)], meta: move mo1, guard: DropCounter { count_ptr: dp, tag: 300 } }))\n" +
+        "        mut mo2 := Map<string, i64>::new(); mo2.put(\"o\", 2)\n" +
+        "        assert(!c1.set(RichPayload { label: \"o2\", bytes: [u8(2)], meta: move mo2, guard: DropCounter { count_ptr: dp, tag: 500 } }))\n" +
+        "        unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 915) }\n" +
+        "        assert(c1.get().unwrap().label == \"o1\" && c1.get().unwrap().meta.at(\"o\") == 1)\n" +
+        "    }\n" +
+        "    unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 1215) }\n" +
+        "    calls := sync.AtomicI64::new(0)\n" +
+        "    {\n" +
+        "        c2 := sync.OnceCell<RichPayload>::new()\n" +
+        "        task scope s(4) {\n" +
+        "            t1 := s.spawn(once_init_worker, c2.clone_handle(), dp, calls.clone_handle())\n" +
+        "            t2 := s.spawn(once_init_worker, c2.clone_handle(), dp, calls.clone_handle())\n" +
+        "            t3 := s.spawn(once_init_worker, c2.clone_handle(), dp, calls.clone_handle())\n" +
+        "            t4 := s.spawn(once_init_worker, c2.clone_handle(), dp, calls.clone_handle())\n" +
+        "            assert(t1.join() == 777 && t2.join() == 777 && t3.join() == 777 && t4.join() == 777)\n" +
+        "        }\n" +
+        "        unsafe { assert(calls.load() == 1 && sys.atomic_load_i64(ptr(dp)) == 1215) }\n" +
+        "    }\n" +
+        "    unsafe { assert(sys.atomic_load_i64(ptr(dp)) == 2215) }\n" +
+        "\n" +
+        "    // 4. Zero-sized struct EmptyZst across Channel, Published, OnceCell, Mutex, Arc\n" +
+        "    assert(size_of(EmptyZst) == usize(0))\n" +
+        "    cz := sync.channel<EmptyZst>(4)\n" +
+        "    task scope sz(1) {\n" +
+        "        tz := sz.spawn(zst_sender, move cz.0)\n" +
+        "        for _ in 0..16 { assert(cz.1.recv().is_some()) }\n" +
+        "        assert(tz.join() == 0)\n" +
+        "    }\n" +
+        "    pz := sync.Published<EmptyZst>::new(EmptyZst {})\n" +
+        "    pz.publish(EmptyZst {})\n" +
+        "    { _ := pz.read().get() }\n" +
+        "    oz := sync.OnceCell<EmptyZst>::new()\n" +
+        "    assert(oz.set(EmptyZst {}) && oz.get().is_some())\n" +
+        "    mz := sync.Mutex<EmptyZst>::new(EmptyZst {})\n" +
+        "    { _ := mz.lock().get() }\n" +
+        "    az := sync.Arc<EmptyZst>::new(EmptyZst {})\n" +
+        "    { _ := az.as_ref() }\n" +
+        "\n" +
+        "    // 5. >4 KiB HugeBlock (sync_mmap fallback) across Channel, Published, OnceCell, Mutex, Arc\n" +
+        "    assert(size_of(HugeBlock) > usize(4096))\n" +
+        "    chh := sync.channel<HugeBlock>(2)\n" +
+        "    task scope sh(1) {\n" +
+        "        th := sh.spawn(huge_sender, move chh.0)\n" +
+        "        for i in 0..4 {\n" +
+        "            got := chh.1.recv().unwrap()\n" +
+        "            assert(got.words[0] == i64(i + 1) && got.words[599] == i64((i + 1) * 1000))\n" +
+        "        }\n" +
+        "        assert(th.join() == 0)\n" +
+        "    }\n" +
+        "    mut hp := HugeBlock { words: [0; 600] }; hp.words[0] = 31; hp.words[599] = 931\n" +
+        "    ph := sync.Published<HugeBlock>::new(move hp)\n" +
+        "    assert(ph.read().get().words[0] == 31 && ph.read().get().words[599] == 931)\n" +
+        "    mut ho := HugeBlock { words: [0; 600] }; ho.words[0] = 41; ho.words[599] = 941\n" +
+        "    oh := sync.OnceCell<HugeBlock>::new()\n" +
+        "    assert(oh.set(move ho) && oh.get().unwrap().words[0] == 41 && oh.get().unwrap().words[599] == 941)\n" +
+        "    mut hm := HugeBlock { words: [0; 600] }; hm.words[599] = 951\n" +
+        "    mh := sync.Mutex<HugeBlock>::new(move hm)\n" +
+        "    assert(mh.lock().get().words[599] == 951)\n" +
+        "    mut ha := HugeBlock { words: [0; 600] }; ha.words[599] = 961\n" +
+        "    ah := sync.Arc<HugeBlock>::new(move ha)\n" +
+        "    assert(ah.as_ref().words[599] == 961)\n" +
+        "\n" +
+        "    print(\"inline_buffers_ok\")\n" +
+        "}"
+    build_and_run(&mut journal, compiler, work, "sync_inline_buffers", prog, "inline_buffers_ok\n")
+}
+
+fn check_linux_syscall_folding(journal: &mut evidence.Journal, compiler: string, work: string) -> bool {
+    prog := "capability unsafe\n" +
+        "import sys\n" +
+        "\n" +
+        "@inline(never)\n" +
+        "fn call_dyn_syscall(nr: i64, a0: i64, a1: i64, a2: i64) -> i64 {\n" +
+        "    unsafe { sys.linux_syscall(nr, a0, a1, a2, 0, 0, 0) }\n" +
+        "}\n" +
+        "\n" +
+        "fn main() {\n" +
+        "    if !target_is(\"linux\") {\n" +
+        "        print(\"syscall_fold_ok\")\n" +
+        "        return\n" +
+        "    }\n" +
+        "    unsafe {\n" +
+        "        // Constant ARM64 syscall numbers (compile-time folded on x86_64)\n" +
+        "        pid_c := sys.linux_syscall(172, 0, 0, 0, 0, 0, 0)\n" +
+        "        tid_c := sys.linux_syscall(178, 0, 0, 0, 0, 0, 0)\n" +
+        "        uid_c := sys.linux_syscall(174, 0, 0, 0, 0, 0, 0)\n" +
+        "        // read (ARM64 63 -> x86_64 0): exercises x86_nr == 0 fast path (-EBADF == -9)\n" +
+        "        r_badf := sys.linux_syscall(63, -1, 0, 0, 0, 0, 0)\n" +
+        "        // futex (ARM64 98 -> x86_64 202): FUTEX_WAIT_PRIVATE with mismatched value -> -EAGAIN (-11)\n" +
+        "        mut word: u32 = u32(1)\n" +
+        "        r_ftx := sys.linux_syscall(98, u64(addr_of_mut(word).addr()).cast_signed(), 128, 0, 0, 0, 0)\n" +
+        "        assert(pid_c > 0 && tid_c == pid_c && uid_c >= 0)\n" +
+        "        assert(r_badf == -9 && r_ftx == -11)\n" +
+        "\n" +
+        "        // Runtime variable syscall numbers (exercises RT_XLAT_SYSCALL fallback on x86_64)\n" +
+        "        assert(call_dyn_syscall(172, 0, 0, 0) == pid_c)\n" +
+        "        assert(call_dyn_syscall(178, 0, 0, 0) == tid_c)\n" +
+        "        assert(call_dyn_syscall(174, 0, 0, 0) == uid_c)\n" +
+        "        assert(call_dyn_syscall(63, -1, 0, 0) == -9)\n" +
+        "\n" +
+        "        // Unknown syscall number (both constant and dynamic -> -ENOSYS == -38)\n" +
+        "        assert(sys.linux_syscall(99999, 0, 0, 0, 0, 0, 0) == -38)\n" +
+        "        assert(call_dyn_syscall(99999, 0, 0, 0) == -38)\n" +
+        "    }\n" +
+        "    print(\"syscall_fold_ok\")\n" +
+        "}"
+    build_and_run(&mut journal, compiler, work, "linux_syscall_folding", prog, "syscall_fold_ok\n")
+}
+
 fn main() -> i32 {
     spec: []cli.Option = [cli.option("-o"), cli.option("--jobs")]
     args := cli.parse(&spec)
@@ -960,9 +1232,11 @@ fn main() -> i32 {
         check_pollset_waker(&mut journal, compiler, work) &&
         check_mutex_condvar_slab_and_cancel_futex(&mut journal, compiler, work) &&
         check_arc_and_scoped_threads(&mut journal, compiler, work) &&
+        check_inline_buffers_drops_zst_and_large(&mut journal, compiler, work) &&
+        check_linux_syscall_folding(&mut journal, compiler, work) &&
         check_cross_compile_linux(&mut journal, compiler, work)
     if ok {
-        print("PASS sync concurrency: 9 scenario groups")
+        print("PASS sync concurrency: 11 scenario groups")
         0
     } else {
         1

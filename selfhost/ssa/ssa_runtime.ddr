@@ -1,131 +1,25 @@
-// Phase 3C: Structured Target-Independent SSA Runtime & Task Helpers (`selfhost/ssa/ssa_runtime.ddr`).
-// Synthesizes verified `ssa_ir.SsaFunc` routines directly from sealed `ht.TypeTable`:
-//   - Type-driven `drop`, `clone`, `iso_clone`, and `shared_rc_freeze` helpers
-//   - Preserved RC sentinels: 0=static, -1=freed trap (110), -2=frozen string iso-clone,
-//     <=-3=bounded TYPE_DESC_TABLE[(-rc)-3] dispatch (OOB trap 112)
-//   - `@resource(dispose)` invocation strictly at `rc == 1`
-//   - Bump allocator fast/slow path, string/array/slice primitives
-//   - OS dynamic TLS `CallbackFrame` push/pop & foreign-thread trampoline guard (trap 111)
-//   - Per-target task worker entry & arena-init stubs fixing R-3 (macOS ARM64 x29 unwind root,
-//     omitting unused 8 MiB worker stack + 16 MiB guard on x86_64)
+// Structured Target-Independent SSA Expansion Runtime (`selfhost/ssa/ssa_runtime.ddr`).
+// Synthesizes verified `ssa_ir.SsaFunc` helpers directly from a sealed `ht.SealedTypeTable`
+// for `ssa_expand.ddr`:
+//   - Lexical scratch `region` runtime (`region_enter` / `region_alloc` / `region_exit`)
+//   - Byte equality (`bytes_eq`), hashing (`hash_u64` / `hash_bytes`), and SwissTable `Map`/`Set` core
+//   - Per-type compound `exp_drop`, `exp_clone`, structural `hash`, and structural `eq` helpers
 
 capability unsafe
 
 import std.sync as sync
 import ..frontend.diagnostics as diag
-import ..target as targets
 import ..hir.hir_types as ht
 import ..hir.hir_body as hb
-import ..backend.object_module as obj
 import ssa_ir as ssa
 import ssa_verify
 
 // =========================================================================
-// Runtime Constants, Sentinels & Trap Codes
+// Runtime Trap Codes & SwissTable Map Layout
 // =========================================================================
-
-pub const RC_FREED: i64 = -1
-pub const RC_FROZEN_STR: i64 = -2
-pub const RC_FROZEN_COMPOUND_BASE: i64 = -3
 
 pub const TRAP_OOM: i32 = 109
 pub const TRAP_USE_AFTER_FREE: i32 = 110
-pub const TRAP_FOREIGN_CALLBACK: i32 = 111
-pub const TRAP_TYPE_DESC_OOB: i32 = 112
-
-// Structured ABI layouts (byte sizes & offsets)
-pub const ARENA_CTX_BYTES: i32 = 32 // [0]=bump_cur, [8]=bump_end, [16]=base, [24]=slab_size
-pub const CALLBACK_FRAME_BYTES: i32 = 64 // [0]=prev, [8]=cur, [16]=end, [24]=base, [32..48]=regs, [56]=token
-pub const TASK_DESC_BYTES: i32 = 64 // [0]=state, [8]=pool_base, [16]=pool_bytes, [24]=fn, [32]=arg, [40]=res, [48]=saved_fp, [56]=arena_ctx
-pub const TYPE_DESC_ENTRY_BYTES: i32 = 32 // [0]=clone, [8]=drop, [16]=iso, [24]=size(i32), [28]=align(i32)
-
-// =========================================================================
-// R-3 Per-Target Task Worker Layout Specification
-// =========================================================================
-
-pub struct WorkerLayoutSpec {
-    platform: i32,
-    needs_custom_stack: bool,
-    preserve_frame_pointer: bool,
-    stack_bytes: i64,
-    guard_bytes: i64,
-    pool_bytes: i64,
-    total_mapping_bytes: i64,
-}
-
-// Fixes R-3:
-// - macOS ARM64 (platform 0, GCD 512 KiB stack): allocates 8 MiB stack + 16 MiB guard AND
-//   explicitly clears/chains x29 frame pointer on stack switch so unwinders never chase
-//   libdispatch's old stack.
-// - x86_64 Linux/Windows (platform 2 / 5): omits the unused 8 MiB worker stack + 16 MiB guard
-//   (saving 24 MiB virtual address space per worker).
-// - ARM64 Linux (platform 1, pthread 8 MiB stack): uses OS pthread stack, preserves x29.
-// - WASM (platform 3 / 4): single-threaded, zero worker pool mapping.
-pub fn worker_layout_for_platform(platform: i32) -> WorkerLayoutSpec {
-    if targets.is_darwin(platform) {
-        pool: i64 = 536870912
-        guard: i64 = 16777216
-        stack: i64 = 8388608
-        return WorkerLayoutSpec {
-            platform: platform,
-            needs_custom_stack: true,
-            preserve_frame_pointer: true,
-            stack_bytes: stack,
-            guard_bytes: guard,
-            pool_bytes: pool,
-            total_mapping_bytes: pool + guard + stack,
-        }
-    }
-    if platform == targets.ARM64_LINUX || targets.is_android(platform) {
-        pool: i64 = 536870912
-        return WorkerLayoutSpec {
-            platform: platform,
-            needs_custom_stack: false,
-            preserve_frame_pointer: true,
-            stack_bytes: 0,
-            guard_bytes: 0,
-            pool_bytes: pool,
-            total_mapping_bytes: pool,
-        }
-    }
-    if platform == targets.X86_64_LINUX || platform == targets.WINDOWS {
-        pool: i64 = 536870912
-        return WorkerLayoutSpec {
-            platform: platform,
-            needs_custom_stack: false,
-            preserve_frame_pointer: false,
-            stack_bytes: 0,
-            guard_bytes: 0,
-            pool_bytes: pool,
-            total_mapping_bytes: pool,
-        }
-    }
-    WorkerLayoutSpec {
-        platform: platform,
-        needs_custom_stack: false,
-        preserve_frame_pointer: false,
-        stack_bytes: 0,
-        guard_bytes: 0,
-        pool_bytes: 0,
-        total_mapping_bytes: 0,
-    }
-}
-
-// =========================================================================
-// Runtime Registry & Type Descriptor Metadata
-// =========================================================================
-
-pub struct TypeDescInfo {
-    desc_id: i32,
-    type_id: i32,
-    name: string,
-    clone_fn: i32,
-    drop_fn: i32,
-    iso_fn: i32,
-    freeze_fn: i32,
-    size: i32,
-    align: i32,
-}
 
 pub struct MapLayout {
     ws: i32,
@@ -184,25 +78,9 @@ pub fn map_layout_for_platform(platform: i32) -> MapLayout {
 
 pub struct RuntimeRegistry {
     platform: i32,
-    worker_layout: WorkerLayoutSpec,
 
-    // Core synthesized SSA runtime function IDs (-1 if unreachable and not emitted)
-    fn_bump_alloc_slow: i32,
-    fn_bump_alloc: i32,
-    fn_pool_free: i32,
-    fn_string_iso_clone: i32,
-    fn_rc_release_checked: i32,
-    fn_rc_retain: i32,
-    fn_type_desc_dispatch: i32,
-    fn_type_desc_lookup: i32,
+    // Core synthesized SSA expansion helper IDs (-1 if unreachable and not emitted)
     fn_bytes_eq: i32,
-    fn_slice_bounds_addr: i32,
-    fn_cb_frame_push: i32,
-    fn_cb_frame_pop: i32,
-    fn_cb_trampoline_enter: i32,
-    fn_cb_trampoline_exit: i32,
-    fn_task_arena_init: i32,
-    fn_task_worker_entry: i32,
     fn_region_enter: i32,
     fn_region_alloc: i32,
     fn_region_exit: i32,
@@ -230,18 +108,10 @@ pub struct RuntimeRegistry {
     fn_map_drop: i32,
 
     // Per-TypeId synthesized helper maps (indexed by TypeId; -1 if none)
-    drop_fns: []i32,
-    clone_fns: []i32,
-    iso_clone_fns: []i32,
-    freeze_fns: []i32,
     exp_drop_fns: []i32,
     exp_clone_fns: []i32,
     hash_fns: []i32,
     eq_fns: []i32,
-    type_desc_ids: []i32,
-
-    // Dense TYPE_DESC_TABLE descriptors (desc_id = 0..type_descs.len-1)
-    type_descs: []TypeDescInfo,
 
     // Next available fn_id after runtime synthesis
     next_fn_id: i32,
@@ -328,133 +198,7 @@ fn emit_indirect_call_term(f: &mut ssa.SsaFunc, bb: i32, fn_val: i32, sig_ty: i3
 }
 
 // =========================================================================
-// 1. Bump Allocator Fast / Slow Path & Pool Free
-// =========================================================================
-
-// __dunder_rt_bump_alloc_slow(arena_ctx: ptr, aligned: i64) -> ptr
-// Grows arena by max(65536, aligned) via AllocHeap, traps OOM (109) on null, updates arena_ctx.
-fn synth_bump_alloc_slow(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_bump_alloc_slow", "<ssa_runtime>",
-        -1, ht.TY_PTR, 2, true)
-    p_ctx := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_aligned := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_oom := ssa.add_block(&mut f)
-    bb_ok := ssa.add_block(&mut f)
-
-    // slab_sz = max(65536, aligned)
-    c_min := ssa.emit_const_int(&mut f, bb_entry, ht.TY_I64, 65536, 0, 0)
-    is_big := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_GT, p_aligned, c_min, 0, 0)
-    slab_sz := ssa.emit_inst(&mut f, bb_entry,
-        ssa.make_inst(.Select, ht.TY_I64, is_big, p_aligned, c_min, 0, -1, 0, -1, 0, 0))
-
-    raw := ssa.emit_inst(&mut f, bb_entry,
-        ssa.make_inst(.AllocHeap, ht.TY_PTR, slab_sz, -1, -1, 0, -1, 1, -1, 0, 0))
-    null_chk := emit_is_null(&mut f, bb_entry, raw)
-    no_args: []i32 = []
-    _ := ssa.set_branch(&mut f, bb_entry, null_chk, bb_oom, &no_args, bb_ok, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_oom, TRAP_OOM, 0, 0)
-
-    // Update arena_ctx: [0]=raw+aligned, [8]=raw+slab_sz, [16]=raw, [24]=slab_sz
-    raw_i := ssa.emit_cast(&mut f, bb_ok, ht.TY_I64, raw, 0, 0)
-    new_cur := ssa.emit_binary(&mut f, bb_ok, ht.TY_I64, hb.BINOP_ADD, raw_i, p_aligned, 0, 0)
-    new_end := ssa.emit_binary(&mut f, bb_ok, ht.TY_I64, hb.BINOP_ADD, raw_i, slab_sz, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_ctx, new_cur, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_ctx, new_end, 8, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_ctx, raw_i, 16, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_ctx, slab_sz, 24, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb_ok, raw, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_bump_alloc(arena_ctx: ptr, bytes: i64) -> ptr
-fn synth_bump_alloc(fn_id: i32, slow_fn: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_bump_alloc", "<ssa_runtime>",
-        -1, ht.TY_PTR, 2, true)
-    p_ctx := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_bytes := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_fast := ssa.add_block(&mut f)
-    bb_slow := ssa.add_block(&mut f)
-    bb_slow_ret := ssa.add_block(&mut f)
-
-    // Clamp bytes to >= 16 and align up to 16: aligned = ((n + 15) / 16) * 16
-    c16 := ssa.emit_const_int(&mut f, bb_entry, ht.TY_I64, 16, 0, 0)
-    c15 := ssa.emit_const_int(&mut f, bb_entry, ht.TY_I64, 15, 0, 0)
-    too_small := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_LT, p_bytes, c16, 0, 0)
-    req := ssa.emit_inst(&mut f, bb_entry,
-        ssa.make_inst(.Select, ht.TY_I64, too_small, c16, p_bytes, 0, -1, 0, -1, 0, 0))
-    plus15 := ssa.emit_binary(&mut f, bb_entry, ht.TY_I64, hb.BINOP_ADD, req, c15, 0, 0)
-    blocks := ssa.emit_binary(&mut f, bb_entry, ht.TY_I64, hb.BINOP_DIV, plus15, c16, 0, 0)
-    aligned := ssa.emit_binary(&mut f, bb_entry, ht.TY_I64, hb.BINOP_MUL, blocks, c16, 0, 0)
-
-    cur := ssa.emit_load(&mut f, bb_entry, ht.TY_I64, p_ctx, 0, -1, 0, 0)
-    end := ssa.emit_load(&mut f, bb_entry, ht.TY_I64, p_ctx, 8, -1, 0, 0)
-    next := ssa.emit_binary(&mut f, bb_entry, ht.TY_I64, hb.BINOP_ADD, cur, aligned, 0, 0)
-
-    // Fast path iff cur != 0 && next <= end
-    c0 := ssa.emit_const_int(&mut f, bb_entry, ht.TY_I64, 0, 0, 0)
-    has_cur := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_NE, cur, c0, 0, 0)
-    fits := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_LE, next, end, 0, 0)
-    fast_ok := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_AND, has_cur, fits, 0, 0)
-    no_args: []i32 = []
-    _ := ssa.set_branch(&mut f, bb_entry, fast_ok, bb_fast, &no_args, bb_slow, &no_args, 0, 0)
-
-    // Fast bump
-    ssa.emit_store(&mut f, bb_fast, ht.TY_I64, p_ctx, next, 0, -1, 0, 0)
-    res_fast := ssa.emit_cast(&mut f, bb_fast, ht.TY_PTR, cur, 0, 0)
-    _ := ssa.set_return(&mut f, bb_fast, res_fast, 0, 0)
-
-    // Slow path
-    slow_args: []i32 = [p_ctx, aligned]
-    res_slow := emit_call_term(&mut f, bb_slow, slow_fn, -1, &slow_args, ht.TY_PTR, bb_slow_ret)
-    _ := ssa.set_return(&mut f, bb_slow_ret, res_slow, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_pool_free(p: ptr) -> ()
-// Guards null, detects double-free sentinel (-1 -> trap 110), marks RC_FREED (-1).
-fn synth_pool_free(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_pool_free", "<ssa_runtime>",
-        -1, ht.TY_UNIT, 1, true)
-    p := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_done := ssa.add_block(&mut f)
-    bb_check := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-    bb_mark := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, p)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_done, &no_args, bb_check, &no_args, 0, 0)
-
-    _ := ssa.set_return(&mut f, bb_done, -1, 0, 0)
-
-    hdr := emit_ptr_sub_const(&mut f, bb_check, p, 8)
-    rc := ssa.emit_load(&mut f, bb_check, ht.TY_I64, hdr, 0, -1, 0, 0)
-    c_freed := ssa.emit_const_int(&mut f, bb_check, ht.TY_I64, RC_FREED, 0, 0)
-    is_freed := ssa.emit_binary(&mut f, bb_check, ht.TY_BOOL, hb.BINOP_EQ, rc, c_freed, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_check, is_freed, bb_trap, &no_args, bb_mark, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_USE_AFTER_FREE, 0, 0)
-
-    ssa.emit_store(&mut f, bb_mark, ht.TY_I64, hdr, c_freed, 0, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb_mark, -1, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// =========================================================================
-// 1b. Lexical Scratch Region Runtime (`region name { ... }` / `region name(cap) { ... }`)
+// 1. Lexical Scratch Region Runtime (`region name { ... }` / `region name(cap) { ... }`)
 // =========================================================================
 // RegionState layout (32 bytes, 8B-aligned StackSlot per region scope):
 //   [0]:  head: ptr  (singly-linked chunk list; chunk[0]=next:ptr, payload at chunk+16)
@@ -683,69 +427,8 @@ fn synth_region_exit(fn_id: i32) -> ssa.SsaFunc {
 }
 
 // =========================================================================
-// 2. String / Array / Slice Runtime Primitives
+// 2. Byte Equality Helper
 // =========================================================================
-
-// __dunder_rt_string_iso_clone(src: ptr) -> ptr
-// Deep-copies a Dunder string ([p-8]=rc, [p+0]=len:i64, [p+8..]=utf8 bytes) into local arena with rc=1.
-fn synth_string_iso_clone(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_string_iso_clone", "<ssa_runtime>",
-        -1, ht.TY_PTR, 1, true)
-    src := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_null := ssa.add_block(&mut f)
-    bb_alloc := ssa.add_block(&mut f)
-    bb_loop := ssa.add_block(&mut f)
-    bb_body := ssa.add_block(&mut f)
-    bb_done := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, src)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_null, &no_args, bb_alloc, &no_args, 0, 0)
-
-    nptr := emit_null_ptr(&mut f, bb_null)
-    _ := ssa.set_return(&mut f, bb_null, nptr, 0, 0)
-
-    // Load byte length at [src + 0], allocate 16 + len + 1 bytes ([0]=rc=1, [8]=len, [16..]=bytes, NUL)
-    slen := ssa.emit_load(&mut f, bb_alloc, ht.TY_I64, src, 0, -1, 0, 0)
-    c17 := ssa.emit_const_int(&mut f, bb_alloc, ht.TY_I64, 17, 0, 0)
-    total := ssa.emit_binary(&mut f, bb_alloc, ht.TY_I64, hb.BINOP_ADD, slen, c17, 0, 0)
-    raw := ssa.emit_inst(&mut f, bb_alloc,
-        ssa.make_inst(.AllocHeap, ht.TY_PTR, total, -1, -1, 0, -1, 1, -1, 0, 0))
-    c1 := ssa.emit_const_int(&mut f, bb_alloc, ht.TY_I64, 1, 0, 0)
-    ssa.emit_store(&mut f, bb_alloc, ht.TY_I64, raw, c1, 0, -1, 0, 0)
-    dst := emit_ptr_add_const(&mut f, bb_alloc, raw, 8)
-    ssa.emit_store(&mut f, bb_alloc, ht.TY_I64, dst, slen, 0, -1, 0, 0)
-    src_data := emit_ptr_add_const(&mut f, bb_alloc, src, 8)
-    dst_data := emit_ptr_add_const(&mut f, bb_alloc, dst, 8)
-
-    c0 := ssa.emit_const_int(&mut f, bb_alloc, ht.TY_I64, 0, 0, 0)
-    loop_init: []i32 = [c0]
-    _ := ssa.set_goto(&mut f, bb_alloc, bb_loop, &loop_init, 0, 0)
-
-    // Loop: copy 0..slen bytes
-    iv := ssa.add_block_param(&mut f, bb_loop, ht.TY_I64)
-    cond := ssa.emit_binary(&mut f, bb_loop, ht.TY_BOOL, hb.BINOP_LT, iv, slen, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_loop, cond, bb_body, &no_args, bb_done, &no_args, 0, 0)
-
-    sp := emit_ptr_add_i64(&mut f, bb_body, src_data, iv)
-    dp := emit_ptr_add_i64(&mut f, bb_body, dst_data, iv)
-    bval := ssa.emit_load(&mut f, bb_body, ht.TY_U8, sp, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_body, ht.TY_U8, dp, bval, 0, -1, 0, 0)
-    next_i := ssa.emit_binary(&mut f, bb_body, ht.TY_I64, hb.BINOP_ADD, iv, c1, 0, 0)
-    next_args: []i32 = [next_i]
-    _ := ssa.set_goto(&mut f, bb_body, bb_loop, &next_args, 0, 0)
-
-    // Write NUL terminator and return dst
-    end_p := emit_ptr_add_i64(&mut f, bb_done, dst_data, slen)
-    z8 := ssa.emit_const_int(&mut f, bb_done, ht.TY_U8, 0, 0, 0)
-    ssa.emit_store(&mut f, bb_done, ht.TY_U8, end_p, z8, 0, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb_done, dst, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
 
 // __dunder_rt_bytes_eq(a: ptr, b: ptr, len: i64) -> bool
 fn synth_bytes_eq(fn_id: i32) -> ssa.SsaFunc {
@@ -793,452 +476,8 @@ fn synth_bytes_eq(fn_id: i32) -> ssa.SsaFunc {
     f
 }
 
-// __dunder_rt_slice_bounds_addr(base: ptr, arr_len: i64, lo: i64, hi: i64, stride: i64) -> ptr
-// Enforces 0 <= lo <= hi <= arr_len (traps TRAP_BOUNDS=103 on OOB), returns base + lo * stride.
-fn synth_slice_bounds_addr(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_slice_bounds_addr", "<ssa_runtime>",
-        -1, ht.TY_PTR, 5, true)
-    p_base := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_len := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-    p_lo := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-    p_hi := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-    p_stride := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_ok := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-
-    c0 := ssa.emit_const_int(&mut f, bb_entry, ht.TY_I64, 0, 0, 0)
-    ok1 := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_GE, p_lo, c0, 0, 0)
-    ok2 := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_LE, p_lo, p_hi, 0, 0)
-    ok3 := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_LE, p_hi, p_len, 0, 0)
-    ok12 := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_AND, ok1, ok2, 0, 0)
-    ok_all := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_AND, ok12, ok3, 0, 0)
-    no_args: []i32 = []
-    _ := ssa.set_branch(&mut f, bb_entry, ok_all, bb_ok, &no_args, bb_trap, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, hb.TRAP_BOUNDS, 0, 0)
-
-    off := ssa.emit_binary(&mut f, bb_ok, ht.TY_I64, hb.BINOP_MUL, p_lo, p_stride, 0, 0)
-    res := emit_ptr_add_i64(&mut f, bb_ok, p_base, off)
-    _ := ssa.set_return(&mut f, bb_ok, res, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
 // =========================================================================
-// 3. Refcount Sentinels & Bounded TYPE_DESC_TABLE Dispatch
-// =========================================================================
-
-// __dunder_rt_rc_release_checked(p: ptr) -> bool
-// Returns true IFF rc == 1 (marking RC_FREED = -1 first so dispose runs strictly at rc == 1!).
-// Sentinels: 0 -> false (static), -1 -> TRAP 110 (UAF), <= -2 -> false (frozen no-op).
-fn synth_rc_release_checked(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_rc_release_checked", "<ssa_runtime>",
-        -1, ht.TY_BOOL, 1, true)
-    p := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_false := ssa.add_block(&mut f)
-    bb_load := ssa.add_block(&mut f)
-    bb_neg := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-    bb_pos := ssa.add_block(&mut f)
-    bb_last := ssa.add_block(&mut f)
-    bb_decr := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, p)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_false, &no_args, bb_load, &no_args, 0, 0)
-
-    bf := ssa.emit_const_int(&mut f, bb_false, ht.TY_BOOL, 0, 0, 0)
-    _ := ssa.set_return(&mut f, bb_false, bf, 0, 0)
-
-    hdr := emit_ptr_sub_const(&mut f, bb_load, p, 8)
-    rc := ssa.emit_load(&mut f, bb_load, ht.TY_I64, hdr, 0, -1, 0, 0)
-    c0 := ssa.emit_const_int(&mut f, bb_load, ht.TY_I64, 0, 0, 0)
-    is_pos := ssa.emit_binary(&mut f, bb_load, ht.TY_BOOL, hb.BINOP_GT, rc, c0, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_load, is_pos, bb_pos, &no_args, bb_neg, &no_args, 0, 0)
-
-    // rc <= 0: if rc == -1 -> trap 110 (UAF); else (0 static or <= -2 frozen) -> false
-    c_freed := ssa.emit_const_int(&mut f, bb_neg, ht.TY_I64, RC_FREED, 0, 0)
-    is_freed := ssa.emit_binary(&mut f, bb_neg, ht.TY_BOOL, hb.BINOP_EQ, rc, c_freed, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_neg, is_freed, bb_trap, &no_args, bb_false, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_USE_AFTER_FREE, 0, 0)
-
-    // rc > 0: if rc == 1 -> mark RC_FREED and return true; else store rc - 1 and return false
-    c1 := ssa.emit_const_int(&mut f, bb_pos, ht.TY_I64, 1, 0, 0)
-    is_one := ssa.emit_binary(&mut f, bb_pos, ht.TY_BOOL, hb.BINOP_EQ, rc, c1, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_pos, is_one, bb_last, &no_args, bb_decr, &no_args, 0, 0)
-
-    c_poison := ssa.emit_const_int(&mut f, bb_last, ht.TY_I64, RC_FREED, 0, 0)
-    ssa.emit_store(&mut f, bb_last, ht.TY_I64, hdr, c_poison, 0, -1, 0, 0)
-    bt := ssa.emit_const_int(&mut f, bb_last, ht.TY_BOOL, 1, 0, 0)
-    _ := ssa.set_return(&mut f, bb_last, bt, 0, 0)
-
-    rc_dec := ssa.emit_binary(&mut f, bb_decr, ht.TY_I64, hb.BINOP_SUB, rc, c1, 0, 0)
-    ssa.emit_store(&mut f, bb_decr, ht.TY_I64, hdr, rc_dec, 0, -1, 0, 0)
-    _ := ssa.set_goto(&mut f, bb_decr, bb_false, &no_args, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_type_desc_lookup(table_ptr: ptr, table_count: i64, desc_id: i64) -> ptr
-// Bounds-checked .rodata TYPE_DESC_TABLE[desc_id].iso_fn lookup (traps 112 on OOB).
-fn synth_type_desc_lookup(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_type_desc_lookup", "<ssa_runtime>",
-        -1, ht.TY_PTR, 3, true)
-    p_tbl := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_cnt := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-    p_id := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_ok := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-
-    c0 := ssa.emit_const_int(&mut f, bb_entry, ht.TY_I64, 0, 0, 0)
-    ge0 := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_GE, p_id, c0, 0, 0)
-    ltc := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_LT, p_id, p_cnt, 0, 0)
-    in_bounds := ssa.emit_binary(&mut f, bb_entry, ht.TY_BOOL, hb.BINOP_AND, ge0, ltc, 0, 0)
-    no_args: []i32 = []
-    _ := ssa.set_branch(&mut f, bb_entry, in_bounds, bb_ok, &no_args, bb_trap, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_TYPE_DESC_OOB, 0, 0)
-
-    // entry_ptr = table_ptr + desc_id * 32; iso_fn at offset +16
-    c32 := ssa.emit_const_int(&mut f, bb_ok, ht.TY_I64, i64(TYPE_DESC_ENTRY_BYTES), 0, 0)
-    off := ssa.emit_binary(&mut f, bb_ok, ht.TY_I64, hb.BINOP_MUL, p_id, c32, 0, 0)
-    entry_p := emit_ptr_add_i64(&mut f, bb_ok, p_tbl, off)
-    iso_p := ssa.emit_load(&mut f, bb_ok, ht.TY_PTR, entry_p, 16, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb_ok, iso_p, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_type_desc_dispatch(desc_id: i64, src: ptr) -> ptr
-// Portable bounded Switch dispatch over all registered compound TypeDescInfo entries.
-// Any out-of-range desc_id traps with TRAP_TYPE_DESC_OOB (112) — zero arbitrary `blr -rc`!
-fn synth_type_desc_dispatch(fn_id: i32, descs: &[]TypeDescInfo) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_type_desc_dispatch", "<ssa_runtime>",
-        -1, ht.TY_PTR, 2, true)
-    p_id := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-    p_src := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    if descs.len == 0 {
-        _ := ssa.set_trap(&mut f, bb_entry, TRAP_TYPE_DESC_OOB, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    bb_trap := ssa.add_block(&mut f)
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_TYPE_DESC_OOB, 0, 0)
-
-    mut case_vals: []i64 = []
-    mut case_bbs: []i32 = []
-    for i in 0..descs.len {
-        d := &descs[i]
-        bb_c := ssa.add_block(&mut f)
-        bb_r := ssa.add_block(&mut f)
-        case_vals.push(i64(d.desc_id))
-        case_bbs.push(bb_c)
-        if d.iso_fn >= 0 {
-            cargs: []i32 = [p_src]
-            cloned := emit_call_term(&mut f, bb_c, d.iso_fn, -1, &cargs, ht.TY_PTR, bb_r)
-            _ := ssa.set_return(&mut f, bb_r, cloned, 0, 0)
-        } else {
-            _ := ssa.set_return(&mut f, bb_c, p_src, 0, 0)
-            _ := ssa.set_return(&mut f, bb_r, p_src, 0, 0)
-        }
-    }
-
-    c_start := ssa.push_switch_cases(&mut f, &case_vals, &case_bbs)
-    mut sw := ssa.make_term(.Switch)
-    sw.cond_val = p_id
-    sw.target_a = bb_trap
-    sw.case_start = c_start
-    sw.case_len = case_vals.len
-    _ := ssa.set_term(&mut f, bb_entry, sw)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_rc_retain(p: ptr) -> ptr
-// Preserves all 4 RC bands:
-//   rc == 0  : static/immortal literal -> return p
-//   rc > 0   : normal local RC -> rc += 1, return p
-//   rc == -1 : freed sentinel -> TRAP 110 (UAF)
-//   rc == -2 : frozen string -> rt_string_iso_clone(p)
-//   rc <= -3 : frozen compound -> desc_id = (-rc) - 3 -> rt_type_desc_dispatch(desc_id, p) (OOB -> TRAP 112)
-fn synth_rc_retain(fn_id: i32, str_iso_fn: i32, desc_dispatch_fn: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_rc_retain", "<ssa_runtime>",
-        -1, ht.TY_PTR, 1, true)
-    p := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_ret_p := ssa.add_block(&mut f)
-    bb_load := ssa.add_block(&mut f)
-    bb_inc := ssa.add_block(&mut f)
-    bb_nonpos := ssa.add_block(&mut f)
-    bb_neg := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-    bb_frozen := ssa.add_block(&mut f)
-    bb_str_iso := ssa.add_block(&mut f)
-    bb_str_ret := ssa.add_block(&mut f)
-    bb_cmp_iso := ssa.add_block(&mut f)
-    bb_cmp_ret := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, p)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_ret_p, &no_args, bb_load, &no_args, 0, 0)
-
-    _ := ssa.set_return(&mut f, bb_ret_p, p, 0, 0)
-
-    hdr := emit_ptr_sub_const(&mut f, bb_load, p, 8)
-    rc := ssa.emit_load(&mut f, bb_load, ht.TY_I64, hdr, 0, -1, 0, 0)
-    c0 := ssa.emit_const_int(&mut f, bb_load, ht.TY_I64, 0, 0, 0)
-    is_pos := ssa.emit_binary(&mut f, bb_load, ht.TY_BOOL, hb.BINOP_GT, rc, c0, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_load, is_pos, bb_inc, &no_args, bb_nonpos, &no_args, 0, 0)
-
-    // rc > 0: increment and return p
-    c1 := ssa.emit_const_int(&mut f, bb_inc, ht.TY_I64, 1, 0, 0)
-    rc_inc := ssa.emit_binary(&mut f, bb_inc, ht.TY_I64, hb.BINOP_ADD, rc, c1, 0, 0)
-    ssa.emit_store(&mut f, bb_inc, ht.TY_I64, hdr, rc_inc, 0, -1, 0, 0)
-    _ := ssa.set_goto(&mut f, bb_inc, bb_ret_p, &no_args, 0, 0)
-
-    // rc <= 0: rc == 0 -> static literal
-    is_zero := ssa.emit_binary(&mut f, bb_nonpos, ht.TY_BOOL, hb.BINOP_EQ, rc, c0, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_nonpos, is_zero, bb_ret_p, &no_args, bb_neg, &no_args, 0, 0)
-
-    // rc < 0: rc == -1 -> freed sentinel trap 110
-    cm1 := ssa.emit_const_int(&mut f, bb_neg, ht.TY_I64, RC_FREED, 0, 0)
-    is_freed := ssa.emit_binary(&mut f, bb_neg, ht.TY_BOOL, hb.BINOP_EQ, rc, cm1, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_neg, is_freed, bb_trap, &no_args, bb_frozen, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_USE_AFTER_FREE, 0, 0)
-
-    // rc <= -2: rc == -2 -> frozen string iso-clone; rc <= -3 -> TYPE_DESC_TABLE[(-rc)-3]
-    cm2 := ssa.emit_const_int(&mut f, bb_frozen, ht.TY_I64, RC_FROZEN_STR, 0, 0)
-    is_fstr := ssa.emit_binary(&mut f, bb_frozen, ht.TY_BOOL, hb.BINOP_EQ, rc, cm2, 0, 0)
-    _ := ssa.set_branch(&mut f, bb_frozen, is_fstr, bb_str_iso, &no_args, bb_cmp_iso, &no_args, 0, 0)
-
-    sargs: []i32 = [p]
-    s_cloned := emit_call_term(&mut f, bb_str_iso, str_iso_fn, -1, &sargs, ht.TY_PTR, bb_str_ret)
-    _ := ssa.set_return(&mut f, bb_str_ret, s_cloned, 0, 0)
-
-    // desc_id = (0 - rc) - 3
-    neg_rc := ssa.emit_binary(&mut f, bb_cmp_iso, ht.TY_I64, hb.BINOP_SUB, c0, rc, 0, 0)
-    c3 := ssa.emit_const_int(&mut f, bb_cmp_iso, ht.TY_I64, 3, 0, 0)
-    desc_id := ssa.emit_binary(&mut f, bb_cmp_iso, ht.TY_I64, hb.BINOP_SUB, neg_rc, c3, 0, 0)
-    dargs: []i32 = [desc_id, p]
-    c_cloned := emit_call_term(&mut f, bb_cmp_iso, desc_dispatch_fn, -1, &dargs, ht.TY_PTR, bb_cmp_ret)
-    _ := ssa.set_return(&mut f, bb_cmp_ret, c_cloned, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// =========================================================================
-// 4. OS Dynamic TLS CallbackFrame Push / Pop / Trampoline Guard (S-7)
-// =========================================================================
-
-// __dunder_rt_cb_frame_push(tls_slot: ptr, frame: ptr, arena_ctx: ptr, token: i64) -> ()
-// Pushes a stack-allocated CallbackFrame onto the thread's dynamic TLS linked list (lock-free, re-entrant).
-fn synth_cb_frame_push(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_cb_frame_push", "<ssa_runtime>",
-        -1, ht.TY_UNIT, 4, true)
-    p_tls := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_frame := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_arena := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_token := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-
-    bb0 := ssa.add_block(&mut f)
-    prev := ssa.emit_load(&mut f, bb0, ht.TY_PTR, p_tls, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_PTR, p_frame, prev, 0, -1, 0, 0)
-
-    cur := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_arena, 0, -1, 0, 0)
-    end := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_arena, 8, -1, 0, 0)
-    base := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_arena, 16, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, cur, 8, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, end, 16, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, base, 24, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, p_token, 56, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_PTR, p_tls, p_frame, 0, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb0, -1, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_cb_frame_pop(tls_slot: ptr, frame: ptr, arena_ctx: ptr) -> ()
-// Reloads potentially-updated arena state from CallbackFrame and restores previous TLS head.
-fn synth_cb_frame_pop(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_cb_frame_pop", "<ssa_runtime>",
-        -1, ht.TY_UNIT, 3, true)
-    p_tls := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_frame := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_arena := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb0 := ssa.add_block(&mut f)
-    cur := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_frame, 8, -1, 0, 0)
-    end := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_frame, 16, -1, 0, 0)
-    base := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_frame, 24, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_arena, cur, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_arena, end, 8, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_arena, base, 16, -1, 0, 0)
-
-    prev := ssa.emit_load(&mut f, bb0, ht.TY_PTR, p_frame, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_PTR, p_tls, prev, 0, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb0, -1, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_cb_trampoline_enter(tls_slot: ptr, arena_ctx: ptr) -> ptr
-// Traps 111 on foreign OS thread (tls head == null); restores Dunder arena state from CallbackFrame.
-fn synth_cb_trampoline_enter(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_cb_trampoline_enter", "<ssa_runtime>",
-        -1, ht.TY_PTR, 2, true)
-    p_tls := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_arena := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-    bb_ok := ssa.add_block(&mut f)
-
-    frame := ssa.emit_load(&mut f, bb_entry, ht.TY_PTR, p_tls, 0, -1, 0, 0)
-    is_null := emit_is_null(&mut f, bb_entry, frame)
-    no_args: []i32 = []
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_trap, &no_args, bb_ok, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_FOREIGN_CALLBACK, 0, 0)
-
-    cur := ssa.emit_load(&mut f, bb_ok, ht.TY_I64, frame, 8, -1, 0, 0)
-    end := ssa.emit_load(&mut f, bb_ok, ht.TY_I64, frame, 16, -1, 0, 0)
-    base := ssa.emit_load(&mut f, bb_ok, ht.TY_I64, frame, 24, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_arena, cur, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_arena, end, 8, -1, 0, 0)
-    ssa.emit_store(&mut f, bb_ok, ht.TY_I64, p_arena, base, 16, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb_ok, frame, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_cb_trampoline_exit(frame: ptr, arena_ctx: ptr) -> ()
-// Flushes updated arena registers back into CallbackFrame before returning to C.
-fn synth_cb_trampoline_exit(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_cb_trampoline_exit", "<ssa_runtime>",
-        -1, ht.TY_UNIT, 2, true)
-    p_frame := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_arena := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb0 := ssa.add_block(&mut f)
-    cur := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_arena, 0, -1, 0, 0)
-    end := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_arena, 8, -1, 0, 0)
-    base := ssa.emit_load(&mut f, bb0, ht.TY_I64, p_arena, 16, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, cur, 8, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, end, 16, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_frame, base, 24, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb0, -1, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// =========================================================================
-// 5. Per-Target Task Worker Entry & Arena Init Stubs (Fixing R-3)
-// =========================================================================
-
-// __dunder_rt_task_arena_init(arena_ctx: ptr, pool_base: ptr, pool_bytes: i64) -> ()
-// Zeros 256-byte freelist header and initializes bump_cur = pool_base + 256, bump_end = pool_base + pool_bytes.
-fn synth_task_arena_init(fn_id: i32) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_task_arena_init", "<ssa_runtime>",
-        -1, ht.TY_UNIT, 3, true)
-    p_ctx := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_base := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-    p_bytes := ssa.add_fn_param_val(&mut f, ht.TY_I64)
-
-    bb0 := ssa.add_block(&mut f)
-    // Zero 256-byte freelist bin header at pool_base
-    _ := ssa.emit_inst(&mut f, bb0,
-        ssa.make_inst(.MemZero, ht.TY_UNIT, p_base, -1, -1, 0, -1, 256, -1, 0, 0))
-    base_i := ssa.emit_cast(&mut f, bb0, ht.TY_I64, p_base, 0, 0)
-    c256 := ssa.emit_const_int(&mut f, bb0, ht.TY_I64, 256, 0, 0)
-    cur := ssa.emit_binary(&mut f, bb0, ht.TY_I64, hb.BINOP_ADD, base_i, c256, 0, 0)
-    end := ssa.emit_binary(&mut f, bb0, ht.TY_I64, hb.BINOP_ADD, base_i, p_bytes, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_ctx, cur, 0, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_ctx, end, 8, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_ctx, base_i, 16, -1, 0, 0)
-    ssa.emit_store(&mut f, bb0, ht.TY_I64, p_ctx, p_bytes, 24, -1, 0, 0)
-    _ := ssa.set_return(&mut f, bb0, -1, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// __dunder_rt_task_worker_entry(task_desc: ptr) -> i64
-// Structured SSA worker entry routine replacing hand-encoded ARM64 words in task_native.ddr:
-//   - Validates task_desc != null (trap 111)
-//   - Initializes per-thread arena via rt_task_arena_init (using target layout without wasted x86_64 8 MiB stack)
-//   - Writes clean saved_fp = 0 unwind root (fixing R-3 macOS ARM64 x29 libdispatch unwinding)
-//   - Transitions state 0 -> 1 (running), invokes worker_fn(arg_ptr), records result & state = 2 (done)
-fn synth_task_worker_entry(fn_id: i32, arena_init_fn: i32, layout: &WorkerLayoutSpec) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_rt_task_worker_entry", "<ssa_runtime>",
-        -1, ht.TY_I64, 1, true)
-    p_desc := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_trap := ssa.add_block(&mut f)
-    bb_init := ssa.add_block(&mut f)
-    bb_run := ssa.add_block(&mut f)
-    bb_done := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, p_desc)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_trap, &no_args, bb_init, &no_args, 0, 0)
-
-    _ := ssa.set_trap(&mut f, bb_trap, TRAP_FOREIGN_CALLBACK, 0, 0)
-
-    // R-3: Terminate frame pointer chain cleanly on stack-switched workers (macOS ARM64 x29 unwind root)
-    if layout.preserve_frame_pointer {
-        z_fp := ssa.emit_const_int(&mut f, bb_init, ht.TY_I64, 0, 0, 0)
-        ssa.emit_store(&mut f, bb_init, ht.TY_I64, p_desc, z_fp, 48, -1, 0, 0)
-    }
-
-    pool_base := ssa.emit_load(&mut f, bb_init, ht.TY_PTR, p_desc, 8, -1, 0, 0)
-    pool_bytes := ssa.emit_load(&mut f, bb_init, ht.TY_I64, p_desc, 16, -1, 0, 0)
-    arena_ctx := ssa.emit_load(&mut f, bb_init, ht.TY_PTR, p_desc, 56, -1, 0, 0)
-    init_args: []i32 = [arena_ctx, pool_base, pool_bytes]
-    _ := emit_call_term(&mut f, bb_init, arena_init_fn, -1, &init_args, ht.TY_UNIT, bb_run)
-
-    // State = 1 (running)
-    c1 := ssa.emit_const_int(&mut f, bb_run, ht.TY_I64, 1, 0, 0)
-    ssa.emit_store(&mut f, bb_run, ht.TY_I64, p_desc, c1, 0, -1, 0, 0)
-    wfn := ssa.emit_load(&mut f, bb_run, ht.TY_PTR, p_desc, 24, -1, 0, 0)
-    warg := ssa.emit_load(&mut f, bb_run, ht.TY_PTR, p_desc, 32, -1, 0, 0)
-    wargs: []i32 = [warg]
-    res := emit_indirect_call_term(&mut f, bb_run, wfn, -1, &wargs, ht.TY_I64, bb_done)
-
-    // Store result and mark state = 2 (done)
-    ssa.emit_store(&mut f, bb_done, ht.TY_I64, p_desc, res, 40, -1, 0, 0)
-    c2 := ssa.emit_const_int(&mut f, bb_done, ht.TY_I64, 2, 0, 0)
-    ssa.emit_store(&mut f, bb_done, ht.TY_I64, p_desc, c2, 0, -1, 0, 0)
-    c0 := ssa.emit_const_int(&mut f, bb_done, ht.TY_I64, 0, 0, 0)
-    _ := ssa.set_return(&mut f, bb_done, c0, 0, 0)
-
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// =========================================================================
-// 6. Type-Driven Synthesized Helpers (Drop, Clone, IsoClone, SharedRcFreeze)
+// 3. Box & Enum Layout Helpers
 // =========================================================================
 
 pub fn box_native_align(plat: i32) -> i32 {
@@ -1247,24 +486,6 @@ pub fn box_native_align(plat: i32) -> i32 {
 
 pub fn box_word_size(plat: i32) -> i32 {
     if plat == 3 || plat == 4 { 4 } else { 8 }
-}
-
-fn needs_type_helpers(types: &ht.SealedTypeTable, ty: i32) -> bool {
-    if ty < 0 || ty >= types.entries.len { return false }
-    e := &types.entries[ty]
-    k := e.kind
-    if k == .String || k == .Array || k == .Box { return true }
-    if k == .Struct || k == .Tuple || k == .Enum || k == .FixedArr ||
-        (k == .ClosureEnv && !ht.is_borrowed_callable_ref(&types, ty)) {
-        if ht.has_dispose(&types, ty) || !ht.is_copy(&types, ty) { return true }
-    }
-    false
-}
-
-fn is_compound_desc_type(types: &ht.SealedTypeTable, ty: i32) -> bool {
-    if !needs_type_helpers(&types, ty) { return false }
-    k := types.entries[ty].kind
-    k == .Array || k == .Struct || k == .Tuple || k == .Enum || k == .FixedArr || k == .ClosureEnv
 }
 
 fn enum_payload_base_offset(types: &ht.SealedTypeTable, ty: i32) -> i32 {
@@ -1287,638 +508,6 @@ fn find_dispose_sig_and_param_ty(prog: &ssa.SsaProgram, types: &ht.SealedTypeTab
         }
     }
     (fallback_sig, ht.TY_PTR)
-}
-
-// Helper: emit a drop call for a field of type `fty` stored at `field_addr` (pointer to field storage).
-// For heap-handle fields (String, Array, ClosureEnv), loads the handle pointer first.
-// For inline aggregate fields (Struct, Tuple, Enum, FixedArr), passes `field_addr` directly.
-fn emit_field_drop(f: &mut ssa.SsaFunc, cur_bb: i32, types: &ht.SealedTypeTable,
-    field_addr: i32, fty: i32, drop_fns: &[]i32) -> i32 {
-    if fty < 0 || fty >= drop_fns.len || drop_fns[fty] < 0 { return cur_bb }
-    fk := types.entries[fty].kind
-    next_bb := ssa.add_block(&mut f)
-    if fk == .String || fk == .Array || fk == .ClosureEnv || fk == .Box {
-        h := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, field_addr, 0, -1, 0, 0)
-        args: []i32 = [h]
-        _ := emit_call_term(&mut f, cur_bb, drop_fns[fty], -1, &args, ht.TY_UNIT, next_bb)
-    } else {
-        args: []i32 = [field_addr]
-        _ := emit_call_term(&mut f, cur_bb, drop_fns[fty], -1, &args, ht.TY_UNIT, next_bb)
-    }
-    next_bb
-}
-
-fn synth_type_drop(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, prog: &ssa.SsaProgram,
-    reg: &RuntimeRegistry) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_drop_" + ty.str(), "<ssa_runtime>",
-        -1, ht.TY_UNIT, 1, true)
-    p := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_ret := ssa.add_block(&mut f)
-    bb_work := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, p)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_ret, &no_args, bb_work, &no_args, 0, 0)
-    _ := ssa.set_return(&mut f, bb_ret, -1, 0, 0)
-
-    e := &types.entries[ty]
-    k := e.kind
-    mut cur_bb := bb_work
-
-    // Box<T>: drop inner value in place, then free heap block if size > 0
-    if k == .Box {
-        inner_ty := e.inner_a
-        cur_bb = emit_field_drop(&mut f, cur_bb, &types, p, inner_ty, &reg.drop_fns)
-        isz := if inner_ty >= 0 && inner_ty < types.entries.len { types.entries[inner_ty].size } else { 0 }
-        ial := if inner_ty >= 0 && inner_ty < types.entries.len && types.entries[inner_ty].align > 0 { types.entries[inner_ty].align } else { 1 }
-        if isz > 0 {
-            ptr_it := if types.platform == 3 || types.platform == 4 { ht.TY_U32 } else { ht.TY_U64 }
-            mut free_p := p
-            if ial > box_native_align(types.platform) {
-                meta := box_word_size(types.platform)
-                pi := ssa.emit_cast(&mut f, cur_bb, ptr_it, p, 0, 0)
-                c_meta := ssa.emit_const_int(&mut f, cur_bb, ptr_it, i64(meta), 0, 0)
-                mp_i := ssa.emit_binary(&mut f, cur_bb, ptr_it, hb.BINOP_SUB, pi, c_meta, 0, 0)
-                mp := ssa.emit_cast(&mut f, cur_bb, ht.TY_PTR, mp_i, 0, 0)
-                free_p = ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, mp, 0, -1, 0, 0)
-            }
-            cur_bb = emit_sys_pool_free(&mut f, cur_bb, free_p)
-        }
-        _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // String: release RC; if last owner (rc == 1), return (RC already poisoned to -1 by release_checked).
-    if k == .String {
-        rargs: []i32 = [p]
-        bb_after := ssa.add_block(&mut f)
-        _ := emit_call_term(&mut f, cur_bb, reg.fn_rc_release_checked, -1, &rargs, ht.TY_BOOL, bb_after)
-        _ := ssa.set_return(&mut f, bb_after, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // Array: release RC; if rc == 1, drop non-Copy elements in reverse order [len-1 .. 0].
-    if k == .Array {
-        rargs: []i32 = [p]
-        bb_chk := ssa.add_block(&mut f)
-        should_drop := emit_call_term(&mut f, cur_bb, reg.fn_rc_release_checked, -1, &rargs, ht.TY_BOOL, bb_chk)
-        elem_ty := e.inner_a
-        has_elem_drop := elem_ty >= 0 && elem_ty < reg.drop_fns.len && reg.drop_fns[elem_ty] >= 0
-        if !has_elem_drop {
-            _ := ssa.set_return(&mut f, bb_chk, -1, 0, 0)
-            ssa.compute_preds(&mut f)
-            return f
-        }
-        bb_drop := ssa.add_block(&mut f)
-        _ := ssa.set_branch(&mut f, bb_chk, should_drop, bb_drop, &no_args, bb_ret, &no_args, 0, 0)
-
-        // Load len from [p - 16] (or header word) and loop 0..len dropping each element
-        len_hdr := emit_ptr_sub_const(&mut f, bb_drop, p, 16)
-        alen := ssa.emit_load(&mut f, bb_drop, ht.TY_I64, len_hdr, 0, -1, 0, 0)
-        c0 := ssa.emit_const_int(&mut f, bb_drop, ht.TY_I64, 0, 0, 0)
-        c1 := ssa.emit_const_int(&mut f, bb_drop, ht.TY_I64, 1, 0, 0)
-        estride := i64(if types.entries[elem_ty].size > 0 { types.entries[elem_ty].size } else { 8 })
-        c_stride := ssa.emit_const_int(&mut f, bb_drop, ht.TY_I64, estride, 0, 0)
-        bb_loop := ssa.add_block(&mut f)
-        bb_body := ssa.add_block(&mut f)
-        linit: []i32 = [c0]
-        _ := ssa.set_goto(&mut f, bb_drop, bb_loop, &linit, 0, 0)
-
-        iv := ssa.add_block_param(&mut f, bb_loop, ht.TY_I64)
-        cond := ssa.emit_binary(&mut f, bb_loop, ht.TY_BOOL, hb.BINOP_LT, iv, alen, 0, 0)
-        _ := ssa.set_branch(&mut f, bb_loop, cond, bb_body, &no_args, bb_ret, &no_args, 0, 0)
-
-        eoff := ssa.emit_binary(&mut f, bb_body, ht.TY_I64, hb.BINOP_MUL, iv, c_stride, 0, 0)
-        ep := emit_ptr_add_i64(&mut f, bb_body, p, eoff)
-        bb_after_e := emit_field_drop(&mut f, bb_body, &types, ep, elem_ty, &reg.drop_fns)
-        ni := ssa.emit_binary(&mut f, bb_after_e, ht.TY_I64, hb.BINOP_ADD, iv, c1, 0, 0)
-        nargs: []i32 = [ni]
-        _ := ssa.set_goto(&mut f, bb_after_e, bb_loop, &nargs, 0, 0)
-
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // If this type has its own `@resource(dispose)` (`TF_SELF_DISPOSE`), guard with `rc == 1`!
-    // (When stored in an RC-headered box, `rt_rc_release_checked` guarantees dispose runs strictly at rc == 1.)
-    if ht.has_flag(&types, ty, ht.TF_SELF_DISPOSE) {
-        rargs: []i32 = [p]
-        bb_chk := ssa.add_block(&mut f)
-        should_disp := emit_call_term(&mut f, cur_bb, reg.fn_rc_release_checked, -1, &rargs, ht.TY_BOOL, bb_chk)
-        bb_disp := ssa.add_block(&mut f)
-        _ := ssa.set_branch(&mut f, bb_chk, should_disp, bb_disp, &no_args, bb_ret, &no_args, 0, 0)
-        cur_bb = bb_disp
-
-        disp_fn := ht.dispose_fn(&types, ty)
-        if disp_fn >= 0 {
-            (dsig, dparam_ty) := find_dispose_sig_and_param_ty(&prog, &types, disp_fn, -1)
-            dp := if dparam_ty == ht.TY_PTR { p } else { ssa.emit_cast(&mut f, cur_bb, dparam_ty, p, 0, 0) }
-            dargs: []i32 = [dp]
-            bb_post_disp := ssa.add_block(&mut f)
-            _ := emit_call_term(&mut f, cur_bb, disp_fn, dsig, &dargs, ht.TY_UNIT, bb_post_disp)
-            cur_bb = bb_post_disp
-        }
-    }
-
-    // Struct / Tuple / ClosureEnv: drop non-Copy fields in reverse declaration order
-    if k == .Struct || k == .Tuple || k == .ClosureEnv {
-        if k == .ClosureEnv {
-            rargs: []i32 = [p]
-            bb_chk := ssa.add_block(&mut f)
-            should_drop := emit_call_term(&mut f, cur_bb, reg.fn_rc_release_checked, -1, &rargs, ht.TY_BOOL, bb_chk)
-            bb_drop := ssa.add_block(&mut f)
-            _ := ssa.set_branch(&mut f, bb_chk, should_drop, bb_drop, &no_args, bb_ret, &no_args, 0, 0)
-            cur_bb = bb_drop
-        }
-        mut fi := e.count - 1
-        while fi >= 0 {
-            fld := &types.fields[e.inner_a + fi]
-            if fld.ty >= 0 && fld.ty < reg.drop_fns.len && reg.drop_fns[fld.ty] >= 0 {
-                // ClosureEnv fields live after 16-byte [entry_fn, drop_fn] header
-                base_off := if k == .ClosureEnv { 16 + fi * 8 } else { fld.offset }
-                fp := emit_ptr_add_const(&mut f, cur_bb, p, i64(base_off))
-                cur_bb = emit_field_drop(&mut f, cur_bb, &types, fp, fld.ty, &reg.drop_fns)
-            }
-            fi -= 1
-        }
-        _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // Enum: switch on tag at [p + 0], drop active variant's non-Copy payload fields
-    if k == .Enum {
-        tag := ssa.emit_load(&mut f, cur_bb, ht.TY_I32, p, 0, -1, 0, 0)
-        pbase := enum_payload_base_offset(&types, ty)
-        mut cvals: []i64 = []
-        mut cbbs: []i32 = []
-        for vi in 0..e.count {
-            v := &types.variants[e.inner_a + vi]
-            mut has_any := false
-            for pi in 0..v.payload_count {
-                pty := types.fields[v.payload_start + pi].ty
-                if pty >= 0 && pty < reg.drop_fns.len && reg.drop_fns[pty] >= 0 { has_any = true; break }
-            }
-            if !has_any { continue }
-            mut vbb := ssa.add_block(&mut f)
-            cvals.push(v.tag_value)
-            cbbs.push(vbb)
-            mut pi := v.payload_count - 1
-            while pi >= 0 {
-                pf := &types.fields[v.payload_start + pi]
-                if pf.ty >= 0 && pf.ty < reg.drop_fns.len && reg.drop_fns[pf.ty] >= 0 {
-                    pp := emit_ptr_add_const(&mut f, vbb, p, i64(pbase + pf.offset))
-                    vbb = emit_field_drop(&mut f, vbb, &types, pp, pf.ty, &reg.drop_fns)
-                }
-                pi -= 1
-            }
-            _ := ssa.set_return(&mut f, vbb, -1, 0, 0)
-        }
-        if cvals.len == 0 {
-            _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-        } else {
-            cs := ssa.push_switch_cases(&mut f, &cvals, &cbbs)
-            mut sw := ssa.make_term(.Switch)
-            sw.cond_val = tag
-            sw.target_a = bb_ret
-            sw.case_start = cs
-            sw.case_len = cvals.len
-            _ := ssa.set_term(&mut f, cur_bb, sw)
-        }
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // FixedArr: loop 0..count dropping non-Copy elements
-    if k == .FixedArr {
-        elem_ty := e.inner_a
-        if elem_ty >= 0 && elem_ty < reg.drop_fns.len && reg.drop_fns[elem_ty] >= 0 && e.count > 0 {
-            ea := if types.entries[elem_ty].align > 0 { types.entries[elem_ty].align } else { 1 }
-            estride := i64(align_up_i32(types.entries[elem_ty].size, ea))
-            c0 := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, 0, 0, 0)
-            c1 := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, 1, 0, 0)
-            ccnt := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, i64(e.count), 0, 0)
-            cstr := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, estride, 0, 0)
-            bb_loop := ssa.add_block(&mut f)
-            bb_body := ssa.add_block(&mut f)
-            linit: []i32 = [c0]
-            _ := ssa.set_goto(&mut f, cur_bb, bb_loop, &linit, 0, 0)
-
-            iv := ssa.add_block_param(&mut f, bb_loop, ht.TY_I64)
-            cond := ssa.emit_binary(&mut f, bb_loop, ht.TY_BOOL, hb.BINOP_LT, iv, ccnt, 0, 0)
-            _ := ssa.set_branch(&mut f, bb_loop, cond, bb_body, &no_args, bb_ret, &no_args, 0, 0)
-
-            off := ssa.emit_binary(&mut f, bb_body, ht.TY_I64, hb.BINOP_MUL, iv, cstr, 0, 0)
-            ep := emit_ptr_add_i64(&mut f, bb_body, p, off)
-            bb_next := emit_field_drop(&mut f, bb_body, &types, ep, elem_ty, &reg.drop_fns)
-            ni := ssa.emit_binary(&mut f, bb_next, ht.TY_I64, hb.BINOP_ADD, iv, c1, 0, 0)
-            nargs: []i32 = [ni]
-            _ := ssa.set_goto(&mut f, bb_next, bb_loop, &nargs, 0, 0)
-            ssa.compute_preds(&mut f)
-            return f
-        }
-    }
-
-    _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// Helper: emit field clone/iso_clone from `src_field_addr` into `dst_field_addr`.
-fn emit_field_clone_or_iso(f: &mut ssa.SsaFunc, cur_bb: i32, types: &ht.SealedTypeTable,
-    dst_addr: i32, src_addr: i32, fty: i32, helper_fns: &[]i32) -> i32 {
-    if fty < 0 || fty >= helper_fns.len || helper_fns[fty] < 0 { return cur_bb }
-    fk := types.entries[fty].kind
-    next_bb := ssa.add_block(&mut f)
-    if fk == .String || fk == .Array || fk == .ClosureEnv || fk == .Box {
-        h := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, src_addr, 0, -1, 0, 0)
-        args: []i32 = [h]
-        ch := emit_call_term(&mut f, cur_bb, helper_fns[fty], -1, &args, ht.TY_PTR, next_bb)
-        ssa.emit_store(&mut f, next_bb, ht.TY_PTR, dst_addr, ch, 0, -1, 0, 0)
-    } else {
-        args: []i32 = [src_addr]
-        cp := emit_call_term(&mut f, cur_bb, helper_fns[fty], -1, &args, ht.TY_PTR, next_bb)
-        fsz := i64(types.entries[fty].size)
-        if fsz > 0 {
-            _ := ssa.emit_inst(&mut f, next_bb,
-                ssa.make_inst(.MemCopy, ht.TY_UNIT, dst_addr, cp, -1, 0, -1, fsz, -1, 0, 0))
-        }
-    }
-    next_bb
-}
-
-// Synthesize `__dunder_clone_<ty>` (is_iso=false) or `__dunder_iso_clone_<ty>` (is_iso=true)
-fn synth_type_clone(fn_id: i32, ty: i32, is_iso: bool, types: &ht.SealedTypeTable,
-    reg: &RuntimeRegistry, child_fns: &[]i32) -> ssa.SsaFunc {
-    prefix := if is_iso { "__dunder_iso_clone_" } else { "__dunder_clone_" }
-    mut f := ssa.new_func(fn_id, -1, prefix + ty.str(), "<ssa_runtime>",
-        -1, ht.TY_PTR, 1, true)
-    src := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_null := ssa.add_block(&mut f)
-    bb_work := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, src)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_null, &no_args, bb_work, &no_args, 0, 0)
-
-    nptr := emit_null_ptr(&mut f, bb_null)
-    _ := ssa.set_return(&mut f, bb_null, nptr, 0, 0)
-
-    e := &types.entries[ty]
-    k := e.kind
-
-    // Box<T>: allocate fresh box, copy inner bytes, and deep-clone inner value if needed
-    if k == .Box {
-        inner_ty := e.inner_a
-        isz := if inner_ty >= 0 && inner_ty < types.entries.len { types.entries[inner_ty].size } else { 0 }
-        ial := if inner_ty >= 0 && inner_ty < types.entries.len && types.entries[inner_ty].align > 0 { types.entries[inner_ty].align } else { 1 }
-        ptr_it := if types.platform == 3 || types.platform == 4 { ht.TY_U32 } else { ht.TY_U64 }
-        if isz <= 0 {
-            sent_i := ssa.emit_const_int(&mut f, bb_work, ptr_it, i64(ial), 0, 0)
-            sent_p := ssa.emit_cast(&mut f, bb_work, ht.TY_PTR, sent_i, 0, 0)
-            _ := ssa.set_return(&mut f, bb_work, sent_p, 0, 0)
-            ssa.compute_preds(&mut f)
-            return f
-        }
-        mut new_p := -1
-        mut bb_cp := bb_work
-        if ial > box_native_align(types.platform) {
-            meta := box_word_size(types.platform)
-            c_tot := ssa.emit_const_int(&mut f, bb_work, ptr_it, i64(isz + ial + meta), 0, 0)
-            (raw_p, bb_al) := emit_sys_alloc(&mut f, bb_work, c_tot, ptr_it)
-            raw_i := ssa.emit_cast(&mut f, bb_al, ptr_it, raw_p, 0, 0)
-            c_pad := ssa.emit_const_int(&mut f, bb_al, ptr_it, i64(meta + ial - 1), 0, 0)
-            sum_i := ssa.emit_binary(&mut f, bb_al, ptr_it, hb.BINOP_ADD, raw_i, c_pad, 0, 0)
-            mask_v: i64 = i64(ial - 1).bit_not()
-            c_mask := ssa.emit_const_int(&mut f, bb_al, ptr_it, mask_v, 0, 0)
-            al_i := ssa.emit_binary(&mut f, bb_al, ptr_it, hb.BINOP_AND, sum_i, c_mask, 0, 0)
-            c_meta := ssa.emit_const_int(&mut f, bb_al, ptr_it, i64(meta), 0, 0)
-            mp_i := ssa.emit_binary(&mut f, bb_al, ptr_it, hb.BINOP_SUB, al_i, c_meta, 0, 0)
-            mp := ssa.emit_cast(&mut f, bb_al, ht.TY_PTR, mp_i, 0, 0)
-            ssa.emit_store(&mut f, bb_al, ht.TY_PTR, mp, raw_p, 0, -1, 0, 0)
-            new_p = ssa.emit_cast(&mut f, bb_al, ht.TY_PTR, al_i, 0, 0)
-            bb_cp = bb_al
-        } else {
-            c_sz := ssa.emit_const_int(&mut f, bb_work, ptr_it, i64(isz), 0, 0)
-            (alloc_p, bb_al) := emit_sys_alloc(&mut f, bb_work, c_sz, ptr_it)
-            new_p = alloc_p
-            bb_cp = bb_al
-        }
-        c_cp := ssa.emit_const_int(&mut f, bb_cp, ht.TY_I64, i64(isz), 0, 0)
-        mut bb_fin := emit_sys_memcpy(&mut f, bb_cp, new_p, src, c_cp, ptr_it)
-        bb_fin = emit_field_clone_or_iso(&mut f, bb_fin, &types, new_p, src, inner_ty, &child_fns)
-        _ := ssa.set_return(&mut f, bb_fin, new_p, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // String: clone uses rt_rc_retain (respects all RC bands); iso_clone deep-copies into local arena with rc=1!
-    if k == .String {
-        sargs: []i32 = [src]
-        bb_ret := ssa.add_block(&mut f)
-        callee := if is_iso { reg.fn_string_iso_clone } else { reg.fn_rc_retain }
-        res := emit_call_term(&mut f, bb_work, callee, -1, &sargs, ht.TY_PTR, bb_ret)
-        _ := ssa.set_return(&mut f, bb_ret, res, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // Array: allocate fresh [rc=1, len, cap, elements...] and clone/iso_clone each element
-    if k == .Array {
-        elem_ty := e.inner_a
-        estride := i64(if elem_ty >= 0 && types.entries[elem_ty].size > 0 { types.entries[elem_ty].size } else { 8 })
-        len_hdr := emit_ptr_sub_const(&mut f, bb_work, src, 16)
-        alen := ssa.emit_load(&mut f, bb_work, ht.TY_I64, len_hdr, 0, -1, 0, 0)
-        c24 := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, 24, 0, 0)
-        cstr := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, estride, 0, 0)
-        data_bytes := ssa.emit_binary(&mut f, bb_work, ht.TY_I64, hb.BINOP_MUL, alen, cstr, 0, 0)
-        total := ssa.emit_binary(&mut f, bb_work, ht.TY_I64, hb.BINOP_ADD, data_bytes, c24, 0, 0)
-        raw := ssa.emit_inst(&mut f, bb_work,
-            ssa.make_inst(.AllocHeap, ht.TY_PTR, total, -1, -1, 0, -1, 1, -1, 0, 0))
-        c1 := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, 1, 0, 0)
-        ssa.emit_store(&mut f, bb_work, ht.TY_I64, raw, alen, 8, -1, 0, 0) // [dst-16] = len
-        ssa.emit_store(&mut f, bb_work, ht.TY_I64, raw, c1, 16, -1, 0, 0) // [dst-8]  = rc = 1
-        dst := emit_ptr_add_const(&mut f, bb_work, raw, 24)
-
-        c0 := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, 0, 0, 0)
-        bb_loop := ssa.add_block(&mut f)
-        bb_body := ssa.add_block(&mut f)
-        bb_done := ssa.add_block(&mut f)
-        linit: []i32 = [c0]
-        _ := ssa.set_goto(&mut f, bb_work, bb_loop, &linit, 0, 0)
-
-        iv := ssa.add_block_param(&mut f, bb_loop, ht.TY_I64)
-        cond := ssa.emit_binary(&mut f, bb_loop, ht.TY_BOOL, hb.BINOP_LT, iv, alen, 0, 0)
-        _ := ssa.set_branch(&mut f, bb_loop, cond, bb_body, &no_args, bb_done, &no_args, 0, 0)
-
-        off := ssa.emit_binary(&mut f, bb_body, ht.TY_I64, hb.BINOP_MUL, iv, cstr, 0, 0)
-        sp := emit_ptr_add_i64(&mut f, bb_body, src, off)
-        dp := emit_ptr_add_i64(&mut f, bb_body, dst, off)
-        mut bb_after := bb_body
-        if elem_ty >= 0 && elem_ty < child_fns.len && child_fns[elem_ty] >= 0 {
-            bb_after = emit_field_clone_or_iso(&mut f, bb_body, &types, dp, sp, elem_ty, &child_fns)
-        } else {
-            _ := ssa.emit_inst(&mut f, bb_body,
-                ssa.make_inst(.MemCopy, ht.TY_UNIT, dp, sp, -1, 0, -1, estride, -1, 0, 0))
-        }
-        ni := ssa.emit_binary(&mut f, bb_after, ht.TY_I64, hb.BINOP_ADD, iv, c1, 0, 0)
-        nargs: []i32 = [ni]
-        _ := ssa.set_goto(&mut f, bb_after, bb_loop, &nargs, 0, 0)
-
-        _ := ssa.set_return(&mut f, bb_done, dst, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // Allocate RC-headered box `[rc=1, payload(sz bytes)]` so iso_clone produces an isolated local-arena copy
-    sz := i64(if e.size > 0 { e.size } else { 8 })
-    alloc_sz := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, sz + 8, 0, 0)
-    raw := ssa.emit_inst(&mut f, bb_work,
-        ssa.make_inst(.AllocHeap, ht.TY_PTR, alloc_sz, -1, -1, 0, -1, 1, -1, 0, 0))
-    c1 := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, 1, 0, 0)
-    ssa.emit_store(&mut f, bb_work, ht.TY_I64, raw, c1, 0, -1, 0, 0)
-    dst := emit_ptr_add_const(&mut f, bb_work, raw, 8)
-    _ := ssa.emit_inst(&mut f, bb_work,
-        ssa.make_inst(.MemCopy, ht.TY_UNIT, dst, src, -1, 0, -1, sz, -1, 0, 0))
-
-    mut cur_bb := bb_work
-    if k == .Struct || k == .Tuple {
-        for fi in 0..e.count {
-            fld := &types.fields[e.inner_a + fi]
-            if fld.ty >= 0 && fld.ty < child_fns.len && child_fns[fld.ty] >= 0 {
-                sp := emit_ptr_add_const(&mut f, cur_bb, src, i64(fld.offset))
-                dp := emit_ptr_add_const(&mut f, cur_bb, dst, i64(fld.offset))
-                cur_bb = emit_field_clone_or_iso(&mut f, cur_bb, &types, dp, sp, fld.ty, &child_fns)
-            }
-        }
-        _ := ssa.set_return(&mut f, cur_bb, dst, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    if k == .Enum {
-        tag := ssa.emit_load(&mut f, cur_bb, ht.TY_I32, src, 0, -1, 0, 0)
-        pbase := enum_payload_base_offset(&types, ty)
-        bb_done := ssa.add_block(&mut f)
-        _ := ssa.set_return(&mut f, bb_done, dst, 0, 0)
-
-        mut cvals: []i64 = []
-        mut cbbs: []i32 = []
-        for vi in 0..e.count {
-            v := &types.variants[e.inner_a + vi]
-            mut has_any := false
-            for pi in 0..v.payload_count {
-                pty := types.fields[v.payload_start + pi].ty
-                if pty >= 0 && pty < child_fns.len && child_fns[pty] >= 0 { has_any = true; break }
-            }
-            if !has_any { continue }
-            mut vbb := ssa.add_block(&mut f)
-            cvals.push(v.tag_value)
-            cbbs.push(vbb)
-            for pi in 0..v.payload_count {
-                pf := &types.fields[v.payload_start + pi]
-                if pf.ty >= 0 && pf.ty < child_fns.len && child_fns[pf.ty] >= 0 {
-                    sp := emit_ptr_add_const(&mut f, vbb, src, i64(pbase + pf.offset))
-                    dp := emit_ptr_add_const(&mut f, vbb, dst, i64(pbase + pf.offset))
-                    vbb = emit_field_clone_or_iso(&mut f, vbb, &types, dp, sp, pf.ty, &child_fns)
-                }
-            }
-            _ := ssa.set_goto(&mut f, vbb, bb_done, &no_args, 0, 0)
-        }
-        if cvals.len == 0 {
-            _ := ssa.set_goto(&mut f, cur_bb, bb_done, &no_args, 0, 0)
-        } else {
-            cs := ssa.push_switch_cases(&mut f, &cvals, &cbbs)
-            mut sw := ssa.make_term(.Switch)
-            sw.cond_val = tag
-            sw.target_a = bb_done
-            sw.case_start = cs
-            sw.case_len = cvals.len
-            _ := ssa.set_term(&mut f, cur_bb, sw)
-        }
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    _ := ssa.set_return(&mut f, cur_bb, dst, 0, 0)
-    ssa.compute_preds(&mut f)
-    f
-}
-
-// Helper: emit freeze call for a field stored at `field_addr`.
-fn emit_field_freeze(f: &mut ssa.SsaFunc, cur_bb: i32, types: &ht.SealedTypeTable,
-    field_addr: i32, fty: i32, freeze_fns: &[]i32) -> i32 {
-    if fty < 0 || fty >= freeze_fns.len || freeze_fns[fty] < 0 { return cur_bb }
-    fk := types.entries[fty].kind
-    next_bb := ssa.add_block(&mut f)
-    if fk == .String || fk == .Array || fk == .ClosureEnv || fk == .Box {
-        h := ssa.emit_load(&mut f, cur_bb, ht.TY_PTR, field_addr, 0, -1, 0, 0)
-        args: []i32 = [h]
-        _ := emit_call_term(&mut f, cur_bb, freeze_fns[fty], -1, &args, ht.TY_UNIT, next_bb)
-    } else {
-        args: []i32 = [field_addr]
-        _ := emit_call_term(&mut f, cur_bb, freeze_fns[fty], -1, &args, ht.TY_UNIT, next_bb)
-    }
-    next_bb
-}
-
-// Synthesize `__dunder_shared_rc_freeze_<ty>(p: ptr) -> ()`
-// Marks reachable RC headers with preserved frozen sentinels:
-//   - String -> RC_FROZEN_STR (-2)
-//   - Compound payload -> RC_FROZEN_COMPOUND_BASE - desc_id (-3 - desc_id)
-fn synth_type_freeze(fn_id: i32, ty: i32, types: &ht.SealedTypeTable,
-    reg: &RuntimeRegistry) -> ssa.SsaFunc {
-    mut f := ssa.new_func(fn_id, -1, "__dunder_shared_rc_freeze_" + ty.str(), "<ssa_runtime>",
-        -1, ht.TY_UNIT, 1, true)
-    p := ssa.add_fn_param_val(&mut f, ht.TY_PTR)
-
-    bb_entry := ssa.add_block(&mut f)
-    bb_ret := ssa.add_block(&mut f)
-    bb_work := ssa.add_block(&mut f)
-
-    no_args: []i32 = []
-    is_null := emit_is_null(&mut f, bb_entry, p)
-    _ := ssa.set_branch(&mut f, bb_entry, is_null, bb_ret, &no_args, bb_work, &no_args, 0, 0)
-    _ := ssa.set_return(&mut f, bb_ret, -1, 0, 0)
-
-    e := &types.entries[ty]
-    k := e.kind
-    desc_id := if ty >= 0 && ty < reg.type_desc_ids.len { reg.type_desc_ids[ty] } else { -1 }
-
-    // Box<T>: freeze inner value if needed
-    if k == .Box {
-        inner_ty := e.inner_a
-        cur_bb_b := emit_field_freeze(&mut f, bb_work, &types, p, inner_ty, &reg.freeze_fns)
-        _ := ssa.set_return(&mut f, cur_bb_b, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // String: write RC_FROZEN_STR (-2) if rc > 0
-    if k == .String {
-        hdr := emit_ptr_sub_const(&mut f, bb_work, p, 8)
-        rc := ssa.emit_load(&mut f, bb_work, ht.TY_I64, hdr, 0, -1, 0, 0)
-        c0 := ssa.emit_const_int(&mut f, bb_work, ht.TY_I64, 0, 0, 0)
-        is_pos := ssa.emit_binary(&mut f, bb_work, ht.TY_BOOL, hb.BINOP_GT, rc, c0, 0, 0)
-        bb_set := ssa.add_block(&mut f)
-        _ := ssa.set_branch(&mut f, bb_work, is_pos, bb_set, &no_args, bb_ret, &no_args, 0, 0)
-        cm2 := ssa.emit_const_int(&mut f, bb_set, ht.TY_I64, RC_FROZEN_STR, 0, 0)
-        ssa.emit_store(&mut f, bb_set, ht.TY_I64, hdr, cm2, 0, -1, 0, 0)
-        _ := ssa.set_return(&mut f, bb_set, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    // Write bounded compound frozen RC tag `-3 - desc_id` at [p - 8] when this type has a TypeDesc entry
-    mut cur_bb := bb_work
-    if desc_id >= 0 && (k == .Array || k == .Enum || k == .Struct || k == .Tuple) {
-        hdr := emit_ptr_sub_const(&mut f, cur_bb, p, 8)
-        rc := ssa.emit_load(&mut f, cur_bb, ht.TY_I64, hdr, 0, -1, 0, 0)
-        c0 := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, 0, 0, 0)
-        is_pos := ssa.emit_binary(&mut f, cur_bb, ht.TY_BOOL, hb.BINOP_GT, rc, c0, 0, 0)
-        bb_tag := ssa.add_block(&mut f)
-        bb_cont := ssa.add_block(&mut f)
-        _ := ssa.set_branch(&mut f, cur_bb, is_pos, bb_tag, &no_args, bb_cont, &no_args, 0, 0)
-        frozen_rc := ssa.emit_const_int(&mut f, bb_tag, ht.TY_I64, RC_FROZEN_COMPOUND_BASE - i64(desc_id), 0, 0)
-        ssa.emit_store(&mut f, bb_tag, ht.TY_I64, hdr, frozen_rc, 0, -1, 0, 0)
-        _ := ssa.set_goto(&mut f, bb_tag, bb_cont, &no_args, 0, 0)
-        cur_bb = bb_cont
-    }
-
-    if k == .Array {
-        elem_ty := e.inner_a
-        if elem_ty >= 0 && elem_ty < reg.freeze_fns.len && reg.freeze_fns[elem_ty] >= 0 {
-            estride := i64(if types.entries[elem_ty].size > 0 { types.entries[elem_ty].size } else { 8 })
-            len_hdr := emit_ptr_sub_const(&mut f, cur_bb, p, 16)
-            alen := ssa.emit_load(&mut f, cur_bb, ht.TY_I64, len_hdr, 0, -1, 0, 0)
-            c0 := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, 0, 0, 0)
-            c1 := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, 1, 0, 0)
-            cstr := ssa.emit_const_int(&mut f, cur_bb, ht.TY_I64, estride, 0, 0)
-            bb_loop := ssa.add_block(&mut f)
-            bb_body := ssa.add_block(&mut f)
-            linit: []i32 = [c0]
-            _ := ssa.set_goto(&mut f, cur_bb, bb_loop, &linit, 0, 0)
-
-            iv := ssa.add_block_param(&mut f, bb_loop, ht.TY_I64)
-            cond := ssa.emit_binary(&mut f, bb_loop, ht.TY_BOOL, hb.BINOP_LT, iv, alen, 0, 0)
-            _ := ssa.set_branch(&mut f, bb_loop, cond, bb_body, &no_args, bb_ret, &no_args, 0, 0)
-
-            off := ssa.emit_binary(&mut f, bb_body, ht.TY_I64, hb.BINOP_MUL, iv, cstr, 0, 0)
-            ep := emit_ptr_add_i64(&mut f, bb_body, p, off)
-            bb_next := emit_field_freeze(&mut f, bb_body, &types, ep, elem_ty, &reg.freeze_fns)
-            ni := ssa.emit_binary(&mut f, bb_next, ht.TY_I64, hb.BINOP_ADD, iv, c1, 0, 0)
-            nargs: []i32 = [ni]
-            _ := ssa.set_goto(&mut f, bb_next, bb_loop, &nargs, 0, 0)
-            ssa.compute_preds(&mut f)
-            return f
-        }
-        _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    if k == .Struct || k == .Tuple {
-        for fi in 0..e.count {
-            fld := &types.fields[e.inner_a + fi]
-            if fld.ty >= 0 && fld.ty < reg.freeze_fns.len && reg.freeze_fns[fld.ty] >= 0 {
-                fp := emit_ptr_add_const(&mut f, cur_bb, p, i64(fld.offset))
-                cur_bb = emit_field_freeze(&mut f, cur_bb, &types, fp, fld.ty, &reg.freeze_fns)
-            }
-        }
-        _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    if k == .Enum {
-        tag := ssa.emit_load(&mut f, cur_bb, ht.TY_I32, p, 0, -1, 0, 0)
-        pbase := enum_payload_base_offset(&types, ty)
-        mut cvals: []i64 = []
-        mut cbbs: []i32 = []
-        for vi in 0..e.count {
-            v := &types.variants[e.inner_a + vi]
-            mut has_any := false
-            for pi in 0..v.payload_count {
-                pty := types.fields[v.payload_start + pi].ty
-                if pty >= 0 && pty < reg.freeze_fns.len && reg.freeze_fns[pty] >= 0 { has_any = true; break }
-            }
-            if !has_any { continue }
-            mut vbb := ssa.add_block(&mut f)
-            cvals.push(v.tag_value)
-            cbbs.push(vbb)
-            for pi in 0..v.payload_count {
-                pf := &types.fields[v.payload_start + pi]
-                if pf.ty >= 0 && pf.ty < reg.freeze_fns.len && reg.freeze_fns[pf.ty] >= 0 {
-                    pp := emit_ptr_add_const(&mut f, vbb, p, i64(pbase + pf.offset))
-                    vbb = emit_field_freeze(&mut f, vbb, &types, pp, pf.ty, &reg.freeze_fns)
-                }
-            }
-            _ := ssa.set_return(&mut f, vbb, -1, 0, 0)
-        }
-        if cvals.len == 0 {
-            _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-        } else {
-            cs := ssa.push_switch_cases(&mut f, &cvals, &cbbs)
-            mut sw := ssa.make_term(.Switch)
-            sw.cond_val = tag
-            sw.target_a = bb_ret
-            sw.case_start = cs
-            sw.case_len = cvals.len
-            _ := ssa.set_term(&mut f, cur_bb, sw)
-        }
-        ssa.compute_preds(&mut f)
-        return f
-    }
-
-    _ := ssa.set_return(&mut f, cur_bb, -1, 0, 0)
-    ssa.compute_preds(&mut f)
-    f
 }
 
 // =========================================================================
@@ -4969,38 +3558,14 @@ fn synth_type_eq(fn_id: i32, ty: i32, types: &ht.SealedTypeTable, prog: &ssa.Ssa
 // =========================================================================
 
 struct RuntimeReach {
-    need_bump: bool,
-    need_rc: bool,
     need_bytes_eq: bool,
-    need_slice: bool,
-    need_cb: bool,
-    need_task: bool,
     need_region: bool,
     need_hash_core: bool,
     need_map_core: bool,
-    need_rt_desc: []bool, // old-style RC/IsoClone/Freeze/Drop type helpers
     need_exp_drop: []bool,
     need_exp_clone: []bool,
     need_hash: []bool,
     need_eq: []bool,
-}
-
-fn mark_rt_desc_rec(types: &ht.SealedTypeTable, ty: i32, out: &mut []bool) {
-    if ty < 0 || ty >= out.len || out[ty] { return }
-    if !needs_type_helpers(&types, ty) { return }
-    out[ty] = true
-    te := &types.entries[ty]
-    k := te.kind
-    if k == .Array || k == .FixedArr || k == .Box {
-        mark_rt_desc_rec(&types, te.inner_a, &mut out)
-    } else if k == .Struct || k == .Tuple || k == .ClosureEnv {
-        for fi in 0..te.count { mark_rt_desc_rec(&types, types.fields[te.inner_a + fi].ty, &mut out) }
-    } else if k == .Enum {
-        for vi in 0..te.count {
-            v := &types.variants[te.inner_a + vi]
-            for pi in 0..v.payload_count { mark_rt_desc_rec(&types, types.fields[v.payload_start + pi].ty, &mut out) }
-        }
-    }
 }
 
 fn mark_exp_drop_rec(types: &ht.SealedTypeTable, ty: i32, r: &mut RuntimeReach) {
@@ -5140,7 +3705,6 @@ struct ReachIn {
     nf: i32,
     ro_addr: i64,
     counter: sync.AtomicI64,
-    for_expand: bool,
 }
 
 struct ReachChunkOut {
@@ -5155,10 +3719,10 @@ struct ReachChunkOut {
     ev_tys: []i32,
 }
 
-fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expand: bool,
+fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc,
     callees: &mut []i32, ev_kinds: &mut []i32, ev_tys: &mut []i32) -> i32 {
     nt := types.entries.len
-    has_maps := for_expand && types.map_insts.len > 0
+    has_maps := types.map_insts.len > 0
     mut flags := 0
     for bb in 0..sf.blocks.len {
         blk := &sf.blocks[bb]
@@ -5184,7 +3748,7 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
                         }
                     }
                 }
-            } else if for_expand && ins.kind == .ClosureMake && ins.ty >= 0 && ins.ty < nt {
+            } else if ins.kind == .ClosureMake && ins.ty >= 0 && ins.ty < nt {
                 cte := &types.entries[ins.ty]
                 for fi in 0..cte.count {
                     ev_kinds.push(1); ev_tys.push(ht.field_type(&types, ins.ty, fi))
@@ -5198,50 +3762,37 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
             } else if tm.kind == .IntrinsicCall {
                 id := tm.callee
                 if id == hb.INTRINSIC_TASK_SPAWN || id == hb.INTRINSIC_TASK_JOIN || id == hb.INTRINSIC_TASK_WAIT_ANY {
-                    flags = flags.bit_or(7)
                     if tm.arg_len >= 2 {
                         fv := sf.val_args[tm.arg_start + 1]
                         if fv >= 0 && fv < sf.vals.len {
                             fty := sf.vals[fv].ty
                             if fty >= 0 && fty < nt && (types.entries[fty].kind == .FnPtr || types.entries[fty].kind == .ClosureEnv) {
                                 rty := ht.callable_ret(&types, fty)
-                                ev_kinds.push(0); ev_tys.push(rty)
-                                if for_expand { ev_kinds.push(1); ev_tys.push(rty) }
+                                ev_kinds.push(1); ev_tys.push(rty)
                             }
                         }
-                        for ai in 2..tm.arg_len {
-                            av := sf.val_args[tm.arg_start + ai]
-                            if av >= 0 && av < sf.vals.len {
-                                aty := sf.vals[av].ty
-                                ev_kinds.push(0); ev_tys.push(aty)
-                                if for_expand && id == hb.INTRINSIC_TASK_SPAWN {
-                                    ev_kinds.push(2); ev_tys.push(aty)
+                        if id == hb.INTRINSIC_TASK_SPAWN {
+                            for ai in 2..tm.arg_len {
+                                av := sf.val_args[tm.arg_start + ai]
+                                if av >= 0 && av < sf.vals.len {
+                                    ev_kinds.push(2); ev_tys.push(sf.vals[av].ty)
                                 }
                             }
                         }
                     }
-                } else if id == hb.INTRINSIC_SYNC_ISO_CLONE || id == hb.INTRINSIC_SYNC_FREEZE ||
-                    id == hb.INTRINSIC_SYNC_PACK || id == hb.INTRINSIC_SYNC_UNPACK {
-                    flags = flags.bit_or(3)
-                    if tm.arg_len > 0 {
-                        av := sf.val_args[tm.arg_start]
-                        if av >= 0 && av < sf.vals.len {
-                            ev_kinds.push(0); ev_tys.push(strip_ref_ty_rt(&types, sf.vals[av].ty))
-                        }
-                    }
-                } else if for_expand && id == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
+                } else if id == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
                     av := sf.val_args[tm.arg_start]
                     if av >= 0 && av < sf.vals.len {
                         ev_kinds.push(3); ev_tys.push(strip_ref_ty_rt(&types, sf.vals[av].ty))
                     }
-                } else if for_expand && id == hb.INTRINSIC_DROP && tm.arg_len >= 1 {
+                } else if id == hb.INTRINSIC_DROP && tm.arg_len >= 1 {
                     av := sf.val_args[tm.arg_start]
                     if av >= 0 && av < sf.vals.len {
                         ev_kinds.push(1); ev_tys.push(strip_ref_ty_rt(&types, sf.vals[av].ty))
                     }
-                } else if for_expand && id == hb.INTRINSIC_SYNC_DROP_PACKED && tm.sig_ty >= 0 && tm.sig_ty < nt {
+                } else if id == hb.INTRINSIC_SYNC_DROP_PACKED && tm.sig_ty >= 0 && tm.sig_ty < nt {
                     ev_kinds.push(1); ev_tys.push(tm.sig_ty)
-                } else if for_expand && id == hb.INTRINSIC_CLONE && tm.arg_len >= 1 {
+                } else if id == hb.INTRINSIC_CLONE && tm.arg_len >= 1 {
                     av := sf.val_args[tm.arg_start]
                     if av >= 0 && av < sf.vals.len {
                         ev_kinds.push(2); ev_tys.push(strip_ref_ty_rt(&types, sf.vals[av].ty))
@@ -5252,7 +3803,7 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
                             ev_kinds.push(2); ev_tys.push(types.entries[dty].inner_a)
                         }
                     }
-                } else if for_expand && (id == hb.INTRINSIC_ARR_CLEAR || id == hb.INTRINSIC_ARR_TRUNCATE) && tm.arg_len >= 1 {
+                } else if (id == hb.INTRINSIC_ARR_CLEAR || id == hb.INTRINSIC_ARR_TRUNCATE) && tm.arg_len >= 1 {
                     av := sf.val_args[tm.arg_start]
                     if av >= 0 && av < sf.vals.len {
                         aty := strip_ref_ty_rt(&types, sf.vals[av].ty)
@@ -5260,13 +3811,7 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
                             ev_kinds.push(1); ev_tys.push(types.entries[aty].inner_a)
                         }
                     }
-                } else if !for_expand && (id == hb.INTRINSIC_DROP || id == hb.INTRINSIC_CLONE) && tm.arg_len >= 1 {
-                    av := sf.val_args[tm.arg_start]
-                    if av >= 0 && av < sf.vals.len {
-                        ev_kinds.push(0); ev_tys.push(strip_ref_ty_rt(&types, sf.vals[av].ty))
-                    }
-                    flags = flags.bit_or(3)
-                } else if for_expand && is_map_intrinsic_rt(id) {
+                } else if is_map_intrinsic_rt(id) {
                     flags = flags.bit_or(8)
                     mty := infer_map_ty_from_term(&types, &sf, sf.terms[blk.term_id])
                     if mty >= 0 {
@@ -5289,7 +3834,7 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
                         }
                     }
                 }
-            } else if for_expand && tm.kind == .TaskScopeEnter {
+            } else if tm.kind == .TaskScopeEnter {
                 if tm.arg_len >= 2 {
                     ws_v := sf.val_args[tm.arg_start + 1]
                     if ws_v >= 0 && ws_v < sf.vals.len {
@@ -5305,7 +3850,7 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
                         ev_kinds.push(2); ev_tys.push(strip_ref_ty_rt(&types, sf.vals[sh_v].ty))
                     }
                 }
-            } else if for_expand && (tm.kind == .RegionEnter || tm.kind == .RegionExit) {
+            } else if tm.kind == .RegionEnter || tm.kind == .RegionExit {
                 flags = flags.bit_or(16)
             }
         }
@@ -5314,13 +3859,13 @@ fn scan_func_reach_events(types: &ht.SealedTypeTable, sf: &ssa.SsaFunc, for_expa
 }
 
 @thread_safe
-fn reach_scan_one_in_place(funcs_addr: i64, nf: i32, fidx: i32, for_expand: bool, types: &ht.SealedTypeTable,
+fn reach_scan_one_in_place(funcs_addr: i64, nf: i32, fidx: i32, types: &ht.SealedTypeTable,
     callees: &mut []i32, ev_kinds: &mut []i32, ev_tys: &mut []i32) -> i32 {
     if fidx < 0 || fidx >= nf { return 0 }
     anchor := 0
     opt_f := unsafe { hb.i64_bits_to_ptr(funcs_addr).cast_const<ssa.SsaFunc>().add(usize(fidx)).as_ref(&anchor) }
     match opt_f {
-        .Some(sf) => scan_func_reach_events(&types, &sf, for_expand, &mut callees, &mut ev_kinds, &mut ev_tys),
+        .Some(sf) => scan_func_reach_events(&types, &sf, &mut callees, &mut ev_kinds, &mut ev_tys),
         .None => 0,
     }
 }
@@ -5356,7 +3901,7 @@ fn reach_steal_worker(move sh: ReachIn) -> ReachChunkOut {
                             fidx := ro.order[p]
                             cs0 := callees.len
                             es0 := ev_kinds.len
-                            fl := reach_scan_one_in_place(sh.funcs_addr, sh.nf, fidx, sh.for_expand, &types, &mut callees, &mut ev_kinds, &mut ev_tys)
+                            fl := reach_scan_one_in_place(sh.funcs_addr, sh.nf, fidx, &types, &mut callees, &mut ev_kinds, &mut ev_tys)
                             fidxs.push(fidx)
                             fn_flags.push(fl)
                             callee_starts.push(cs0)
@@ -5385,31 +3930,23 @@ fn reach_steal_worker(move sh: ReachIn) -> ReachChunkOut {
 }
 
 fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgram,
-    ch_r: &[]i32, ce_r: &[]i32, for_expand: bool, jobs: i32) -> RuntimeReach {
+    ch_r: &[]i32, ce_r: &[]i32, jobs: i32) -> RuntimeReach {
     nt := types.entries.len
     mut r := RuntimeReach {
-        need_bump: false,
-        need_rc: false,
         need_bytes_eq: false,
-        need_slice: false,
-        need_cb: false,
-        need_task: false,
         need_region: false,
         need_hash_core: false,
         need_map_core: false,
-        need_rt_desc: [],
         need_exp_drop: [],
         need_exp_clone: [],
         need_hash: [],
         need_eq: [],
     }
-    r.need_rt_desc.reserve(nt)
     r.need_exp_drop.reserve(nt)
     r.need_exp_clone.reserve(nt)
     r.need_hash.reserve(nt)
     r.need_eq.reserve(nt)
     for _ in 0..nt {
-        r.need_rt_desc.push(false)
         r.need_exp_drop.push(false)
         r.need_exp_clone.push(false)
         r.need_hash.push(false)
@@ -5417,18 +3954,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
     }
 
     n_fns := prog.funcs.len
-    if n_fns == 0 || (!for_expand && prog.entry_fn < 0) {
-        // Synthetic empty/headless program compatibility (e.g. ssa_e2e_units / ssa_runtime_units):
-        r.need_bump = true
-        r.need_rc = true
-        r.need_bytes_eq = true
-        r.need_slice = true
-        r.need_cb = true
-        r.need_task = true
-        r.need_region = true
-        for ty in 0..nt {
-            if needs_type_helpers(&types, ty) { r.need_rt_desc[ty] = true }
-        }
+    if n_fns == 0 {
         return r
     }
 
@@ -5499,12 +4025,12 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
             for _ in 1..n_workers {
                 tasks.push(reach_workers.spawn(reach_steal_worker, ReachIn {
                     first_batch: -1, types_addr: types_addr, funcs_addr: funcs_addr, nf: n_fns,
-                    ro_addr: ro_addr, counter: counter.clone_handle(), for_expand: for_expand,
+                    ro_addr: ro_addr, counter: counter.clone_handle(),
                 }))
             }
             outs.push(reach_steal_worker(ReachIn {
                 first_batch: 0, types_addr: types_addr, funcs_addr: funcs_addr, nf: n_fns,
-                ro_addr: ro_addr, counter: move counter, for_expand: for_expand,
+                ro_addr: ro_addr, counter: move counter,
             }))
             for _ in 1..n_workers {
                 outs.push(tasks.remove(0).join())
@@ -5535,9 +4061,6 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                 co := &outs[ci]
                 off := fn_off[fidx]
                 fl := co.fn_flags[off]
-                if fl.bit_and(1) != 0 { r.need_bump = true }
-                if fl.bit_and(2) != 0 { r.need_rc = true }
-                if fl.bit_and(4) != 0 { r.need_task = true }
                 if fl.bit_and(8) != 0 { r.need_map_core = true }
                 if fl.bit_and(16) != 0 { r.need_region = true }
                 cs := co.callee_starts[off]
@@ -5557,8 +4080,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                 for k in 0..el {
                     ek := co.ev_kinds[es + k]
                     ty := co.ev_tys[es + k]
-                    if ek == 0 { mark_rt_desc_rec(&types, ty, &mut r.need_rt_desc) }
-                    else if ek == 1 { mark_exp_drop_rec(&types, ty, &mut r) }
+                    if ek == 1 { mark_exp_drop_rec(&types, ty, &mut r) }
                     else if ek == 2 { mark_exp_clone_rec(&types, ty, &mut r) }
                     else if ek == 3 { mark_hash_rec(&types, ty, &mut r) }
                     else if ek == 4 { mark_eq_rec(&types, ty, &mut r) }
@@ -5586,7 +4108,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                             }
                         }
                     }
-                    if (ty < r.need_exp_drop.len && r.need_exp_drop[ty]) || (ty < r.need_rt_desc.len && r.need_rt_desc[ty]) {
+                    if ty < r.need_exp_drop.len && r.need_exp_drop[ty] {
                         df := ht.dispose_fn(&types, ty)
                         if df >= 0 && df < prog.fn_id_to_idx.len {
                             ci := prog.fn_id_to_idx[df]
@@ -5622,7 +4144,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                             fn_seen[ci] = true
                             q.push(ci)
                         }
-                    } else if for_expand && ins.kind == .Binary && (ins.aux == hb.BINOP_EQ || ins.aux == hb.BINOP_NE) &&
+                    } else if ins.kind == .Binary && (ins.aux == hb.BINOP_EQ || ins.aux == hb.BINOP_NE) &&
                         ins.op_a >= 0 && ins.op_a < sf.vals.len {
                         aty := strip_ref_ty_rt(&types, sf.vals[ins.op_a].ty)
                         mi := ht.find_map_inst(&types, aty)
@@ -5637,7 +4159,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                                 mark_eq_rec(&types, kty, &mut r)
                             }
                         }
-                    } else if for_expand && ins.kind == .ClosureMake && ins.ty >= 0 && ins.ty < nt {
+                    } else if ins.kind == .ClosureMake && ins.ty >= 0 && ins.ty < nt {
                         cte := &types.entries[ins.ty]
                         for fi in 0..cte.count {
                             mark_exp_drop_rec(&types, ht.field_type(&types, ins.ty, fi), &mut r)
@@ -5655,53 +4177,37 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                     } else if tm.kind == .IntrinsicCall {
                         id := tm.callee
                         if id == hb.INTRINSIC_TASK_SPAWN || id == hb.INTRINSIC_TASK_JOIN || id == hb.INTRINSIC_TASK_WAIT_ANY {
-                            r.need_task = true
-                            r.need_bump = true
-                            r.need_rc = true
                             if tm.arg_len >= 2 {
                                 fv := sf.val_args[tm.arg_start + 1]
                                 if fv >= 0 && fv < sf.vals.len {
                                     fty := sf.vals[fv].ty
                                     if fty >= 0 && fty < nt && (types.entries[fty].kind == .FnPtr || types.entries[fty].kind == .ClosureEnv) {
                                         rty := ht.callable_ret(&types, fty)
-                                        mark_rt_desc_rec(&types, rty, &mut r.need_rt_desc)
-                                        if for_expand { mark_exp_drop_rec(&types, rty, &mut r) }
+                                        mark_exp_drop_rec(&types, rty, &mut r)
                                     }
                                 }
-                                for ai in 2..tm.arg_len {
-                                    av := sf.val_args[tm.arg_start + ai]
-                                    if av >= 0 && av < sf.vals.len {
-                                        aty := sf.vals[av].ty
-                                        mark_rt_desc_rec(&types, aty, &mut r.need_rt_desc)
-                                        if for_expand && id == hb.INTRINSIC_TASK_SPAWN {
-                                            mark_exp_clone_rec(&types, aty, &mut r)
+                                if id == hb.INTRINSIC_TASK_SPAWN {
+                                    for ai in 2..tm.arg_len {
+                                        av := sf.val_args[tm.arg_start + ai]
+                                        if av >= 0 && av < sf.vals.len {
+                                            mark_exp_clone_rec(&types, sf.vals[av].ty, &mut r)
                                         }
                                     }
                                 }
                             }
-                        } else if id == hb.INTRINSIC_SYNC_ISO_CLONE || id == hb.INTRINSIC_SYNC_FREEZE ||
-                            id == hb.INTRINSIC_SYNC_PACK || id == hb.INTRINSIC_SYNC_UNPACK {
-                            r.need_rc = true
-                            r.need_bump = true
-                            if tm.arg_len > 0 {
-                                av := sf.val_args[tm.arg_start]
-                                if av >= 0 && av < sf.vals.len {
-                                    mark_rt_desc_rec(&types, strip_ref_ty_rt(&types, sf.vals[av].ty), &mut r.need_rt_desc)
-                                }
-                            }
-                        } else if for_expand && id == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
+                        } else if id == hb.INTRINSIC_HASH && tm.arg_len >= 1 {
                             av := sf.val_args[tm.arg_start]
                             if av >= 0 && av < sf.vals.len {
                                 mark_hash_rec(&types, strip_ref_ty_rt(&types, sf.vals[av].ty), &mut r)
                             }
-                        } else if for_expand && id == hb.INTRINSIC_DROP && tm.arg_len >= 1 {
+                        } else if id == hb.INTRINSIC_DROP && tm.arg_len >= 1 {
                             av := sf.val_args[tm.arg_start]
                             if av >= 0 && av < sf.vals.len {
                                 mark_exp_drop_rec(&types, strip_ref_ty_rt(&types, sf.vals[av].ty), &mut r)
                             }
-                        } else if for_expand && id == hb.INTRINSIC_SYNC_DROP_PACKED && tm.sig_ty >= 0 && tm.sig_ty < nt {
+                        } else if id == hb.INTRINSIC_SYNC_DROP_PACKED && tm.sig_ty >= 0 && tm.sig_ty < nt {
                             mark_exp_drop_rec(&types, tm.sig_ty, &mut r)
-                        } else if for_expand && id == hb.INTRINSIC_CLONE && tm.arg_len >= 1 {
+                        } else if id == hb.INTRINSIC_CLONE && tm.arg_len >= 1 {
                             av := sf.val_args[tm.arg_start]
                             if av >= 0 && av < sf.vals.len {
                                 mark_exp_clone_rec(&types, strip_ref_ty_rt(&types, sf.vals[av].ty), &mut r)
@@ -5712,7 +4218,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                                     mark_exp_clone_rec(&types, types.entries[dty].inner_a, &mut r)
                                 }
                             }
-                        } else if for_expand && (id == hb.INTRINSIC_ARR_CLEAR || id == hb.INTRINSIC_ARR_TRUNCATE) && tm.arg_len >= 1 {
+                        } else if (id == hb.INTRINSIC_ARR_CLEAR || id == hb.INTRINSIC_ARR_TRUNCATE) && tm.arg_len >= 1 {
                             av := sf.val_args[tm.arg_start]
                             if av >= 0 && av < sf.vals.len {
                                 aty := strip_ref_ty_rt(&types, sf.vals[av].ty)
@@ -5720,14 +4226,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                                     mark_exp_drop_rec(&types, types.entries[aty].inner_a, &mut r)
                                 }
                             }
-                        } else if !for_expand && (id == hb.INTRINSIC_DROP || id == hb.INTRINSIC_CLONE) && tm.arg_len >= 1 {
-                            av := sf.val_args[tm.arg_start]
-                            if av >= 0 && av < sf.vals.len {
-                                mark_rt_desc_rec(&types, strip_ref_ty_rt(&types, sf.vals[av].ty), &mut r.need_rt_desc)
-                            }
-                            r.need_rc = true
-                            r.need_bump = true
-                        } else if for_expand && is_map_intrinsic_rt(id) {
+                        } else if is_map_intrinsic_rt(id) {
                             r.need_map_core = true
                             mty := infer_map_ty_from_term(&types, &sf, tm)
                             if mty >= 0 {
@@ -5750,7 +4249,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                                 }
                             }
                         }
-                    } else if for_expand && tm.kind == .TaskScopeEnter {
+                    } else if tm.kind == .TaskScopeEnter {
                         if tm.arg_len >= 2 {
                             ws_v := sf.val_args[tm.arg_start + 1]
                             if ws_v >= 0 && ws_v < sf.vals.len {
@@ -5766,7 +4265,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                                 mark_exp_clone_rec(&types, strip_ref_ty_rt(&types, sf.vals[sh_v].ty), &mut r)
                             }
                         }
-                    } else if for_expand && (tm.kind == .RegionEnter || tm.kind == .RegionExit) {
+                    } else if tm.kind == .RegionEnter || tm.kind == .RegionExit {
                         r.need_region = true
                     }
                 }
@@ -5794,7 +4293,7 @@ fn collect_reach_from_prog_jobs(types: &ht.SealedTypeTable, prog: &ssa.SsaProgra
                         }
                     }
                 }
-                if (ty < r.need_exp_drop.len && r.need_exp_drop[ty]) || (ty < r.need_rt_desc.len && r.need_rt_desc[ty]) {
+                if ty < r.need_exp_drop.len && r.need_exp_drop[ty] {
                     df := ht.dispose_fn(&types, ty)
                     if df >= 0 && df < prog.fn_id_to_idx.len {
                         ci := prog.fn_id_to_idx[df]
@@ -5877,16 +4376,6 @@ fn per_type_synth_worker(move sh: PerTypeSynthIn) -> i32 {
                                         for k in bs..be {
                                             ty := ro.work_tys[k]
                                             mut slot := ro.work_slots[k]
-                                            if reg.drop_fns[ty] >= 0 {
-                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_drop(reg.drop_fns[ty], ty, &types, &prog, &reg))
-                                                slot += 1
-                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_clone(reg.clone_fns[ty], ty, false, &types, &reg, &reg.clone_fns))
-                                                slot += 1
-                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_clone(reg.iso_clone_fns[ty], ty, true, &types, &reg, &reg.iso_clone_fns))
-                                                slot += 1
-                                                store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_type_freeze(reg.freeze_fns[ty], ty, &types, &reg))
-                                                slot += 1
-                                            }
                                             if reg.exp_drop_fns[ty] >= 0 {
                                                 store_synth_func_at(sh.out_addr, sh.out_len, slot, synth_exp_drop(reg.exp_drop_fns[ty], ty, &types, &prog, &reg, &ro.ml))
                                                 slot += 1
@@ -5920,26 +4409,10 @@ fn per_type_synth_worker(move sh: PerTypeSynthIn) -> i32 {
     0
 }
 
-fn empty_registry(plat: i32, layout: WorkerLayoutSpec, next_id: i32) -> RuntimeRegistry {
+fn empty_registry(plat: i32, next_id: i32) -> RuntimeRegistry {
     RuntimeRegistry {
         platform: plat,
-        worker_layout: layout,
-        fn_bump_alloc_slow: -1,
-        fn_bump_alloc: -1,
-        fn_pool_free: -1,
-        fn_string_iso_clone: -1,
-        fn_rc_release_checked: -1,
-        fn_rc_retain: -1,
-        fn_type_desc_dispatch: -1,
-        fn_type_desc_lookup: -1,
         fn_bytes_eq: -1,
-        fn_slice_bounds_addr: -1,
-        fn_cb_frame_push: -1,
-        fn_cb_frame_pop: -1,
-        fn_cb_trampoline_enter: -1,
-        fn_cb_trampoline_exit: -1,
-        fn_task_arena_init: -1,
-        fn_task_worker_entry: -1,
         fn_region_enter: -1,
         fn_region_alloc: -1,
         fn_region_exit: -1,
@@ -5963,24 +4436,17 @@ fn empty_registry(plat: i32, layout: WorkerLayoutSpec, next_id: i32) -> RuntimeR
         fn_map_clone: -1,
         fn_map_eq: -1,
         fn_map_drop: -1,
-        drop_fns: [],
-        clone_fns: [],
-        iso_clone_fns: [],
-        freeze_fns: [],
         exp_drop_fns: [],
         exp_clone_fns: [],
         hash_fns: [],
         eq_fns: [],
-        type_desc_ids: [],
-        type_descs: [],
         next_fn_id: next_id,
     }
 }
 
 fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram,
-    start_fn_id: i32, for_expand: bool, jobs: i32) -> RuntimeRegistry {
+    start_fn_id: i32, jobs: i32) -> RuntimeRegistry {
     plat := types.platform
-    layout := worker_layout_for_platform(plat)
     ml := map_layout_for_platform(plat)
 
     mut next_id := start_fn_id
@@ -5991,50 +4457,20 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
     mut custom_hash: []i32 = []
     mut custom_eq: []i32 = []
     find_custom_heq_fns(&types, &prog, &mut custom_hash, &mut custom_eq)
-    reach := collect_reach_from_prog_jobs(&types, &prog, &custom_hash, &custom_eq, for_expand, jobs)
-    mut reg := empty_registry(plat, layout, next_id)
+    reach := collect_reach_from_prog_jobs(&types, &prog, &custom_hash, &custom_eq, jobs)
+    mut reg := empty_registry(plat, next_id)
 
     n_tys := types.entries.len
     for _ in 0..n_tys {
-        reg.drop_fns.push(-1)
-        reg.clone_fns.push(-1)
-        reg.iso_clone_fns.push(-1)
-        reg.freeze_fns.push(-1)
         reg.exp_drop_fns.push(-1)
         reg.exp_clone_fns.push(-1)
         reg.hash_fns.push(-1)
         reg.eq_fns.push(-1)
-        reg.type_desc_ids.push(-1)
     }
 
     // Reserve only reachable core function IDs
-    if reach.need_bump {
-        reg.fn_bump_alloc_slow = next_id; next_id += 1
-        reg.fn_bump_alloc = next_id; next_id += 1
-    }
-    if reach.need_rc || reach.need_task {
-        reg.fn_pool_free = next_id; next_id += 1
-        reg.fn_string_iso_clone = next_id; next_id += 1
-        reg.fn_rc_release_checked = next_id; next_id += 1
-        reg.fn_rc_retain = next_id; next_id += 1
-        reg.fn_type_desc_dispatch = next_id; next_id += 1
-        reg.fn_type_desc_lookup = next_id; next_id += 1
-    }
     if reach.need_bytes_eq {
         reg.fn_bytes_eq = next_id; next_id += 1
-    }
-    if reach.need_slice {
-        reg.fn_slice_bounds_addr = next_id; next_id += 1
-    }
-    if reach.need_cb {
-        reg.fn_cb_frame_push = next_id; next_id += 1
-        reg.fn_cb_frame_pop = next_id; next_id += 1
-        reg.fn_cb_trampoline_enter = next_id; next_id += 1
-        reg.fn_cb_trampoline_exit = next_id; next_id += 1
-    }
-    if reach.need_task {
-        reg.fn_task_arena_init = next_id; next_id += 1
-        reg.fn_task_worker_entry = next_id; next_id += 1
     }
     if reach.need_region {
         reg.fn_region_enter = next_id; next_id += 1
@@ -6066,34 +4502,8 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
         reg.fn_map_drop = next_id; next_id += 1
     }
 
-    // Reserve reachable per-type helpers & TYPE_DESC_TABLE descriptors
+    // Reserve reachable per-type helpers
     for ty in 0..n_tys {
-        if reach.need_rt_desc[ty] {
-            d_id := next_id; next_id += 1
-            c_id := next_id; next_id += 1
-            i_id := next_id; next_id += 1
-            f_id := next_id; next_id += 1
-            reg.drop_fns[ty] = d_id
-            reg.clone_fns[ty] = c_id
-            reg.iso_clone_fns[ty] = i_id
-            reg.freeze_fns[ty] = f_id
-            if is_compound_desc_type(&types, ty) {
-                did := reg.type_descs.len
-                reg.type_desc_ids[ty] = did
-                te := &types.entries[ty]
-                reg.type_descs.push(TypeDescInfo {
-                    desc_id: did,
-                    type_id: ty,
-                    name: ht.type_name(&types, ty),
-                    clone_fn: c_id,
-                    drop_fn: d_id,
-                    iso_fn: i_id,
-                    freeze_fn: f_id,
-                    size: te.size,
-                    align: te.align,
-                })
-            }
-        }
         if reach.need_exp_drop[ty] { reg.exp_drop_fns[ty] = next_id; next_id += 1 }
         if reach.need_exp_clone[ty] { reg.exp_clone_fns[ty] = next_id; next_id += 1 }
         if reach.need_hash[ty] { reg.hash_fns[ty] = next_id; next_id += 1 }
@@ -6102,22 +4512,7 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
     reg.next_fn_id = next_id
 
     // Emit reachable core runtime functions
-    if reg.fn_bump_alloc_slow >= 0 { _ := ssa.add_program_func(&mut prog, synth_bump_alloc_slow(reg.fn_bump_alloc_slow)) }
-    if reg.fn_bump_alloc >= 0 { _ := ssa.add_program_func(&mut prog, synth_bump_alloc(reg.fn_bump_alloc, reg.fn_bump_alloc_slow)) }
-    if reg.fn_pool_free >= 0 { _ := ssa.add_program_func(&mut prog, synth_pool_free(reg.fn_pool_free)) }
-    if reg.fn_string_iso_clone >= 0 { _ := ssa.add_program_func(&mut prog, synth_string_iso_clone(reg.fn_string_iso_clone)) }
-    if reg.fn_rc_release_checked >= 0 { _ := ssa.add_program_func(&mut prog, synth_rc_release_checked(reg.fn_rc_release_checked)) }
-    if reg.fn_type_desc_lookup >= 0 { _ := ssa.add_program_func(&mut prog, synth_type_desc_lookup(reg.fn_type_desc_lookup)) }
-    if reg.fn_type_desc_dispatch >= 0 { _ := ssa.add_program_func(&mut prog, synth_type_desc_dispatch(reg.fn_type_desc_dispatch, &reg.type_descs)) }
-    if reg.fn_rc_retain >= 0 { _ := ssa.add_program_func(&mut prog, synth_rc_retain(reg.fn_rc_retain, reg.fn_string_iso_clone, reg.fn_type_desc_dispatch)) }
     if reg.fn_bytes_eq >= 0 { _ := ssa.add_program_func(&mut prog, synth_bytes_eq(reg.fn_bytes_eq)) }
-    if reg.fn_slice_bounds_addr >= 0 { _ := ssa.add_program_func(&mut prog, synth_slice_bounds_addr(reg.fn_slice_bounds_addr)) }
-    if reg.fn_cb_frame_push >= 0 { _ := ssa.add_program_func(&mut prog, synth_cb_frame_push(reg.fn_cb_frame_push)) }
-    if reg.fn_cb_frame_pop >= 0 { _ := ssa.add_program_func(&mut prog, synth_cb_frame_pop(reg.fn_cb_frame_pop)) }
-    if reg.fn_cb_trampoline_enter >= 0 { _ := ssa.add_program_func(&mut prog, synth_cb_trampoline_enter(reg.fn_cb_trampoline_enter)) }
-    if reg.fn_cb_trampoline_exit >= 0 { _ := ssa.add_program_func(&mut prog, synth_cb_trampoline_exit(reg.fn_cb_trampoline_exit)) }
-    if reg.fn_task_arena_init >= 0 { _ := ssa.add_program_func(&mut prog, synth_task_arena_init(reg.fn_task_arena_init)) }
-    if reg.fn_task_worker_entry >= 0 { _ := ssa.add_program_func(&mut prog, synth_task_worker_entry(reg.fn_task_worker_entry, reg.fn_task_arena_init, &reg.worker_layout)) }
     if reg.fn_region_enter >= 0 { _ := ssa.add_program_func(&mut prog, synth_region_enter(reg.fn_region_enter)) }
     if reg.fn_region_alloc >= 0 { _ := ssa.add_program_func(&mut prog, synth_region_alloc(reg.fn_region_alloc)) }
     if reg.fn_region_exit >= 0 { _ := ssa.add_program_func(&mut prog, synth_region_exit(reg.fn_region_exit)) }
@@ -6156,7 +4551,6 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
     mut total_synth := 0
     for ty in 0..n_tys {
         mut cnt := 0
-        if reg.drop_fns[ty] >= 0 { cnt += 4 }
         if reg.exp_drop_fns[ty] >= 0 { cnt += 1 }
         if reg.exp_clone_fns[ty] >= 0 { cnt += 1 }
         if reg.hash_fns[ty] >= 0 { cnt += 1 }
@@ -6225,12 +4619,6 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
     } else {
         for k in 0..work_tys.len {
             ty := work_tys[k]
-            if reg.drop_fns[ty] >= 0 {
-                _ := ssa.add_program_func(&mut prog, synth_type_drop(reg.drop_fns[ty], ty, &types, &prog, &reg))
-                _ := ssa.add_program_func(&mut prog, synth_type_clone(reg.clone_fns[ty], ty, false, &types, &reg, &reg.clone_fns))
-                _ := ssa.add_program_func(&mut prog, synth_type_clone(reg.iso_clone_fns[ty], ty, true, &types, &reg, &reg.iso_clone_fns))
-                _ := ssa.add_program_func(&mut prog, synth_type_freeze(reg.freeze_fns[ty], ty, &types, &reg))
-            }
             if reg.exp_drop_fns[ty] >= 0 {
                 _ := ssa.add_program_func(&mut prog, synth_exp_drop(reg.exp_drop_fns[ty], ty, &types, &prog, &reg, &ml))
             }
@@ -6245,27 +4633,20 @@ fn synthesize_runtime_impl(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram
             }
         }
     }
-    if for_expand {
-        prog.exp_clone_fns = reg.exp_clone_fns.clone()
-        prog.exp_drop_fns = reg.exp_drop_fns.clone()
-    }
+    prog.exp_clone_fns = reg.exp_clone_fns.clone()
+    prog.exp_drop_fns = reg.exp_drop_fns.clone()
 
     reg
 }
 
-pub fn synthesize_runtime(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram,
-    start_fn_id: i32) -> RuntimeRegistry {
-    synthesize_runtime_impl(&types, &mut prog, start_fn_id, false, 1)
-}
-
 pub fn synthesize_runtime_for_expand(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram,
     start_fn_id: i32) -> RuntimeRegistry {
-    synthesize_runtime_impl(&types, &mut prog, start_fn_id, true, 1)
+    synthesize_runtime_impl(&types, &mut prog, start_fn_id, 1)
 }
 
 pub fn synthesize_runtime_for_expand_jobs(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgram,
     start_fn_id: i32, jobs: i32) -> RuntimeRegistry {
-    synthesize_runtime_impl(&types, &mut prog, start_fn_id, true, jobs)
+    synthesize_runtime_impl(&types, &mut prog, start_fn_id, jobs)
 }
 
 // Verifies every synthesized runtime SsaFunc in `prog` via `ssa_verify.verify_func`.
@@ -6273,12 +4654,7 @@ pub fn verify_runtime(types: &ht.SealedTypeTable, prog: &ssa.SsaProgram,
     reg: &RuntimeRegistry, diags: &mut []diag.Diagnostic) -> bool {
     mut ok := true
     core_ids: []i32 = [
-        reg.fn_bump_alloc_slow, reg.fn_bump_alloc, reg.fn_pool_free,
-        reg.fn_string_iso_clone, reg.fn_rc_release_checked, reg.fn_rc_retain,
-        reg.fn_type_desc_dispatch, reg.fn_type_desc_lookup, reg.fn_bytes_eq,
-        reg.fn_slice_bounds_addr, reg.fn_cb_frame_push, reg.fn_cb_frame_pop,
-        reg.fn_cb_trampoline_enter, reg.fn_cb_trampoline_exit,
-        reg.fn_task_arena_init, reg.fn_task_worker_entry,
+        reg.fn_bytes_eq,
         reg.fn_region_enter, reg.fn_region_alloc, reg.fn_region_exit,
         reg.fn_hash_u64, reg.fn_hash_bytes, reg.fn_map_hash_key, reg.fn_map_eq_keys,
         reg.fn_map_new, reg.fn_map_find, reg.fn_map_find_str, reg.fn_map_rehash,
@@ -6295,9 +4671,8 @@ pub fn verify_runtime(types: &ht.SealedTypeTable, prog: &ssa.SsaProgram,
             ok = false
         }
     }
-    for ty in 0..reg.drop_fns.len {
+    for ty in 0..reg.exp_drop_fns.len {
         fids: []i32 = [
-            reg.drop_fns[ty], reg.clone_fns[ty], reg.iso_clone_fns[ty], reg.freeze_fns[ty],
             reg.exp_drop_fns[ty], reg.exp_clone_fns[ty], reg.hash_fns[ty], reg.eq_fns[ty],
         ]
         for k in 0..fids.len {
@@ -6310,17 +4685,4 @@ pub fn verify_runtime(types: &ht.SealedTypeTable, prog: &ssa.SsaProgram,
         }
     }
     ok
-}
-
-// Registers every TypeDescInfo into `m.type_descs` (linking clone/drop/iso symbols) and
-// materializes the read-only `.rodata` `__dunder_type_desc_table` symbol.
-pub fn populate_type_desc_table(m: &mut obj.ObjectModule, reg: &RuntimeRegistry) -> i32 {
-    for i in 0..reg.type_descs.len {
-        d := &reg.type_descs[i]
-        c_sym := obj.find_symbol(&m, "__dunder_clone_" + d.type_id.str())
-        d_sym := obj.find_symbol(&m, "__dunder_drop_" + d.type_id.str())
-        i_sym := obj.find_symbol(&m, "__dunder_iso_clone_" + d.type_id.str())
-        _ := obj.add_type_desc(&mut m, d.type_id, d.name.clone(), c_sym, d_sym, i_sym, d.size, d.align)
-    }
-    obj.materialize_type_desc_table(&mut m)
 }

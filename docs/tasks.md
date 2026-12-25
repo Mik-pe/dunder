@@ -170,11 +170,9 @@ borrows. Each worker receives the same snapshot as its final parameter
 `task scope jobs(limit, initialize, shared world)` and the parameters become
 `(input: Job, workspace: &mut Workspace, world: &World)`.
 
-The parent may modify its original value after opening. In standard native code
+The parent may modify its original value after opening. In native code
 generation (`arm64_isel.ddr` / `x86_isel.ddr`), the shared snapshot is
-deep-cloned in isolation at `TaskScopeEnter` (and in the optional
-SSA-synthesized runtime `ssa_runtime.ddr`, reachable RC headers are frozen via
-`TYPE_DESC_TABLE` as shown in the table below). On native targets, string
+deep-cloned in isolation at `TaskScopeEnter`. On native targets, string
 `rc > 0` is updated atomically (`ldaxr`/`stlxr` on ARM64, `lock xadd` on
 x86-64); the runtime also uses the following sentinel states:
 
@@ -183,13 +181,11 @@ x86-64); the runtime also uses the following sentinel states:
 | `rc > 0` | Active reference count (atomic for strings on native targets) | `rc += 1` | `rc -= 1`, free at `0` |
 | `rc == 0` | Static/immortal literal | no-op | no-op |
 | `rc == -1` | Freed-object trap (UAF/double-free protection) | trap (`110`) | trap (`110`) |
-| `rc == -2` | Frozen immutable string (`ssa_runtime.ddr`) | `string_isolated_clone` into caller's local arena | no-op |
-| `rc <= -3` | Frozen compound payload (`desc_id = (-rc) - 3`) | bounds-checked lookup in read-only `.rodata` table `TYPE_DESC_TABLE[desc_id]` (status `112` on invalid index) | no-op |
 
 **`Sync` and isolation precondition:** `string`, `[]T`, `Map`, and `Set` are
-`Sync` because `Published<T>` and `task scope (shared ...)` isolate or freeze
-shared snapshots before other threads observe `&T`. Any `unsafe` primitive that
-exposes `&T` across thread boundaries for `T: Sync` must either isolate/freeze
+`Sync` because `Published<T>` and `task scope (shared ...)` isolate shared
+snapshots before other threads observe `&T`. Any `unsafe` primitive that
+exposes `&T` across thread boundaries for `T: Sync` must either isolate
 `T` first or prevent unsynchronized cloning. When the scope closes, all jobs are
 awaited before the snapshot is freed.
 
@@ -272,9 +268,8 @@ pre-allocated 16 MiB reservation or 64-arena pool.
 
 ## Errors and compilation
 
-Invalid capacity (`< 1`), closed or invalid scope at `.join()`, invalid
-`TYPE_DESC_TABLE` index, and errors from `pthread_create` or `pthread_join`
-exit the process with status 112. A failed join does not prove that the worker
+Invalid capacity (`< 1`), closed or invalid scope at `.join()`, and errors from
+`pthread_create` or `pthread_join` exit the process with status 112. A failed join does not prove that the worker
 has exited; the error path must therefore neither read nor free its storage.
 Ordinary runtime traps and `panic()` inside a worker follow Dunder's
 abort-only contract (process exit without stack unwinding or
@@ -288,11 +283,9 @@ certification succeeds, prior to emission.
 
 ### Task runtime memory layout
 
-In standard builds, [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) and
-[`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) emit two records for each
-`task scope` and job (while the optional SSA-synthesized runtime in
-[`ssa_runtime.ddr`](../selfhost/ssa/ssa_runtime.ddr) uses a 64-byte
-`TASK_DESC_BYTES` record):
+[`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) and
+[`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr) emit these runtime records
+for each `task scope`, worker, and job:
 
 | Record | Size | Fields at byte offset |
 | --- | ---: | --- |

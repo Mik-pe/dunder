@@ -31,6 +31,7 @@
 - **`string` & `&str`**: `.len` (`i32` bytes; NOT `.len()`), `s[i]` (`u8`), `s[a..b]` (owned `string`), `&s[a..b]` / `s.as_str()` (`&str`), `v.as_bytes()` (`&[]u8`), `s.as_ptr()` / `v.as_ptr()` (`*const u8`), `s.bytes()`, `s.runes()`, `v.clone()`/`v.str()`/`v.to_string()` -> `string`.
 - **`[]T` & `[T; N]`**: `.len` (`i32`; NOT `.len()`), `a[i]`, `&a[a..b]` (`&[]T`), `.swap(i, j)`, `.clone()`, `.iter()`, `.enumerate()`. Dynamic `[]T` adds: `.cap()`, `.push(v)`, `.try_push(v)`, `.pop()`, `.remove(i)`, `.truncate(n)`, `.reserve(n)`, `.try_reserve(n)`, `.clear()`.
 - **Floats (`f32`, `f64`)**: `.str()`, `.abs()`, `.min(other)`, `.max(other)`, `.clamp(lo, hi)`, `.sqrt()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.round_ties_even()`, `.mul_add(a, b)`, `.is_nan()`, `.is_finite()`, `.is_infinite()`, `.is_sign_negative()`, `.to_bits()`, `f64.from_bits(...)`, `.to_u64_bits()`. Import `std.math` for `.sin()`, `.cos()`, `.tan()`.
+- **`.len` vs `.len()` (`i32` vs `usize`)**: built-ins (`string`, `&str`, `[]T`, `&[]T`, `[T; N]`) expose a `.len: i32` field (no parentheses). Logical collections and handles (`Map`, `Set`, `Sender`, `Receiver`, `Cursor`, `Pool<T>`, `SparseSet`, `BitSet`, `CString`, `WString`, etc.) expose `.len() -> i32`. OS, raw-memory, and C-ABI views/buffers (`fs.Mmap`, `alloc.OwnedBuf`, `alloc.ByteView`, `alloc.Span`, `&ffi.CStr`, `&ffi.WStr`) expose `.len() -> usize`.
 
 ## Standard library modules (`import std.<mod>`)
 

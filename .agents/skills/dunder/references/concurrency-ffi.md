@@ -56,6 +56,17 @@ When you need independent thread lifetimes outside a lexical `task scope`, use s
 - Utilities: `thread.yield_now()`, `thread.sleep_ms(ms)`, `thread.sleep_us(us)`, `thread.current_id() -> u64`, `thread.available_parallelism() -> usize`
 - Low-level raw threads (`capability unsafe`): `thread.spawn_raw` / `spawn_raw_with_stack` returning `ThreadHandle`.
 
+## Concurrency priority ladder (DOD)
+
+Choose the lightest primitive that fits the lifetime and sharing pattern:
+
+1. **`task scope`** (`shared x` + per-worker `Workspace`) — structured fork-join parallelism with zero refcounting or locks.
+2. **`thread.scope_ref` / `thread.scope_bytes`** — scoped threads borrowing `&T` or `&[]u8` directly from the stack with zero cloning.
+3. **`channel<T>` / `Published<T>` / `Atomic*`** — lock-free message passing, snapshot publication, and atomic counters/flags.
+4. **`Arc<T>`** — *only* for coarse-grained immutable shared state that genuinely outlives any lexical scope.
+
+**Do NOT write `Arc<Mutex<T>>` or wrap any `std.sync` handle in `Arc<...>` (`W1009`)**: unlike Rust, every `std.sync` handle (`Mutex`, `AtomicI64`, `AtomicU32`, `AtomicBool`, `Sender`, `Receiver`, `Published`, `Condvar`, `Semaphore`, `CancelToken`, `Once`, `OnceU64`, `OncePtr`, `OnceCell`, `Arc`) is already heap-allocated and internally reference-counted. Share handles directly via `.clone_handle()` (or `.clone_sender()` / `.clone_receiver()` on channels).
+
 ## `std.sync` primitives (futex + `SyncSlab`, 0-FD channels)
 
 ```dunder
