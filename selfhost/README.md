@@ -13,9 +13,10 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
 ## From source file to program
 
 1. The [driver](driver/driver.ddr) reads the [manifest](driver/manifest.ddr),
-   resolves dependencies, and selects the target. The [module loader](driver/modules.ddr) resolves
-   imports and preserves source locations so errors point to the right file, line,
-   and column. For unchanged project builds, the
+   resolves dependencies, and selects the target, sharing OS FFI declarations
+   via [`os_extern.ddr`](driver/os_extern.ddr). The [module loader](driver/modules.ddr)
+   resolves imports and preserves source locations so errors point to the right
+   file, line, and column. For unchanged project builds, the
    [build receipt](driver/build_receipt.ddr) verifies the compiler identity and
    input digests (including O(1) `kind == 5` build-ID / head-tail stamps for
    large native shared libraries).
@@ -28,7 +29,9 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
    `help:` hints, and `dunder explain`. [Diagnostics guidelines](../docs/diagnostics.md)
 3. [HIR lowering](hir/hir_lower.ddr) resolves declarations, methods, and traits
    into the shared [type table](hir/hir_types.ddr) and
-   [HIR representation](hir/hir_body.ddr), and the
+   [HIR representation](hir/hir_body.ddr) using [`hir_pat.ddr`](hir/hir_pat.ddr),
+   [`hir_expr_helpers.ddr`](hir/hir_expr_helpers.ddr), and
+   [`hir_expr.ddr`](hir/hir_expr.ddr), and the
    [monomorphizer](hir/hir_mono.ddr) specializes generic functions and
    types before type information is frozen.
 4. The [MIR2 pipeline](mir2/mir_check.ddr) lowers each function body via
@@ -39,18 +42,25 @@ self-builds are compared. All three hosts build [the same compiler](main.ddr).
    [drop elaboration](mir2/mir_drop_elab.ddr). The [memory model](../docs/memory.md)
    describes the language rules.
 5. [SSA lowering](ssa/ssa_lower.ddr) transforms post-drop MIR2 into target-independent
-   typed [SSA MIR](ssa/ssa_ir.ddr), where the [SSA optimizer](ssa/ssa_opt.ddr)
-   optimizes reachable functions and the [SSA verifier](ssa/ssa_verify.ddr) can
-   check the invariants.
+   typed [SSA MIR](ssa/ssa_ir.ddr), where the modular [SSA optimizer](ssa/ssa_opt.ddr)
+   ([`ssa_opt_mem2reg.ddr`](ssa/ssa_opt_mem2reg.ddr),
+   [`ssa_opt_inline_gvn.ddr`](ssa/ssa_opt_inline_gvn.ddr),
+   [`ssa_opt_bce_dce.ddr`](ssa/ssa_opt_bce_dce.ddr),
+   [`ssa_opt_loops.ddr`](ssa/ssa_opt_loops.ddr)) optimizes reachable functions
+   and the [SSA verifier](ssa/ssa_verify.ddr) can check the invariants.
 6. The [SSA driver](backend/ssa_driver.ddr) drives each target's
-   instruction selector ([`arm64_isel.ddr`](backend/arm64_isel.ddr),
-   [`x86_isel.ddr`](backend/x86_isel.ddr), [`wasm_isel.ddr`](backend/wasm_isel.ddr))
+   instruction selector ([`arm64_isel.ddr`](backend/arm64_isel.ddr) with
+   [`arm64_abi.ddr`](backend/arm64_abi.ddr), [`arm64_runtime.ddr`](backend/arm64_runtime.ddr),
+   and [`arm64_intrinsics.ddr`](backend/arm64_intrinsics.ddr);
+   [`x86_isel.ddr`](backend/x86_isel.ddr) with [`x86_abi.ddr`](backend/x86_abi.ddr),
+   [`x86_runtime.ddr`](backend/x86_runtime.ddr), and [`x86_intrinsics.ddr`](backend/x86_intrinsics.ddr);
+   [`wasm_isel.ddr`](backend/wasm_isel.ddr); and [`xtensa_isel.ddr`](backend/xtensa_isel.ddr))
    and stateless encoders ([`arm64_enc.ddr`](backend/arm64_enc.ddr),
    [`x86_enc.ddr`](backend/x86_enc.ddr), [`wasm_bytes.ddr`](backend/wasm_bytes.ddr),
    [`xtensa_enc.ddr`](backend/xtensa_enc.ddr)), target vector/firmware passes
    ([`arm64_neon.ddr`](backend/arm64_neon.ddr), [`x86_sse.ddr`](backend/x86_sse.ddr),
-   [`esp_image.ddr`](backend/esp_image.ddr)), and [`xtensa_isel.ddr`](backend/xtensa_isel.ddr)
-   into [`object_module.ddr`](backend/object_module.ddr) and the format emitters
+   [`esp_image.ddr`](backend/esp_image.ddr)) into
+   [`object_module.ddr`](backend/object_module.ddr) and the format emitters
    ([`macho.ddr`](backend/macho.ddr), [`elf.ddr`](backend/elf.ddr),
    [`pe.ddr`](backend/pe.ddr), [`archive.ddr`](backend/archive.ddr),
    [`dwarf.ddr`](backend/dwarf.ddr)). For native shared-library linking and app
@@ -89,7 +99,10 @@ order. `--jobs 1`, `-g`/`--debug`, and `--profile-compiler` run the pipeline on 
 Edit the source files in [stdlib](../stdlib/), the [prelude](../runtime/prelude/), the
 [floating-point formatter](../runtime/float.ddr), or the [Dunder skill](../.agents/skills/dunder/).
 The [module list](../stdlib/modules.txt) specifies which standard modules are bundled with
-the compiler. Regenerate [bundled.ddr](bundled.ddr) before rebuilding the compiler.
+the compiler (including [stdlib/sys/posix.ddr](../stdlib/sys/posix.ddr) for centralized
+target-scoped POSIX bindings). [embed.ddr](embed.ddr) strips `@test` and `@cfg(test)` items
+when generating [bundled.ddr](bundled.ddr) so embedded stdlib modules carry no test code
+into regular builds. Regenerate [bundled.ddr](bundled.ddr) before rebuilding the compiler.
 
 ```sh
 "$dunder_bin" run selfhost/embed.ddr

@@ -1,0 +1,976 @@
+// Pattern lowering, exhaustiveness checking, and irrefutable binding helpers (`selfhost/hir/hir_pat.ddr`).
+// Leaf module with zero calls to `lower_expr`.
+
+import ..frontend.ast as ast
+import ..driver.modules as modules
+import hir_types as ht
+import hir_body as hb
+import hir_subst as hs
+import hir_resolve as hr
+import hir_builtins as bu
+
+// =========================================================================
+// Pattern & match lowering
+// =========================================================================
+
+pub fn collect_pat_binds(buf: &hb.FnArenaBuf, pid: i32, names: &mut []string, tys: &mut []i32, depth: i32) {
+    if depth > 8 || pid < 0 || pid >= buf.pats.len { return }
+    p := &buf.pats[pid]
+    if p.kind == .Bind && p.local_id >= 0 && p.local_id < buf.locals.len {
+        names.push(buf.locals[p.local_id].name.clone())
+        tys.push(p.ty)
+        return
+    }
+    for ci in 0..p.child_len {
+        collect_pat_binds(&buf, buf.pat_list[p.child_start + ci], &mut names, &mut tys, depth + 1)
+    }
+}
+
+pub fn lower_pat(
+    ws: &modules.ParsedWorkspace,
+    world: &hr.ResolvedWorld,
+    wctx: &mut bu.WorkerCtx,
+    fctx: &mut bu.FnLowerCtx,
+    buf: &mut hb.FnArenaBuf,
+    pat_node_id: i32,
+    subj_ty: i32,
+    is_move: bool,
+    is_mut_ref_subj: bool,
+    is_ref_subj: bool,
+    reuse_depth: i32,
+) -> i32 {
+    m := if fctx.cur_mod < world.n_ws_mods { hr.mod_ast_ws(&ws, fctx.cur_mod) } else { hr.mod_ast_ex(&world, fctx.cur_mod) }
+    msrc := if fctx.cur_mod < world.n_ws_mods { hr.mod_src_ws(&ws, fctx.cur_mod) } else { hr.mod_src_ex(&world, fctx.cur_mod) }
+    if pat_node_id < 0 || pat_node_id >= m.pats.len {
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: subj_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: 0, span_end: 0 })
+    }
+    pn := &m.pats[pat_node_id]
+    sp_s := pn.span.start
+    sp_e := pn.span.end
+
+    if pn.kind == .Or {
+        mut alts: []i32 = []
+        mut names0: []string = []
+        mut tys0: []i32 = []
+        for ci in 0..pn.child_count {
+            cid := m.id_lists[pn.first_child + ci]
+            rdepth := if ci == 0 { reuse_depth } else { fctx.cur_scope_depth }
+            apid := lower_pat(&ws, &world, &mut wctx, &mut fctx, &mut buf, cid, subj_ty, is_move, is_mut_ref_subj, is_ref_subj, rdepth)
+            alts.push(apid)
+            if ci == 0 {
+                collect_pat_binds(&buf, apid, &mut names0, &mut tys0, 0)
+            } else {
+                mut names_i: []string = []
+                mut tys_i: []i32 = []
+                collect_pat_binds(&buf, apid, &mut names_i, &mut tys_i, 0)
+                mut same := names0.len == names_i.len
+                if same {
+                    for ni in 0..names0.len {
+                        mut matched := false
+                        for nj in 0..names_i.len {
+                            if names0[ni] == names_i[nj] && tys0[ni] == tys_i[nj] {
+                                matched = true
+                                break
+                            }
+                        }
+                        if !matched { same = false; break }
+                    }
+                }
+                if !same {
+                    bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                        "or-pattern alternatives must bind the same names with the same types")
+                }
+            }
+        }
+        plist := hb.buf_push_pat_list(&mut buf, &alts)
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Or, ty: subj_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: plist, child_len: alts.len, is_move_bind: is_move, span_start: sp_s, span_end: sp_e })
+    }
+    if pn.kind == .Wildcard || pn.kind == .Rest {
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: subj_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+    }
+    if pn.kind == .Binding {
+        pname := world.interner.get_str(pn.name)
+        if pname == "_" {
+            return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: subj_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+        }
+        ht.compute_layouts(&mut wctx.ts.tb)
+        if pn.is_move && (is_ref_subj || is_mut_ref_subj) && !ht.builder_is_copy(&wctx.ts.tb, subj_ty) {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E4003, sp_s, sp_e,
+                "cannot move out of a borrowed value")
+        }
+        if pn.is_mut && !is_move && !is_mut_ref_subj && !ht.builder_is_copy(&wctx.ts.tb, subj_ty) {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E4002, sp_s, sp_e,
+                "pattern binding '" + pname + "' borrows from the match subject and cannot be mutable")
+        }
+        bind_ty := if is_mut_ref_subj && !is_move { ht.add_mut_ref(&mut wctx.ts.tb, subj_ty) }
+        else if is_ref_subj && !is_move && !ht.builder_is_copy(&wctx.ts.tb, subj_ty) { ht.add_ref(&mut wctx.ts.tb, subj_ty) }
+        else { subj_ty }
+        mut lid := -1
+        if reuse_depth >= 0 {
+            mut ri := fctx.locals_env.len - 1
+            while ri >= 0 && fctx.locals_env[ri].depth >= reuse_depth {
+                if fctx.locals_env[ri].name_sym == pn.name { lid = fctx.locals_env[ri].local_id; break }
+                ri -= 1
+            }
+        }
+        eff_bind_move := (is_move || pn.is_move) && !(is_ref_subj || is_mut_ref_subj)
+        if lid < 0 {
+            lid = hb.buf_add_local(&mut buf, pname.clone(), bind_ty, if eff_bind_move { .MoveVal } else { .CopyVal }, pn.is_mut, false, sp_s, sp_e)
+            bu.push_local_entry_sym(&world, &mut fctx, move pname, pn.name, lid, bind_ty, pn.is_mut, false, false, fctx.cur_scope_depth)
+        }
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: bind_ty, local_id: lid, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: eff_bind_move, span_start: sp_s, span_end: sp_e })
+    }
+
+    // Peel nested `&T` / `&mut T` layers for structural / value-matching patterns
+    mut eff_ty := subj_ty
+    mut eff_move := is_move
+    mut eff_mut_ref := is_mut_ref_subj
+    mut eff_ref := is_ref_subj
+    mut peel_d := 0
+    while eff_ty >= 0 && eff_ty < wctx.ts.tb.entries.len && peel_d < 16 &&
+        (wctx.ts.tb.entries[eff_ty].kind == .Ref || wctx.ts.tb.entries[eff_ty].kind == .MutRef) {
+        eff_move = false
+        if wctx.ts.tb.entries[eff_ty].kind == .Ref {
+            eff_ref = true
+            eff_mut_ref = false
+        } else if !eff_ref {
+            eff_mut_ref = true
+        }
+        eff_ty = wctx.ts.tb.entries[eff_ty].inner_a
+        peel_d += 1
+    }
+
+    is_err_or_tp := eff_ty == ht.TY_ERROR || eff_ty < 0 || eff_ty >= wctx.ts.tb.entries.len ||
+        wctx.ts.tb.entries[eff_ty].kind == .TypeParam
+    if pn.kind == .Literal {
+        if pn.lit_kind == .Float {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "floating-point literals are not supported in match patterns")
+            return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: eff_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+        }
+        if !is_err_or_tp {
+            if pn.lit_kind == .Byte && eff_ty != ht.TY_U8 {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e, "byte pattern requires u8")
+            } else if pn.lit_kind == .Rune && eff_ty != ht.TY_RUNE {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e, "rune pattern requires rune")
+            } else if pn.lit_kind == .Bool && eff_ty != ht.TY_BOOL {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e, "bool pattern requires bool")
+            } else if pn.lit_kind == .String && eff_ty != ht.TY_STRING && wctx.ts.tb.entries[eff_ty].kind != .FatStr {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e, "string pattern requires string or &str")
+            } else if pn.lit_kind == .Int && !hs.is_int_ty(eff_ty) {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                    "integer pattern requires an integer, got '" + ht.builder_type_name(&wctx.ts.tb, eff_ty) + "'")
+            }
+        }
+        if pn.lit_kind == .String {
+            plit := ast.pat_lit_str(&m, msrc, pat_node_id)
+            seid := hb.buf_add_expr(&mut buf, hb.make_expr(.LitStr, ht.TY_STRING, 0, 0, 0, 0, 0, 0, move plit, fctx.cur_in_unsafe, sp_s, sp_e))
+            return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Lit, ty: eff_ty, local_id: -1, tag: seid, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+        }
+        mut iv: i64 = 0
+        if pn.lit_kind == .Bool {
+            iv = if pn.extra != 0 { 1 } else { 0 }
+        } else if pn.lit_kind == .Rune || pn.lit_kind == .Byte {
+            iv = i64(pn.extra)
+        } else {
+            plit := ast.pat_lit_str(&m, msrc, pat_node_id)
+            if pn.neg {
+                raw_v := hr.parse_i64_lit(plit.as_str())
+                iv = i64(0).wrapping_sub(raw_v)
+            } else {
+                chk := hr.parse_int_lit_checked(plit.as_str())
+                iv = if chk.ok_u64 { chk.val } else { hr.parse_i64_lit(plit.as_str()) }
+            }
+        }
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Lit, ty: eff_ty, local_id: -1, tag: 0, int_val: iv, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+    }
+    if pn.kind == .Range {
+        if !is_err_or_tp && !hs.is_int_ty(eff_ty) && eff_ty != ht.TY_RUNE {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "range pattern requires an integer or rune, got '" + ht.builder_type_name(&wctx.ts.tb, eff_ty) + "'")
+            return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: eff_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+        }
+        mut bounds_ok := true
+        mut lo_v: i64 = 0
+        mut hi_v: i64 = 0
+        for bi in 0..2 {
+            bpid := if bi == 0 { pn.left } else { pn.right }
+            if bpid < 0 || bpid >= m.pats.len || m.pats[bpid].kind != .Literal {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                    "range pattern bounds must be integer, byte, or rune literals")
+                bounds_ok = false
+                continue
+            }
+            bp := &m.pats[bpid]
+            if bp.lit_kind == .Byte {
+                if !is_err_or_tp && eff_ty != ht.TY_U8 {
+                    bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, bp.span.start, bp.span.end, "byte range bound requires u8")
+                    bounds_ok = false
+                }
+                if bi == 0 { lo_v = i64(bp.extra) } else { hi_v = i64(bp.extra) }
+            } else if bp.lit_kind == .Rune {
+                if !is_err_or_tp && eff_ty != ht.TY_RUNE {
+                    bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, bp.span.start, bp.span.end, "rune range bound requires rune")
+                    bounds_ok = false
+                }
+                if bi == 0 { lo_v = i64(bp.extra) } else { hi_v = i64(bp.extra) }
+            } else if bp.lit_kind == .Int {
+                if !is_err_or_tp && !hs.is_int_ty(eff_ty) {
+                    bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, bp.span.start, bp.span.end,
+                        "integer range bound requires an integer, got '" + ht.builder_type_name(&wctx.ts.tb, eff_ty) + "'")
+                    bounds_ok = false
+                } else {
+                    plit := ast.pat_lit_str(&m, msrc, bpid)
+                    raw_s := if bp.neg { "-" + plit } else { plit }
+                    chk := hr.parse_int_lit_checked(raw_s.as_str())
+                    val := chk.val
+                    if !is_err_or_tp && !hr.int_lit_fits_ty(eff_ty, chk, bp.neg) {
+                        bu.emit_err(&mut wctx, fctx.cur_mod, .E3003, bp.span.start, bp.span.end,
+                            "range pattern bound out of range for " + ht.builder_type_name(&wctx.ts.tb, eff_ty))
+                        bounds_ok = false
+                    }
+                    if bi == 0 { lo_v = val } else { hi_v = val }
+                }
+            } else {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, bp.span.start, bp.span.end,
+                    "range pattern bounds must be integer, byte, or rune literals")
+                bounds_ok = false
+            }
+        }
+        is_incl := pn.op == .RangeIncl
+        if bounds_ok {
+            is_u := eff_ty == ht.TY_U8 || eff_ty == ht.TY_U16 || eff_ty == ht.TY_U32 ||
+                eff_ty == ht.TY_U64 || eff_ty == ht.TY_USIZE || eff_ty == ht.TY_RUNE
+            bad_ord := if is_incl {
+                if is_u { u64(lo_v) > u64(hi_v) } else { lo_v > hi_v }
+            } else {
+                if is_u { u64(lo_v) >= u64(hi_v) } else { lo_v >= hi_v }
+            }
+            if bad_ord {
+                msg := if is_incl {
+                    "range pattern lower bound must be <= upper bound"
+                } else {
+                    "exclusive range pattern lower bound must be < upper bound"
+                }
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e, msg)
+            }
+        }
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Range, ty: eff_ty, local_id: -1, tag: if is_incl { 1 } else { 0 }, int_val: lo_v, int_val_hi: hi_v, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+    }
+    if pn.kind == .Variant || pn.kind == .Path {
+        raw_p := world.interner.get_str(pn.name)
+        vname := if raw_p.len > 0 && raw_p[0] == 46 { raw_p[1..raw_p.len].str() } else { hr.split_dot_last(raw_p.clone()) }
+        if eff_ty >= 0 && eff_ty < wctx.ts.tb.entries.len &&
+            wctx.ts.tb.entries[eff_ty].kind != .Enum &&
+            wctx.ts.tb.entries[eff_ty].kind != .Error &&
+            wctx.ts.tb.entries[eff_ty].kind != .TypeParam {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "match pattern requires an enum, got '" + ht.builder_type_name(&wctx.ts.tb, eff_ty) + "'")
+            return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: eff_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+        }
+        if raw_p.len > 0 && raw_p[0] != 46 && hr.has_dot(raw_p.clone()) &&
+            eff_ty >= 0 && eff_ty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[eff_ty].kind == .Enum {
+            mut last_d := -1
+            for ri in 0..raw_p.len { if raw_p[ri] == 46 { last_d = ri } }
+            epref := if last_d > 0 { raw_p[0..last_d].str() } else { hr.split_dot_left(raw_p.clone()) }
+            ename := hr.strip_generic_suffix(ht.builder_type_name(&wctx.ts.tb, eff_ty))
+            if epref != "" && epref != "Self" && epref != ename && hr.split_dot_last(epref.clone()) != ename {
+                pdef := hr.find_type_def_by_name(&ws, &world, fctx.cur_mod, epref.clone())
+                if pdef >= 0 && world.type_defs[pdef].kind == .Enum {
+                    bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                        "wrong enum in match pattern: expected '" + ename + "', got '" + epref + "'")
+                }
+            }
+        }
+        vidx := hr.find_variant_idx(&wctx.ts.tb, eff_ty, vname.as_str())
+        if vidx < 0 && eff_ty >= 0 && eff_ty < wctx.ts.tb.entries.len &&
+            wctx.ts.tb.entries[eff_ty].kind == .Enum {
+            bu.emit_err_help(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "unknown match variant '." + vname + "' for enum '" + ht.builder_type_name(&wctx.ts.tb, eff_ty) + "'",
+                bu.unknown_variant_help(&wctx.ts.tb, eff_ty, vname.clone()))
+        }
+        mut kids: []i32 = []
+        if vidx >= 0 {
+            v_pcnt := wctx.ts.tb.variants[wctx.ts.tb.entries[eff_ty].inner_a + vidx].payload_count
+            is_unit_pay := v_pcnt == 1 && ht.builder_variant_payload_type(&wctx.ts.tb, eff_ty, vidx, 0) == ht.TY_UNIT
+            if v_pcnt > 0 && !is_unit_pay && pn.child_count == 0 {
+                bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                    "variant '." + vname + "' carries a payload")
+            }
+            mut v_rest_pos := -1
+            for ci in 0..pn.child_count {
+                cid0 := m.id_lists[pn.first_child + ci]
+                if cid0 >= 0 && cid0 < m.pats.len && m.pats[cid0].kind == .Rest {
+                    v_rest_pos = ci
+                    break
+                }
+            }
+            for ci in 0..pn.child_count {
+                cid := m.id_lists[pn.first_child + ci]
+                if ci == v_rest_pos {
+                    skip_n := v_pcnt - (pn.child_count - 1)
+                    for _ in 0..skip_n {
+                        pty_w := ht.builder_variant_payload_type(&wctx.ts.tb, eff_ty, vidx, kids.len)
+                        kids.push(hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: if pty_w >= 0 { pty_w } else { ht.TY_I32 }, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e }))
+                    }
+                    continue
+                }
+                pty := ht.builder_variant_payload_type(&wctx.ts.tb, eff_ty, vidx, kids.len)
+                kids.push(lower_pat(&ws, &world, &mut wctx, &mut fctx, &mut buf, cid, if pty >= 0 { pty } else { ht.TY_I32 }, eff_move, eff_mut_ref, eff_ref, reuse_depth))
+            }
+        }
+        plist := hb.buf_push_pat_list(&mut buf, &kids)
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Variant, ty: eff_ty, local_id: -1, tag: if vidx >= 0 { vidx } else { 0 }, int_val: 0, int_val_hi: 0, child_start: plist, child_len: kids.len, is_move_bind: eff_move, span_start: sp_s, span_end: sp_e })
+    }
+    if pn.kind == .Tuple {
+        mut rest_cnt := 0
+        mut t_rest_pos := -1
+        for ci in 0..pn.child_count {
+            cid0 := m.id_lists[pn.first_child + ci]
+            if cid0 >= 0 && cid0 < m.pats.len && m.pats[cid0].kind == .Rest {
+                rest_cnt += 1
+                if t_rest_pos < 0 { t_rest_pos = ci }
+            }
+        }
+        if rest_cnt > 1 {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "only one '..' wildcard is allowed in a tuple pattern")
+        }
+        t_total := if eff_ty >= 0 && eff_ty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[eff_ty].kind == .Tuple {
+            wctx.ts.tb.entries[eff_ty].count
+        } else { pn.child_count }
+        mut kids: []i32 = []
+        for ci in 0..pn.child_count {
+            cid := m.id_lists[pn.first_child + ci]
+            if ci == t_rest_pos && rest_cnt == 1 {
+                skip_n := t_total - (pn.child_count - 1)
+                for _ in 0..skip_n {
+                    fty_w := ht.builder_field_type(&wctx.ts.tb, eff_ty, kids.len)
+                    kids.push(hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: if fty_w >= 0 { fty_w } else { ht.TY_I32 }, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e }))
+                }
+                continue
+            }
+            fty := ht.builder_field_type(&wctx.ts.tb, eff_ty, kids.len)
+            kids.push(lower_pat(&ws, &world, &mut wctx, &mut fctx, &mut buf, cid, if fty >= 0 { fty } else { ht.TY_I32 }, eff_move, eff_mut_ref, eff_ref, reuse_depth))
+        }
+        plist := hb.buf_push_pat_list(&mut buf, &kids)
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Tuple, ty: eff_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: plist, child_len: kids.len, is_move_bind: eff_move, span_start: sp_s, span_end: sp_e })
+    }
+    if pn.kind == .Struct {
+        if eff_ty >= 0 && eff_ty < wctx.ts.tb.entries.len &&
+            wctx.ts.tb.entries[eff_ty].kind != .Struct &&
+            wctx.ts.tb.entries[eff_ty].kind != .Error &&
+            wctx.ts.tb.entries[eff_ty].kind != .TypeParam {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "match pattern requires a struct, got '" + ht.builder_type_name(&wctx.ts.tb, eff_ty) + "'")
+            return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: eff_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+        }
+        mut kids: []i32 = []
+        mut fidxs: []i32 = []
+        for ci in 0..pn.child_count {
+            fp := &m.field_pats[pn.first_child + ci]
+            if fp.is_rest { continue }
+            fpname := world.interner.get_str(fp.name)
+            fidx := hr.find_field_idx(&wctx.ts.tb, eff_ty, fpname.as_str())
+            if fidx >= 0 {
+                fty := ht.builder_field_type(&wctx.ts.tb, eff_ty, fidx)
+                sub_p := if fp.pat >= 0 {
+                    lower_pat(&ws, &world, &mut wctx, &mut fctx, &mut buf, fp.pat, fty, eff_move, eff_mut_ref, eff_ref, reuse_depth)
+                } else {
+                    ht.compute_layouts(&mut wctx.ts.tb)
+                    if fp.is_mut && !eff_move && !eff_mut_ref && !ht.builder_is_copy(&wctx.ts.tb, fty) {
+                        bu.emit_err(&mut wctx, fctx.cur_mod, .E4002, fp.span.start, fp.span.end,
+                            "pattern binding '" + fpname + "' borrows from the match subject and cannot be mutable")
+                    }
+                    b_ty := if eff_mut_ref && !eff_move { ht.add_mut_ref(&mut wctx.ts.tb, fty) }
+                    else if eff_ref && !eff_move && !ht.builder_is_copy(&wctx.ts.tb, fty) { ht.add_ref(&mut wctx.ts.tb, fty) }
+                    else { fty }
+                    mut lid := -1
+                    if reuse_depth >= 0 {
+                        mut ri := fctx.locals_env.len - 1
+                        while ri >= 0 && fctx.locals_env[ri].depth >= reuse_depth {
+                            if fctx.locals_env[ri].name_sym == fp.name { lid = fctx.locals_env[ri].local_id; break }
+                            ri -= 1
+                        }
+                    }
+                    if lid < 0 {
+                        lid = hb.buf_add_local(&mut buf, fpname.clone(), b_ty, if eff_move { .MoveVal } else { .CopyVal }, fp.is_mut, false, fp.span.start, fp.span.end)
+                        bu.push_local_entry_sym(&world, &mut fctx, move fpname, fp.name, lid, b_ty, fp.is_mut, false, false, fctx.cur_scope_depth)
+                    }
+                    hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Bind, ty: b_ty, local_id: lid, tag: fidx, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: eff_move, span_start: fp.span.start, span_end: fp.span.end })
+                }
+                kids.push(sub_p)
+                fidxs.push(fidx)
+            }
+        }
+        n_fields := kids.len
+        for fi_k in 0..fidxs.len { kids.push(fidxs[fi_k]) }
+        plist := hb.buf_push_pat_list(&mut buf, &kids)
+        return hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Struct, ty: eff_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: plist, child_len: n_fields, is_move_bind: eff_move, span_start: sp_s, span_end: sp_e })
+    }
+    hb.buf_add_pat(&mut buf, hb.HirPat { kind: .Wild, ty: subj_ty, local_id: -1, tag: 0, int_val: 0, int_val_hi: 0, child_start: 0, child_len: 0, is_move_bind: false, span_start: sp_s, span_end: sp_e })
+}
+
+pub fn pat_is_irrefutable(buf: &hb.FnArenaBuf, pid: i32, depth: i32) -> bool {
+    if depth > 8 || pid < 0 || pid >= buf.pats.len { return true }
+    pk := buf.pats[pid].kind
+    if pk == .Wild || pk == .Bind { return true }
+    if pk == .Struct || pk == .Tuple {
+        cs := buf.pats[pid].child_start
+        cl := buf.pats[pid].child_len
+        for ci in 0..cl {
+            if !pat_is_irrefutable(&buf, buf.pat_list[cs + ci], depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn collect_flat_pats(buf: &hb.FnArenaBuf, pid: i32, out: &mut []i32, depth: i32) {
+    if depth > 8 || pid < 0 || pid >= buf.pats.len { return }
+    if buf.pats[pid].kind == .Or {
+        cs := buf.pats[pid].child_start
+        cl := buf.pats[pid].child_len
+        for ci in 0..cl { collect_flat_pats(&buf, buf.pat_list[cs + ci], &mut out, depth + 1) }
+    } else {
+        out.push(pid)
+    }
+}
+
+pub fn tuple_matrix_covers(
+    t: &ht.TypeTableBuilder,
+    buf: &hb.FnArenaBuf,
+    col_tys: &[]i32,
+    rows: &[]i32,
+    n_rows: i32,
+    depth: i32,
+) -> bool {
+    if n_rows <= 0 || depth > 12 { return false }
+    n_cols := col_tys.len
+    if n_cols == 0 { return true }
+    for r in 0..n_rows {
+        mut all_ir := true
+        base := r * n_cols
+        for c in 0..n_cols {
+            cell := rows[base + c]
+            if cell >= 0 && !pat_is_irrefutable(&buf, cell, 0) {
+                all_ir = false
+                break
+            }
+        }
+        if all_ir { return true }
+    }
+    if n_cols == 1 {
+        mut col0: []i32 = []
+        for r in 0..n_rows {
+            cell := rows[r]
+            if cell >= 0 { collect_flat_pats(&buf, cell, &mut col0, 0) }
+        }
+        return pats_cover_type(&t, &buf, &col0, col_tys[0], depth + 1)
+    }
+
+    // Choose a finite column (bool or closed Enum) that has at least one refutable cell.
+    mut split_col := -1
+    mut split_peeled := -1
+    mut split_is_enum := false
+    for c in 0..n_cols {
+        ct := hs.peel_ref_builder(&t, col_tys[c])
+        if ct < 0 || ct >= t.entries.len { continue }
+        is_bool_c := ct == ht.TY_BOOL
+        is_enum_c := t.entries[ct].kind == .Enum && !ht.builder_has_flag(&t, ct, ht.TF_OPEN_ENUM)
+        if !is_bool_c && !is_enum_c { continue }
+        mut has_ref := false
+        for r in 0..n_rows {
+            cell := rows[r * n_cols + c]
+            if cell >= 0 && !pat_is_irrefutable(&buf, cell, 0) { has_ref = true; break }
+        }
+        if has_ref {
+            split_col = c
+            split_peeled = ct
+            split_is_enum = is_enum_c
+            break
+        }
+    }
+
+    if split_col >= 0 && !split_is_enum {
+        // TY_BOOL split
+        mut sub_tys: []i32 = []
+        for c in 0..n_cols {
+            if c != split_col { sub_tys.push(col_tys[c]) }
+        }
+        for bv in 0..2 {
+            mut sub_rows: []i32 = []
+            mut sub_n := 0
+            for r in 0..n_rows {
+                base := r * n_cols
+                cell := rows[base + split_col]
+                mut alts: []i32 = []
+                if cell < 0 { alts.push(-1) } else { collect_flat_pats(&buf, cell, &mut alts, 0) }
+                mut matched := false
+                for ai in 0..alts.len {
+                    ap := alts[ai]
+                    if ap < 0 || pat_is_irrefutable(&buf, ap, 0) ||
+                        (buf.pats[ap].kind == .Lit && (if buf.pats[ap].int_val != 0 { 1 } else { 0 }) == bv) {
+                        matched = true
+                        break
+                    }
+                }
+                if matched {
+                    for c in 0..n_cols {
+                        if c != split_col { sub_rows.push(rows[base + c]) }
+                    }
+                    sub_n += 1
+                }
+            }
+            if !tuple_matrix_covers(&t, &buf, &sub_tys, &sub_rows, sub_n, depth + 1) { return false }
+        }
+        return true
+    }
+
+    if split_col >= 0 && split_is_enum {
+        vcnt := t.entries[split_peeled].count
+        for vi in 0..vcnt {
+            v_ent := t.entries[split_peeled].inner_a + vi
+            pcnt := t.variants[v_ent].payload_count
+            pstart := t.variants[v_ent].payload_start
+            mut sub_tys: []i32 = []
+            for c in 0..n_cols {
+                if c == split_col {
+                    for pi in 0..pcnt { sub_tys.push(t.fields[pstart + pi].ty) }
+                } else {
+                    sub_tys.push(col_tys[c])
+                }
+            }
+            mut sub_rows: []i32 = []
+            mut sub_n := 0
+            for r in 0..n_rows {
+                base := r * n_cols
+                cell := rows[base + split_col]
+                mut alts: []i32 = []
+                if cell < 0 { alts.push(-1) } else { collect_flat_pats(&buf, cell, &mut alts, 0) }
+                for ai in 0..alts.len {
+                    ap := alts[ai]
+                    if ap < 0 || pat_is_irrefutable(&buf, ap, 0) {
+                        for c in 0..n_cols {
+                            if c == split_col {
+                                for _ in 0..pcnt { sub_rows.push(-1) }
+                            } else {
+                                sub_rows.push(rows[base + c])
+                            }
+                        }
+                        sub_n += 1
+                        break
+                    } else if buf.pats[ap].kind == .Variant && buf.pats[ap].tag == vi {
+                        for c in 0..n_cols {
+                            if c == split_col {
+                                cs := buf.pats[ap].child_start
+                                cl := buf.pats[ap].child_len
+                                for pi in 0..pcnt {
+                                    sub_rows.push(if pi < cl { buf.pat_list[cs + pi] } else { -1 })
+                                }
+                            } else {
+                                sub_rows.push(rows[base + c])
+                            }
+                        }
+                        sub_n += 1
+                    }
+                }
+            }
+            if !tuple_matrix_covers(&t, &buf, &sub_tys, &sub_rows, sub_n, depth + 1) { return false }
+        }
+        return true
+    }
+
+    // No finite column with refutable cells: check if at most one column is refutable across all rows.
+    mut ref_col := -1
+    mut multi_ref := false
+    for c in 0..n_cols {
+        mut col_ref := false
+        for r in 0..n_rows {
+            cell := rows[r * n_cols + c]
+            if cell >= 0 && !pat_is_irrefutable(&buf, cell, 0) { col_ref = true; break }
+        }
+        if col_ref {
+            if ref_col < 0 { ref_col = c } else { multi_ref = true; break }
+        }
+    }
+    if ref_col < 0 { return true }
+    if multi_ref { return false }
+    mut sub_c: []i32 = []
+    for r in 0..n_rows {
+        cell := rows[r * n_cols + ref_col]
+        if cell >= 0 { collect_flat_pats(&buf, cell, &mut sub_c, 0) }
+    }
+    pats_cover_type(&t, &buf, &sub_c, col_tys[ref_col], depth + 1)
+}
+
+pub fn pats_cover_type(t: &ht.TypeTableBuilder, buf: &hb.FnArenaBuf, pats: &[]i32, ty_in: i32, depth: i32) -> bool {
+    mut ty := ty_in
+    mut pd := 0
+    while ty >= 0 && ty < t.entries.len && pd < 16 &&
+        (t.entries[ty].kind == .Ref || t.entries[ty].kind == .MutRef) {
+        ty = t.entries[ty].inner_a
+        pd += 1
+    }
+    if depth > 6 || ty < 0 || ty >= t.entries.len || ty == ht.TY_ERROR || ty == ht.TY_UNIT { return true }
+    tk := t.entries[ty].kind
+    if tk == .TypeParam { return true }
+    for i in 0..pats.len {
+        if pat_is_irrefutable(&buf, pats[i], 0) { return true }
+    }
+    if ty == ht.TY_BOOL {
+        mut has_f := false; mut has_t := false
+        for i in 0..pats.len {
+            p := pats[i]
+            if buf.pats[p].kind == .Lit {
+                if buf.pats[p].int_val == 0 { has_f = true } else { has_t = true }
+            }
+        }
+        return has_f && has_t
+    }
+    if ty == ht.TY_U8 || ty == ht.TY_I8 {
+        mut bits: []u64 = [u64(0), u64(0), u64(0), u64(0)]
+        is_i8 := ty == ht.TY_I8
+        for i in 0..pats.len {
+            p := pats[i]
+            pk := buf.pats[p].kind
+            if pk == .Lit {
+                v := buf.pats[p].int_val
+                idx := if is_i8 { v + 128 } else { v }
+                if idx >= 0 && idx < 256 {
+                    w := i32(idx.shr(6))
+                    b := i32(idx.bit_and(63))
+                    bits[w] = bits[w].bit_or(u64(1).shl(b))
+                }
+            } else if pk == .Range {
+                lo := buf.pats[p].int_val
+                hi := if buf.pats[p].tag != 0 { buf.pats[p].int_val_hi } else { buf.pats[p].int_val_hi - 1 }
+                mut idx_lo := if is_i8 { lo + 128 } else { lo }
+                mut idx_hi := if is_i8 { hi + 128 } else { hi }
+                if idx_lo < 0 { idx_lo = 0 }
+                if idx_hi > 255 { idx_hi = 255 }
+                mut k := idx_lo
+                while k <= idx_hi {
+                    w := i32(k.shr(6))
+                    b := i32(k.bit_and(63))
+                    bits[w] = bits[w].bit_or(u64(1).shl(b))
+                    k += 1
+                }
+            }
+        }
+        all_ones := u64(0).bit_not()
+        return bits[0] == all_ones && bits[1] == all_ones && bits[2] == all_ones && bits[3] == all_ones
+    }
+    if tk == .Enum {
+        if ht.builder_has_flag(&t, ty, ht.TF_OPEN_ENUM) { return false }
+        vcnt := t.entries[ty].count
+        for vi in 0..vcnt {
+            v_ent := t.entries[ty].inner_a + vi
+            pcnt := t.variants[v_ent].payload_count
+            pstart := t.variants[v_ent].payload_start
+            mut v_pats: []i32 = []
+            mut v_direct := false
+            for i in 0..pats.len {
+                p := pats[i]
+                if buf.pats[p].kind == .Variant && buf.pats[p].tag == vi {
+                    v_pats.push(p)
+                    mut all_ir := true
+                    cs := buf.pats[p].child_start
+                    cl := buf.pats[p].child_len
+                    for ci in 0..cl {
+                        if !pat_is_irrefutable(&buf, buf.pat_list[cs + ci], 0) { all_ir = false; break }
+                    }
+                    if all_ir { v_direct = true; break }
+                }
+            }
+            if v_direct { continue }
+            if v_pats.len == 0 { return false }
+            if pcnt == 1 {
+                pty := t.fields[pstart].ty
+                mut sub_pats: []i32 = []
+                for j in 0..v_pats.len {
+                    p := v_pats[j]
+                    if buf.pats[p].child_len >= 1 {
+                        collect_flat_pats(&buf, buf.pat_list[buf.pats[p].child_start], &mut sub_pats, 0)
+                    }
+                }
+                if !pats_cover_type(&t, &buf, &sub_pats, pty, depth + 1) { return false }
+            } else if pcnt >= 2 {
+                mut col_tys: []i32 = []
+                for pi in 0..pcnt { col_tys.push(t.fields[pstart + pi].ty) }
+                mut rows: []i32 = []
+                for j in 0..v_pats.len {
+                    p := v_pats[j]
+                    cs := buf.pats[p].child_start
+                    cl := buf.pats[p].child_len
+                    for pi in 0..pcnt {
+                        rows.push(if pi < cl { buf.pat_list[cs + pi] } else { -1 })
+                    }
+                }
+                if !tuple_matrix_covers(&t, &buf, &col_tys, &rows, v_pats.len, depth + 1) { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    if tk == .Tuple {
+        t_cnt := t.entries[ty].count
+        if t_cnt == 0 { return true }
+        mut col_tys: []i32 = []
+        for ci in 0..t_cnt { col_tys.push(ht.builder_field_type(&t, ty, ci)) }
+        mut rows: []i32 = []
+        mut n_rows := 0
+        for i in 0..pats.len {
+            p := pats[i]
+            if buf.pats[p].kind == .Tuple {
+                cs := buf.pats[p].child_start
+                cl := buf.pats[p].child_len
+                for ci in 0..t_cnt {
+                    rows.push(if ci < cl { buf.pat_list[cs + ci] } else { -1 })
+                }
+                n_rows += 1
+            }
+        }
+        return tuple_matrix_covers(&t, &buf, &col_tys, &rows, n_rows, depth + 1)
+    }
+    if tk == .Struct {
+        mut ref_field := -1
+        mut multi_ref := false
+        for i in 0..pats.len {
+            p := pats[i]
+            if buf.pats[p].kind != .Struct { continue }
+            cs := buf.pats[p].child_start
+            cl := buf.pats[p].child_len
+            for ci in 0..cl {
+                cp := buf.pat_list[cs + ci]
+                if !pat_is_irrefutable(&buf, cp, 0) {
+                    fidx := buf.pat_list[cs + cl + ci]
+                    if ref_field < 0 { ref_field = fidx }
+                    else if ref_field != fidx { multi_ref = true }
+                }
+            }
+        }
+        if ref_field < 0 { return true }
+        if multi_ref { return false }
+        fty := ht.builder_field_type(&t, ty, ref_field)
+        mut sub_f: []i32 = []
+        for i in 0..pats.len {
+            p := pats[i]
+            if buf.pats[p].kind != .Struct { continue }
+            cs := buf.pats[p].child_start
+            cl := buf.pats[p].child_len
+            mut found_f := false
+            for ci in 0..cl {
+                if buf.pat_list[cs + cl + ci] == ref_field {
+                    collect_flat_pats(&buf, buf.pat_list[cs + ci], &mut sub_f, 0)
+                    found_f = true
+                    break
+                }
+            }
+            if !found_f { return true }
+        }
+        return pats_cover_type(&t, &buf, &sub_f, fty, depth + 1)
+    }
+    false
+}
+
+pub fn emit_irrefutable_bind_sym(
+    world: &hr.ResolvedWorld,
+    wctx: &mut bu.WorkerCtx,
+    fctx: &mut bu.FnLowerCtx,
+    buf: &mut hb.FnArenaBuf,
+    bsym: i32,
+    base_e: i32,
+    bty: i32,
+    is_bm: bool,
+    is_move_rhs: bool,
+    is_for_mode: bool,
+    is_move_for: bool,
+    drop_ignored: bool,
+    sp_s: i32,
+    sp_e: i32,
+    out: &mut []i32,
+    drop_stmts: &mut []i32,
+) {
+    in_u := fctx.cur_in_unsafe
+    bname := world.interner.get_str(bsym)
+    if bname == "_" {
+        if !is_for_mode && drop_ignored && bty >= 0 && !ht.builder_is_copy(&wctx.ts.tb, bty) {
+            mv_fe := hb.buf_add_expr(&mut buf, hb.make_expr(.Move, bty, base_e, 0, 0, 0, 0, 0, "", in_u, sp_s, sp_e))
+            dlid := hb.buf_add_local(&mut buf, "_pat_drop", bty, .MoveVal, false, false, sp_s, sp_e)
+            drop_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, dlid, mv_fe, -1, 0, 0, in_u, sp_s, sp_e)))
+        }
+        return
+    }
+    if is_for_mode {
+        mut fe := base_e
+        mut fbind_ty := bty
+        if !is_move_for && bty == ht.TY_STRING {
+            rs_ty := ht.add_ref(&mut wctx.ts.tb, ht.TY_STRING)
+            re := hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, rs_ty, fe, 0, 0, 0, 0, 0, "", in_u, sp_s, sp_e))
+            calist := hb.buf_push_expr_list(&mut buf, &[re])
+            fe = hb.buf_add_expr(&mut buf, hb.make_expr(.Call, ht.TY_STRING, hb.INTRINSIC_CLONE, -1, 3, calist, 1, 0, "", in_u, sp_s, sp_e))
+        } else if !is_move_for && !ht.builder_is_copy(&wctx.ts.tb, bty) {
+            fbind_ty = ht.add_ref(&mut wctx.ts.tb, bty)
+            fe = hb.buf_add_expr(&mut buf, hb.make_expr(.Ref, fbind_ty, fe, 0, 0, 0, 0, 0, "", in_u, sp_s, sp_e))
+        }
+        lid := hb.buf_add_local(&mut buf, bname.clone(), fbind_ty, if is_move_for { .MoveVal } else { .CopyVal }, is_bm, false, sp_s, sp_e)
+        if is_move_for { fctx.for_move_locals.push(lid) }
+        bu.push_local_entry_sym(&world, &mut fctx, move bname, bsym, lid, fbind_ty, is_bm, false, false, fctx.cur_scope_depth)
+        out.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, lid, fe, -1, 0, 0, in_u, sp_s, sp_e)))
+        return
+    }
+    mv_or_fe := if is_move_rhs {
+        hb.buf_add_expr(&mut buf, hb.make_expr(.Move, bty, base_e, 0, 0, 0, 0, 0, "", in_u, sp_s, sp_e))
+    } else { base_e }
+    lid := hb.buf_add_local(&mut buf, bname.clone(), bty, .MoveVal, is_bm, false, sp_s, sp_e)
+    bu.push_local_entry_sym(&world, &mut fctx, move bname, bsym, lid, bty, is_bm, false, false, fctx.cur_scope_depth)
+    out.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, lid, mv_or_fe, -1, 0, 0, in_u, sp_s, sp_e)))
+}
+
+pub fn emit_irrefutable_pat_binds(
+    ws: &modules.ParsedWorkspace,
+    world: &hr.ResolvedWorld,
+    wctx: &mut bu.WorkerCtx,
+    fctx: &mut bu.FnLowerCtx,
+    buf: &mut hb.FnArenaBuf,
+    pat_id: i32,
+    base_e_in: i32,
+    bty_in: i32,
+    is_mut_outer: bool,
+    is_move_rhs_in: bool,
+    is_for_mode: bool,
+    is_move_for_in: bool,
+    drop_ignored: bool,
+    sp_s: i32,
+    sp_e: i32,
+    out: &mut []i32,
+    drop_stmts: &mut []i32,
+) {
+    if pat_id < 0 { return }
+    m := if fctx.cur_mod < world.n_ws_mods { hr.mod_ast_ws(&ws, fctx.cur_mod) } else { hr.mod_ast_ex(&world, fctx.cur_mod) }
+    if pat_id >= m.pats.len { return }
+    in_u := fctx.cur_in_unsafe
+    pat := &m.pats[pat_id]
+    if pat.kind == .Wildcard || pat.kind == .Rest {
+        if !is_for_mode && drop_ignored && bty_in >= 0 && !ht.builder_is_copy(&wctx.ts.tb, bty_in) {
+            mv_fe := hb.buf_add_expr(&mut buf, hb.make_expr(.Move, bty_in, base_e_in, 0, 0, 0, 0, 0, "", in_u, pat.span.start, pat.span.end))
+            dlid := hb.buf_add_local(&mut buf, "_pat_drop", bty_in, .MoveVal, false, false, pat.span.start, pat.span.end)
+            drop_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, dlid, mv_fe, -1, 0, 0, in_u, pat.span.start, pat.span.end)))
+        }
+        return
+    }
+    if pat.kind == .Binding {
+        emit_irrefutable_bind_sym(&world, &mut wctx, &mut fctx, &mut buf, pat.name, base_e_in, bty_in,
+            is_mut_outer || pat.is_mut, is_move_rhs_in, is_for_mode, is_move_for_in, drop_ignored,
+            pat.span.start, pat.span.end, &mut out, &mut drop_stmts)
+        return
+    }
+
+    mut base_e := base_e_in
+    mut bty := bty_in
+    mut is_move_rhs := is_move_rhs_in
+    mut is_move_for := is_move_for_in
+    mut pd := 0
+    while bty >= 0 && bty < wctx.ts.tb.entries.len && pd < 16 &&
+        (wctx.ts.tb.entries[bty].kind == .Ref || wctx.ts.tb.entries[bty].kind == .MutRef) {
+        bty = wctx.ts.tb.entries[bty].inner_a
+        base_e = hb.buf_add_expr(&mut buf, hb.make_expr(.Deref, bty, base_e, 0, 0, 0, 0, 0, "", in_u, sp_s, sp_e))
+        is_move_rhs = false
+        is_move_for = false
+        pd += 1
+    }
+
+    if pat.kind == .Struct {
+        ht.compute_layouts(&mut wctx.ts.tb)
+        mut has_rest_p := false
+        mut seen_fields: []string = []
+        for ci in 0..pat.child_count {
+            fp := &m.field_pats[pat.first_child + ci]
+            if fp.is_rest { has_rest_p = true; continue }
+            fpname := world.interner.get_str(fp.name)
+            for sfi in 0..seen_fields.len {
+                if seen_fields[sfi] == fpname {
+                    bu.emit_err(&mut wctx, fctx.cur_mod, .E2001, fp.span.start, fp.span.end,
+                        "duplicate field '" + fpname + "' in struct pattern")
+                    break
+                }
+            }
+            seen_fields.push(fpname.clone())
+            fidx := hr.find_field_idx(&wctx.ts.tb, bty, fpname.as_str())
+            if fidx >= 0 {
+                fty := ht.builder_field_type(&wctx.ts.tb, bty, fidx)
+                fe := hb.buf_add_expr(&mut buf, hb.make_expr(.Field, fty, base_e, fidx, 0, 0, 0, 0, move fpname, in_u, fp.span.start, fp.span.end))
+                if fp.pat >= 0 {
+                    emit_irrefutable_pat_binds(&ws, &world, &mut wctx, &mut fctx, &mut buf, fp.pat, fe, fty,
+                        is_mut_outer || fp.is_mut, is_move_rhs, is_for_mode, is_move_for, false,
+                        fp.span.start, fp.span.end, &mut out, &mut drop_stmts)
+                } else {
+                    emit_irrefutable_bind_sym(&world, &mut wctx, &mut fctx, &mut buf, fp.name, fe, fty,
+                        is_mut_outer || fp.is_mut, is_move_rhs, is_for_mode, is_move_for, false,
+                        fp.span.start, fp.span.end, &mut out, &mut drop_stmts)
+                }
+            }
+        }
+        if !has_rest_p && bty >= 0 && bty < wctx.ts.tb.entries.len &&
+            wctx.ts.tb.entries[bty].kind == .Struct &&
+            seen_fields.len < wctx.ts.tb.entries[bty].count {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "struct pattern must name every field or end with '..'")
+        }
+        return
+    }
+
+    if pat.kind == .Tuple {
+        is_tup := bty >= 0 && bty < wctx.ts.tb.entries.len && wctx.ts.tb.entries[bty].kind == .Tuple
+        t_total := if is_tup { wctx.ts.tb.entries[bty].count } else { pat.child_count }
+        mut rest_cnt := 0
+        for ci in 0..pat.child_count {
+            cid := m.id_lists[pat.first_child + ci]
+            if cid >= 0 && cid < m.pats.len && m.pats[cid].kind == .Rest { rest_cnt += 1 }
+        }
+        if rest_cnt > 1 {
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e,
+                "only one '..' wildcard is allowed in a tuple pattern")
+        } else if !is_tup || (rest_cnt == 0 && pat.child_count != t_total) || (rest_cnt == 1 && pat.child_count - 1 > t_total) {
+            msg := if is_for_mode {
+                "for tuple pattern expects a " + pat.child_count.str() + "-element tuple"
+            } else {
+                "tuple binding must name or discard each component"
+            }
+            bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, sp_s, sp_e, msg)
+        }
+        ht.compute_layouts(&mut wctx.ts.tb)
+        mut elem_idx := 0
+        for ci in 0..pat.child_count {
+            cid := m.id_lists[pat.first_child + ci]
+            cp := &m.pats[cid]
+            if cp.kind == .Rest {
+                skip_n := if t_total > (pat.child_count - 1) { t_total - (pat.child_count - 1) } else { 0 }
+                for si in 0..skip_n {
+                    fty := ht.builder_field_type(&wctx.ts.tb, bty, elem_idx + si)
+                    if !is_for_mode && fty >= 0 && !ht.builder_is_copy(&wctx.ts.tb, fty) {
+                        fe := hb.buf_add_expr(&mut buf, hb.make_expr(.Field, fty, base_e, elem_idx + si, 0, 0, 0, 0, (elem_idx + si).str(), in_u, cp.span.start, cp.span.end))
+                        mv_fe := hb.buf_add_expr(&mut buf, hb.make_expr(.Move, fty, fe, 0, 0, 0, 0, 0, "", in_u, cp.span.start, cp.span.end))
+                        dlid := hb.buf_add_local(&mut buf, "_pat_drop", fty, .MoveVal, false, false, cp.span.start, cp.span.end)
+                        drop_stmts.push(hb.buf_add_stmt(&mut buf, hb.make_stmt(.Let, dlid, mv_fe, -1, 0, 0, in_u, cp.span.start, cp.span.end)))
+                    }
+                }
+                elem_idx += skip_n
+                continue
+            }
+            fty := ht.builder_field_type(&wctx.ts.tb, bty, elem_idx)
+            if fty >= 0 {
+                fe := hb.buf_add_expr(&mut buf, hb.make_expr(.Field, fty, base_e, elem_idx, 0, 0, 0, 0, elem_idx.str(), in_u, cp.span.start, cp.span.end))
+                emit_irrefutable_pat_binds(&ws, &world, &mut wctx, &mut fctx, &mut buf, cid, fe, fty,
+                    is_mut_outer, is_move_rhs, is_for_mode, is_move_for, true,
+                    cp.span.start, cp.span.end, &mut out, &mut drop_stmts)
+            }
+            elem_idx += 1
+        }
+        return
+    }
+    bu.emit_err(&mut wctx, fctx.cur_mod, .E3001, pat.span.start, pat.span.end,
+        "refutable pattern is not allowed in binding")
+}

@@ -165,9 +165,13 @@ full type and borrow checking across the entire source tree.
 
 On macOS, Linux, and Windows, isolated tasks run across multiple OS threads with
 `Sendable` + `Sync`, per-thread arenas, and lock-free `SyncSlab`-backed
-synchronization primitives using a persistent worker thread pool on both ARM64
-and x86-64 (Linux `pthread` + Win64 `SRWLOCK`/`CONDITION_VARIABLE`; native
-Windows runtime verification is tracked in [Next steps](next-steps.md)).
+synchronization primitives (`std.sync` typed inline buffers with a 7-class
+`SyncSlab` up to 4 KiB, plus lint `W1009` warning on redundant `Arc<T>` around
+already-shared primitives like `Mutex`, `RwLock`, `Atomic*`, `Channel`,
+`Condvar`, `Barrier`, `Once`, `Semaphore`, and `WaitGroup`) using a persistent
+worker thread pool on both ARM64 and x86-64 (Linux `pthread` + Win64
+`SRWLOCK`/`CONDITION_VARIABLE`; native Windows runtime verification is tracked
+in [Next steps](next-steps.md)).
 [Tasks and ownership](tasks.md)
 
 ## Unidirectional compiler pipeline (from source to machine code)
@@ -175,10 +179,10 @@ Windows runtime verification is tracked in [Next steps](next-steps.md)).
 ```text
 Source code (.ddr)
   → Lexer + lossless AST           (selfhost/frontend/lexer.ddr, parser.ddr, ast.ddr, sources.ddr)
-  → Typed HIR + monomorphization   (selfhost/hir/hir_types, hir_body, hir_resolve, hir_expr, hir_builtins, hir_subst, hir_lower, hir_mono)
+  → Typed HIR + monomorphization   (selfhost/hir/hir_types, hir_body, hir_resolve, hir_pat, hir_expr_helpers, hir_expr, hir_builtins, hir_subst, hir_lower, hir_mono)
   → High-level CFG MIR + borrowck  (selfhost/mir2/mir_body, mir_build, mir_verify, mir_init, mir_borrowck, mir_escape, mir_drop_elab, mir_check)
-  → Target-indep. typed SSA MIR    (selfhost/ssa/ssa_ir, ssa_lower, ssa_expand, ssa_verify, ssa_opt, ssa_runtime, ssa_fuzz_cov)
-  → Native LIR/ISel + regalloc     (selfhost/backend/regalloc, loop_vec, div_magic, arm64_isel/neon, x86_isel/sse, wasm_isel, xtensa_isel)
+  → Target-indep. typed SSA MIR    (selfhost/ssa/ssa_ir, ssa_lower, ssa_expand, ssa_verify, ssa_opt_{mem2reg,inline_gvn,bce_dce,loops}, ssa_opt, ssa_runtime, ssa_fuzz_cov)
+  → Native LIR/ISel + regalloc     (selfhost/backend/regalloc, loop_vec, div_magic, arm64_{abi,runtime,intrinsics,isel,neon}, x86_{abi,runtime,intrinsics,isel,sse}, wasm_isel, xtensa_isel)
   → Stateless encoders             (selfhost/backend/arm64_enc, x86_enc, wasm_bytes, xtensa_enc)
   → Driver, inspect & ObjectModule (selfhost/backend/ssa_driver, ssa_fragments, object_module, imports, link_inspect)
   → Binary formats & debug info    (selfhost/backend/macho, elf, pe, archive, esp_image, dwarf)
@@ -189,11 +193,11 @@ Source code (.ddr)
 | Directory | Responsibilities and included modules |
 | --- | --- |
 | `selfhost/frontend/` | Lexer, lossless parser, AST, unified source store, diagnostics, error-code explanations, derives, and scalar helpers (`ast`, `derive`, `diagnostics`, `explain`, `lexer`, `parser`, `scalar_rules`, `sources`). [Diagnostics guidelines](diagnostics.md) |
-| `selfhost/hir/` | Unidirectional type checking, name/trait resolution, expression/builtin lowering, type substitution, monomorphization, and sealed `TypeTable` (`hir_types`, `hir_body`, `hir_resolve`, `hir_expr`, `hir_builtins`, `hir_subst`, `hir_lower`, `hir_mono`). |
+| `selfhost/hir/` | Unidirectional type checking, name/trait resolution, pattern/exhaustiveness lowering, expression/builtin lowering, type substitution, monomorphization, and sealed `TypeTable` (`hir_types`, `hir_body`, `hir_resolve`, `hir_pat`, `hir_expr_helpers`, `hir_expr`, `hir_builtins`, `hir_subst`, `hir_lower`, `hir_mono`). |
 | `selfhost/mir2/` | High-level CFG MIR, verification, definite initialization, Polonius-like CFG borrow checking, raw-pointer escape checking, and drop elaboration (`mir_body`, `mir_build`, `mir_verify`, `mir_init`, `mir_borrowck`, `mir_escape`, `mir_drop_elab`, `mir_check`). |
-| `selfhost/ssa/` | Target-independent typed SSA MIR, lowering from post-drop MIR2, intrinsic expansion, semantic verifier, unified SSA optimizer, edge-coverage instrumentation, and synthesized runtime/task/`TYPE_DESC_TABLE` (`ssa_ir`, `ssa_lower`, `ssa_expand`, `ssa_verify`, `ssa_opt`, `ssa_runtime`, `ssa_fuzz_cov`). |
-| `selfhost/backend/` | Shared linear-scan register allocator, counted-loop auto-vectorization, and constant-division math (`regalloc`, `loop_vec`, `div_magic`), native instruction selectors (`arm64_isel`, `arm64_neon`, `x86_isel`, `x86_sse`, `wasm_isel`, `xtensa_isel`), stateless encoders (`arm64_enc`, `x86_enc`, `wasm_bytes`, `xtensa_enc`), SSA driver, SHA-256 fragment cache, and O(1) native shared-library inspector (`ssa_driver`, `ssa_fragments`, `object_module`, `imports`, `link_inspect`), and binary/archive/debug emitters (`macho`, `elf`, `pe`, `archive`, `esp_image`, `dwarf`). |
-| `selfhost/driver/` | CLI, build driver, module loader, manifest, Git/package dependencies, package capability/native-lib grants, registry client/store/tar/SemVer, local native-library resolution/verification/staging, build receipts, incremental cache I/O, test runner, formatter (`fmt`), language server (`lsp`), app bundling, external subcommand dispatch, bundled agent skill, and self-upgrade (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `extensions`, `fmt`, `git_dependencies`, `lsp`, `lsp_positions`, `manifest`, `modules`, `native_link`, `paths`, `pkg_grants`, `process`, `project_tools`, `receipts`, `registry`, `registry_cli`, `semver`, `shim`, `skill`, `stderr`, `store_server`, `tar`, `timings`, `upgrade`). |
+| `selfhost/ssa/` | Target-independent typed SSA MIR, lowering from post-drop MIR2, intrinsic expansion, semantic verifier, modularized SSA optimizer (`ssa_opt_mem2reg`, `ssa_opt_inline_gvn`, `ssa_opt_bce_dce`, `ssa_opt_loops`, `ssa_opt`), edge-coverage instrumentation, and unified type-specialized runtime/task helpers (`ssa_ir`, `ssa_lower`, `ssa_expand`, `ssa_verify`, `ssa_opt*`, `ssa_runtime`, `ssa_fuzz_cov` — with legacy `synthesize_runtime`/`TYPE_DESC_TABLE` removed). |
+| `selfhost/backend/` | Shared linear-scan register allocator, counted-loop auto-vectorization, and constant-division math (`regalloc`, `loop_vec`, `div_magic`), modularized native instruction selectors (`arm64_abi`, `arm64_runtime`, `arm64_intrinsics`, `arm64_isel`, `arm64_neon`, `x86_abi`, `x86_runtime`, `x86_intrinsics`, `x86_isel`, `x86_sse`, `wasm_isel`, `xtensa_isel`), stateless encoders (`arm64_enc`, `x86_enc`, `wasm_bytes`, `xtensa_enc`), SSA driver, SHA-256 fragment cache, and O(1) native shared-library inspector (`ssa_driver`, `ssa_fragments`, `object_module`, `imports`, `link_inspect`), and binary/archive/debug emitters (`macho`, `elf`, `pe`, `archive`, `esp_image`, `dwarf`). |
+| `selfhost/driver/` | CLI, build driver, centralized OS extern bindings (`os_extern`), module loader, manifest, Git/package dependencies, package capability/native-lib grants, registry client/store/tar/SemVer, local native-library resolution/verification/staging, build receipts, incremental cache I/O, test runner, formatter (`fmt`), language server (`lsp`), app bundling, external subcommand dispatch, bundled agent skill, and self-upgrade (`agent`, `budget`, `build_receipt`, `bundle`, `bundle_fs`, `cache_io`, `cli`, `compiler_profile`, `dependencies`, `driver`, `extensions`, `fmt`, `git_dependencies`, `lsp`, `lsp_positions`, `manifest`, `modules`, `native_link`, `os_extern`, `paths`, `pkg_grants`, `process`, `project_tools`, `receipts`, `registry`, `registry_cli`, `semver`, `shim`, `skill`, `stderr`, `store_server`, `tar`, `timings`, `upgrade`). |
 | `selfhost/tasks/` | Parallel module lexing and parallel Mach-O page hashing/signing (`lex_modules`, `sign_macho`). |
 
 1. **Module loading and AST**: [The module loader](../selfhost/driver/modules.ddr)
@@ -201,9 +205,10 @@ Source code (.ddr)
    AST for `build`, `check`, `fmt`, and `lsp`.
 2. **Typed HIR and sealed `TypeTable` ([`selfhost/hir/`](../selfhost/hir/hir_types.ddr))**:
    declarations, trait contracts (`Sendable`, `Sync`, `Iterator`),
-   `ParamMode::BorrowOrCopy`, and closures as typed capture structs are lowered
-   and monomorphized in HIR before a single sealed `TypeTable` is frozen for
-   parallel workers (without a `declared`/`body` split or token rewriting).
+   `ParamMode::BorrowOrCopy`, pattern exhaustiveness ([`hir_pat.ddr`](../selfhost/hir/hir_pat.ddr)),
+   and closures as typed capture structs are lowered and monomorphized in HIR
+   before a single sealed `TypeTable` is frozen for parallel workers (without a
+   `declared`/`body` split or token rewriting).
    [Generics design](generics-design.md)
 3. **Verified high-level MIR ([`selfhost/mir2/`](../selfhost/mir2/mir_verify.ddr))**:
    each function goes through `mir_verify`, `mir_init`, `mir_borrowck`,
@@ -214,16 +219,19 @@ Source code (.ddr)
 4. **Target-independent SSA MIR and unified optimizer ([`selfhost/ssa/`](../selfhost/ssa/ssa_opt.ddr))**:
    after drop elaboration, each function is lowered to target-independent typed
    SSA MIR with explicit `StackSlot(size, align)` (no baked-in ARM64 registers
-   or flags). The optimizer runs Mem2Reg/SROA, unified SSA MIR inlining (across
-   structs, methods, generics, `Option`/`Result`, and views), dominator-based
-   GVN/constant folding, bounds-check elimination, and DCE.
+   or flags). The modular optimizer runs Mem2Reg/SROA ([`ssa_opt_mem2reg.ddr`](../selfhost/ssa/ssa_opt_mem2reg.ddr)),
+   unified SSA MIR inlining and dominator-based GVN/constant folding ([`ssa_opt_inline_gvn.ddr`](../selfhost/ssa/ssa_opt_inline_gvn.ddr)),
+   bounds-check elimination and CFG/DCE cleanup ([`ssa_opt_bce_dce.ddr`](../selfhost/ssa/ssa_opt_bce_dce.ddr)),
+   and loop optimizations (LICM, unrolling, SROA, LSR, ILP reassociation in
+   [`ssa_opt_loops.ddr`](../selfhost/ssa/ssa_opt_loops.ddr)).
    [`ssa_verify.ddr`](../selfhost/ssa/ssa_verify.ddr) verifies SSA invariants
    when `--verify-ssa` is passed (or in unit tests), while regular CLI builds
    skip that extra checking pass.
    [Code generation](optimization.md#unified-whole-function-pipeline)
 5. **Native target ISel, `ObjectModule`, library inspection, and linking**:
-   [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr),
-   [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr),
+   [`arm64_isel.ddr`](../selfhost/backend/arm64_isel.ddr) (with `arm64_abi`,
+   `arm64_runtime`, `arm64_intrinsics`), [`x86_isel.ddr`](../selfhost/backend/x86_isel.ddr)
+   (with `x86_abi`, `x86_runtime`, `x86_intrinsics`),
    [`wasm_isel.ddr`](../selfhost/backend/wasm_isel.ddr), and
    [`xtensa_isel.ddr`](../selfhost/backend/xtensa_isel.ddr) lower SSA MIR
    directly to each target's own ABI and registers/Wasm locals via the stateless
@@ -255,17 +263,21 @@ debug info, Apple ad-hoc signing, and build driver
 All native targets support executable builds as well as C-ABI static libraries
 (`--staticlib`) and shared libraries (`--dylib`) exporting `@export` functions.
 A regular Dunder build never invokes LLVM, GCC, an external assembler, linker,
-or signer. Plain Linux images use direct system calls without libc. A program
-with reachable `extern` declarations (`@link(...) extern "<abi>" { ... }`)
-produces a dynamic ELF with the libraries and symbols specified by the
-declarations. On Wasm, those declarations become typed value imports (or WASI
-imports under `wasm32-wasi`).
+or signer. Plain Linux images use direct system calls without libc (even when
+using `std.sys`, `std.fs`, `std.net`, `std.sync`, `std.vm`, and `std.time`, all
+of which route through `sys.linux_syscall` in pure Dunder); on Windows, the
+standard library binds exclusively to Win32 and unified `ucrtbase.dll`
+(`@link(windows = "c")`, with no `msvcrt` dependency). A program with reachable
+`extern` declarations (`@link(...) extern "<abi>" { ... }`) produces a dynamic
+ELF with the libraries and symbols specified by the declarations. On Wasm, those
+declarations become typed value imports (or WASI imports under `wasm32-wasi`).
 
 The compiler embeds the standard modules listed in
 [stdlib/modules.txt](../stdlib/modules.txt). When the self-hosted compiler's
 embedded source text is regenerated, [selfhost/embed.ddr](../selfhost/embed.ddr)
-reads the same list. Regular file imports are resolved on disk relative to the
-importing file.
+reads the same list and strips `@test` and `@cfg(test)` items so bundled stdlib
+modules carry zero test code into user compilations. Regular file imports are
+resolved on disk relative to the importing file.
 
 The machine layer owns instruction encoding, shared linear-scan register
 allocation ([`regalloc.ddr`](../selfhost/backend/regalloc.ddr)), counted-loop
@@ -273,9 +285,11 @@ auto-vectorization ([`loop_vec.ddr`](../selfhost/backend/loop_vec.ddr)), and
 branch range. The platform layer adapts entry points, system calls, metadata
 layout, and binary formats. The five ARM64 targets share the encoder
 [`arm64_enc`](../selfhost/backend/arm64_enc.ddr),
-[`arm64_isel`](../selfhost/backend/arm64_isel.ddr), and
+[`arm64_isel`](../selfhost/backend/arm64_isel.ddr) (with `arm64_abi`,
+`arm64_runtime`, and `arm64_intrinsics`), and
 [`arm64_neon`](../selfhost/backend/arm64_neon.ddr); x86-64/Linux and
-x86-64/Windows use [`x86_isel`](../selfhost/backend/x86_isel.ddr),
+x86-64/Windows use [`x86_isel`](../selfhost/backend/x86_isel.ddr) (with
+`x86_abi`, `x86_runtime`, and `x86_intrinsics`),
 [`x86_sse`](../selfhost/backend/x86_sse.ddr), and
 [`x86_enc`](../selfhost/backend/x86_enc.ddr) with native System V and Win64
 ABIs respectively (without an emulated ARM64 register bank); the Wasm targets

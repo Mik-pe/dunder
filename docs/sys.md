@@ -28,10 +28,19 @@ fn main() -> i32 {
 
 The library is embedded in the compiler. A project needs no local `sys.ddr`,
 installed standard library directory, or network access. The compiled program
-needs neither the compiler nor the library's source files at runtime. The API is
-defined in [stdlib/sys.ddr](../stdlib/sys.ddr); the small OS boundary is
-implemented in the
-[SSA runtime and native ISel stubs](../selfhost/ssa/ssa_runtime.ddr).
+needs neither the compiler nor the library's source files at runtime. The public
+API and OS implementations (file I/O, networking, metadata, `pid`, `now_ms`,
+`write_stderr`, and byte/UTF-8 helpers) are written in pure Dunder in
+[stdlib/sys.ddr](../stdlib/sys.ddr) on top of `sys.linux_syscall` (Linux and
+Android — keeping Linux binaries 100% static without libc), centralized
+target-scoped POSIX bindings in [stdlib/sys/posix.ddr](../stdlib/sys/posix.ddr)
+(Darwin), Win32 + unified `ucrtbase.dll` (`@link(windows = "c")`, zero
+`msvcrt.dll`) helpers in `stdlib/sys/win*.ddr` (Windows), and WASI
+`wasi_snapshot_preview1` (`wasm32-wasi`). Only the minimal startup and hardware
+primitives (`__sys_{exit,alloc,arg_count,arg,envp,linux_syscall,decode_u8_range,
+memory_*,atomic_*,pool_*,bytes_extend,copy_valid_utf8,icache_invalidate,
+fp_*_control,fuzz_cov_*}`) live in the
+[native ISel intrinsic emitters](../selfhost/backend/arm64_intrinsics.ddr).
 
 ## Functions and results
 
@@ -192,11 +201,11 @@ bytes (non-null) up to roughly `2 GiB` (`2,147,483,632` bytes) before the
 Relative paths are resolved from the program's working directory, not the
 source file's directory. Absolute paths also work. Paths must be valid UTF-8;
 filenames with other byte sequences cannot be expressed in this initial API
-version. Embedded NUL is rejected before the OS call so a path is never silently
-truncated (writing returns error `22`; `read_all` on ARM64 currently returns
-`63`). On ARM64, at most 4095 UTF-8 bytes fit in a path (error `63`), whereas
-x86-64/Linux delegates `ENAMETOOLONG` directly to the kernel; the OS also
-validates path components.
+version. Embedded NUL is rejected before the OS call in pure Dunder
+(`encode_c_path` returns error `22` uniformly across POSIX targets) so a path is
+never silently truncated. Paths under 4096 UTF-8 bytes are NUL-terminated on
+the stack with zero heap allocation, and longer paths fall back to a heap buffer
+and delegate `ENAMETOOLONG` (`63`) and component validation to the kernel.
 
 `read_text`, `write_text`, and `append_text` operate on regular files.
 Directories, devices, and FIFOs are not used as text streams. Opening is
