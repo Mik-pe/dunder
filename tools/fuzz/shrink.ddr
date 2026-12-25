@@ -1,10 +1,15 @@
 capability filesystem, process
 
-// Built-in ddmin shrinker (line deletion -> balanced block removal -> byte/chunk ddmin)
-// reusing the persistent process-isolated worker oracle.
+// Built-in ddmin shrinker:
+//   Phase 0: top-level item removal (fn/struct/enum/impl/trait/const/import + attached @attrs)
+//   Phase 1: line ddmin
+//   Phase 2: string/comment-aware balanced `{...}`, `(...)`, `[...]` deletion & hollowing
+//   Phase 3: byte/chunk ddmin
+// Reuses the persistent process-isolated worker oracle with normalized signature matching.
 
 import std.bytes as bytes
 import std.bytes.utf8 as utf8
+import std.text as text
 import .worker as worker
 
 pub struct ShrinkResult {
@@ -15,12 +20,78 @@ pub struct ShrinkResult {
     final_exec: worker.ExecResult,
 }
 
+fn find_substr(s: string, pat: string) -> i32 {
+    if pat.len == 0 || s.len < pat.len { return -1 }
+    lim := s.len - pat.len + 1
+    for i in 0..lim {
+        mut ok := true
+        for j in 0..pat.len {
+            if s[i + j] != pat[j] { ok = false; break }
+        }
+        if ok { return i }
+    }
+    -1
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+// Replace `:123:45` line:column patterns with `:#:#` so deleting lines above a trap/error
+// doesn't break shrink signature matching.
+fn strip_line_col_numbers(s: string) -> string {
+    mut out: []u8 = []
+    out.reserve(s.len)
+    mut i := 0
+    while i < s.len {
+        if s[i] == b':' && i + 1 < s.len && is_digit(s[i + 1]) {
+            mut j := i + 1
+            while j < s.len && is_digit(s[j]) { j += 1 }
+            if j < s.len && s[j] == b':' && j + 1 < s.len && is_digit(s[j + 1]) {
+                mut k := j + 1
+                while k < s.len && is_digit(s[k]) { k += 1 }
+                out.push(b':'); out.push(b'#'); out.push(b':'); out.push(b'#')
+                i = k
+                continue
+            }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+pub fn normalize_sig_for_shrink(sig: string) -> string {
+    // Normalize dynamic exit-code pairs (`diff:exit-mismatch:41:19` -> `diff:exit-mismatch`)
+    em := find_substr(sig.clone(), ":exit-mismatch:")
+    if em >= 0 {
+        return sig[0..(em + 14)]
+    }
+    // Normalize leak count suffixes (`leak:heap-leak:opt:5` -> `leak:heap-leak:opt`)
+    hl := find_substr(sig.clone(), ":heap-leak:")
+    if hl >= 0 {
+        mut end := hl + 11
+        while end < sig.len && sig[end] != b':' { end += 1 }
+        return sig[0..end]
+    }
+    // Normalize dynamic line:col numbers in trap/ICE diagnostics
+    if text.contains(sig.clone(), ":trap:") || text.contains(sig.clone(), ":crash-exit:") ||
+        text.contains(sig.clone(), ":ice") {
+        return strip_line_col_numbers(sig)
+    }
+    sig.clone()
+}
+
 fn matches_target_failure(orig: &worker.ExecResult, cand: &worker.ExecResult) -> bool {
     if cand.status == .Ok || cand.status == .WorkerError { return false }
     if orig.status != cand.status { return false }
     if orig.status == .Trap && orig.exit_code != cand.exit_code { return false }
     if orig.status == .Signal && orig.signal != cand.signal { return false }
-    if orig.signature != "" && cand.signature != "" && orig.signature != cand.signature { return false }
+    if orig.signature != "" && cand.signature != "" {
+        o_norm := normalize_sig_for_shrink(orig.signature.clone())
+        c_norm := normalize_sig_for_shrink(cand.signature.clone())
+        if o_norm != c_norm { return false }
+    }
     true
 }
 
@@ -75,6 +146,115 @@ fn slice_only(data: &[]u8, start: i32, end: i32) -> []u8 {
         bytes.extend_range(&mut out, &data, start, end)
     }
     out
+}
+
+fn line_brace_delta(line: &[]u8) -> i32 {
+    mut delta := 0
+    mut i := 0
+    mut in_dq := false
+    mut in_sq := false
+    while i < line.len {
+        b := line[i]
+        if in_dq {
+            if b == b'\\' && i + 1 < line.len { i += 2; continue }
+            if b == b'"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if in_sq {
+            if b == b'\\' && i + 1 < line.len { i += 2; continue }
+            if b == b'\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if b == b'/' && i + 1 < line.len && line[i + 1] == b'/' { break }
+        if b == b'"' { in_dq = true; i += 1; continue }
+        if b == b'\'' { in_sq = true; i += 1; continue }
+        if b == b'{' { delta += 1 }
+        else if b == b'}' { delta -= 1 }
+        i += 1
+    }
+    delta
+}
+
+fn line_starts_attr(line: &[]u8) -> bool {
+    mut i := 0
+    while i < line.len && (line[i] == b' ' || line[i] == b'\t') { i += 1 }
+    i < line.len && line[i] == b'@'
+}
+
+fn line_is_blank(line: &[]u8) -> bool {
+    for i in 0..line.len {
+        b := line[i]
+        if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' { return false }
+    }
+    true
+}
+
+// Compute contiguous top-level item line ranges `(start_line, end_line)`.
+fn top_level_item_spans(lines: &[][]u8) -> [](i32, i32) {
+    mut spans: [](i32, i32) = []
+    mut i := 0
+    while i < lines.len {
+        if line_is_blank(&lines[i]) {
+            i += 1
+            continue
+        }
+        start := i
+        mut depth := 0
+        // Attach consecutive leading `@attr` lines to the following item
+        while i < lines.len && depth == 0 && line_starts_attr(&lines[i]) {
+            depth += line_brace_delta(&lines[i])
+            i += 1
+        }
+        if i < lines.len {
+            depth += line_brace_delta(&lines[i])
+            i += 1
+            while i < lines.len && depth > 0 {
+                depth += line_brace_delta(&lines[i])
+                i += 1
+            }
+        }
+        if i > start {
+            spans.push((start, i))
+        }
+    }
+    spans
+}
+
+// Phase 0: Delete whole top-level declarations (functions/structs/enums/impls/imports)
+fn shrink_top_level_items(
+    w: &mut worker.WorkerSlot,
+    orig: &worker.ExecResult,
+    best: &mut []u8,
+    best_res: &mut worker.ExecResult,
+    attempts: &mut i32,
+    max_attempts: i32,
+) {
+    mut progress := true
+    while progress && attempts < max_attempts {
+        progress = false
+        lines := split_lines_bytes(&best)
+        spans := top_level_item_spans(&lines)
+        if spans.len <= 1 { return }
+        // Try deleting each top-level item from back to front (helper fns & unused structs drop fast)
+        mut si := spans.len - 1
+        while si >= 0 && attempts < max_attempts {
+            sp := spans[si]
+            cand := join_lines_excluding(&lines, sp.0, sp.1)
+            if cand.len > 0 && cand.len < best.len {
+                attempts += 1
+                res := w.exec_sync(&cand, i64(attempts), 0)
+                if matches_target_failure(&orig, &res) {
+                    best = move cand
+                    best_res = move res
+                    progress = true
+                    break
+                }
+            }
+            si -= 1
+        }
+    }
 }
 
 // Phase 1: ddmin over lines
@@ -146,15 +326,45 @@ fn ddmin_lines(
     }
 }
 
+// String- and line-comment-aware balanced delimiter finder
 fn find_matching_close(data: &[]u8, open_idx: i32, open_b: u8, close_b: u8) -> i32 {
     mut depth := 0
-    for i in open_idx..data.len {
+    mut i := open_idx
+    mut in_dq := false
+    mut in_sq := false
+    mut in_line_comment := false
+    while i < data.len {
         b := data[i]
+        if in_line_comment {
+            if b == b'\n' { in_line_comment = false }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < data.len { i += 2; continue }
+            if b == b'"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if in_sq {
+            if b == b'\\' && i + 1 < data.len { i += 2; continue }
+            if b == b'\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if b == b'/' && i + 1 < data.len && data[i + 1] == b'/' {
+            in_line_comment = true
+            i += 2
+            continue
+        }
+        if b == b'"' { in_dq = true; i += 1; continue }
+        if b == b'\'' { in_sq = true; i += 1; continue }
         if b == open_b { depth += 1 }
         else if b == close_b {
             depth -= 1
             if depth == 0 { return i }
         }
+        i += 1
     }
     -1
 }
@@ -314,7 +524,9 @@ pub fn shrink_input(
     preserve_utf8 := is_text && utf8.validate_range(&best, 0, best.len)
 
     if is_text {
+        shrink_top_level_items(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget)
         ddmin_lines(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget)
+        shrink_top_level_items(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget)
         shrink_balanced_blocks(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget)
     }
     ddmin_bytes(&mut w, &orig, &mut best, &mut best_res, &mut attempts, budget, preserve_utf8)

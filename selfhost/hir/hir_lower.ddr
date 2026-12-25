@@ -1,6 +1,8 @@
 // Phase-split HIR lowering orchestration (Pass 1-3 ResolvedWorld -> Pass 4 parallel/serial lowering).
 // Zero base_ctx clones, guided work-stealing, deterministic merge.
 
+capability unsafe
+
 import std.sync as sync
 import ..frontend.diagnostics as diag
 import ..frontend.sources as sources
@@ -25,14 +27,15 @@ struct LowerShared {
     is_gen_tpl: []bool,
     is_miss_link: []bool,
     has_any_miss_link: bool,
+    sorted_fdis: []i32,
+    batch_starts: []i32,
+    batch_ends: []i32,
 }
 
 struct LowerStealIn {
     counter: sync.AtomicI64,
     first_batch: i32,
-    sorted_fdis: []i32,
-    batch_starts: []i32,
-    batch_ends: []i32,
+    sh_addr: i64,
 }
 
 struct LowerItemOut {
@@ -87,13 +90,13 @@ struct SerialScatterItem {
 }
 
 struct ScatterJob {
-    chunk: LowerChunkOut,
-    dests: []hb.ArenaOffsets,
+    chunks: []LowerChunkOut,
+    dests_list: [][]hb.ArenaOffsets,
     bases: hb.ArenaBases,
-    ty_remap: []i32,
-    pend_remap: []i32,
-    n_tys_init: i32,
-    n_fns_init: i32,
+    ty_remaps: [][]i32,
+    pend_remaps: [][]i32,
+    n_tys_inits: []i32,
+    n_fns_inits: []i32,
 }
 
 fn empty_lower_chunk_out() -> LowerChunkOut {
@@ -224,13 +227,17 @@ fn remap_buf_with_tables(buf: &mut hb.FnArenaBuf, n_tys_init: i32, n_fns_init: i
 
 fn scatter_chunk_worker(move job_in: ScatterJob) -> i32 {
     mut job := move job_in
-    n := job.chunk.items.len
-    for pos in 0..n {
-        if job.dests[pos].commit {
-            if job.chunk.items[pos].needs_remap {
-                remap_buf_with_tables(&mut job.chunk.items[pos].buf, job.n_tys_init, job.n_fns_init, &job.ty_remap, &job.pend_remap)
+    for ci in 0..job.chunks.len {
+        n := job.chunks[ci].items.len
+        nti := job.n_tys_inits[ci]
+        nfi := job.n_fns_inits[ci]
+        for pos in 0..n {
+            if job.dests_list[ci][pos].commit {
+                if job.chunks[ci].items[pos].needs_remap {
+                    remap_buf_with_tables(&mut job.chunks[ci].items[pos].buf, nti, nfi, &job.ty_remaps[ci], &job.pend_remaps[ci])
+                }
+                hb.scatter_fn_arena_drain(&job.bases, &job.dests_list[ci][pos], &mut job.chunks[ci].items[pos].buf)
             }
-            hb.scatter_fn_arena_drain(&job.bases, &job.dests[pos], &mut job.chunk.items[pos].buf)
         }
     }
     0
@@ -436,6 +443,16 @@ fn sort_lower_cands_desc(cand: &mut []i32, wts: &mut []i32) {
     wts = move sorted_wts
 }
 
+@thread_safe
+fn lower_steal_worker_addr(move win: LowerStealIn) -> LowerChunkOut {
+    sh_anchor := 0
+    opt_sh := unsafe { hb.i64_bits_to_ptr(win.sh_addr).cast_const<LowerShared>().as_ref(&sh_anchor) }
+    match opt_sh {
+        .Some(sh) => lower_steal_worker(move win, sh),
+        .None => empty_lower_chunk_out(),
+    }
+}
+
 fn lower_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerChunkOut {
     mut wctx := bu.new_worker_ctx(sh.base_ts.clone(), sh.n_fns_init, 0)
     empty_prefix: []i32 = []
@@ -451,16 +468,16 @@ fn lower_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerChunkOut
     fid_stamp.reserve(sh.n_fns_init + 64)
     for _ in 0..sh.n_fns_init { fid_stamp.push(0) }
     mut item_gen := 0
-    n_batches := win.batch_starts.len
+    n_batches := sh.batch_starts.len
     mut next_pinned := win.first_batch
     while true {
         mut b := next_pinned
         if b >= 0 { next_pinned = -1 } else { b = i32(win.counter.fetch_add(1)) }
         if b >= n_batches { break }
-        bs := win.batch_starts[b]
-        be := win.batch_ends[b]
+        bs := sh.batch_starts[b]
+        be := sh.batch_ends[b]
         for k in bs..be {
-            fdi := win.sorted_fdis[k]
+            fdi := sh.sorted_fdis[k]
             dt0 := wctx.ts.tb.entries.len - sh.n_tys_init
             p0 := wctx.pending.len
             ts0 := wctx.task_spawn_checks.len
@@ -3160,6 +3177,172 @@ fn lower_bodies_serial(
     has_sb
 }
 
+fn launch_lower_wave(
+    ws_mut: &mut modules.ParsedWorkspace,
+    move world_in: hr.ResolvedWorld,
+    main_wctx: &mut bu.WorkerCtx,
+    prog_fns_len: i32,
+    work: &[]i32,
+    work_start: i32,
+    jobs: i32,
+    has_any_miss_link: bool,
+    is_gen_tpl: &mut []bool,
+    is_miss_link: &mut []bool,
+    use_scatter: bool,
+    pre_outs: &mut []LowerChunkOut,
+    pre_remaps: &mut [][]i32,
+    pre_pend_remaps: &mut [][]i32,
+    chunk_n_tys_init: &mut []i32,
+    chunk_n_fns_init: &mut []i32,
+    chunk_dests: &mut [][]hb.ArenaOffsets,
+    pre_chunk: &mut []i32,
+    pre_pos: &mut []i32,
+) -> hr.ResolvedWorld {
+    mut world := move world_in
+    n_defs := world.fn_defs.len
+    mut cand: []i32 = []
+    mut wts: []i32 = []
+    rem := work.len - work_start
+    if rem <= 0 { return move world }
+    cand.reserve(rem)
+    wts.reserve(rem)
+    for i in work_start..work.len {
+        fdi := work[i]
+        if fdi < pre_chunk.len && pre_chunk[fdi] >= 0 { continue }
+        fid := world.fn_defs[fdi].hir_fn_id
+        if fid < 0 || world.fn_defs[fdi].is_extern { continue }
+        mod_id := world.fn_defs[fdi].mod_id
+        item_idx := world.fn_defs[fdi].item_idx
+        mem_idx := world.fn_defs[fdi].member_idx
+        m := if mod_id < world.n_ws_mods { hr.mod_ast_ws(&ws_mut, mod_id) } else { hr.mod_ast_ex(&world, mod_id) }
+        be := if mem_idx >= 0 { m.members[mem_idx].body_expr } else { m.fn_extras[m.items[item_idx].extra_idx].body_expr }
+        if be < 0 { continue }
+        cand.push(fdi)
+        mut bw := m.exprs[be].span.end - m.exprs[be].span.start
+        if bw > 16384 { bw = bw * 2 }
+        if bw < 64 { bw = 64 }
+        wts.push(bw)
+    }
+    if cand.len < 32 { return move world }
+
+    nc := cand.len
+    sort_lower_cands_desc(&mut cand, &mut wts)
+    mut total_cand_w: i64 = 0
+    for i in 0..wts.len { total_cand_w += i64(wts[i]) }
+    mut n_workers := jobs
+    if total_cand_w < 16384 {
+        mut w_cap := i32((total_cand_w + 4095) / 4096)
+        if w_cap < 2 { w_cap = 2 }
+        if n_workers > w_cap { n_workers = w_cap }
+    }
+    if n_workers > nc { n_workers = nc }
+
+    mut batch_starts: []i32 = []
+    mut batch_ends: []i32 = []
+    mut bp := 0
+    while bp < nc {
+        bsz := if bp < 16 { 1 } else if bp < 48 { 2 } else if bp < 144 { 4 } else { 16 }
+        mut bend := bp + bsz
+        if bend > nc { bend = nc }
+        batch_starts.push(bp)
+        batch_ends.push(bend)
+        bp = bend
+    }
+    if n_workers > batch_starts.len { n_workers = batch_starts.len }
+
+    while is_gen_tpl.len < prog_fns_len { is_gen_tpl.push(false) }
+    while is_miss_link.len < prog_fns_len { is_miss_link.push(false) }
+    n_tys_w := main_wctx.ts.tb.entries.len
+    n_fns_w := prog_fns_len
+    moved_ws := replace(&mut ws_mut, modules.empty_workspace())
+    moved_ts := replace(&mut main_wctx.ts, hr.new_type_lower_state(world.platform))
+    moved_gt := replace(&mut is_gen_tpl, [])
+    moved_ml := replace(&mut is_miss_link, [])
+    mut sh := LowerShared {
+        ws: move moved_ws,
+        world: move world,
+        base_ts: move moved_ts,
+        n_tys_init: n_tys_w,
+        n_fns_init: n_fns_w,
+        is_gen_tpl: move moved_gt,
+        is_miss_link: move moved_ml,
+        has_any_miss_link: has_any_miss_link,
+        sorted_fdis: move cand,
+        batch_starts: move batch_starts,
+        batch_ends: move batch_ends,
+    }
+    counter := sync.AtomicI64::new(1)
+    sh_addr := unsafe { hb.ptr_to_i64_bits(addr(&sh)) }
+    mut wave_outs: []LowerChunkOut = []
+    wave_outs.reserve(n_workers)
+    // ZERO `shared` clause on task scope -> zero-copy read-only `&LowerShared` via `sh_addr`!
+    task scope lower_workers(n_workers - 1) {
+        mut tasks: []Task<LowerChunkOut> = []
+        tasks.reserve(n_workers - 1)
+        for _ in 1..n_workers {
+            win := LowerStealIn {
+                counter: counter.clone_handle(),
+                first_batch: -1,
+                sh_addr: sh_addr,
+            }
+            tasks.push(lower_workers.spawn(lower_steal_worker_addr, move win))
+        }
+        main_in := LowerStealIn {
+            counter: move counter,
+            first_batch: 0,
+            sh_addr: sh_addr,
+        }
+        wave_outs.push(lower_steal_worker(move main_in, &sh))
+        for _ in 1..n_workers {
+            wave_outs.push(tasks.remove(0).join())
+        }
+    }
+    ws_mut = move sh.ws
+    world = move sh.world
+    main_wctx.ts = move sh.base_ts
+    is_gen_tpl = move sh.is_gen_tpl
+    is_miss_link = move sh.is_miss_link
+
+    if pre_chunk.len < n_defs {
+        pre_chunk.reserve(n_defs)
+        pre_pos.reserve(n_defs)
+        while pre_chunk.len < n_defs { pre_chunk.push(-1); pre_pos.push(-1) }
+    }
+    ci_base := pre_outs.len
+    for wi_c in 0..wave_outs.len {
+        ci := ci_base + wi_c
+        out_c := replace(&mut wave_outs[wi_c], empty_lower_chunk_out())
+        for pos in 0..out_c.items.len {
+            fdi := out_c.items[pos].fdi
+            pre_chunk[fdi] = ci
+            pre_pos[fdi] = pos
+        }
+        dn := out_c.delta_tys.len
+        mut rm: []i32 = []
+        rm.reserve(dn)
+        for _ in 0..dn { rm.push(-2) }
+        pre_remaps.push(move rm)
+
+        pn := out_c.pending.len
+        mut prm: []i32 = []
+        prm.reserve(pn)
+        for _ in 0..pn { prm.push(-1) }
+        pre_pend_remaps.push(move prm)
+
+        chunk_n_tys_init.push(n_tys_w)
+        chunk_n_fns_init.push(n_fns_w)
+        if use_scatter {
+            ni := out_c.items.len
+            mut cd: []hb.ArenaOffsets = []
+            cd.reserve(ni)
+            for _ in 0..ni { cd.push(hb.empty_arena_offsets()) }
+            chunk_dests.push(move cd)
+        }
+        pre_outs.push(move out_c)
+    }
+    move world
+}
+
 fn lower_bodies_parallel(
     ws_mut: &mut modules.ParsedWorkspace,
     move world_in: hr.ResolvedWorld,
@@ -3204,7 +3387,6 @@ fn lower_bodies_parallel(
         &mut def_hook_start, &mut def_hook_end, &mut def_hook_fdis,
         &mut queued, &mut skip_std_body, &mut work)
 
-    n_defs := world.fn_defs.len
     n_tys_init := main_wctx.ts.tb.entries.len
     n_fns_init := prog.fns.len
     mut is_gen_tpl: []bool = []
@@ -3223,198 +3405,71 @@ fn lower_bodies_parallel(
     mut pre_outs: []LowerChunkOut = []
     mut pre_remaps: [][]i32 = []
     mut pre_pend_remaps: [][]i32 = []
+    mut chunk_n_tys_init: []i32 = []
+    mut chunk_n_fns_init: []i32 = []
+    mut chunk_dests: [][]hb.ArenaOffsets = []
     mut pre_chunk: []i32 = []
     mut pre_pos: []i32 = []
     mut has_sb := false
+    want_scatter := target_is("arm64") || target_is("x86_64")
 
     if jobs > 1 && !target_is("windows") && work.len >= 32 {
-        mut cand: []i32 = []
-        mut wts: []i32 = []
-        cand.reserve(work.len)
-        wts.reserve(work.len)
-        for i in 0..work.len {
-            fdi := work[i]
-            fid := world.fn_defs[fdi].hir_fn_id
-            if fid < 0 || world.fn_defs[fdi].is_extern { continue }
-            mod_id := world.fn_defs[fdi].mod_id
-            item_idx := world.fn_defs[fdi].item_idx
-            mem_idx := world.fn_defs[fdi].member_idx
-            m := if mod_id < world.n_ws_mods { hr.mod_ast_ws(&ws_mut, mod_id) } else { hr.mod_ast_ex(&world, mod_id) }
-            be := if mem_idx >= 0 { m.members[mem_idx].body_expr } else { m.fn_extras[m.items[item_idx].extra_idx].body_expr }
-            if be < 0 { continue }
-            cand.push(fdi)
-            mut bw := m.exprs[be].span.end - m.exprs[be].span.start
-            if bw > 16384 { bw = bw * 2 }
-            if bw < 64 { bw = 64 }
-            wts.push(bw)
-        }
-        // For non-trivial full builds, speculatively include imported stdlib bodies in the same parallel wave.
-        // Only functions visited by the deterministic BFS commit loop below are committed into HirProgram.
-        if !check_only && cand.len >= 128 {
-            for fdi in 0..n_defs {
-                if queued[fdi] || skip_std_body[fdi] { continue }
-                fid := world.fn_defs[fdi].hir_fn_id
-                if fid < 0 || world.fn_defs[fdi].is_extern || (world.fn_skels[fid].is_test && !world.fn_skels[fid].is_pub) { continue }
-                mod_id := world.fn_defs[fdi].mod_id
-                item_idx := world.fn_defs[fdi].item_idx
-                mem_idx := world.fn_defs[fdi].member_idx
-                m := if mod_id < world.n_ws_mods { hr.mod_ast_ws(&ws_mut, mod_id) } else { hr.mod_ast_ex(&world, mod_id) }
-                be := if mem_idx >= 0 { m.members[mem_idx].body_expr } else { m.fn_extras[m.items[item_idx].extra_idx].body_expr }
-                if be < 0 { continue }
-                cand.push(fdi)
-                mut bw := m.exprs[be].span.end - m.exprs[be].span.start
-                if bw > 16384 { bw = bw * 2 }
-                if bw < 64 { bw = 64 }
-                wts.push(bw)
-            }
-        }
-        if cand.len >= 32 {
-            nc := cand.len
-            sort_lower_cands_desc(&mut cand, &mut wts)
-            mut total_cand_w: i64 = 0
-            for i in 0..wts.len { total_cand_w += i64(wts[i]) }
-            mut n_workers := jobs
-            if total_cand_w < 16384 {
-                mut w_cap := i32((total_cand_w + 4095) / 4096)
-                if w_cap < 2 { w_cap = 2 }
-                if n_workers > w_cap { n_workers = w_cap }
-            }
-            if n_workers > nc { n_workers = nc }
-
-            mut batch_starts: []i32 = []
-            mut batch_ends: []i32 = []
-            mut bp := 0
-            while bp < nc {
-                bsz := if bp < 16 { 1 } else if bp < 48 { 2 } else if bp < 144 { 4 } else { 16 }
-                mut bend := bp + bsz
-                if bend > nc { bend = nc }
-                batch_starts.push(bp)
-                batch_ends.push(bend)
-                bp = bend
-            }
-            if n_workers > batch_starts.len { n_workers = batch_starts.len }
-
-            moved_ws := replace(&mut ws_mut, modules.empty_workspace())
-            moved_ts := replace(&mut main_wctx.ts, hr.new_type_lower_state(world.platform))
-            mut sh := LowerShared {
-                ws: move moved_ws,
-                world: move world,
-                base_ts: move moved_ts,
-                n_tys_init: n_tys_init,
-                n_fns_init: n_fns_init,
-                is_gen_tpl: move is_gen_tpl,
-                is_miss_link: move is_miss_link,
-                has_any_miss_link: has_any_miss_link,
-            }
-            counter := sync.AtomicI64::new(1)
-            pre_outs.reserve(n_workers)
-            task scope lower_workers(n_workers - 1, shared sh) {
-                mut tasks: []Task<LowerChunkOut> = []
-                tasks.reserve(n_workers - 1)
-                for _ in 1..n_workers {
-                    win := LowerStealIn {
-                        counter: counter.clone_handle(),
-                        first_batch: -1,
-                        sorted_fdis: cand.clone(),
-                        batch_starts: batch_starts.clone(),
-                        batch_ends: batch_ends.clone(),
-                    }
-                    tasks.push(lower_workers.spawn(lower_steal_worker, move win))
-                }
-                main_in := LowerStealIn {
-                    counter: move counter,
-                    first_batch: 0,
-                    sorted_fdis: move cand,
-                    batch_starts: move batch_starts,
-                    batch_ends: move batch_ends,
-                }
-                pre_outs.push(lower_steal_worker(move main_in, &sh))
-                for _ in 1..n_workers {
-                    pre_outs.push(tasks.remove(0).join())
-                }
-            }
-            ws_mut = move sh.ws
-            world = move sh.world
-            main_wctx.ts = move sh.base_ts
-
-            pre_chunk.reserve(n_defs)
-            pre_pos.reserve(n_defs)
-            for _ in 0..n_defs { pre_chunk.push(-1); pre_pos.push(-1) }
+        world = launch_lower_wave(&mut ws_mut, move world, &mut main_wctx, prog.fns.len, &work, 0, jobs,
+            has_any_miss_link, &mut is_gen_tpl, &mut is_miss_link, want_scatter,
+            &mut pre_outs, &mut pre_remaps, &mut pre_pend_remaps, &mut chunk_n_tys_init, &mut chunk_n_fns_init,
+            &mut chunk_dests, &mut pre_chunk, &mut pre_pos)
+        if pre_outs.len > 0 && !want_scatter {
+            mut tot_gen_tps := prog.gen_tps.len
+            mut tot_locals := prog.locals.len
+            mut tot_stmts := prog.stmts.len
+            mut tot_exprs := prog.exprs.len
+            mut tot_pats := prog.pats.len
+            mut tot_expr_list := prog.expr_list.len
+            mut tot_fn_ref_ta := prog.fn_ref_type_args.len
+            mut tot_stmt_list := prog.stmt_list.len
+            mut tot_pat_list := prog.pat_list.len
             for ci in 0..pre_outs.len {
                 for pos in 0..pre_outs[ci].items.len {
-                    fdi := pre_outs[ci].items[pos].fdi
-                    pre_chunk[fdi] = ci
-                    pre_pos[fdi] = pos
+                    b := &pre_outs[ci].items[pos].buf
+                    tot_gen_tps += b.gen_tps.len
+                    tot_locals += b.locals.len
+                    tot_stmts += b.stmts.len
+                    tot_exprs += b.exprs.len
+                    tot_pats += b.pats.len
+                    tot_expr_list += b.expr_list.len
+                    tot_fn_ref_ta += b.fn_ref_type_args.len
+                    tot_stmt_list += b.stmt_list.len
+                    tot_pat_list += b.pat_list.len
+                }
+                for pj in 0..pre_outs[ci].pending.len {
+                    pb := &pre_outs[ci].pending[pj].buf
+                    tot_gen_tps += pb.gen_tps.len
+                    tot_locals += pb.locals.len
+                    tot_stmts += pb.stmts.len
+                    tot_exprs += pb.exprs.len
+                    tot_pats += pb.pats.len
+                    tot_expr_list += pb.expr_list.len
+                    tot_fn_ref_ta += pb.fn_ref_type_args.len
+                    tot_stmt_list += pb.stmt_list.len
+                    tot_pat_list += pb.pat_list.len
                 }
             }
-            pre_remaps.reserve(pre_outs.len)
-            pre_pend_remaps.reserve(pre_outs.len)
-            for ci in 0..pre_outs.len {
-                dn := pre_outs[ci].delta_tys.len
-                mut rm: []i32 = []
-                rm.reserve(dn)
-                for _ in 0..dn { rm.push(-2) }
-                pre_remaps.push(move rm)
-
-                pn := pre_outs[ci].pending.len
-                mut prm: []i32 = []
-                prm.reserve(pn)
-                for _ in 0..pn { prm.push(-1) }
-                pre_pend_remaps.push(move prm)
-            }
-            if !(target_is("arm64") || target_is("x86_64")) {
-                mut tot_gen_tps := prog.gen_tps.len
-                mut tot_locals := prog.locals.len
-                mut tot_stmts := prog.stmts.len
-                mut tot_exprs := prog.exprs.len
-                mut tot_pats := prog.pats.len
-                mut tot_expr_list := prog.expr_list.len
-                mut tot_fn_ref_ta := prog.fn_ref_type_args.len
-                mut tot_stmt_list := prog.stmt_list.len
-                mut tot_pat_list := prog.pat_list.len
-                for ci in 0..pre_outs.len {
-                    for pos in 0..pre_outs[ci].items.len {
-                        b := &pre_outs[ci].items[pos].buf
-                        tot_gen_tps += b.gen_tps.len
-                        tot_locals += b.locals.len
-                        tot_stmts += b.stmts.len
-                        tot_exprs += b.exprs.len
-                        tot_pats += b.pats.len
-                        tot_expr_list += b.expr_list.len
-                        tot_fn_ref_ta += b.fn_ref_type_args.len
-                        tot_stmt_list += b.stmt_list.len
-                        tot_pat_list += b.pat_list.len
-                    }
-                    for pj in 0..pre_outs[ci].pending.len {
-                        pb := &pre_outs[ci].pending[pj].buf
-                        tot_gen_tps += pb.gen_tps.len
-                        tot_locals += pb.locals.len
-                        tot_stmts += pb.stmts.len
-                        tot_exprs += pb.exprs.len
-                        tot_pats += pb.pats.len
-                        tot_expr_list += pb.expr_list.len
-                        tot_fn_ref_ta += pb.fn_ref_type_args.len
-                        tot_stmt_list += pb.stmt_list.len
-                        tot_pat_list += pb.pat_list.len
-                    }
+            for fi in 0..world.fn_skels.len {
+                fdi_s := if fi < fn_id_to_def.len { fn_id_to_def[fi] } else { -1 }
+                if fdi_s < 0 || fdi_s >= pre_chunk.len || pre_chunk[fdi_s] < 0 {
+                    tot_gen_tps += world.fn_skels[fi].gen_tp_len
+                    tot_locals += world.fn_skels[fi].local_len
                 }
-                for fi in 0..world.fn_skels.len {
-                    fdi_s := if fi < fn_id_to_def.len { fn_id_to_def[fi] } else { -1 }
-                    if fdi_s < 0 || fdi_s >= pre_chunk.len || pre_chunk[fdi_s] < 0 {
-                        tot_gen_tps += world.fn_skels[fi].gen_tp_len
-                        tot_locals += world.fn_skels[fi].local_len
-                    }
-                }
-                prog.gen_tps.reserve(tot_gen_tps + 64)
-                prog.locals.reserve(tot_locals + 256)
-                prog.stmts.reserve(tot_stmts + 512)
-                prog.exprs.reserve(tot_exprs + 1024)
-                prog.pats.reserve(tot_pats + 128)
-                prog.expr_list.reserve(tot_expr_list + 512)
-                prog.fn_ref_type_args.reserve(tot_fn_ref_ta + 64)
-                prog.stmt_list.reserve(tot_stmt_list + 512)
-                prog.pat_list.reserve(tot_pat_list + 128)
             }
+            prog.gen_tps.reserve(tot_gen_tps + 64)
+            prog.locals.reserve(tot_locals + 256)
+            prog.stmts.reserve(tot_stmts + 512)
+            prog.exprs.reserve(tot_exprs + 1024)
+            prog.pats.reserve(tot_pats + 128)
+            prog.expr_list.reserve(tot_expr_list + 512)
+            prog.fn_ref_type_args.reserve(tot_fn_ref_ta + 64)
+            prog.stmt_list.reserve(tot_stmt_list + 512)
+            prog.pat_list.reserve(tot_pat_list + 128)
         }
     }
     if pre_outs.len == 0 && work.len >= 32 {
@@ -3430,20 +3485,9 @@ fn lower_bodies_parallel(
         prog.pat_list.reserve(nw * 4)
     }
 
-    use_scatter := pre_outs.len > 0 && (target_is("arm64") || target_is("x86_64"))
+    use_scatter := pre_outs.len > 0 && want_scatter
     mut scatter_cur := hb.arena_cursors_from_prog(&prog)
-    mut chunk_dests: [][]hb.ArenaOffsets = []
     mut serial_bufs: []SerialScatterItem = []
-    if use_scatter {
-        chunk_dests.reserve(pre_outs.len)
-        for ci in 0..pre_outs.len {
-            ni := pre_outs[ci].items.len
-            mut cd: []hb.ArenaOffsets = []
-            cd.reserve(ni)
-            for _ in 0..ni { cd.push(hb.empty_arena_offsets()) }
-            chunk_dests.push(move cd)
-        }
-    }
 
     mut needed_hooks := HOOK_DISPOSE
     mut ty_seen: []bool = []
@@ -3457,6 +3501,14 @@ fn lower_bodies_parallel(
     mut wi := 0
     while wi < work.len {
         fdi := work[wi]
+        // On-demand parallel wave for BFS-discovered stdlib/dependency bodies (avoids speculative unused stdlib work!).
+        if pre_outs.len > 0 && jobs > 1 && !target_is("windows") &&
+            fdi < pre_chunk.len && pre_chunk[fdi] < 0 && work.len - wi >= 32 {
+            world = launch_lower_wave(&mut ws_mut, move world, &mut main_wctx, prog.fns.len, &work, wi, jobs,
+                has_any_miss_link, &mut is_gen_tpl, &mut is_miss_link, use_scatter,
+                &mut pre_outs, &mut pre_remaps, &mut pre_pend_remaps, &mut chunk_n_tys_init, &mut chunk_n_fns_init,
+                &mut chunk_dests, &mut pre_chunk, &mut pre_pos)
+        }
         wi += 1
         fid := world.fn_defs[fdi].hir_fn_id
         if fid < 0 || world.fn_defs[fdi].is_extern { continue }
@@ -3481,14 +3533,15 @@ fn lower_bodies_parallel(
         if can_use_pre {
             ci_c := pre_chunk[fdi]
             pos_c := pre_pos[fdi]
+            ci_tys_c := chunk_n_tys_init[ci_c]
             ods := pre_outs[ci_c].items[pos_c].old_dt_start
             ode := pre_outs[ci_c].items[pos_c].old_dt_end
             if ods < ode {
                 mut unres := 0
                 for oi in ods..ode {
                     odt := pre_outs[ci_c].old_dts[oi]
-                    if pre_remaps[ci_c][odt - n_tys_init] < 0 {
-                        if try_find_existing_delta_ty(&main_wctx.ts.tb, n_tys_init, &pre_outs[ci_c], &mut pre_remaps[ci_c], odt) < 0 {
+                    if pre_remaps[ci_c][odt - ci_tys_c] < 0 {
+                        if try_find_existing_delta_ty(&main_wctx.ts.tb, ci_tys_c, &pre_outs[ci_c], &mut pre_remaps[ci_c], odt) < 0 {
                             unres += 1
                             if unres >= 2 { break }
                         }
@@ -3505,6 +3558,8 @@ fn lower_bodies_parallel(
         if can_use_pre {
             ci := pre_chunk[fdi]
             pos := pre_pos[fdi]
+            ci_tys := chunk_n_tys_init[ci]
+            ci_fns := chunk_n_fns_init[ci]
             used_pre = true
             pre_ci = ci
 
@@ -3518,40 +3573,40 @@ fn lower_bodies_parallel(
                 ode_r := pre_outs[ci].items[pos].old_dt_end
                 for oi in ods_r..ode_r {
                     odt := pre_outs[ci].old_dts[oi]
-                    if pre_remaps[ci][odt - n_tys_init] < 0 {
-                        _ := resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
+                    if pre_remaps[ci][odt - ci_tys] < 0 {
+                        _ := resolve_delta_ty(&ws_mut, &world, &mut main_wctx, ci_tys,
                             &pre_outs[ci], &mut pre_remaps[ci], odt)
                     }
                 }
                 dt_s := pre_outs[ci].items[pos].dt_start
                 dt_e := pre_outs[ci].items[pos].dt_end
                 for dti in dt_s..dt_e {
-                    _ := resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
-                        &pre_outs[ci], &mut pre_remaps[ci], n_tys_init + dti)
+                    _ := resolve_delta_ty(&ws_mut, &world, &mut main_wctx, ci_tys,
+                        &pre_outs[ci], &mut pre_remaps[ci], ci_tys + dti)
                 }
                 p_s := pre_outs[ci].items[pos].pend_start
                 p_e := pre_outs[ci].items[pos].pend_end
                 for pi in p_s..p_e {
-                    _ := ensure_worker_pending(&ws_mut, &world, &mut main_wctx, n_tys_init, n_fns_init,
+                    _ := ensure_worker_pending(&ws_mut, &world, &mut main_wctx, ci_tys, ci_fns,
                         &mut pre_outs[ci], &mut pre_remaps[ci], &mut pre_pend_remaps[ci],
                         &mut prog, &mut committed, use_scatter, &mut scatter_cur, &mut serial_bufs, pi)
                 }
                 if use_scatter {
                     // Header scalars remapped here; buffer arrays remapped in parallel during scatter!
-                    if pre_outs[ci].items[pos].ret_ty >= n_tys_init {
-                        pre_outs[ci].items[pos].ret_ty = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
+                    if pre_outs[ci].items[pos].ret_ty >= ci_tys {
+                        pre_outs[ci].items[pos].ret_ty = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, ci_tys,
                             &pre_outs[ci], &mut pre_remaps[ci], pre_outs[ci].items[pos].ret_ty)
                     }
-                    if pre_outs[ci].items[pos].sig_ty >= n_tys_init {
-                        pre_outs[ci].items[pos].sig_ty = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
+                    if pre_outs[ci].items[pos].sig_ty >= ci_tys {
+                        pre_outs[ci].items[pos].sig_ty = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, ci_tys,
                             &pre_outs[ci], &mut pre_remaps[ci], pre_outs[ci].items[pos].sig_ty)
                     }
-                    if pre_outs[ci].items[pos].owner_ty >= n_tys_init {
-                        pre_outs[ci].items[pos].owner_ty = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
+                    if pre_outs[ci].items[pos].owner_ty >= ci_tys {
+                        pre_outs[ci].items[pos].owner_ty = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, ci_tys,
                             &pre_outs[ci], &mut pre_remaps[ci], pre_outs[ci].items[pos].owner_ty)
                     }
                 } else {
-                    remap_hir_fn_in_item(&ws_mut, &world, &mut main_wctx, n_tys_init, n_fns_init,
+                    remap_hir_fn_in_item(&ws_mut, &world, &mut main_wctx, ci_tys, ci_fns,
                         &mut pre_outs[ci], &mut pre_remaps[ci], &mut pre_pend_remaps[ci],
                         &mut prog, &mut committed, use_scatter, &mut scatter_cur, &mut serial_bufs, pos)
                 }
@@ -3560,10 +3615,10 @@ fn lower_bodies_parallel(
             ts_e := pre_outs[ci].items[pos].ts_end
             for ti in ts_s..ts_e {
                 mut tsc := pre_outs[ci].task_spawn_checks[ti]
-                if tsc.worker_fn_id >= n_fns_init {
-                    tsc.worker_fn_id = ensure_worker_pending(&ws_mut, &world, &mut main_wctx, n_tys_init, n_fns_init,
+                if tsc.worker_fn_id >= ci_fns {
+                    tsc.worker_fn_id = ensure_worker_pending(&ws_mut, &world, &mut main_wctx, ci_tys, ci_fns,
                         &mut pre_outs[ci], &mut pre_remaps[ci], &mut pre_pend_remaps[ci],
-                        &mut prog, &mut committed, use_scatter, &mut scatter_cur, &mut serial_bufs, tsc.worker_fn_id - n_fns_init)
+                        &mut prog, &mut committed, use_scatter, &mut scatter_cur, &mut serial_bufs, tsc.worker_fn_id - ci_fns)
                 }
                 main_wctx.task_spawn_checks.push(tsc)
             }
@@ -3571,8 +3626,8 @@ fn lower_bodies_parallel(
             ss_e := pre_outs[ci].items[pos].ss_end
             for si in ss_s..ss_e {
                 mut sc := pre_outs[ci].safe_send_sync_checks[si]
-                if sc.ty_id >= n_tys_init {
-                    sc.ty_id = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
+                if sc.ty_id >= ci_tys {
+                    sc.ty_id = resolve_delta_ty(&ws_mut, &world, &mut main_wctx, ci_tys,
                         &pre_outs[ci], &mut pre_remaps[ci], sc.ty_id)
                 }
                 prog.safe_send_sync_checks.push(sc)
@@ -3619,18 +3674,20 @@ fn lower_bodies_parallel(
             }
             if fallback_ci >= 0 {
                 // Populate pre_remaps for the prior delta types now guaranteed to exist in main_wctx.ts.tb
+                fb_tys := chunk_n_tys_init[fallback_ci]
                 ods_f := pre_outs[fallback_ci].items[fallback_pos].old_dt_start
                 ode_f := pre_outs[fallback_ci].items[fallback_pos].old_dt_end
                 for oi in ods_f..ode_f {
                     odt := pre_outs[fallback_ci].old_dts[oi]
-                    if pre_remaps[fallback_ci][odt - n_tys_init] < 0 {
-                        _ := resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init,
+                    if pre_remaps[fallback_ci][odt - fb_tys] < 0 {
+                        _ := resolve_delta_ty(&ws_mut, &world, &mut main_wctx, fb_tys,
                             &pre_outs[fallback_ci], &mut pre_remaps[fallback_ci], odt)
                     }
                 }
             }
         }
         if used_pre {
+            pre_tys := chunk_n_tys_init[pre_ci]
             if pre_eff && fmt_float_fdi >= 0 && !queued[fmt_float_fdi] && !skip_std_body[fmt_float_fdi] {
                 queued[fmt_float_fdi] = true
                 work.push(fmt_float_fdi)
@@ -3668,8 +3725,8 @@ fn lower_bodies_parallel(
                 ev_raw := pre_outs[pre_ci].enq_events[evi]
                 if ev_raw >= 0 {
                     if !has_hooks { continue }
-                    ev := if ev_raw >= n_tys_init {
-                        resolve_delta_ty(&ws_mut, &world, &mut main_wctx, n_tys_init, &pre_outs[pre_ci], &mut pre_remaps[pre_ci], ev_raw)
+                    ev := if ev_raw >= pre_tys {
+                        resolve_delta_ty(&ws_mut, &world, &mut main_wctx, pre_tys, &pre_outs[pre_ci], &mut pre_remaps[pre_ci], ev_raw)
                     } else { ev_raw }
                     if ev >= 0 && ev < ty_seen.len && !ty_seen[ev] {
                         mark_ty_hooks(&world, &main_wctx.ts.tb, ev, 0, cur_hooks, &fn_id_to_def, &ty_to_def,
@@ -3760,50 +3817,55 @@ fn lower_bodies_parallel(
         }
         bases := hb.reserve_and_get_arena_bases(&mut prog, &scatter_cur, extra_gt + 32, extra_lc + 128)
         n_sc := pre_outs.len
-        if n_sc > 1 {
-            task scope scatter_workers(n_sc - 1) {
+        mut n_sw := jobs
+        if n_sw < 1 { n_sw = 1 }
+        if n_sw > n_sc { n_sw = n_sc }
+        mut jobs_arr: []ScatterJob = []
+        jobs_arr.reserve(n_sw)
+        for _ in 0..n_sw {
+            jobs_arr.push(ScatterJob {
+                chunks: [], dests_list: [], bases: bases,
+                ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+            })
+        }
+        for ci in 0..n_sc {
+            w := ci % n_sw
+            jobs_arr[w].chunks.push(replace(&mut pre_outs[ci], empty_lower_chunk_out()))
+            jobs_arr[w].dests_list.push(replace(&mut chunk_dests[ci], []))
+            jobs_arr[w].ty_remaps.push(replace(&mut pre_remaps[ci], []))
+            jobs_arr[w].pend_remaps.push(replace(&mut pre_pend_remaps[ci], []))
+            jobs_arr[w].n_tys_inits.push(chunk_n_tys_init[ci])
+            jobs_arr[w].n_fns_inits.push(chunk_n_fns_init[ci])
+        }
+        if n_sw > 1 {
+            task scope scatter_workers(n_sw - 1) {
                 mut stasks: []Task<i32> = []
-                stasks.reserve(n_sc - 1)
-                for ci in 1..n_sc {
-                    sj := ScatterJob {
-                        chunk: replace(&mut pre_outs[ci], empty_lower_chunk_out()),
-                        dests: replace(&mut chunk_dests[ci], []),
-                        bases: bases,
-                        ty_remap: replace(&mut pre_remaps[ci], []),
-                        pend_remap: replace(&mut pre_pend_remaps[ci], []),
-                        n_tys_init: n_tys_init,
-                        n_fns_init: n_fns_init,
-                    }
+                stasks.reserve(n_sw - 1)
+                for w in 1..n_sw {
+                    sj := replace(&mut jobs_arr[w], ScatterJob {
+                        chunks: [], dests_list: [], bases: bases,
+                        ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+                    })
                     stasks.push(scatter_workers.spawn(scatter_chunk_worker, move sj))
                 }
-                sj0 := ScatterJob {
-                    chunk: replace(&mut pre_outs[0], empty_lower_chunk_out()),
-                    dests: replace(&mut chunk_dests[0], []),
-                    bases: bases,
-                    ty_remap: replace(&mut pre_remaps[0], []),
-                    pend_remap: replace(&mut pre_pend_remaps[0], []),
-                    n_tys_init: n_tys_init,
-                    n_fns_init: n_fns_init,
-                }
+                sj0 := replace(&mut jobs_arr[0], ScatterJob {
+                    chunks: [], dests_list: [], bases: bases,
+                    ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+                })
                 _ := scatter_chunk_worker(move sj0)
                 for sbi in 0..serial_bufs.len {
                     soffs := serial_bufs[sbi].offs
                     hb.scatter_fn_arena_drain(&bases, &soffs, &mut serial_bufs[sbi].buf)
                 }
-                for _ in 1..n_sc {
+                for _ in 1..n_sw {
                     _ := stasks.remove(0).join()
                 }
             }
         } else {
-            sj0 := ScatterJob {
-                chunk: replace(&mut pre_outs[0], empty_lower_chunk_out()),
-                dests: replace(&mut chunk_dests[0], []),
-                bases: bases,
-                ty_remap: replace(&mut pre_remaps[0], []),
-                pend_remap: replace(&mut pre_pend_remaps[0], []),
-                n_tys_init: n_tys_init,
-                n_fns_init: n_fns_init,
-            }
+            sj0 := replace(&mut jobs_arr[0], ScatterJob {
+                chunks: [], dests_list: [], bases: bases,
+                ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+            })
             _ := scatter_chunk_worker(move sj0)
             for sbi in 0..serial_bufs.len {
                 soffs := serial_bufs[sbi].offs

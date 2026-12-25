@@ -7,6 +7,9 @@ import sys
 import .artifacts as artifacts
 import .corpus as corpus
 import .gen as gen
+import .gen_borrowck as gen_borrowck
+import .gen_leak as gen_leak
+import .gen_x86 as gen_x86
 import .mutate as mutate
 import .prng as prng
 import .shrink as shrink
@@ -41,32 +44,78 @@ pub struct CampaignStats {
 }
 
 fn generate_input(target: string, corp: &corpus.Corpus, rng: &mut prng.Rng, iter: i64) -> []u8 {
-    // First pass: replay initial corpus seeds verbatim so seed regressions surface immediately
-    if iter < i64(corp.len()) && target != "diff" && target != "diff-wasm" {
+    // Always replay explicit `--corpus` directory seeds verbatim first on every target
+    if iter < i64(corp.explicit_seed_count) {
         return corp.entries[i32(iter)].clone()
     }
-    if target == "diff" || target == "diff-wasm" {
-        // Grammar-generated valid programs (80%) + mutations of generated/corpus programs (20%)
+    // Replay built-in corpus seeds verbatim on parser/frontend/ssa/stdlib targets
+    is_gen_primary := target == "diff" || target == "diff-wasm" || target == "diff-x86" ||
+        target == "borrowck" || target == "leak"
+    if iter < i64(corp.len()) && !is_gen_primary {
+        return corp.entries[i32(iter)].clone()
+    }
+    if target == "borrowck" {
+        if rng.chance(7, 10) || corp.len() == 0 {
+            return corpus.str_to_bytes(gen_borrowck.gen_borrowck_program(&mut rng))
+        }
+        base := corp.pick(&mut rng)
+        return mutate.mutate_structured(&base, &corp, &mut rng)
+    }
+    if target == "leak" {
         if rng.chance(4, 5) || corp.len() == 0 {
+            return corpus.str_to_bytes(gen_leak.gen_leak_program(&mut rng))
+        }
+        base := corp.pick(&mut rng)
+        return mutate.mutate_structured(&base, &corp, &mut rng)
+    }
+    if target == "diff-x86" {
+        r := rng.bound_i32(20)
+        if r < 13 || corp.len() == 0 {
+            return corpus.str_to_bytes(gen_x86.gen_x86_program(&mut rng))
+        }
+        if r < 16 {
             return corpus.str_to_bytes(gen.gen_diff_program(&mut rng))
         }
         base := corp.pick(&mut rng)
-        return mutate.mutate(&base, &corp, true, &mut rng)
+        return mutate.mutate_structured(&base, &corp, &mut rng)
     }
-    if target == "ssa" {
-        // Mix grammar-generated valid programs (55%) with mutated corpus inputs (45%)
-        if rng.chance(11, 20) {
-            return corpus.str_to_bytes(gen.gen_compiler_program(&mut rng))
+    if target == "diff" || target == "diff-wasm" {
+        // Grammar-generated valid programs (80%) + structured mutations (20%)
+        if rng.chance(4, 5) || corp.len() == 0 {
+            if target == "diff" && rng.chance(1, 3) {
+                return corpus.str_to_bytes(gen_x86.gen_x86_program(&mut rng))
+            }
+            return corpus.str_to_bytes(gen.gen_diff_program(&mut rng))
         }
         base := corp.pick(&mut rng)
+        return mutate.mutate_structured(&base, &corp, &mut rng)
+    }
+    if target == "ssa" {
+        r := rng.bound_i32(20)
+        if r < 6 {
+            return corpus.str_to_bytes(gen.gen_compiler_program(&mut rng))
+        }
+        if r < 11 {
+            return corpus.str_to_bytes(gen_x86.gen_x86_program(&mut rng))
+        }
+        base := corp.pick(&mut rng)
+        if r < 16 {
+            return mutate.mutate_structured(&base, &corp, &mut rng)
+        }
         return mutate.mutate(&base, &corp, true, &mut rng)
     }
     if target == "frontend" || target == "fmt" {
-        // Mix grammar-generated programs (25%) with mutated corpus inputs (75%)
-        if rng.chance(1, 4) {
+        r := rng.bound_i32(20)
+        if r < 3 {
             return corpus.str_to_bytes(gen.gen_compiler_program(&mut rng))
         }
+        if r < 6 && target == "frontend" {
+            return corpus.str_to_bytes(gen_borrowck.gen_borrowck_program(&mut rng))
+        }
         base := corp.pick(&mut rng)
+        if r < 13 {
+            return mutate.mutate_structured(&base, &corp, &mut rng)
+        }
         return mutate.mutate(&base, &corp, true, &mut rng)
     }
     is_ddr := targets.target_is_ddr(target)
@@ -143,7 +192,10 @@ pub fn run_campaign(cfg: &RunConfig, store: &mut artifacts.ArtifactStore) -> Cam
     mut max_iters := cfg.iters
     if max_iters <= 0 && cfg.time_secs <= 0 {
         // Default iteration count if neither --iters nor --time specified
-        max_iters = if cfg.target == "diff" || cfg.target == "diff-wasm" { 50 } else if cfg.target == "ssa" { 400 } else { 2000 }
+        max_iters = if cfg.target == "diff" || cfg.target == "diff-wasm" { 50 }
+        else if cfg.target == "diff-x86" || cfg.target == "leak" { 100 }
+        else if cfg.target == "ssa" || cfg.target == "borrowck" { 400 }
+        else { 2000 }
     }
 
     t_start := sys.now_ms()
@@ -187,6 +239,7 @@ pub fn run_campaign(cfg: &RunConfig, store: &mut artifacts.ArtifactStore) -> Cam
                 cfg.self_exe.clone(), cfg.target.clone(), cfg.dunder_bin.clone(), cfg.timeout_ms,
                 ))
         }
+        mut poll_cursor := 0
         while true {
             time_up := deadline_ms > 0 && sys.now_ms() >= deadline_ms
             can_dispatch := !time_up && (max_iters <= 0 || dispatched < max_iters)
@@ -225,11 +278,13 @@ pub fn run_campaign(cfg: &RunConfig, store: &mut artifacts.ArtifactStore) -> Cam
                 }
             }
             if !any_done {
-                // Block briefly on the first busy worker's stdout via OS poll() so we wake
-                // immediately on pipe readiness without wasting 1ms in sleep_ms.
-                for wi in 0..pool.len {
+                // Round-robin brief poll(1) across busy workers so a slow job on worker 0
+                // never stalls completion harvesting on faster peers.
+                for off in 0..pool.len {
+                    wi := (poll_cursor + off) % pool.len
                     if !pool[wi].is_busy() { continue }
-                    match pool[wi].poll(2) {
+                    poll_cursor = (wi + 1) % pool.len
+                    match pool[wi].poll(1) {
                         .Some(res) => {
                             completed += 1
                             inp_copy := pool[wi].cur_input.clone()

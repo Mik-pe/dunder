@@ -1079,7 +1079,7 @@ pub fn emit_fp_aos_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
             emit_sse_binop(&mut b, is_f64, op.kind, op.dst_vreg,
                 resolve_vec_reg(op.a_vreg, 0), resolve_vec_reg(op.b_vreg, 0), x64.XMM10)
         } else if op.kind == 6 {
-            emit_sse_neg(&mut b, is_f64, op.dst_vreg, op.a_vreg, x64.XMM11)
+            emit_sse_neg(&mut b, is_f64, op.dst_vreg, resolve_vec_reg(op.a_vreg, 0), x64.XMM11)
         }
     }
 
@@ -1125,7 +1125,7 @@ pub fn emit_fp_aos_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
 }
 
 // =========================================================================
-// Shapes 4, 5, 6: Integer Elementwise, Integer Reduction, 4-Lane Loop SLP (SSE2)
+// Shapes 4, 5, 6: Integer Elementwise, Integer Reduction, 4-Lane Loop SLP (AVX2 + SSE2)
 // =========================================================================
 
 fn resolve_vec_reg_ex(vreg: i32, half_off: i32, scalar_base: i32) -> i32 {
@@ -1261,19 +1261,74 @@ fn emit_sse_int_op(
     }
 }
 
-// Entry: W7=idx, W6=rem (>= min_elems), W0..W(n-1)=unoffset bases, XMM12..=broadcast scalars.
-// Exit:  W7=new_idx (branches to lbl_abort on alias overlap without modifying W7).
-pub fn emit_int_elemwise_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan, lbl_abort: i32) {
+fn emit_avx2_int_op(
+    b: &mut x64.X86Buf,
+    elem_ty: i32,
+    kind: i32,
+    imm: i32,
+    dst: i32,
+    a: i32,
+    br: i32,
+    t0: i32,
+    t1: i32,
+) {
+    esz := lv.int_elem_size(elem_ty)
+    bits := esz * 8
+    if kind == 3 {
+        x64.vp_int_ymm(&mut b, 1, sse_int_add_opc(esz), dst, a, br)
+    } else if kind == 4 {
+        x64.vp_int_ymm(&mut b, 1, sse_int_sub_opc(esz), dst, a, br)
+    } else if kind == 5 {
+        if esz == 2 {
+            x64.vp_int_ymm(&mut b, 1, 0xd5, dst, a, br) // vpmullw
+        } else {
+            x64.vp_int_ymm(&mut b, 2, 0x40, dst, a, br) // vpmulld (1 instruction!)
+        }
+    } else if kind == 6 {
+        x64.vpxor(&mut b, true, t0, t0, t0)
+        x64.vp_int_ymm(&mut b, 1, sse_int_sub_opc(esz), dst, t0, a)
+    } else if kind == 8 {
+        x64.vp_int_ymm(&mut b, 1, 0xdb, dst, a, br) // vpand
+    } else if kind == 9 {
+        x64.vpor(&mut b, true, dst, a, br)
+    } else if kind == 10 {
+        x64.vpxor(&mut b, true, dst, a, br)
+    } else if kind == 11 {
+        x64.vp_int_ymm(&mut b, 1, 0x76, t0, t0, t0) // vpcmpeqd all 1s
+        x64.vpxor(&mut b, true, dst, a, t0)
+    } else if kind == 12 || kind == 13 || kind == 14 {
+        sop := if esz == 2 { 0x71 } else if esz == 4 { 0x72 } else { 0x73 }
+        subop := if kind == 12 { 6 } else if kind == 13 { 2 } else { 4 }
+        x64.vp_pshift_imm_ymm(&mut b, sop, subop, dst, a, imm)
+    } else if kind == 15 {
+        if esz == 4 && imm == 16 {
+            x64.vpshuflw_ymm(&mut b, dst, a, 0xb1)
+            x64.vpshufhw_ymm(&mut b, dst, dst, 0xb1)
+        } else {
+            sop := if esz == 8 { 0x73 } else { 0x72 }
+            x64.vp_pshift_imm_ymm(&mut b, sop, 6, t0, a, imm)
+            x64.vp_pshift_imm_ymm(&mut b, sop, 2, t1, a, bits - imm)
+            x64.vpor(&mut b, true, dst, t0, t1)
+        }
+    } else if kind == 17 || kind == 18 {
+        if esz == 1 {
+            x64.vp_int_ymm(&mut b, 1, if kind == 17 { 0xda } else { 0xde }, dst, a, br) // vpminub/vpmaxub
+        } else if esz == 2 {
+            x64.vp_int_ymm(&mut b, 1, if kind == 17 { 0xea } else { 0xee }, dst, a, br) // vpminsw/vpmaxsw
+        } else {
+            x64.vp_int_ymm(&mut b, 2, if kind == 17 { 0x39 } else { 0x3d }, dst, a, br) // vpminsd/vpmaxsd (1 instruction!)
+        }
+    }
+}
+
+// Shared setup for Shape 4: offset W0..W(n-1) by W7*esz and run pairwise non-overlap check (-> lbl_abort).
+pub fn emit_int_elemwise_setup(b: &mut x64.X86Buf, plan: &SseLoopPlan, lbl_abort: i32) {
     esz := lv.int_elem_size(plan.elem_ty)
     elem_sh := if esz == 1 { 0 } else if esz == 2 { 1 } else if esz == 4 { 2 } else { 3 }
-    unroll_sh := 5 - elem_sh // 32B/iter
-
     for bi in 0..plan.bases.len {
         bp := gp_work_reg(bi)
         x64.lea_sib(&mut b, bp, bp, W7, esz, 0)
     }
-
-    // Runtime pairwise non-overlap check covering all remaining elements
     x64.mov_rr(&mut b, true, SCRATCH_A, W6)
     if elem_sh > 0 { x64.shl_imm(&mut b, true, SCRATCH_A, elem_sh) }
     for wi in 0..plan.bases.len {
@@ -1293,6 +1348,56 @@ pub fn emit_int_elemwise_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan, lbl_ab
             x64.mark(&mut b, lbl_ok)
         }
     }
+}
+
+// Entry: W7=idx, W6=rem (>= 64/esz), W0..W(n-1) already offset, YMM12..=256b broadcast scalars.
+// Exit:  W7=new_idx, W6=rem_tail (< 64/esz), W0..W(n-1) advanced, vzeroupper emitted.
+pub fn emit_int_elemwise_avx2_loop(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    esz := lv.int_elem_size(plan.elem_ty)
+    elem_sh := if esz == 1 { 0 } else if esz == 2 { 1 } else if esz == 4 { 2 } else { 3 }
+    avx_sh := 6 - elem_sh // 64B/iter (2x 32B YMM)
+
+    x64.mov_rr(&mut b, true, SCRATCH_A, W6)
+    x64.shr_imm(&mut b, true, SCRATCH_A, avx_sh)
+    x64.mov_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+    x64.shl_imm(&mut b, true, SCRATCH_B, avx_sh)
+    x64.add_rr(&mut b, true, W7, SCRATCH_B)
+    x64.sub_rr(&mut b, true, W6, SCRATCH_B)
+
+    lbl_vloop := x64.label(&mut b)
+    x64.align_nop(&mut b, 16)
+    x64.mark(&mut b, lbl_vloop)
+    for oi in 0..plan.vops.len {
+        op := plan.vops[oi]
+        if op.kind == 1 {
+            bp := gp_work_reg(op.base_idx)
+            x64.vmovdqu_load_ymm(&mut b, op.dst_vreg, bp, 0)
+            x64.vmovdqu_load_ymm(&mut b, op.dst_vreg + 4, bp, 32)
+        } else if op.kind == 2 {
+            bp := gp_work_reg(op.base_idx)
+            x64.vmovdqu_store_ymm(&mut b, bp, 0, resolve_vec_reg_ex(op.a_vreg, 0, 12))
+            x64.vmovdqu_store_ymm(&mut b, bp, 32, resolve_vec_reg_ex(op.a_vreg, 4, 12))
+        } else {
+            emit_avx2_int_op(&mut b, plan.elem_ty, op.kind, op.base_idx, op.dst_vreg,
+                resolve_vec_reg_ex(op.a_vreg, 0, 12), resolve_vec_reg_ex(op.b_vreg, 0, 12), x64.XMM8, x64.XMM9)
+            emit_avx2_int_op(&mut b, plan.elem_ty, op.kind, op.base_idx, op.dst_vreg + 4,
+                resolve_vec_reg_ex(op.a_vreg, 4, 12), resolve_vec_reg_ex(op.b_vreg, 4, 12), x64.XMM8, x64.XMM9)
+        }
+    }
+    for bi in 0..plan.bases.len {
+        x64.add_ri(&mut b, true, gp_work_reg(bi), 64)
+    }
+    x64.sub_ri(&mut b, true, SCRATCH_A, 1)
+    _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_vloop)
+    x64.vzeroupper(&mut b)
+}
+
+// Entry: W7=idx, W6=rem (>= 32/esz), W0..W(n-1) already offset, XMM12..=broadcast scalars.
+// Exit:  W7=new_idx.
+pub fn emit_int_elemwise_sse_loop(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    esz := lv.int_elem_size(plan.elem_ty)
+    elem_sh := if esz == 1 { 0 } else if esz == 2 { 1 } else if esz == 4 { 2 } else { 3 }
+    unroll_sh := 5 - elem_sh // 32B/iter
 
     x64.shr_imm(&mut b, true, W6, unroll_sh)
     x64.mov_rr(&mut b, true, SCRATCH_A, W6)
@@ -1326,17 +1431,113 @@ pub fn emit_int_elemwise_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan, lbl_ab
     _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_vloop)
 }
 
-// Entry: W7=idx, W6=rem (>= min_elems), W0..W(n-1)=unoffset bases (n<=4), W5=acc, XMM12..=scalars.
-// Exit:  W7=new_idx, W5=new_acc.
-pub fn emit_int_reduction_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
-    esz := lv.int_elem_size(plan.elem_ty)
-    elem_sh := if esz == 8 { 3 } else { 2 }
-    unroll_sh := 5 - elem_sh // 32B/iter
+pub fn emit_int_elemwise_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan, lbl_abort: i32) {
+    emit_int_elemwise_setup(&mut b, &plan, lbl_abort)
+    emit_int_elemwise_sse_loop(&mut b, &plan)
+}
 
+fn emit_int_reduction_fold_xmm6_to_w5(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    esz := lv.int_elem_size(plan.elem_ty)
+    x64.pshufd_rri(&mut b, x64.XMM7, x64.XMM6, 0x4e)
+    emit_sse_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
+    if esz == 4 {
+        x64.pshufd_rri(&mut b, x64.XMM7, x64.XMM6, 0xb1)
+        emit_sse_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
+        if plan.red_op == 17 || plan.red_op == 18 {
+            x64.mov_xmm_to_gp(&mut b, false, W5, x64.XMM6)
+        } else {
+            x64.mov_xmm_to_gp(&mut b, false, SCRATCH_A, x64.XMM6)
+            if plan.red_op == 3 { x64.add_rr(&mut b, false, W5, SCRATCH_A) }
+            else if plan.red_op == 8 { x64.and_rr(&mut b, false, W5, SCRATCH_A) }
+            else if plan.red_op == 9 { x64.or_rr(&mut b, false, W5, SCRATCH_A) }
+            else { x64.xor_rr(&mut b, false, W5, SCRATCH_A) }
+        }
+        if plan.elem_ty == ht.TY_I32 { x64.movsxd_rr(&mut b, W5, W5) }
+    } else {
+        x64.mov_xmm_to_gp(&mut b, true, SCRATCH_A, x64.XMM6)
+        if plan.red_op == 3 { x64.add_rr(&mut b, true, W5, SCRATCH_A) }
+        else if plan.red_op == 8 { x64.and_rr(&mut b, true, W5, SCRATCH_A) }
+        else if plan.red_op == 9 { x64.or_rr(&mut b, true, W5, SCRATCH_A) }
+        else { x64.xor_rr(&mut b, true, W5, SCRATCH_A) }
+    }
+}
+
+pub fn emit_int_reduction_setup(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    esz := lv.int_elem_size(plan.elem_ty)
     for bi in 0..plan.bases.len {
         bp := gp_work_reg(bi)
         x64.lea_sib(&mut b, bp, bp, W7, esz, 0)
     }
+}
+
+// Entry: W7=idx, W6=rem (>= 64/esz), W0..W(n-1) already offset, W5=acc, YMM12..=256b scalars.
+// Exit:  W7=new_idx, W6=rem_tail (< 64/esz), W0..W(n-1) advanced, W5=new_acc, vzeroupper emitted.
+pub fn emit_int_reduction_avx2_loop(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    esz := lv.int_elem_size(plan.elem_ty)
+    elem_sh := if esz == 8 { 3 } else { 2 }
+    avx_sh := 6 - elem_sh // 64B/iter (2x 32B YMM)
+
+    x64.mov_rr(&mut b, true, SCRATCH_A, W6)
+    x64.shr_imm(&mut b, true, SCRATCH_A, avx_sh)
+    x64.mov_rr(&mut b, true, SCRATCH_B, SCRATCH_A)
+    x64.shl_imm(&mut b, true, SCRATCH_B, avx_sh)
+    x64.add_rr(&mut b, true, W7, SCRATCH_B)
+    x64.sub_rr(&mut b, true, W6, SCRATCH_B)
+
+    if plan.red_op == 8 {
+        x64.vp_int_ymm(&mut b, 1, 0x76, x64.XMM6, x64.XMM6, x64.XMM6) // all 1s
+        x64.vmovdqa_ymm(&mut b, x64.XMM7, x64.XMM6)
+    } else if plan.red_op == 17 || plan.red_op == 18 {
+        x64.vmov_gp_to_xmm(&mut b, false, x64.XMM6, W5)
+        x64.vpbroadcastd_ymm(&mut b, x64.XMM6, x64.XMM6)
+        x64.vmovdqa_ymm(&mut b, x64.XMM7, x64.XMM6)
+    } else {
+        x64.vpxor(&mut b, true, x64.XMM6, x64.XMM6, x64.XMM6)
+        x64.vpxor(&mut b, true, x64.XMM7, x64.XMM7, x64.XMM7)
+    }
+
+    lbl_vloop := x64.label(&mut b)
+    x64.align_nop(&mut b, 16)
+    x64.mark(&mut b, lbl_vloop)
+    for oi in 0..plan.vops.len {
+        op := plan.vops[oi]
+        if op.kind == 1 {
+            bp := gp_work_reg(op.base_idx)
+            x64.vmovdqu_load_ymm(&mut b, op.dst_vreg, bp, 0)
+            x64.vmovdqu_load_ymm(&mut b, op.dst_vreg + 3, bp, 32)
+        } else if op.kind == 2 {
+            a0 := resolve_vec_reg_ex(op.a_vreg, 0, 12)
+            a1 := resolve_vec_reg_ex(op.a_vreg, 3, 12)
+            emit_avx2_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, a0, x64.XMM8, x64.XMM9)
+            emit_avx2_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM7, x64.XMM7, a1, x64.XMM8, x64.XMM9)
+        } else {
+            emit_avx2_int_op(&mut b, plan.elem_ty, op.kind, op.base_idx, op.dst_vreg,
+                resolve_vec_reg_ex(op.a_vreg, 0, 12), resolve_vec_reg_ex(op.b_vreg, 0, 12), x64.XMM8, x64.XMM9)
+            emit_avx2_int_op(&mut b, plan.elem_ty, op.kind, op.base_idx, op.dst_vreg + 3,
+                resolve_vec_reg_ex(op.a_vreg, 3, 12), resolve_vec_reg_ex(op.b_vreg, 3, 12), x64.XMM8, x64.XMM9)
+        }
+    }
+    for bi in 0..plan.bases.len {
+        x64.add_ri(&mut b, true, gp_work_reg(bi), 64)
+    }
+    x64.sub_ri(&mut b, true, SCRATCH_A, 1)
+    _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_vloop)
+
+    // Combine YMM6/YMM7 -> extract upper 128b to XMM7 -> vzeroupper -> fold XMM6/XMM7 into W5
+    emit_avx2_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
+    x64.vextracti128(&mut b, x64.XMM7, x64.XMM6, 1)
+    x64.vzeroupper(&mut b)
+    emit_sse_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
+    emit_int_reduction_fold_xmm6_to_w5(&mut b, &plan)
+}
+
+// Entry: W7=idx, W6=rem (>= 32/esz), W0..W(n-1) already offset, W5=acc, XMM12..=scalars.
+// Exit:  W7=new_idx, W5=new_acc.
+pub fn emit_int_reduction_sse_loop(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    esz := lv.int_elem_size(plan.elem_ty)
+    elem_sh := if esz == 8 { 3 } else { 2 }
+    unroll_sh := 5 - elem_sh // 32B/iter
+
     x64.shr_imm(&mut b, true, W6, unroll_sh)
     x64.mov_rr(&mut b, true, SCRATCH_A, W6)
     x64.shl_imm(&mut b, true, SCRATCH_A, unroll_sh)
@@ -1381,30 +1582,13 @@ pub fn emit_int_reduction_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
     x64.sub_ri(&mut b, true, W6, 1)
     _ := x64.jcc_lbl(&mut b, x64.CC_NE, lbl_vloop)
 
-    // Combine XMM6/XMM7 and horizontally fold into W5
     emit_sse_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
-    x64.pshufd_rri(&mut b, x64.XMM7, x64.XMM6, 0x4e)
-    emit_sse_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
-    if esz == 4 {
-        x64.pshufd_rri(&mut b, x64.XMM7, x64.XMM6, 0xb1)
-        emit_sse_int_op(&mut b, plan.elem_ty, plan.red_op, 0, x64.XMM6, x64.XMM6, x64.XMM7, x64.XMM8, x64.XMM9)
-        if plan.red_op == 17 || plan.red_op == 18 {
-            x64.mov_xmm_to_gp(&mut b, false, W5, x64.XMM6)
-        } else {
-            x64.mov_xmm_to_gp(&mut b, false, SCRATCH_A, x64.XMM6)
-            if plan.red_op == 3 { x64.add_rr(&mut b, false, W5, SCRATCH_A) }
-            else if plan.red_op == 8 { x64.and_rr(&mut b, false, W5, SCRATCH_A) }
-            else if plan.red_op == 9 { x64.or_rr(&mut b, false, W5, SCRATCH_A) }
-            else { x64.xor_rr(&mut b, false, W5, SCRATCH_A) }
-        }
-        if plan.elem_ty == ht.TY_I32 { x64.movsxd_rr(&mut b, W5, W5) }
-    } else {
-        x64.mov_xmm_to_gp(&mut b, true, SCRATCH_A, x64.XMM6)
-        if plan.red_op == 3 { x64.add_rr(&mut b, true, W5, SCRATCH_A) }
-        else if plan.red_op == 8 { x64.and_rr(&mut b, true, W5, SCRATCH_A) }
-        else if plan.red_op == 9 { x64.or_rr(&mut b, true, W5, SCRATCH_A) }
-        else { x64.xor_rr(&mut b, true, W5, SCRATCH_A) }
-    }
+    emit_int_reduction_fold_xmm6_to_w5(&mut b, &plan)
+}
+
+pub fn emit_int_reduction_sse_body(b: &mut x64.X86Buf, plan: &SseLoopPlan) {
+    emit_int_reduction_setup(&mut b, &plan)
+    emit_int_reduction_sse_loop(&mut b, &plan)
 }
 
 // Entry: W7=idx, W6=rem (>=2), XMM0..XMM(slp_n_packs-1)=initial state, XMM13..XMM15=broadcast scalars.

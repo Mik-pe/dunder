@@ -27,6 +27,7 @@ import sys
 import ...selfhost.frontend.diagnostics as diag
 import ...selfhost.frontend.lexer as lexer
 import ...selfhost.frontend.parser as parser
+import ...selfhost.driver.dependencies as dependencies
 import ...selfhost.driver.fmt as fmt
 import ...selfhost.driver.modules as modules
 import ...selfhost.hir.hir_lower as hir_lower
@@ -37,6 +38,7 @@ import ...selfhost.backend.ssa_driver as ssa_driver
 import ...selfhost.backend.link_inspect as link_inspect
 import ...selfhost.target as targets
 
+import .corpus as corpus
 import .mutate as mutate
 
 pub struct TargetOutcome {
@@ -47,15 +49,18 @@ pub struct TargetOutcome {
 }
 
 pub fn public_targets() -> []string {
-    ["lexer", "parser", "fmt", "frontend", "ssa", "stdlib", "diff", "diff-wasm"]
+    ["lexer", "parser", "fmt", "frontend", "ssa", "borrowck", "leak", "diff-x86", "stdlib", "diff", "diff-wasm"]
 }
 
 pub fn target_description(name: string) -> string {
     if name == "lexer" { return "selfhost/frontend/lexer.scan (no trap, span bounds, no hang)" }
     if name == "parser" { return "selfhost/frontend/parser.parse_source (no trap, span bounds, no ICE)" }
-    if name == "fmt" { return "selfhost/driver/fmt.format_source_str (idempotence + parse preservation)" }
+    if name == "fmt" { return "selfhost/driver/fmt.format_source_str (idempotence + parse & semantic preservation)" }
     if name == "frontend" { return "in-memory workspace -> HIR lower -> mono -> MIR2 check (zero ICE/trap)" }
-    if name == "ssa" { return "in-memory compile through ssa_driver with verify_ssa=true (arm64/x86_64/wasm32)" }
+    if name == "ssa" { return "in-memory compile through ssa_driver with verify_ssa=true (arm64/x86_64/wasm32 + unopt/fuzz-cov)" }
+    if name == "borrowck" { return "borrow-checker soundness (MUST-REJECT/MUST-ACCEPT + runtime UAF/signal oracle)" }
+    if name == "leak" { return "memory-leak & drop-order oracle (in-process runtime_profile alloc==free + @resource tracker, opt vs unopt)" }
+    if name == "diff-x86" { return "fast in-process host/x86-64 differential execution (opt vs unopt + verify_ssa + debug_info parity)" }
     if name == "stdlib" { return "std.{json,toml,utf8,parse,base64,wire,net,sha256,crypto,io,time,terminal} + link_inspect" }
     if name == "diff" { return "differential execution via dunder build --mir=on vs --mir=off" }
     if name == "diff-wasm" { return "cross-backend differential execution: native (--mir=on) vs wasm32-wasi via node:wasi" }
@@ -64,8 +69,29 @@ pub fn target_description(name: string) -> string {
 
 pub fn is_valid_target(name: string) -> bool {
     name == "lexer" || name == "parser" || name == "fmt" || name == "frontend" ||
-        name == "ssa" || name == "stdlib" || name == "diff" || name == "diff-wasm" ||
+        name == "ssa" || name == "borrowck" || name == "leak" || name == "diff-x86" ||
+        name == "stdlib" || name == "diff" || name == "diff-wasm" ||
         name == "_selftest"
+}
+
+pub fn target_needs_workdir(name: string) -> bool {
+    name == "diff" || name == "diff-wasm" || name == "diff-x86" ||
+        name == "leak" || name == "borrowck" || name == "fmt"
+}
+
+pub fn default_timeout_ms(name: string) -> i64 {
+    if name == "diff-wasm" { return 15000 }
+    if name == "diff" { return 12000 }
+    if name == "diff-x86" || name == "leak" { return 8000 }
+    if name == "borrowck" { return 5000 }
+    2000
+}
+
+fn host_target_kind() -> obj.TargetKind {
+    match ssa_driver.target_from_name(process.host_target()) {
+        .Ok(t) => t,
+        .Err(_) => .X86_64Linux,
+    }
 }
 
 pub fn target_is_ddr(name: string) -> bool {
@@ -255,9 +281,9 @@ fn eval_parser(data: &[]u8) -> TargetOutcome {
 }
 
 // -------------------------------------------------------------------------
-// 3. Formatter target (idempotence + parse preservation)
+// 3. Formatter target (idempotence + parse & semantic preservation)
 // -------------------------------------------------------------------------
-fn eval_fmt(data: &[]u8) -> TargetOutcome {
+fn eval_fmt(data: &[]u8, work_dir: string) -> TargetOutcome {
     src := mutate.sanitize_utf8_lossy(&data)
     u1 := parser.parse_source("fuzz.ddr", src.as_str())
     src_parses_clean := u1.module.ok && u1.module.diagnostics.len == 0
@@ -301,8 +327,25 @@ fn eval_fmt(data: &[]u8) -> TargetOutcome {
                 move feats,
             )
         }
+        // Semantic preservation oracle: if original deterministic program compiles and runs,
+        // formatted output must also compile and produce identical exit code and stdout.
+        if work_dir != "" && r1.text != src && text.contains(src, "fn main") && !has_nondet_or_io(src.clone()) {
+            match check_fmt_semantics(src, r1.text, work_dir, &mut feats) {
+                .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+                .None => {},
+            }
+        }
     }
     ok_outcome(move feats)
+}
+
+fn load_fuzz_workspace(move src: string, platform: i32) -> modules.ParsedWorkspace {
+    mut deps := dependencies.empty_graph()
+    files: []modules.FileContent = [modules.FileContent { path: "__fuzz_mem__/fuzz.ddr", content: move src }]
+    mut opts := modules.default_options()
+    opts.platform = platform
+    opts.jobs = 1
+    modules.load_workspace_overlays("__fuzz_mem__/fuzz.ddr", &mut deps, &files, &opts)
 }
 
 // -------------------------------------------------------------------------
@@ -310,9 +353,8 @@ fn eval_fmt(data: &[]u8) -> TargetOutcome {
 // -------------------------------------------------------------------------
 fn eval_frontend(data: &[]u8) -> TargetOutcome {
     src := mutate.sanitize_utf8_lossy(&data)
-    files: []modules.FileContent = [modules.FileContent { path: "fuzz.ddr", content: src.clone() }]
-    imps: []modules.MemoryImport = []
-    ws := modules.make_memory_workspace(&files, &imps)
+    host_plat := obj.target_to_platform(host_target_kind())
+    ws := load_fuzz_workspace(src.clone(), host_plat)
     mut feats: []u64 = []
     match find_ice(&ws.diagnostics) {
         .Some(msg) => { return fail_outcome("frontend:ws-ice", msg, move feats) },
@@ -331,7 +373,7 @@ fn eval_frontend(data: &[]u8) -> TargetOutcome {
         return ok_outcome(move feats)
     }
 
-    mut prog := hir_lower.lower_workspace(&ws, targets.MACOS, 1)
+    mut prog := hir_lower.lower_workspace(&ws, host_plat, 1)
     match find_ice(&prog.diagnostics) {
         .Some(msg) => { return fail_outcome(ice_sig("frontend:hir-ice", msg.clone()), msg, move feats) },
         .None => {},
@@ -365,11 +407,18 @@ fn eval_frontend(data: &[]u8) -> TargetOutcome {
 // -------------------------------------------------------------------------
 // 5. SSA target (frontend + ssa_driver with verify_ssa=true across targets)
 // -------------------------------------------------------------------------
-fn run_ssa_for_target(src: string, target_kind: obj.TargetKind, tname: string, feats: &mut []u64) -> Option<(string, string)> {
+fn classify_ssa_err(err: string) -> string {
+    if text.contains(err, "ssa_verify(pre-opt)") { return "verify-pre" }
+    if text.contains(err, "ssa_verify(post-opt)") { return "verify-post" }
+    if text.contains(err, "ssa_verify(post-fuzz-cov)") { return "verify-fuzz-cov" }
+    if text.contains(err, "ssa_opt") { return "opt-err" }
+    if text.contains(err, "ssa_lower") { return "lower-err" }
+    "compile-err"
+}
+
+fn run_ssa_for_target(src: string, target_kind: obj.TargetKind, tname: string, extra_modes: bool, feats: &mut []u64) -> Option<(string, string)> {
     platform := obj.target_to_platform(target_kind)
-    files: []modules.FileContent = [modules.FileContent { path: "fuzz.ddr", content: src.clone() }]
-    imps: []modules.MemoryImport = []
-    mut ws := modules.make_memory_workspace(&files, &imps)
+    ws := load_fuzz_workspace(src.clone(), platform)
     match find_ice(&ws.diagnostics) {
         .Some(msg) => { return .Some(("ssa:ws-ice:" + tname, msg)) },
         .None => {},
@@ -405,7 +454,7 @@ fn run_ssa_for_target(src: string, target_kind: obj.TargetKind, tname: string, f
     }
     if !prog.ok { return .None }
 
-    mut chk := mir_check.check_program(&prog)
+    chk := mir_check.check_program(&prog)
     match find_ice(&chk.diagnostics) {
         .Some(msg) => { return .Some((ice_sig("ssa:mir2-ice:" + tname, msg.clone()), msg)) },
         .None => {},
@@ -426,33 +475,49 @@ fn run_ssa_for_target(src: string, target_kind: obj.TargetKind, tname: string, f
         .None => {},
     }
     if !out.ok {
-        // Distinguish verify/lower/opt failures cleanly
-        mut kind := "compile-err"
-        if text.contains(out.error, "ssa_verify(pre-opt)") { kind = "verify-pre" }
-        else if text.contains(out.error, "ssa_verify(post-opt)") { kind = "verify-post" }
-        else if text.contains(out.error, "ssa_opt") { kind = "opt-err" }
-        else if text.contains(out.error, "ssa_lower") { kind = "lower-err" }
+        kind := classify_ssa_err(out.error.clone())
         return .Some((f"ssa:{kind}:{tname}", out.error))
     }
     if out.image.len == 0 {
         return .Some((f"ssa:empty-image:{tname}", "ssa_driver returned ok=true with 0-byte image"))
     }
     feats.push(feat_tag(45, u64(platform).shl(16).bit_or(bucket_i32(out.total_fns).shl(8)).bit_or(bucket_i32(out.image.len))))
+
+    if extra_modes {
+        mut uopts := ssa_driver.default_options(target_kind)
+        uopts.verify_ssa = true
+        uopts.run_opt = false
+        uopts.fuzz_cov = true
+        uopts.jobs = 1
+        uout := ssa_driver.compile_mir_program_ssa_detailed(&mp, &mp.hir.types, &uopts)
+        match find_ice(&uout.diagnostics) {
+            .Some(msg) => { return .Some(("ssa:unopt-ice:" + tname, msg)) },
+            .None => {},
+        }
+        if !uout.ok {
+            kind := classify_ssa_err(uout.error.clone())
+            return .Some((f"ssa:unopt-{kind}:{tname}", uout.error))
+        }
+        if uout.image.len == 0 {
+            return .Some((f"ssa:unopt-empty-image:{tname}", "unopt+fuzz_cov returned ok=true with 0-byte image"))
+        }
+    }
     .None
 }
 
 fn eval_ssa(data: &[]u8) -> TargetOutcome {
     src := mutate.sanitize_utf8_lossy(&data)
     mut feats: []u64 = []
-    match run_ssa_for_target(src.clone(), .Arm64Macos, "arm64", &mut feats) {
+    extra := corpus.hash_bytes_fnv(&data).bit_and(u64(3)) == u64(0)
+    match run_ssa_for_target(src.clone(), .Arm64Macos, "arm64", false, &mut feats) {
         .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
         .None => {},
     }
-    match run_ssa_for_target(src.clone(), .X86_64Linux, "x86_64", &mut feats) {
+    match run_ssa_for_target(src.clone(), .X86_64Linux, "x86_64", extra, &mut feats) {
         .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
         .None => {},
     }
-    match run_ssa_for_target(src, .Wasm32, "wasm32", &mut feats) {
+    match run_ssa_for_target(src, .Wasm32, "wasm32", false, &mut feats) {
         .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
         .None => {},
     }
@@ -1212,11 +1277,708 @@ fn eval_diff_wasm(data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOu
 }
 
 // -------------------------------------------------------------------------
+// Shared in-process compile/exec & profile helpers (`borrowck`, `leak`, `diff-x86`, `fmt`)
+// -------------------------------------------------------------------------
+fn has_io_side_effects(src: string) -> bool {
+    text.contains(src, "capability filesystem") ||
+        text.contains(src, "capability network") ||
+        text.contains(src, "capability process") ||
+        text.contains(src, "import std.fs") ||
+        text.contains(src, "import std.net") ||
+        text.contains(src, "import std.process") ||
+        text.contains(src, "import std.env") ||
+        text.contains(src, "import std.os") ||
+        text.contains(src, "import std.signal") ||
+        text.contains(src, "import std.dl") ||
+        text.contains(src, "import sys") ||
+        text.contains(src, "@link") ||
+        text.contains(src, "extern \"") ||
+        text.contains(src, "ffi_fn")
+}
+
+fn has_nondet_or_io(src: string) -> bool {
+    has_io_side_effects(src.clone()) ||
+        text.contains(src, "import std.time") ||
+        text.contains(src, "import std.random") ||
+        text.contains(src, "std.time") ||
+        text.contains(src, "std.random") ||
+        text.contains(src, "task scope") ||
+        text.contains(src, "import std.thread")
+}
+
+fn first_diag_summary(diags: &[]diag.Diagnostic) -> string {
+    if diags.len == 0 { return "unknown error" }
+    d := &diags[0]
+    diag.code_str(d.code) + ": " + d.message
+}
+
+fn is_borrow_err_code(c: diag.ErrorCode) -> bool {
+    c == .E4001 || c == .E4002 || c == .E4003 || c == .E4004 || c == .E4005
+}
+
+fn is_safety_err_code(c: diag.ErrorCode) -> bool {
+    is_borrow_err_code(c) || c == .E5001 || c == .E5004 || c == .E3099
+}
+
+fn has_borrow_err(diags: &[]diag.Diagnostic) -> bool {
+    for i in 0..diags.len {
+        if is_borrow_err_code(diags[i].code) { return true }
+    }
+    false
+}
+
+fn has_safety_err(diags: &[]diag.Diagnostic) -> bool {
+    for i in 0..diags.len {
+        if is_safety_err_code(diags[i].code) { return true }
+    }
+    false
+}
+
+fn write_and_chmod_bin(bin_path: string, image: &[]u8) -> bool {
+    _ := sys.remove_file(bin_path.clone())
+    if !sys.write_u8(bin_path.clone(), &image).ok { return false }
+    fs.chmod(bin_path.as_str(), u32(493)).is_ok()
+}
+
+fn compile_mp_to_bin(
+    mp: &ssa_driver.MirProgram,
+    target_kind: obj.TargetKind,
+    run_opt: bool,
+    verify_ssa: bool,
+    debug_info: bool,
+    runtime_profile: bool,
+    check_leaks: bool,
+    bin_path: string,
+    stage_prefix: string,
+) -> Option<(string, string)> {
+    mut opts := ssa_driver.default_options(target_kind)
+    opts.verify_ssa = verify_ssa
+    opts.run_opt = run_opt
+    opts.debug_info = debug_info
+    opts.runtime_profile = runtime_profile
+    opts.check_leaks = check_leaks
+    opts.jobs = 1
+    out := ssa_driver.compile_mir_program_ssa_detailed(&mp, &mp.hir.types, &opts)
+    match find_ice(&out.diagnostics) {
+        .Some(msg) => { return .Some((stage_prefix + ":ice", msg)) },
+        .None => {},
+    }
+    if !out.ok {
+        kind := classify_ssa_err(out.error.clone())
+        return .Some((f"{stage_prefix}:{kind}", out.error))
+    }
+    if out.image.len == 0 {
+        return .Some((stage_prefix + ":empty-image", "ssa_driver returned ok=true with 0-byte image"))
+    }
+    if !write_and_chmod_bin(bin_path, &out.image) {
+        return .Some((stage_prefix + ":io-err", "failed to write/chmod compiled binary"))
+    }
+    .None
+}
+
+fn parse_runtime_profile_allocs(stderr_txt: string) -> Option<(u64, u64)> {
+    mut start := 0
+    for i in 0..(stderr_txt.len + 1) {
+        if i == stderr_txt.len || stderr_txt[i] == b'\n' {
+            if i > start {
+                line := stderr_txt[start..i]
+                if text.contains(line.clone(), "\"runtime_profile\"") {
+                    doc := json.Doc::parse_text(line)
+                    if doc.ok {
+                        counters := doc.field(doc.root, "counters")
+                        allocs := doc.get_u64(counters, "allocation_count")
+                        frees := doc.get_u64(counters, "release_calls")
+                        if allocs.is_some() && frees.is_some() {
+                            return .Some((allocs.unwrap(), frees.unwrap()))
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    .None
+}
+
+// Semantic-preservation helper called from eval_fmt when formatted source differs from input.
+fn check_fmt_semantics(orig_src: string, fmt_src: string, work_dir: string, feats: &mut []u64) -> Option<(string, string)> {
+    tk := host_target_kind()
+    plat := obj.target_to_platform(tk)
+
+    ws1 := load_fuzz_workspace(orig_src.clone(), plat)
+    if !ws1.ok { return .None }
+    mut p1 := hir_lower.lower_workspace(&ws1, plat, 1)
+    if !p1.ok || p1.entry_fn < 0 { return .None }
+    hir_mono.monomorphize(&mut p1)
+    if !p1.ok { return .None }
+    c1 := mir_check.check_program(&p1)
+    if !c1.ok { return .None }
+    mp1 := ssa_driver.new_mir_program_with_sources(move p1, move c1.bodies, move ws1.sources)
+    bin1 := work_dir + "/fmt_orig"
+    if compile_mp_to_bin(&mp1, tk, true, false, false, false, false, bin1.clone(), "fmt").is_some() {
+        return .None
+    }
+
+    // Original compiled cleanly; formatted version MUST also compile cleanly and run identically!
+    ws2 := load_fuzz_workspace(fmt_src.clone(), plat)
+    if !ws2.ok {
+        return .Some(("fmt:broke-workspace", first_diag_summary(&ws2.diagnostics)))
+    }
+    mut p2 := hir_lower.lower_workspace(&ws2, plat, 1)
+    if !p2.ok || p2.entry_fn < 0 {
+        return .Some(("fmt:broke-hir", "formatted output failed HIR check: " + first_diag_summary(&p2.diagnostics)))
+    }
+    hir_mono.monomorphize(&mut p2)
+    if !p2.ok {
+        return .Some(("fmt:broke-mono", "formatted output failed mono: " + first_diag_summary(&p2.diagnostics)))
+    }
+    c2 := mir_check.check_program(&p2)
+    if !c2.ok {
+        return .Some(("fmt:broke-mir2", "formatted output failed MIR2 check: " + first_diag_summary(&c2.diagnostics)))
+    }
+    mp2 := ssa_driver.new_mir_program_with_sources(move p2, move c2.bodies, move ws2.sources)
+    bin2 := work_dir + "/fmt_after"
+    match compile_mp_to_bin(&mp2, tk, true, false, false, false, false, bin2.clone(), "fmt") {
+        .Some(err) => { return .Some(("fmt:broke-compile", err.1)) },
+        .None => {},
+    }
+
+    r1 := run_diff_bin(bin1, 1000)
+    r2 := run_diff_bin(bin2, 1000)
+    if r1.timed_out || r2.timed_out { return .None }
+    if r1.code != r2.code || r1.signal != r2.signal {
+        return .Some((
+            "fmt:broke-semantics-exit",
+            f"formatted program changed exit: orig code={r1.code} sig={r1.signal} vs fmt code={r2.code} sig={r2.signal}",
+            ))
+    }
+    if !bytes_eq(&r1.stdout, &r2.stdout) {
+        return .Some((
+            "fmt:broke-semantics-stdout",
+            f"formatted program changed stdout:\norig: {r1.stdout_text()}\nfmt:  {r2.stdout_text()}",
+            ))
+    }
+    feats.push(feat_tag(21, u64(1).shl(16).bit_or(u64(r1.code.bit_and(255)))))
+    .None
+}
+
+// -------------------------------------------------------------------------
+// 9. Borrow-checker soundness target (`borrowck`)
+// -------------------------------------------------------------------------
+fn eval_borrowck(data: &[]u8, work_dir: string) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    mut feats: []u64 = []
+    expect_reject_borrow := text.starts_with(src.clone(), "// EXPECT: REJECT_BORROW")
+    expect_reject_safety := text.starts_with(src.clone(), "// EXPECT: REJECT_SAFETY")
+    expect_accept_run := text.starts_with(src.clone(), "// EXPECT: ACCEPT_RUN")
+
+    tk := host_target_kind()
+    plat := obj.target_to_platform(tk)
+    ws := load_fuzz_workspace(src.clone(), plat)
+    match find_ice(&ws.diagnostics) {
+        .Some(msg) => { return fail_outcome("borrowck:ws-ice", msg, move feats) },
+        .None => {},
+    }
+    mut parse_err := !ws.ok
+    for mi in 0..ws.modules.len {
+        match find_ice(&ws.modules[mi].diagnostics) {
+            .Some(msg) => { return fail_outcome("borrowck:parse-ice", msg, move feats) },
+            .None => {},
+        }
+        if ws.modules[mi].diagnostics.len > 0 { parse_err = true }
+    }
+    if parse_err {
+        if expect_reject_borrow || expect_reject_safety || expect_accept_run {
+            return fail_outcome("borrowck:gen-parse-err", "generated borrowck case failed to parse", move feats)
+        }
+        feats.push(feat_tag(70, 1))
+        return ok_outcome(move feats)
+    }
+
+    mut prog := hir_lower.lower_workspace(&ws, plat, 1)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("borrowck:hir-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        feats.push(feat_tag(70, u64(2).shl(40).bit_or(diag_code_mask(&prog.diagnostics))))
+        if expect_reject_borrow {
+            if has_borrow_err(&prog.diagnostics) { return ok_outcome(move feats) }
+            return fail_outcome(
+                "borrowck:gen-bad-reject",
+                "REJECT_BORROW failed at HIR with non-borrow error: " + first_diag_summary(&prog.diagnostics),
+                move feats,
+            )
+        }
+        if expect_reject_safety {
+            if has_safety_err(&prog.diagnostics) { return ok_outcome(move feats) }
+            return fail_outcome(
+                "borrowck:gen-bad-reject",
+                "REJECT_SAFETY failed at HIR with unexpected error: " + first_diag_summary(&prog.diagnostics),
+                move feats,
+            )
+        }
+        if expect_accept_run {
+            return fail_outcome(
+                "borrowck:false-positive-hir",
+                "ACCEPT_RUN rejected at HIR: " + first_diag_summary(&prog.diagnostics),
+                move feats,
+            )
+        }
+        return ok_outcome(move feats)
+    }
+
+    hir_mono.monomorphize(&mut prog)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("borrowck:mono-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        feats.push(feat_tag(70, u64(3).shl(40).bit_or(diag_code_mask(&prog.diagnostics))))
+        if expect_reject_borrow || expect_reject_safety {
+            if has_safety_err(&prog.diagnostics) { return ok_outcome(move feats) }
+            return fail_outcome(
+                "borrowck:gen-bad-reject",
+                "REJECT case failed at mono with unexpected error: " + first_diag_summary(&prog.diagnostics),
+                move feats,
+            )
+        }
+        if expect_accept_run {
+            return fail_outcome(
+                "borrowck:false-positive-mono",
+                "ACCEPT_RUN rejected at mono: " + first_diag_summary(&prog.diagnostics),
+                move feats,
+            )
+        }
+        return ok_outcome(move feats)
+    }
+
+    chk := mir_check.check_program(&prog)
+    match find_ice(&chk.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("borrowck:mir2-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !chk.ok {
+        feats.push(feat_tag(70, u64(4).shl(40).bit_or(diag_code_mask(&chk.diagnostics))))
+        if expect_reject_borrow {
+            if has_borrow_err(&chk.diagnostics) { return ok_outcome(move feats) }
+            return fail_outcome(
+                "borrowck:gen-bad-reject",
+                "REJECT_BORROW failed at MIR2 with non-borrow error: " + first_diag_summary(&chk.diagnostics),
+                move feats,
+            )
+        }
+        if expect_reject_safety {
+            if has_safety_err(&chk.diagnostics) { return ok_outcome(move feats) }
+            return fail_outcome(
+                "borrowck:gen-bad-reject",
+                "REJECT_SAFETY failed at MIR2 with unexpected error: " + first_diag_summary(&chk.diagnostics),
+                move feats,
+            )
+        }
+        if expect_accept_run {
+            return fail_outcome(
+                "borrowck:false-positive-mir2",
+                "ACCEPT_RUN rejected by borrowck/MIR2: " + first_diag_summary(&chk.diagnostics),
+                move feats,
+            )
+        }
+        return ok_outcome(move feats)
+    }
+
+    // Program PASSED borrow checker!
+    if expect_reject_borrow || expect_reject_safety {
+        return fail_outcome(
+            "borrowck:unsound-accept",
+            "unsound program (marked REJECT) was ACCEPTED by borrowck/MIR2!",
+            move feats,
+        )
+    }
+    feats.push(feat_tag(70, u64(5).shl(40)))
+
+    // Runtime soundness check: compile & run safe passing programs in-process on host target.
+    if work_dir == "" || prog.entry_fn < 0 || has_io_side_effects(src.clone()) {
+        return ok_outcome(move feats)
+    }
+    is_safe_src := !text.contains(src, "unsafe")
+    if !expect_accept_run && !is_safe_src {
+        return ok_outcome(move feats)
+    }
+
+    mp := ssa_driver.new_mir_program_with_sources(move prog, move chk.bodies, move ws.sources)
+    bin_p := work_dir + "/bck_run"
+    match compile_mp_to_bin(&mp, tk, true, true, false, false, false, bin_p.clone(), "borrowck") {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    r := run_diff_bin(bin_p, 1500)
+    if r.timed_out {
+        if expect_accept_run {
+            return fail_outcome("borrowck:accept-timeout", "ACCEPT_RUN program timed out", move feats)
+        }
+        return ok_outcome(move feats)
+    }
+    if r.signal != 0 || (r.code >= 110 && r.code <= 112) {
+        return fail_outcome(
+            f"borrowck:runtime-unsound:{r.code}:{r.signal}",
+            f"safe program hit memory-safety failure (code={r.code}, sig={r.signal}): {r.stderr_text()}",
+            move feats,
+        )
+    }
+    if expect_accept_run && r.code != 0 {
+        return fail_outcome(
+            f"borrowck:accept-exit:{r.code}",
+            f"ACCEPT_RUN program exited with {r.code}: {r.stderr_text()} {r.stdout_text()}",
+            move feats,
+        )
+    }
+    feats.push(feat_tag(71, u64(r.code.bit_and(255))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 10. Memory-leak & drop-order target (`leak`)
+// -------------------------------------------------------------------------
+fn check_leak_run(
+    r: &process.Output,
+    mode: string,
+    expect_leak_free: bool,
+    feats: &mut []u64,
+) -> Option<(string, string)> {
+    if r.timed_out {
+        if expect_leak_free {
+            return .Some((f"leak:timeout:{mode}", f"LEAK_FREE program timed out under {mode}"))
+        }
+        return .None
+    }
+    err_txt := r.stderr_text()
+    if r.signal != 0 || (r.code >= 110 && r.code <= 112) {
+        return .Some((
+            f"leak:memory-safety:{mode}:{r.code}",
+            f"{mode} hit memory-safety failure code={r.code} sig={r.signal}: {err_txt}",
+            ))
+    }
+    if r.code == 113 || text.contains(err_txt.clone(), "leaked_allocs=") {
+        return .Some((
+            f"leak:runtime-leak-trap:{mode}",
+            f"{mode} tripped runtime leak detector (code={r.code}): {err_txt}",
+            ))
+    }
+    if expect_leak_free && r.code != 0 {
+        return .Some((
+            f"leak:unexpected-exit:{mode}:{r.code}",
+            f"LEAK_FREE program exited with code={r.code} under {mode} (may indicate @resource assert failure): {err_txt}",
+            ))
+    }
+    // Only assert alloc==free on clean exits (traps abort without running drops/defers by design).
+    if r.code == 0 {
+        match parse_runtime_profile_allocs(err_txt.clone()) {
+            .Some(pair) => {
+                allocs := pair.0
+                frees := pair.1
+                feats.push(feat_tag(76, bucket_i32(i32(allocs.bit_and(u64(2147483647))))))
+                if allocs > frees {
+                    leaked := allocs - frees
+                    return .Some((
+                        f"leak:heap-leak:{mode}",
+                        f"{mode} leaked {leaked} heap allocation(s) (allocation_count={allocs}, release_calls={frees})",
+                        ))
+                }
+                if frees > allocs {
+                    extra := frees - allocs
+                    return .Some((
+                        f"leak:over-free:{mode}",
+                        f"{mode} freed {extra} more block(s) than allocated (allocation_count={allocs}, release_calls={frees})",
+                        ))
+                }
+            },
+            .None => {
+                if expect_leak_free {
+                    return .Some((
+                        f"leak:missing-profile:{mode}",
+                        f"expected runtime_profile JSON on stderr under {mode}, got: {err_txt}",
+                        ))
+                }
+            },
+        }
+    }
+    .None
+}
+
+fn eval_leak(data: &[]u8, work_dir: string) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    mut feats: []u64 = []
+    if work_dir == "" {
+        return fail_outcome("leak:no-workdir", "leak target requires worker temp directory", move feats)
+    }
+    expect_leak_free := text.starts_with(src.clone(), "// EXPECT: LEAK_FREE")
+
+    tk := host_target_kind()
+    plat := obj.target_to_platform(tk)
+    ws := load_fuzz_workspace(src.clone(), plat)
+    match find_ice(&ws.diagnostics) {
+        .Some(msg) => { return fail_outcome("leak:ws-ice", msg, move feats) },
+        .None => {},
+    }
+    mut parse_err := !ws.ok
+    for mi in 0..ws.modules.len {
+        match find_ice(&ws.modules[mi].diagnostics) {
+            .Some(msg) => { return fail_outcome("leak:parse-ice", msg, move feats) },
+            .None => {},
+        }
+        if ws.modules[mi].diagnostics.len > 0 { parse_err = true }
+    }
+    if parse_err {
+        if expect_leak_free {
+            return fail_outcome("leak:gen-parse-err", "generated LEAK_FREE case failed to parse", move feats)
+        }
+        feats.push(feat_tag(75, 1))
+        return ok_outcome(move feats)
+    }
+
+    mut prog := hir_lower.lower_workspace(&ws, plat, 1)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("leak:hir-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        if expect_leak_free {
+            return fail_outcome("leak:gen-hir-err", "LEAK_FREE failed HIR: " + first_diag_summary(&prog.diagnostics), move feats)
+        }
+        feats.push(feat_tag(75, 2))
+        return ok_outcome(move feats)
+    }
+    if prog.entry_fn < 0 {
+        return ok_outcome(move feats)
+    }
+    hir_mono.monomorphize(&mut prog)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("leak:mono-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        if expect_leak_free {
+            return fail_outcome("leak:gen-mono-err", "LEAK_FREE failed mono: " + first_diag_summary(&prog.diagnostics), move feats)
+        }
+        return ok_outcome(move feats)
+    }
+    chk := mir_check.check_program(&prog)
+    match find_ice(&chk.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("leak:mir2-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !chk.ok {
+        if expect_leak_free {
+            return fail_outcome("leak:gen-mir2-err", "LEAK_FREE failed MIR2: " + first_diag_summary(&chk.diagnostics), move feats)
+        }
+        feats.push(feat_tag(75, 3))
+        return ok_outcome(move feats)
+    }
+
+    // Skip execution for mutated programs that intentionally leak (`mem.forget`), use `task scope`
+    // (unsupported with `--runtime-profile`), or perform external I/O.
+    if text.contains(src, "mem.forget") || text.contains(src, "forget(") ||
+        text.contains(src, "task scope") || has_io_side_effects(src.clone()) {
+        feats.push(feat_tag(75, 4))
+        return ok_outcome(move feats)
+    }
+
+    mp := ssa_driver.new_mir_program_with_sources(move prog, move chk.bodies, move ws.sources)
+    bin_opt := work_dir + "/leak_opt"
+    bin_unopt := work_dir + "/leak_unopt"
+
+    match compile_mp_to_bin(&mp, tk, true, true, false, true, true, bin_opt.clone(), "leak-opt") {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    match compile_mp_to_bin(&mp, tk, false, true, false, true, true, bin_unopt.clone(), "leak-unopt") {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+
+    r_opt := run_diff_bin(bin_opt, 2500)
+    r_unopt := run_diff_bin(bin_unopt, 2500)
+
+    match check_leak_run(&r_opt, "opt", expect_leak_free, &mut feats) {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    match check_leak_run(&r_unopt, "unopt", expect_leak_free, &mut feats) {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+
+    if !r_opt.timed_out && !r_unopt.timed_out {
+        if r_opt.code != r_unopt.code || r_opt.signal != r_unopt.signal {
+            return fail_outcome(
+                f"leak:exit-mismatch:{r_opt.code}:{r_unopt.code}",
+                f"opt code={r_opt.code} sig={r_opt.signal} vs unopt code={r_unopt.code} sig={r_unopt.signal}",
+                move feats,
+            )
+        }
+        if !bytes_eq(&r_opt.stdout, &r_unopt.stdout) {
+            return fail_outcome(
+                "leak:stdout-mismatch",
+                f"stdout mismatch:\nopt:   {r_opt.stdout_text()}\nunopt: {r_unopt.stdout_text()}",
+                move feats,
+            )
+        }
+    }
+    feats.push(feat_tag(75, u64(5).shl(16).bit_or(u64(r_opt.code.bit_and(255)))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
+// 11. Fast in-process x86-64 / host differential target (`diff-x86`)
+// -------------------------------------------------------------------------
+fn eval_diff_x86(data: &[]u8, work_dir: string) -> TargetOutcome {
+    src := mutate.sanitize_utf8_lossy(&data)
+    mut feats: []u64 = []
+    if work_dir == "" {
+        return fail_outcome("diff-x86:no-workdir", "diff-x86 target requires worker temp directory", move feats)
+    }
+
+    tk := host_target_kind()
+    plat := obj.target_to_platform(tk)
+    ws := load_fuzz_workspace(src.clone(), plat)
+    match find_ice(&ws.diagnostics) {
+        .Some(msg) => { return fail_outcome("diff-x86:ws-ice", msg, move feats) },
+        .None => {},
+    }
+    mut parse_err := !ws.ok
+    for mi in 0..ws.modules.len {
+        match find_ice(&ws.modules[mi].diagnostics) {
+            .Some(msg) => { return fail_outcome("diff-x86:parse-ice", msg, move feats) },
+            .None => {},
+        }
+        if ws.modules[mi].diagnostics.len > 0 { parse_err = true }
+    }
+    if parse_err {
+        feats.push(feat_tag(80, 1))
+        return ok_outcome(move feats)
+    }
+
+    mut prog := hir_lower.lower_workspace(&ws, plat, 1)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("diff-x86:hir-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok || prog.entry_fn < 0 {
+        feats.push(feat_tag(80, 2))
+        return ok_outcome(move feats)
+    }
+    hir_mono.monomorphize(&mut prog)
+    match find_ice(&prog.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("diff-x86:mono-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !prog.ok {
+        feats.push(feat_tag(80, 3))
+        return ok_outcome(move feats)
+    }
+    chk := mir_check.check_program(&prog)
+    match find_ice(&chk.diagnostics) {
+        .Some(msg) => { return fail_outcome(ice_sig("diff-x86:mir2-ice", msg.clone()), msg, move feats) },
+        .None => {},
+    }
+    if !chk.ok {
+        feats.push(feat_tag(80, 4))
+        return ok_outcome(move feats)
+    }
+    if has_io_side_effects(src.clone()) {
+        feats.push(feat_tag(80, 5))
+        return ok_outcome(move feats)
+    }
+
+    mp := ssa_driver.new_mir_program_with_sources(move prog, move chk.bodies, move ws.sources)
+    bin_opt := work_dir + "/x86_opt"
+    bin_unopt := work_dir + "/x86_unopt"
+
+    match compile_mp_to_bin(&mp, tk, true, true, false, false, false, bin_opt.clone(), "diff-x86-opt") {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+    match compile_mp_to_bin(&mp, tk, false, true, false, false, false, bin_unopt.clone(), "diff-x86-unopt") {
+        .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+        .None => {},
+    }
+
+    mut r_opt := run_diff_bin(bin_opt.clone(), 2500)
+    mut r_unopt := run_diff_bin(bin_unopt.clone(), 2500)
+    if r_opt.timed_out != r_unopt.timed_out {
+        r_opt = run_diff_bin(bin_opt, 2500)
+        r_unopt = run_diff_bin(bin_unopt, 2500)
+    }
+
+    if r_opt.timed_out && r_unopt.timed_out {
+        feats.push(feat_tag(80, 6))
+        return ok_outcome(move feats)
+    }
+    if r_opt.timed_out != r_unopt.timed_out {
+        return fail_outcome(
+            "diff-x86:timeout-disagree",
+            f"timeout mismatch: opt={r_opt.timed_out} (code={r_opt.code}) vs unopt={r_unopt.timed_out} (code={r_unopt.code})",
+            move feats,
+        )
+    }
+    if r_opt.code != r_unopt.code || r_opt.signal != r_unopt.signal {
+        return fail_outcome(
+            f"diff-x86:exit-mismatch:{r_opt.code}:{r_unopt.code}",
+            f"exit mismatch: opt code={r_opt.code} sig={r_opt.signal} vs unopt code={r_unopt.code} sig={r_unopt.signal}\nopt_out:   {r_opt.stdout_text()}\nunopt_out: {r_unopt.stdout_text()}\nopt_err:   {r_opt.stderr_text()}\nunopt_err: {r_unopt.stderr_text()}",
+            move feats,
+        )
+    }
+    if !bytes_eq(&r_opt.stdout, &r_unopt.stdout) {
+        return fail_outcome(
+            "diff-x86:stdout-mismatch",
+            f"stdout mismatch:\nopt:   {r_opt.stdout_text()}\nunopt: {r_unopt.stdout_text()}",
+            move feats,
+        )
+    }
+    if !is_trap_exit(r_opt.code) && !bytes_eq(&r_opt.stderr, &r_unopt.stderr) {
+        return fail_outcome(
+            "diff-x86:stderr-mismatch",
+            f"stderr mismatch:\nopt:   {r_opt.stderr_text()}\nunopt: {r_unopt.stderr_text()}",
+            move feats,
+        )
+    }
+
+    // Periodic deterministic `-g` debug-info parity check (1 in 10 inputs)
+    if (corpus.hash_bytes_fnv(&data) % u64(10)) == u64(0) {
+        bin_dbg := work_dir + "/x86_dbg"
+        match compile_mp_to_bin(&mp, tk, false, true, true, false, false, bin_dbg.clone(), "diff-x86-dbg") {
+            .Some(err) => { return fail_outcome(err.0, err.1, move feats) },
+            .None => {},
+        }
+        r_dbg := run_diff_bin(bin_dbg, 2500)
+        if !r_dbg.timed_out {
+            if r_dbg.code != r_opt.code || r_dbg.signal != r_opt.signal {
+                return fail_outcome(
+                    f"diff-x86:dbg-exit-mismatch:{r_opt.code}:{r_dbg.code}",
+                    f"debug_info mismatch: opt code={r_opt.code} vs dbg code={r_dbg.code}",
+                    move feats,
+                )
+            }
+            if !bytes_eq(&r_dbg.stdout, &r_opt.stdout) {
+                return fail_outcome(
+                    "diff-x86:dbg-stdout-mismatch",
+                    f"debug_info stdout mismatch:\nopt: {r_opt.stdout_text()}\ndbg: {r_dbg.stdout_text()}",
+                    move feats,
+                )
+            }
+        }
+    }
+
+    feats.push(feat_tag(80, u64(7).shl(16).bit_or(u64(r_opt.code.bit_and(255))).bit_or(bucket_i32(r_opt.stdout.len).shl(8))))
+    ok_outcome(move feats)
+}
+
+// -------------------------------------------------------------------------
 // Internal self-test target (for deterministic crash/timeout/shrink tests)
 // -------------------------------------------------------------------------
 fn eval_selftest(data: &[]u8) -> TargetOutcome {
     s := mutate.sanitize_utf8_lossy(&data)
-    mut feats: []u64 = [feat_tag(99, bucket_i32(data.len))]
+    feats: []u64 = [feat_tag(99, bucket_i32(data.len))]
     if text.contains(s, "TRAP_NOW") {
         assert(false)
     }
@@ -1232,9 +1994,12 @@ fn eval_selftest(data: &[]u8) -> TargetOutcome {
 pub fn eval_target(target: string, data: &[]u8, dunder_bin: string, work_dir: string) -> TargetOutcome {
     if target == "lexer" { return eval_lexer(&data) }
     if target == "parser" { return eval_parser(&data) }
-    if target == "fmt" { return eval_fmt(&data) }
+    if target == "fmt" { return eval_fmt(&data, work_dir) }
     if target == "frontend" { return eval_frontend(&data) }
     if target == "ssa" { return eval_ssa(&data) }
+    if target == "borrowck" { return eval_borrowck(&data, work_dir) }
+    if target == "leak" { return eval_leak(&data, work_dir) }
+    if target == "diff-x86" { return eval_diff_x86(&data, work_dir) }
     if target == "stdlib" { return eval_stdlib(&data) }
     if target == "diff" { return eval_diff(&data, dunder_bin, work_dir) }
     if target == "diff-wasm" { return eval_diff_wasm(&data, dunder_bin, work_dir) }
