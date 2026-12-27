@@ -2,6 +2,14 @@
 
 ## Dunder 2.8
 
+### Unreleased
+
+- **`task scope` lets go of what it allocates (`selfhost/ssa/`, `selfhost/backend/`)**:
+  - Task nodes, worker workspaces, boxed arguments and the `shared` snapshot are freed when the scope ends. A long-lived thread that opened scopes grew for as long as it ran.
+  - A temporary passed to a worker that only borrows it (`s.spawn(read, make())`) is moved into the task instead of cloned, and dropped once, after the worker returns. A `@resource` passed that way was never disposed.
+  - A value given without `move` to a worker that takes it over is copied. The worker used to free the sender's own.
+  - A task handle that may outlive its scope, also one captured by a closure, keeps the scope's nodes, so that joining it still traps with 112.
+
 ### 2.8.4
 
 - **Token-efficient, LLM-actionable compiler diagnostics (`selfhost/frontend/`, `selfhost/hir/`, `selfhost/mir2/`, `selfhost/driver/`, `selfhost/backend/`, `docs/diagnostics.md`)**:

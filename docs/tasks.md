@@ -289,10 +289,10 @@ for each `task scope`, worker, and job:
 
 | Record | Size | Fields at byte offset |
 | --- | ---: | --- |
-| `ScopeHdr` | 80 | 0 `task_head`, 8 `cap`, 16 `shared_val`, 24 `has_shared`, 32 `ws_slots`, 40 `ws_count`, 48 `next_ticket`, 56 `cur_ticket`, 64 `ws_drop_fn`, 72 `closed` |
+| `ScopeHdr` | 96 | 0 `task_head`, 8 `cap`, 16 `shared_val`, 24 `has_shared`, 32 `ws_slots`, 40 `ws_count`, 48 `next_ticket`, 56 `cur_ticket`, 64 `ws_drop_fn`, 72 `closed`, 80 `shared_drop_fn`, 88 `shared_box` |
 | `PoolWorker` | 192 | 0 `next_idle`, 8 `task_node`, 16 `sleeping`, 24 `tid`/`HANDLE`, 32–95 `mu`, 96–159 `cond` |
-| `TaskNode` (ARM64) | 368 | 0 reserved, 8 `joined`, 16 `fn`, 24–87 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 reserved, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `my_ticket`, 152 `res_drop_fn`, 192 `done`, 208–223 `res_q0`, 224–351 `q0`–`q7`, 352 `stk_args_ptr`, 360 `stk_args_bytes` |
-| `TaskNode` (x86-64) | 256 | 0–192 common header/GP/XMM0–3/done slots, 200 `stack_args_ptr`, 208 `stack_args_bytes`, 224–255 SysV `xmm4`–`xmm7` |
+| `TaskNode` (ARM64) | 400 | 0 reserved, 8 `joined`, 16 `fn`, 24–87 `arg0`–`arg7`, 88 `res_lo`, 96 `res_hi`, 104 `sret_buf`, 112 `next`, 120 reserved, 128 `scope_hdr`, 136 `ws_arg_idx`, 144 `my_ticket`, 152 `res_drop_fn`, 192 `done`, 208–223 `res_q0`, 224–351 `q0`–`q7`, 352 `stk_args_ptr`, 360 `stk_args_bytes`, 368 `arg_drop_fn`, 376 `arg_drop_ptr`, 384 `arg_box`, 392 `arg_owned_val` |
+| `TaskNode` (x86-64) | 288 | 0–192 common header/GP/XMM0–3/done slots, 200 `stack_args_ptr`, 208 `stack_args_bytes`, 224–255 SysV `xmm4`–`xmm7`, 256 `arg_drop_fn`, 264 `arg_drop_ptr`, 272 `arg_box`, 280 `arg_owned_val` |
 
 ## The compiler as a task consumer
 

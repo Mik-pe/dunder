@@ -53,6 +53,170 @@ pub fn new_lower_scratch() -> LowerScratch {
     }
 }
 
+fn type_holds_task(types: &ht.SealedTypeTable, ty: i32, seen: &mut []i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    for si in 0..seen.len { if seen[si] == ty { return false } }
+    seen.push(ty)
+    e := &types.entries[ty]
+    k := e.kind
+    if k == .Task { return true }
+    if k == .Ref || k == .MutRef || k == .FatSlice || k == .RegionSlice || k == .Array || k == .FixedArr ||
+        k == .Box || k == .RawConst || k == .RawMut {
+        return type_holds_task(&types, e.inner_a, &mut seen)
+    }
+    mi := if k == .Struct { ht.find_map_inst(&types, ty) } else { -1 }
+    if mi >= 0 {
+        return type_holds_task(&types, types.map_insts[mi].key_ty, &mut seen) ||
+            (!types.map_insts[mi].is_set && type_holds_task(&types, types.map_insts[mi].val_ty, &mut seen))
+    }
+    if k == .Struct || k == .Tuple || k == .ClosureEnv {
+        for fi in 0..e.count {
+            if type_holds_task(&types, types.fields[e.inner_a + fi].ty, &mut seen) { return true }
+        }
+    } else if k == .Enum {
+        for vi in 0..e.count {
+            v := &types.variants[e.inner_a + vi]
+            for pi in 0..v.payload_count {
+                if type_holds_task(&types, types.fields[v.payload_start + pi].ty, &mut seen) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn op_holds_task(body: &mb.MirBody, op: i32, holds: &[]bool) -> bool {
+    op >= 0 && op < body.ops.len && body.ops[op].kind != .Const && holds[body.places[body.ops[op].id].local]
+}
+
+// A value whose type does not say that it holds a task, yet that could: a closure hides what it captures,
+// and a reference or a record may lead to one.
+fn could_hide_task(types: &ht.SealedTypeTable, body: &mb.MirBody, place: i32, holds: &[]bool) -> bool {
+    if place < 0 || place >= body.places.len || holds[body.places[place].local] { return false }
+    ty := body.places[place].ty
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    !(k == .Unit || k == .Bool || k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize ||
+        k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize || k == .F32 || k == .F64 ||
+        k == .Rune || k == .String || k == .FatStr || k == .FnPtr || k == .Error)
+}
+
+// True when this call may put a task handle where no type shows it.
+fn call_hides_task(types: &ht.SealedTypeTable, body: &mb.MirBody, t: &mb.MirTerm, holds: &[]bool) -> bool {
+    if t.call_kind == .Intrinsic && (t.callee == hb.INTRINSIC_TASK_SPAWN || t.callee == hb.INTRINSIC_TASK_JOIN ||
+        t.callee == hb.INTRINSIC_TASK_WAIT_ANY) { return false }
+    mut given := false
+    for ai in 0..t.arg_len {
+        if op_holds_task(&body, body.call_args[t.arg_start + ai], &holds) { given = true }
+    }
+    if !given { return false }
+    if t.call_kind == .Indirect || t.call_kind == .Extern || could_hide_task(&types, &body, t.place_or_op, &holds) { return true }
+    for ai in 0..t.arg_len {
+        op := body.call_args[t.arg_start + ai]
+        if op >= 0 && op < body.ops.len && body.ops[op].kind != .Const &&
+            could_hide_task(&types, &body, body.ops[op].id, &holds) { return true }
+    }
+    false
+}
+
+fn note_place_side(body: &mb.MirBody, place: i32, side: i32, sides: &mut []i32) {
+    if place >= 0 && place < body.places.len {
+        l := body.places[place].local
+        sides[l] = sides[l].bit_or(side)
+    }
+}
+
+fn note_op_side(body: &mb.MirBody, op: i32, side: i32, sides: &mut []i32) {
+    if op >= 0 && op < body.ops.len && body.ops[op].kind != .Const {
+        note_place_side(&body, body.ops[op].id, side, &mut sides)
+    }
+}
+
+// True when no local that can hold a task handle is used both inside the scope and outside it (the
+// return slot and the parameters count as outside), and none goes where its type no longer shows.
+// A handle that outlives its scope must still trap when it is joined, so the scope may free its
+// task nodes only when this holds.
+fn task_handles_stay(types: &ht.SealedTypeTable, body: &mb.MirBody, scope_id: i32) -> bool {
+    mut holds: []bool = []
+    mut seen: []i32 = []
+    mut sides: []i32 = []
+    holds.reserve(body.locals.len)
+    sides.reserve(body.locals.len)
+    mut any := false
+    for l in 0..body.locals.len {
+        seen.clear()
+        h := type_holds_task(&types, body.locals[l].ty, &mut seen)
+        if h { any = true }
+        holds.push(h)
+        sides.push(if l <= body.param_count { 2 } else { 0 })
+    }
+    if !any { return true }
+    mut inside: []bool = []
+    inside.reserve(body.blocks.len)
+    for _ in 0..body.blocks.len { inside.push(false) }
+    mut queue: []i32 = []
+    mut succs: []i32 = []
+    for bb in 0..body.blocks.len {
+        tid := body.blocks[bb].term_id
+        if tid < 0 || tid >= body.terms.len { continue }
+        t := &body.terms[tid]
+        if t.kind == .TaskScopeEnter && t.callee == scope_id && t.target_bb >= 0 && !inside[t.target_bb] {
+            inside[t.target_bb] = true
+            queue.push(t.target_bb)
+        }
+    }
+    mut qi := 0
+    while qi < queue.len {
+        bb := queue[qi]
+        qi += 1
+        tid := body.blocks[bb].term_id
+        if tid < 0 || tid >= body.terms.len { continue }
+        if body.terms[tid].kind == .TaskScopeJoin && body.terms[tid].callee == scope_id { continue }
+        mb.term_succs(&body, bb, &mut succs)
+        for i in 0..succs.len {
+            s := succs[i]
+            if s >= 0 && s < inside.len && !inside[s] { inside[s] = true; queue.push(s) }
+        }
+    }
+    for bb in 0..body.blocks.len {
+        side := if inside[bb] { 1 } else { 2 }
+        blk := &body.blocks[bb]
+        for si in blk.stmt_start..blk.stmt_end {
+            st := &body.stmts[si]
+            if st.kind == .SetDiscriminant { note_place_side(&body, st.place, side, &mut sides) }
+            if st.kind != .Assign { continue }
+            note_place_side(&body, st.place, side, &mut sides)
+            if st.rvalue < 0 || st.rvalue >= body.rvalues.len { continue }
+            rv := &body.rvalues[st.rvalue]
+            if rv.kind == .Ref || rv.kind == .Slice || rv.kind == .BytesView {
+                note_place_side(&body, body.loans[rv.a].place, side, &mut sides)
+            } else if rv.kind == .AddrOf {
+                note_place_side(&body, rv.a, side, &mut sides)
+            } else if rv.kind != .Aggregate && rv.kind != .Closure {
+                note_op_side(&body, rv.a, side, &mut sides)
+                if rv.kind == .Binary { note_op_side(&body, rv.b, side, &mut sides) }
+            }
+            for oi in 0..rv.op_len {
+                if rv.kind == .Closure && op_holds_task(&body, body.call_args[rv.op_start + oi], &holds) { return false }
+                note_op_side(&body, body.call_args[rv.op_start + oi], side, &mut sides)
+            }
+        }
+        if blk.term_id < 0 || blk.term_id >= body.terms.len { continue }
+        t := &body.terms[blk.term_id]
+        if t.kind == .Call {
+            note_place_side(&body, t.place_or_op, side, &mut sides)
+            if call_hides_task(&types, &body, t, &holds) { return false }
+            if t.call_kind == .Indirect { note_op_side(&body, t.callee, side, &mut sides) }
+            for ai in 0..t.arg_len { note_op_side(&body, body.call_args[t.arg_start + ai], side, &mut sides) }
+        } else if t.kind == .Drop {
+            note_place_side(&body, t.place_or_op, side, &mut sides)
+        }
+    }
+    for l in 0..body.locals.len {
+        if holds[l] && sides[l] == 3 { return false }
+    }
+    true
+}
+
 struct LowerCtx {
     f: ssa.SsaFunc,
     has_string_local: bool,
@@ -1391,6 +1555,13 @@ pub fn lower_body_core_spans_scratch(types: &ht.SealedTypeTable, is_extern: bool
                 ctm.sig_ty = tm.sig_ty
                 // Preserve dropped/operated TypeId in aux_ty for IntrinsicCall
                 ctm.aux_ty = if sc.arg_vals.len > 0 { ctx.f.vals[sc.arg_vals[0]].ty } else { dest_ty }
+                if tm.callee == hb.INTRINSIC_TASK_SPAWN {
+                    for ai in 2..tm.arg_len {
+                        if body.ops[body.call_args[tm.arg_start + ai]].kind == .Move {
+                            ctm.task_flags = ctm.task_flags.bit_or(1.shl(ai - 2))
+                        }
+                    }
+                }
             }
             ctm.arg_start = a_start
             ctm.arg_len = sc.arg_vals.len
@@ -1465,7 +1636,10 @@ pub fn lower_body_core_spans_scratch(types: &ht.SealedTypeTable, is_extern: bool
             sc.targs.clear()
             for ai in 0..tm.arg_len {
                 aop := body.call_args[tm.arg_start + ai]
-                if aop >= 0 {
+                if aop >= 0 && ai == 2 && body.ops[aop].kind == .Move {
+                    // The scope reads the shared value or a snapshot of it: the place keeps the value and drops it.
+                    sc.targs.push(lower_place_load(&mut ctx, &types, &body, bb, body.ops[aop].id, s, e))
+                } else if aop >= 0 {
                     sc.targs.push(lower_operand(&mut ctx, &types, &body, bb, aop, s, e))
                 } else {
                     sc.targs.push(-1)
@@ -1489,6 +1663,7 @@ pub fn lower_body_core_spans_scratch(types: &ht.SealedTypeTable, is_extern: bool
             }
             mut stm := ssa.make_term(.TaskScopeJoin)
             stm.callee = tm.callee
+            if task_handles_stay(&types, &body, tm.callee) { stm.task_flags = ssa.TASK_HANDLES_STAY }
             stm.cond_val = h_val
             stm.target_a = tm.target_bb
             stm.span_start = s
