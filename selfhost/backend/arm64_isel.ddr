@@ -1038,12 +1038,17 @@ fn emit_inst(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut abi.FnCodegen
             return
         }
 
-        // RegionSlice -> Array: wrap (ptr, len) in a 32B array header [data, len, cap, stride|align]
+        // RegionSlice -> Array: wrap (ptr, len) in a 32B array header [data, len, cap, stride|(align_log2<<24), moved_prefix=0]
         if sk == .RegionSlice && dk == .Array {
             elem_ty := types.entries[dst_ty].inner_a
             elem_al := abi.type_align(&types, elem_ty)
             stride := i64(abi.align_up_i32(abi.type_size(&types, elem_ty), elem_al))
-            stride_packed := if elem_al > 16 { stride.bit_or(i64(elem_al).shl(32)) } else { stride }
+            mut al_log2: i64 = 0
+            if elem_al > 16 {
+                mut av := elem_al
+                while av > 1 { al_log2 += 1; av /= 2 }
+            }
+            stride_packed := stride.bit_and(0x00FFFFFF).bit_or(al_log2.shl(24))
             abi.load_fat_into(&mut fc, ins.op_a, a64.X4, a64.X5)
             a64.stp_pre(&mut fc.buf, a64.X4, a64.X5, a64.SP, -16)
             a64.imm(&mut fc.buf, a64.X0, 32)
@@ -6241,7 +6246,7 @@ fn isel_steal_worker(move win: IselStealIn, s: &IselStealShared) -> IselStealOut
 
 fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, runtime_profile: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool,
-    compute_task_summary: bool) -> BaseModuleCtx {
+    check_leaks: bool, compute_task_summary: bool) -> BaseModuleCtx {
     assert(obj.is_arm64(target))
     mut m := obj.new(target)
     lib_mode := is_lib || target == .Arm64Android
@@ -6306,10 +6311,15 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     bss_tpool_off := if has_any_tasks { obj.reserve_bss(&mut m, 192, 8) } else { -1 }
     // Reserve 128B .bss for 16 x u64 --runtime-profile counters only when enabled
     bss_prof_off := if runtime_profile { obj.reserve_bss(&mut m, 128, 8) } else { -1 }
+    // Reserve 16B .bss for 2 x u64 --check-leaks counters (allocs, frees) only when enabled
+    bss_leak_off := if !lib_mode && check_leaks { obj.reserve_bss(&mut m, 16, 8) } else { -1 }
     // Reserve 65544B .bss for --fuzz-cov: [+0..7] prev_loc (u32), [+8..65543] cov ([u8; 65536])
     bss_fuzz_cov_off := if fuzz_cov { obj.reserve_bss(&mut m, 65544, 8) } else { -1 }
     sym_prof_report := if runtime_profile {
         obj.add_symbol(&mut m, "__dunder_rt_profile_report", .Function, .Text, 0, 0, false)
+    } else { -1 }
+    sym_leak_report := if bss_leak_off >= 0 {
+        obj.add_symbol(&mut m, "__dunder_rt_leak_report", .Function, .Text, 0, 0, false)
     } else { -1 }
 
     mut sym_text_start := -1
@@ -6410,6 +6420,16 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
             abi.emit_call_sym(&mut b_start, &mut r_start, sym_prof_report)
             a64.ldp_post(&mut b_start, a64.X0, a64.X1, a64.SP, 16)
         }
+        if sym_leak_report >= 0 {
+            a64.stp_pre(&mut b_start, a64.X0, a64.XZR, a64.SP, -16)
+            abi.emit_call_sym(&mut b_start, &mut r_start, sym_leak_report)
+            a64.mov(&mut b_start, a64.X10, a64.X0)
+            a64.ldp_post(&mut b_start, a64.X0, a64.X1, a64.SP, 16)
+            lbl_leak_ok := a64.label(&mut b_start)
+            a64.cbz(&mut b_start, true, a64.X10, lbl_leak_ok)
+            a64.imm(&mut b_start, a64.X0, 113)
+            a64.mark(&mut b_start, lbl_leak_ok)
+        }
         abi.emit_syscall(&mut b_start, target, 33554433, 94) // exit / exit_group
         a64.brk(&mut b_start, 0)
         start_sym := abi.flush_buf_to_module_g(&mut m, &mut b_start, &r_start, &empty_imp, &g_start, "_start", true)
@@ -6419,7 +6439,7 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
     // 2. Emit self-contained native runtime stubs (reclaiming allocator, print, strings, arrays, maps, format, sys, traps)
     needs_host_alloc := !lib_mode || ssa.program_needs_heap_runtime(&hir.types, &prog)
     fn_arena_free := ssa.compute_arena_free_funcs(&hir.types, &prog)
-    rt_syms := rt.emit_runtime_stubs(&mut m, target, bss_args_off, bss_alloc_off, bss_tpool_off, bss_prof_off, bss_fuzz_cov_off, sym_prof_report, lib_mode, needs_host_alloc, sym_text_start, sym_symtab)
+    rt_syms := rt.emit_runtime_stubs(&mut m, target, bss_args_off, bss_alloc_off, bss_tpool_off, bss_prof_off, bss_leak_off, bss_fuzz_cov_off, sym_prof_report, sym_leak_report, lib_mode, needs_host_alloc, sym_text_start, sym_symtab)
     mut static_bss_offs: []i32 = []
     if hir.statics.len > 0 {
         static_bss_offs.reserve(hir.statics.len)
@@ -6481,7 +6501,7 @@ fn emit_base_module_core(prog: &ssa.SsaProgram, hir: &hb.HirProgram,
 
 pub fn emit_base_module_ctx_shallow(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind,
     runtime_profile: bool, hints: &PreambleHints) -> BaseModuleCtx {
-    emit_base_module_core(&prog, &hir, target, runtime_profile, &hints, target == .Arm64Android, false, false)
+    emit_base_module_core(&prog, &hir, target, runtime_profile, &hints, target == .Arm64Android, false, false, false)
 }
 
 pub fn emit_base_module_ctx(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind,
@@ -6496,7 +6516,12 @@ pub fn emit_base_module_ctx_lib(prog: &ssa.SsaProgram, hir: &hb.HirProgram, targ
 
 pub fn emit_base_module_ctx_lib_fuzz(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind,
     sstore: &sources.SourceStore, runtime_profile: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool) -> BaseModuleCtx {
-    mut ctx := emit_base_module_core(&prog, &hir, target, runtime_profile, &hints, is_lib, fuzz_cov, true)
+    emit_base_module_ctx_all(&prog, &hir, target, &sstore, runtime_profile, &hints, is_lib, fuzz_cov, false)
+}
+
+pub fn emit_base_module_ctx_all(prog: &ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind,
+    sstore: &sources.SourceStore, runtime_profile: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool, check_leaks: bool) -> BaseModuleCtx {
+    mut ctx := emit_base_module_core(&prog, &hir, target, runtime_profile, &hints, is_lib, fuzz_cov, check_leaks, true)
     ctx.shared.types = ht.clone_sealed(&hir.types)
     ctx.shared.extern_statics = hir.extern_statics.clone()
     ctx.shared.embed_blobs = hir.embed_blobs.clone()
@@ -6991,7 +7016,13 @@ pub fn emit_program_with_sources_opts(prog: &ssa.SsaProgram, hir: &hb.HirProgram
 pub fn emit_program_native_jobs_hints_lib_fuzz(prog: &mut ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, sstore: &sources.SourceStore, emit_debug: bool, runtime_profile: bool, jobs: i32,
     consume_funcs: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool) -> obj.ObjectModule {
-    ctx := emit_base_module_ctx_lib_fuzz(&prog, &hir, target, &sstore, runtime_profile, &hints, is_lib, fuzz_cov)
+    emit_program_native_jobs_hints_all(&mut prog, &hir, target, &sstore, emit_debug, runtime_profile, jobs, consume_funcs, &hints, is_lib, fuzz_cov, false)
+}
+
+pub fn emit_program_native_jobs_hints_all(prog: &mut ssa.SsaProgram, hir: &hb.HirProgram,
+    target: obj.TargetKind, sstore: &sources.SourceStore, emit_debug: bool, runtime_profile: bool, jobs: i32,
+    consume_funcs: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool, check_leaks: bool) -> obj.ObjectModule {
+    ctx := emit_base_module_ctx_all(&prog, &hir, target, &sstore, runtime_profile, &hints, is_lib, fuzz_cov, check_leaks)
     mut m := move ctx.m
     mut sh := move ctx.shared
     run_isel_chunks_into(&mut m, &mut prog, &mut sh, emit_debug, jobs, consume_funcs)
@@ -7001,8 +7032,14 @@ pub fn emit_program_native_jobs_hints_lib_fuzz(prog: &mut ssa.SsaProgram, hir: &
 pub fn emit_program_native_jobs_hints_src_mut_lib_fuzz(prog: &mut ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, sstore: &mut sources.SourceStore, emit_debug: bool, runtime_profile: bool, jobs: i32,
     consume_funcs: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool) -> obj.ObjectModule {
+    emit_program_native_jobs_hints_src_mut_all(&mut prog, &hir, target, &mut sstore, emit_debug, runtime_profile, jobs, consume_funcs, &hints, is_lib, fuzz_cov, false)
+}
+
+pub fn emit_program_native_jobs_hints_src_mut_all(prog: &mut ssa.SsaProgram, hir: &hb.HirProgram,
+    target: obj.TargetKind, sstore: &mut sources.SourceStore, emit_debug: bool, runtime_profile: bool, jobs: i32,
+    consume_funcs: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool, check_leaks: bool) -> obj.ObjectModule {
     empty_s := sources.new_store()
-    ctx := emit_base_module_ctx_lib_fuzz(&prog, &hir, target, &empty_s, runtime_profile, &hints, is_lib, fuzz_cov)
+    ctx := emit_base_module_ctx_all(&prog, &hir, target, &empty_s, runtime_profile, &hints, is_lib, fuzz_cov, check_leaks)
     mut m := move ctx.m
     mut sh := move ctx.shared
     sh.sources = replace(&mut sstore, sources.new_store())
@@ -7014,7 +7051,13 @@ pub fn emit_program_native_jobs_hints_src_mut_lib_fuzz(prog: &mut ssa.SsaProgram
 pub fn emit_program_native_jobs_hints_mut_lib_fuzz(prog: &mut ssa.SsaProgram, hir: &mut hb.HirProgram,
     target: obj.TargetKind, sstore: &mut sources.SourceStore, emit_debug: bool, runtime_profile: bool, jobs: i32,
     consume_funcs: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool) -> obj.ObjectModule {
-    ctx := emit_base_module_core(&prog, &hir, target, runtime_profile, &hints, is_lib, fuzz_cov, false)
+    emit_program_native_jobs_hints_mut_all(&mut prog, &mut hir, target, &mut sstore, emit_debug, runtime_profile, jobs, consume_funcs, &hints, is_lib, fuzz_cov, false)
+}
+
+pub fn emit_program_native_jobs_hints_mut_all(prog: &mut ssa.SsaProgram, hir: &mut hb.HirProgram,
+    target: obj.TargetKind, sstore: &mut sources.SourceStore, emit_debug: bool, runtime_profile: bool, jobs: i32,
+    consume_funcs: bool, hints: &PreambleHints, is_lib: bool, fuzz_cov: bool, check_leaks: bool) -> obj.ObjectModule {
+    ctx := emit_base_module_core(&prog, &hir, target, runtime_profile, &hints, is_lib, fuzz_cov, check_leaks, false)
     mut m := move ctx.m
     mut sh := move ctx.shared
     sh.fn_sigs = build_fn_abi_meta(&hir)
