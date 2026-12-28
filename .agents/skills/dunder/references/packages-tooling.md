@@ -1,11 +1,11 @@
-# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.8.4)
+# Dunder Manifest, Packages, CLI & Diagnostics Reference (2.9.0)
 
 ## Project manifest (`dunder.toml`)
 
 ```toml
 name = "myapp"
 version = "0.1.0"
-dunder = "2.8"                  # optional minimum compiler version (>= 2.7.0)
+dunder = "2.9"                  # optional minimum compiler version (>= 2.7.0)
 kind = "bin"                    # "bin" (default) | "staticlib" | "dylib"
 root = "src/main.ddr"           # optional when [bins] is non-empty
 default_bin = "myapp"           # default binary for bare `dunder run` / `install`
@@ -19,7 +19,7 @@ company = { index = "https://packages.company.test/dunder" }
 utils = { path = "../utils", capabilities = ["filesystem"] }
 json  = "^1.2"
 pkg   = { version = "^0.4", registry = "company", package = "@org/pkg", capabilities = ["network"] }
-netkit = { git = "https://github.com/your-team/dunder-netkit.git", tag = "v2.8.4", subdir = "packages/net", capabilities = ["network"] }
+netkit = { git = "https://github.com/your-team/dunder-netkit.git", tag = "v2.9.0", subdir = "packages/net", capabilities = ["network"] }
 
 [bins]
 myapp = "src/main.ddr"          # `dunder run --bin myapp -- arg1 arg2`

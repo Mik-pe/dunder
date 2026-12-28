@@ -1,21 +1,33 @@
 # Distributing Dunder
 
-## Dunder 2.8
+## Dunder 2.9
 
-### Unreleased
+### 2.9.0
 
 - **Data-oriented language & compiler upgrades (`selfhost/{frontend,hir,mir2,ssa}/*`, `tests/suites/test_dod_compiler.ddr`)**:
   - Added first-class mutable sub-slices `&mut [T]` (`&mut arr[lo..hi]`, coercions from `&mut []T`/`&mut [T; N]`/POD `region` slices and down to `&[]T`, auto-reborrowing, pure-SSA bounds-checked `.split_at_mut(mid) -> (&mut [T], &mut [T])`, and `unsafe` `slice_view` / `slice_view_mut`), full `const` generics (`const N: usize`, `const FLAG: bool`, `[T; N]`, `[T; R * C]`, brace expressions, inferred & explicit args), compile-time `needs_drop(T) -> bool`, generic `@repr(align(N))` propagation, and `region` `&[]Pod` / `&mut [Pod]` views for `!needs_drop(T)` structs.
-  - Upgraded `task scope (shared ...)` to borrow `@resource` / `@resource(dispose)` `Sync` handles and explicit `shared &place` zero-copy with full MIR2 borrowck locking until `TaskScopeJoin` (preserving legacy snapshot semantics for plain non-resource by-value `shared`), eliminated hidden `INTRINSIC_CLONE` on read-only `for s in strings`, expanded `W1009` to `RwLock`/`Barrier`/`WaitGroup`, and fixed three soundness bugs: aggregate `Fn` closure `.clone()` retaining closure envs, `for` loops never destructively moving out of borrowed slices returned by calls, and `unsafe` `@resource(dispose)` destructuring suppressing `dispose()`.
+  - Upgraded `task scope (shared ...)` to borrow `@resource` / `@resource(dispose)` `Sync` handles and explicit `shared &place` zero-copy with full MIR2 borrowck locking until `TaskScopeJoin` (preserving legacy snapshot semantics for plain non-resource by-value `shared`), eliminated hidden `INTRINSIC_CLONE` on read-only `for s in strings`, expanded `W1009` to `RwLock`/`Barrier`/`WaitGroup`, added `W1010` deprecation lint for untyped `ptr` APIs, and fixed three soundness bugs: aggregate `Fn` closure `.clone()` retaining closure envs, `for` loops never destructively moving out of borrowed slices returned by calls, and `unsafe` `@resource(dispose)` destructuring suppressing `dispose()`.
+  - Added carry/borrow intrinsics, POD SROA, `U128`/`I128`, and hardware AES/CLMUL support across the compiler and stdlib.
 - **Runtime RC, `ThreadArena`, over-alignment & `std.thread` data parallelism (`selfhost/backend/*`, `stdlib/thread.ddr`, `tests/suites/test_dod_runtime.ddr`)**:
   - Added sound single-owner `rc == 1` non-atomic drop fast paths on `string` and `ClosureEnv` (x86-64 TSO load, ARM64 `ldar`), atomic ARM64 `ClosureEnv` RC, and zero-retain moves for owned `Option<string>` / `Result<string, E>` `unwrap*`.
   - Fixed x86-64 `ThreadArena.next_arena` offset, added global cross-thread freelist reclamation and `extern "C" fn` / `std.thread` arena recycling (`__dunder_rt_arena_release`), wired `TaskScopeJoin` to free `SHARED_CLONE` snapshots (`ScopeHdr` 96 B), added dynamic stack-slot and `[]T` over-alignment (`> 16 B`), and added 64-bit `sys.atomic_*_i64` lowering in `wasm_isel.ddr` and `xtensa_isel.ddr`.
-  - Added `std.thread.{scope_slice, scope_mut_slice, SliceScope, MutSliceScope, par_for, par_for_shared, par_for_slice, par_for_slice_mut}`.
-- **Unified `std.sync` & DoD standard library expansion (`stdlib/{sync,alloc,sparse,intern,deque,path,fs,simd}.ddr`, `selfhost/driver/modules.ddr`, `tests/suites/test_dod_{sync,stdlib}.ddr`)**:
-  - Unified `Arc<T>` and `Published<T>` (`from_arc`, `publish_arc`, `load -> Arc<T>`, 16-stripe 64B-padded readers), added writer-preferring `RwLock<T>` (futex / Windows `SRWLOCK`), reusable `Barrier`, `WaitGroup`, `MemOrder`, `sync.fence`, zero-heap inline `Atomic{U32,I64,U64,Bool}Cell`, and `@repr(align(64)) CachePadded<T>`.
-  - Added `std.intern` (`StringInterner`, `Sym`) and `std.deque` (`Deque<T>`, `RingBuf<T>`), upgraded `std.alloc` (`Sendable + Sync` `FrozenArena<A>` with `try_freeze`/`thaw`, `StrSpan`/`.str()`, `ArenaRef<T>`/`ArenaSlice<T>`, `Bump::mark()/rewind()`, `@no_alloc FixedBufAllocator`, `SecondaryMap<T, U>`, `Pool::ids/values_mut/retain`, `Capped<A>` `Sendable + Sync`, Windows `System` `VirtualAlloc`), upgraded `std.sparse` (2-level 4096-entry paged `SparseSet<T>`, `with_pair_mut`/`retain`, `BitSet::ones`/`prev_set`/set ops), added zero-alloc `std.path.*_view` helpers, `fs.Mmap::{window, as_bytes}`, and `std.simd` `from_slice`/`copy_to_slice` across all 7 vector types.
+  - Added `std.thread.{scope_slice, scope_mut_slice, SliceScope, MutSliceScope, par_for, par_for_shared, par_for_slice, par_for_slice_mut}` alongside structured scoped threads (`scope`, `scope_ref`, `scope_bytes`).
+- **x86-64 codegen, compile speed & borrowck/leak safety checks (`selfhost/{backend,ssa,hir,mir2,driver}/*`, `tests/suites/test_safety_checks.ddr`)**:
+  - Added multi-pass rel8 branch relaxation, bounded `movdqu` copy/zero loops, liveness-driven `LOC_MEM_HOME` stack-slot reuse (`-22.8%` selfhost binary size), runtime-CPUID AVX2 256-bit integer vectorization (with SSE2 fallback), general SysV sibling TCO, zero-STLF GP↔XMM `movq`, memory-operand folding, and IEEE-exact `minsd`/`maxsd`.
+  - Delivered Phase B compile-time optimizations (runtime arena/empty-array sentinel, raised x86-64 `ThreadArena` to 256 KiB / 15 classes, parallel HIR lowering, guided work-stealing, 1-pass acyclic dominators, zero-copy in-place ELF/DWARF packaging) and split monoliths (`x86_isel`, `arm64_isel`, `hir_expr`, `ssa_opt`) into acyclic DAGs.
+  - Added `--check-leaks` (atomic alloc/free tracking, exit `113`, Linux x86-64) and always-on small-slab double-free / `RC_FREED` trap `110` detection (Linux x86-64), fixed the synthesized Darwin `--worker` test runner calling `read`/`write`/`__error` as `Direct` instead of `Extern`, and closed safe-code UAF/aliasing holes and leak/double-free bugs across MIR2/SSA/HIR.
+- **Typed-pointer migration & pure-Dunder OS layer (`stdlib/sys/posix.ddr`, `selfhost/{raw_mem,driver/os_extern}.ddr`)**:
+  - Eliminated public untyped `ptr` APIs across `stdlib/`, centralized POSIX bindings in `stdlib/sys/posix.ddr`, unified Windows CRT bindings on `ucrtbase.dll`, deleted 31 obsolete `__sys_*` intrinsics/stubs and 8 dead `__sync_*` intrinsics, decoupled Stage-0 untyped `ptr` calls via `raw_mem` and `os_extern`, and switched Linux `vm`/`time`/`sys` reads to zero-copy direct syscalls.
+  - Stripped `@test`/`@cfg(test)` items from `selfhost/bundled.ddr` during embedding.
+- **Unified `std.sync` & major standard library expansion (`stdlib/*`, `selfhost/driver/modules.ddr`, `tests/suites/test_dod_{sync,stdlib}.ddr`)**:
+  - Overhauled `std.sync` with 7-class `SyncSlab`, unified `Arc<T>` and `Published<T>` (`from_arc`, `publish_arc`, `load -> Arc<T>`, 16-stripe 64B-padded readers), writer-preferring `RwLock<T>` (futex / Windows `SRWLOCK`), reusable `Barrier`, `WaitGroup`, `MemOrder`, `sync.fence`, zero-heap inline `Atomic{U32,I64,U64,Bool}Cell`, and `@repr(align(64)) CachePadded<T>`.
+  - Added pure-Dunder `std.compress` (DEFLATE/zlib/gzip), `std.hash.crc32` (replacing external `gzip` subprocesses in `tar.ddr`), `std.url` (RFC 3986), `std.crypto.roots` (cross-platform system CA loader), `std.fs.Mmap` + rich `DirEntry`/`read_dir`, `std.intern` (`StringInterner`, `Sym`), and `std.deque` (`Deque<T>`, `RingBuf<T>`).
+  - Added capability-free `std.crypto.core`, X25519, AES-128-GCM, SHA-1/384, HMAC/HKDF, PEM decoding, and SIMD ChaCha20; implemented full Windows Winsock2, cross-platform `Poller`/`PollerWaker` reactor (`kqueue`/`epoll`/`WSAPoll`), and zero-alloc server I/O in `std.net`.
+  - Converted `std.bytes` to pure-Dunder SIMD (zero libc), added `@no_alloc` parsers and civil date formatting in `std.parse`/`std.time`, unified read-only `&str` parameters and `Result` conversions across stdlib, upgraded `std.alloc` (`FrozenArena<A>`, `StrSpan`, `ArenaRef`/`ArenaSlice`, `Bump::mark()/rewind()`, `@no_alloc FixedBufAllocator`, `SecondaryMap`, `Pool::ids/values_mut/retain`, Windows `System` `VirtualAlloc`) and `std.sparse` (paged `SparseSet<T>`, `BitSet` set ops), added zero-alloc `std.path.*_view` helpers, and completed `std.simd` `from_slice`/`copy_to_slice` across all 7 vector types.
 - **Expanded 12-target fuzzing suite & test registration (`tools/fuzz/*`, `tools/verify.ddr`, `tests/suites/test_fuzz.ddr`, `docs/fuzzing.md`)**:
-  - Added the multi-threaded `concurrency` fuzz target (`gen_concurrency.ddr`), expanded `eval_stdlib` with differential state-machine oracles for all new DoD containers, extended `borrowck`/`leak`/`ssa`/`diff-x86`/`gen` generators, and registered `test_dod_{compiler,sync,stdlib,runtime}` in `tools/verify.ddr`.
+  - Added `borrowck`, `leak`, `diff-x86`, and multi-threaded `concurrency` fuzz targets (`gen_{borrowck,leak,x86,concurrency}.ddr`), upgraded structure-aware mutation and signature-normalized ddmin shrinking, expanded `eval_stdlib` with differential state-machine oracles for all new DoD containers, and registered `test_safety_checks` and `test_dod_{compiler,sync,stdlib,runtime}` in `tools/verify.ddr`.
+
+## Dunder 2.8
 
 ### 2.8.4
 
@@ -990,7 +1002,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.8.4`. The script verifies the
+for example, `sh install-dunder.sh --release v2.9.0`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -1035,10 +1047,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.8.4/`.
+the built files land in `build/release/v2.9.0/`.
 
 ```sh
-./tools/release.sh v2.8.4
+./tools/release.sh v2.9.0
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -1070,31 +1082,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.8.4 --publish
+./tools/release.sh v2.9.0 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.8.4 "$(sed -n 's/^commit=//p' build/release/v2.8.4/release.txt)"
+git tag v2.9.0 "$(sed -n 's/^commit=//p' build/release/v2.9.0/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.8.4-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.9.0-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.8.4/notes.md` and updated separately:
+placed in `build/release/v2.9.0/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.8.4 --repo Mik-pe/dunder --notes-file build/release/v2.8.4/notes.md
+gh release edit v2.9.0 --repo Mik-pe/dunder --notes-file build/release/v2.9.0/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1112,7 +1124,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.8.4` selects the named release. `--check` checks
+`dunder upgrade --version v2.9.0` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 
