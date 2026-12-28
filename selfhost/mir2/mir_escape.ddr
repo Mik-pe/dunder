@@ -24,11 +24,68 @@ fn closure_cap_count(types: &ht.SealedTypeTable, body: &mb.MirBody) -> i32 {
     0
 }
 
+fn type_can_carry_provenance(types: &ht.SealedTypeTable, ty: i32, depth: i32) -> bool {
+    if depth > 8 || ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    if k == .Ptr || k == .RawConst || k == .RawMut || k == .Usize ||
+        k == .Array || k == .String || k == .Box ||
+        k == .ClosureEnv || k == .FnPtr ||
+        types.entries[ty].sem_tag == .Map || types.entries[ty].sem_tag == .Set {
+        return true
+    }
+    if ht.origin_count(&types, ty) > 0 { return true }
+    if k == .FixedArr {
+        return type_can_carry_provenance(&types, types.entries[ty].inner_a, depth + 1)
+    }
+    if k == .Struct || k == .Tuple {
+        f_start := types.entries[ty].inner_a
+        f_cnt := types.entries[ty].count
+        for fi in 0..f_cnt {
+            if type_can_carry_provenance(&types, types.fields[f_start + fi].ty, depth + 1) { return true }
+        }
+        return false
+    }
+    if k == .Enum {
+        v_start := types.entries[ty].inner_a
+        v_cnt := types.entries[ty].count
+        for vi in 0..v_cnt {
+            p_start := types.variants[v_start + vi].payload_start
+            p_cnt := types.variants[v_start + vi].payload_count
+            for pi in 0..p_cnt {
+                if type_can_carry_provenance(&types, types.fields[p_start + pi].ty, depth + 1) { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+fn is_raw_ptr_or_usize_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    k == .Ptr || k == .RawConst || k == .RawMut || k == .Usize
+}
+
+fn is_raw_ptr_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    if ty < 0 || ty >= types.entries.len { return false }
+    k := types.entries[ty].kind
+    k == .Ptr || k == .RawConst || k == .RawMut
+}
+
 fn op_mask(body: &mb.MirBody, local_masks: &[]u64, op_id: i32) -> u64 {
     if op_id < 0 || op_id >= body.ops.len { return u64(0) }
     op := &body.ops[op_id]
     if op.kind == .Const { return u64(0) }
     local_masks[body.places[op.id].local]
+}
+
+fn op_mask_prov(types: &ht.SealedTypeTable, body: &mb.MirBody, local_masks: &[]u64, op_id: i32) -> u64 {
+    if op_id < 0 || op_id >= body.ops.len { return u64(0) }
+    op := &body.ops[op_id]
+    if op.kind == .Const || op.id < 0 || op.id >= body.places.len { return u64(0) }
+    pl := &body.places[op.id]
+    if pl.proj_len > 0 && !type_can_carry_provenance(&types, pl.ty, 0) { return u64(0) }
+    local_masks[pl.local]
 }
 
 fn addr_of_exposed_mask(types: &ht.SealedTypeTable, body: &mb.MirBody, masks: &[]u64, place_id: i32) -> u64 {
@@ -100,13 +157,27 @@ fn compute_local_masks(types: &ht.SealedTypeTable, body: &mb.MirBody) -> []u64 {
             for si in blk.stmt_start..blk.stmt_end {
                 st := &body.stmts[si]
                 if st.kind != .Assign { continue }
-                dloc := body.places[st.place].local
+                dpl := &body.places[st.place]
+                dloc := dpl.local
+                dst_ty := dpl.ty
                 rv := &body.rvalues[st.rvalue]
                 mut src := u64(0)
-                if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast {
-                    src = op_mask(&body, &masks, rv.a)
+                if rv.kind == .Use || rv.kind == .Unary {
+                    if type_can_carry_provenance(&types, dst_ty, 0) {
+                        src = op_mask_prov(&types, &body, &masks, rv.a)
+                    }
+                } else if rv.kind == .Cast {
+                    src_is_ptr := rv.a >= 0 && rv.a < body.ops.len && body.ops[rv.a].kind != .Const &&
+                        body.ops[rv.a].id >= 0 && body.ops[rv.a].id < body.places.len &&
+                        is_raw_ptr_or_usize_ty(&types, body.places[body.ops[rv.a].id].ty)
+                    dst_is_addr_int := dst_ty == ht.TY_I64 || dst_ty == ht.TY_U64 || dst_ty == ht.TY_ISIZE || dst_ty == ht.TY_USIZE
+                    if type_can_carry_provenance(&types, dst_ty, 0) || (src_is_ptr && dst_is_addr_int) {
+                        src = op_mask_prov(&types, &body, &masks, rv.a)
+                    }
                 } else if rv.kind == .Binary {
-                    src = op_mask(&body, &masks, rv.a).bit_or(op_mask(&body, &masks, rv.b))
+                    if type_can_carry_provenance(&types, dst_ty, 0) {
+                        src = op_mask_prov(&types, &body, &masks, rv.a).bit_or(op_mask_prov(&types, &body, &masks, rv.b))
+                    }
                 } else if rv.kind == .Ref || rv.kind == .Slice || rv.kind == .BytesView {
                     ln := &body.loans[rv.a]
                     ln_loc := body.places[ln.place].local
@@ -120,18 +191,20 @@ fn compute_local_masks(types: &ht.SealedTypeTable, body: &mb.MirBody) -> []u64 {
                 } else if rv.kind == .AddrOf {
                     src = addr_of_exposed_mask(&types, &body, &masks, rv.a)
                 } else if rv.kind == .Aggregate || rv.kind == .Closure {
-                    for i in 0..rv.op_len {
-                        arg_op_id := body.call_args[rv.op_start + i]
-                        if rv.kind == .Aggregate && arg_op_id >= 0 && arg_op_id < body.ops.len {
-                            arg_op := &body.ops[arg_op_id]
-                            if arg_op.kind != .Const && arg_op.id >= 0 && arg_op.id < body.places.len {
-                                fty := body.places[arg_op.id].ty
-                                if ht.origin_count(&types, fty) == 0 && !type_may_hold_raw_addr(&types, fty, 0) {
-                                    continue
+                    if dpl.proj_len == 0 || type_can_carry_provenance(&types, dst_ty, 0) {
+                        for i in 0..rv.op_len {
+                            arg_op_id := body.call_args[rv.op_start + i]
+                            if rv.kind == .Aggregate && arg_op_id >= 0 && arg_op_id < body.ops.len {
+                                arg_op := &body.ops[arg_op_id]
+                                if arg_op.kind != .Const && arg_op.id >= 0 && arg_op.id < body.places.len {
+                                    fty := body.places[arg_op.id].ty
+                                    if ht.origin_count(&types, fty) == 0 && !type_may_hold_raw_addr(&types, fty, 0) {
+                                        continue
+                                    }
                                 }
                             }
+                            src = src.bit_or(op_mask(&body, &masks, arg_op_id))
                         }
-                        src = src.bit_or(op_mask(&body, &masks, arg_op_id))
                     }
                 }
                 old := masks[dloc]
@@ -163,28 +236,56 @@ fn compute_local_masks(types: &ht.SealedTypeTable, body: &mb.MirBody) -> []u64 {
     masks
 }
 
-fn is_non_escaping_memop_intrinsic(callee: i32) -> bool {
-    callee == hb.INTRINSIC_SYS_MEM_COPY || callee == hb.INTRINSIC_SYS_MEM_EQUAL || callee == hb.INTRINSIC_SYS_MEM_ZERO ||
-        callee == hb.INTRINSIC_SYS_ATOMIC_LOAD || callee == hb.INTRINSIC_SYS_ATOMIC_STORE ||
-        callee == hb.INTRINSIC_SYS_ATOMIC_CAS || callee == hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD ||
-        callee == hb.INTRINSIC_SYS_ATOMIC_LOAD_U32 || callee == hb.INTRINSIC_SYS_ATOMIC_STORE_U32 ||
+fn is_ptr_arith_intrinsic(callee: i32) -> bool {
+    callee == hb.INTRINSIC_PTR_ADD || callee == hb.INTRINSIC_PTR_SUB || callee == hb.INTRINSIC_PTR_OFFSET ||
+        callee == hb.INTRINSIC_PTR_BYTE_ADD || callee == hb.INTRINSIC_PTR_BYTE_SUB || callee == hb.INTRINSIC_PTR_BYTE_OFFSET
+}
+
+fn is_ptr_read_or_query_intrinsic(callee: i32) -> bool {
+    callee == hb.INTRINSIC_PTR_READ || callee == hb.INTRINSIC_PTR_READ_UNALIGNED || callee == hb.INTRINSIC_PTR_IS_NULL ||
+        callee == hb.INTRINSIC_LOAD_PTR || callee == hb.INTRINSIC_LOAD_I8 || callee == hb.INTRINSIC_LOAD_I16 ||
+        callee == hb.INTRINSIC_LOAD_I32 || callee == hb.INTRINSIC_LOAD_I64 || callee == hb.INTRINSIC_LOAD_U8 ||
+        callee == hb.INTRINSIC_LOAD_U16 || callee == hb.INTRINSIC_LOAD_U32 || callee == hb.INTRINSIC_LOAD_U64 ||
+        callee == hb.INTRINSIC_SIMD_V128_LOAD ||
+        callee == hb.INTRINSIC_SYS_ATOMIC_LOAD || callee == hb.INTRINSIC_SYS_ATOMIC_LOAD_U32
+}
+
+fn is_ptr_dest_only_write_intrinsic(callee: i32) -> bool {
+    callee == hb.INTRINSIC_PTR_WRITE || callee == hb.INTRINSIC_PTR_WRITE_UNALIGNED ||
+        callee == hb.INTRINSIC_STORE_PTR || callee == hb.INTRINSIC_STORE_I8 || callee == hb.INTRINSIC_STORE_I16 ||
+        callee == hb.INTRINSIC_STORE_I32 || callee == hb.INTRINSIC_STORE_I64 || callee == hb.INTRINSIC_STORE_U8 ||
+        callee == hb.INTRINSIC_STORE_U16 || callee == hb.INTRINSIC_STORE_U32 || callee == hb.INTRINSIC_STORE_U64 ||
+        callee == hb.INTRINSIC_SIMD_V128_STORE ||
+        callee == hb.INTRINSIC_SYS_ATOMIC_STORE || callee == hb.INTRINSIC_SYS_ATOMIC_CAS ||
+        callee == hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD || callee == hb.INTRINSIC_SYS_ATOMIC_STORE_U32 ||
         callee == hb.INTRINSIC_SYS_ATOMIC_CAS_U32 || callee == hb.INTRINSIC_SYS_ATOMIC_FETCH_ADD_U32
+}
+
+fn is_non_escaping_memop_intrinsic(callee: i32) -> bool {
+    callee == hb.INTRINSIC_SYS_MEM_COPY || callee == hb.INTRINSIC_SYS_MEM_EQUAL || callee == hb.INTRINSIC_SYS_MEM_ZERO
 }
 
 fn is_stdlib_non_escaping_memop(prog: &hb.HirProgram, fn_id: i32) -> bool {
     if fn_id < 0 || fn_id >= prog.fns.len { return false }
     nm := &prog.fns[fn_id].name
-    if nm != "memory_copy" && nm != "memory_equal" && nm != "memory_zero" &&
-        nm != "atomic_load_i64" && nm != "atomic_store_i64" && nm != "atomic_cas_i64" && nm != "atomic_fetch_add_i64" &&
-        nm != "atomic_load_u32" && nm != "atomic_store_u32" && nm != "atomic_cas_u32" && nm != "atomic_fetch_add_u32" {
-        return false
-    }
     om := prog.fns[fn_id].owner_mod
     if om < 0 || om >= prog.mod_paths.len { return false }
     mp := &prog.mod_paths[om]
-    mp == "<stdlib/sys.ddr>" || mp == "stdlib/sys.ddr" ||
+    is_sys := mp == "<stdlib/sys.ddr>" || mp == "stdlib/sys.ddr" ||
         (mp.len >= 14 && &mp[mp.len - 14..mp.len] == "stdlib/sys.ddr") ||
         (mp.len >= 15 && &mp[mp.len - 15..mp.len] == "stdlib/sys.ddr>")
+    if is_sys {
+        return nm == "memory_copy" || nm == "memory_equal" || nm == "memory_zero" ||
+            nm == "atomic_load_i64" || nm == "atomic_store_i64" || nm == "atomic_cas_i64" || nm == "atomic_fetch_add_i64" ||
+            nm == "atomic_load_u32" || nm == "atomic_store_u32" || nm == "atomic_cas_u32" || nm == "atomic_fetch_add_u32"
+    }
+    is_ffi := mp == "<stdlib/ffi.ddr>" || mp == "stdlib/ffi.ddr" ||
+        (mp.len >= 14 && &mp[mp.len - 14..mp.len] == "stdlib/ffi.ddr") ||
+        (mp.len >= 15 && &mp[mp.len - 15..mp.len] == "stdlib/ffi.ddr>")
+    if is_ffi {
+        return nm == "copy_bytes" || nm == "zero_bytes"
+    }
+    false
 }
 
 fn loc_in_list(locs: &[]i32, loc: i32) -> bool {
@@ -201,17 +302,25 @@ fn op_uses_any_local(b: &mb.MirBody, op_id: i32, locs: &[]i32) -> bool {
     loc_in_list(&locs, b.places[op.id].local)
 }
 
-fn addr_of_only_used_in_non_escaping_memop_prog(prog: &hb.HirProgram, has_prog: bool, b: &mb.MirBody, def_si: i32, dst_place: i32) -> bool {
+fn op_is_deref_of_any_local(b: &mb.MirBody, op_id: i32, locs: &[]i32) -> bool {
+    if op_id < 0 || op_id >= b.ops.len { return false }
+    op := &b.ops[op_id]
+    if op.kind == .Const || op.id < 0 || op.id >= b.places.len { return false }
+    pl := &b.places[op.id]
+    pl.proj_len > 0 && loc_in_list(&locs, pl.local) && b.projs[pl.proj_start].kind == .Deref
+}
+
+fn collect_non_escaping_ptr_locs(types: &ht.SealedTypeTable, b: &mb.MirBody, def_si: i32, dst_place: i32,
+    locs: &mut []i32, def_sis: &mut []i32, def_tids: &mut []i32) -> bool {
     if dst_place < 0 || dst_place >= b.places.len { return false }
     pl := &b.places[dst_place]
     if pl.proj_len != 0 { return false }
     root_loc := pl.local
     if root_loc <= 0 || root_loc >= b.locals.len { return false }
-    mut locs: []i32 = [root_loc]
-    mut def_sis: []i32 = [def_si]
-    // Follow up to 4 hops of trivial single-local Use/Cast temp copies (e.g. `*const u8 -> ptr`).
+    locs.push(root_loc)
+    def_sis.push(def_si)
     mut grew := true
-    while grew && locs.len < 6 {
+    while grew && locs.len < 64 {
         grew = false
         for bb in 0..b.blocks.len {
             blk := &b.blocks[bb]
@@ -220,41 +329,66 @@ fn addr_of_only_used_in_non_escaping_memop_prog(prog: &hb.HirProgram, has_prog: 
                 st := &b.stmts[si]
                 if st.kind != .Assign { continue }
                 rv := &b.rvalues[st.rvalue]
-                if (rv.kind == .Use || rv.kind == .Cast) && op_uses_any_local(&b, rv.a, &locs) {
+                if (rv.kind == .Use || rv.kind == .Cast) && op_uses_any_local(&b, rv.a, &locs) &&
+                    !op_is_deref_of_any_local(&b, rv.a, &locs) {
                     if st.place < 0 || st.place >= b.places.len { return false }
                     dpl := &b.places[st.place]
                     if dpl.proj_len != 0 || dpl.local <= 0 || dpl.local >= b.locals.len { return false }
                     // Only follow pointer-typed copies/casts (never integer casts like `usize(addr(x))`!).
-                    dty := b.locals[dpl.local].ty
-                    if dty < 0 || dty >= prog.types.entries.len { return false }
-                    dk := prog.types.entries[dty].kind
-                    if dk != .Ptr && dk != .RawConst && dk != .RawMut { return false }
+                    if !is_raw_ptr_ty(&types, b.locals[dpl.local].ty) { return false }
+                    def_sis.push(si)
                     if !loc_in_list(&locs, dpl.local) {
                         locs.push(dpl.local)
-                        def_sis.push(si)
                         grew = true
-                    } else {
-                        return false
                     }
+                }
+            }
+            tid := blk.term_id
+            if tid < 0 || tid >= b.terms.len || loc_in_list(&def_tids, tid) { continue }
+            tm := &b.terms[tid]
+            if tm.kind == .Call && tm.call_kind == .Intrinsic && is_ptr_arith_intrinsic(tm.callee) &&
+                tm.arg_len >= 1 && op_uses_any_local(&b, b.call_args[tm.arg_start], &locs) {
+                if tm.place_or_op < 0 || tm.place_or_op >= b.places.len { return false }
+                dpl := &b.places[tm.place_or_op]
+                if dpl.proj_len != 0 || dpl.local <= 0 || dpl.local >= b.locals.len { return false }
+                if !is_raw_ptr_ty(&types, b.locals[dpl.local].ty) { return false }
+                def_tids.push(tid)
+                if !loc_in_list(&locs, dpl.local) {
+                    locs.push(dpl.local)
+                    grew = true
                 }
             }
         }
     }
-    mut saw_memop := false
+    true
+}
+
+fn check_ptr_locs_stmts_safe(b: &mb.MirBody, locs: &[]i32, def_sis: &[]i32, saw_memop: &mut bool) -> bool {
     for bb in 0..b.blocks.len {
         blk := &b.blocks[bb]
         for si in blk.stmt_start..blk.stmt_end {
             if loc_in_list(&def_sis, si) { continue }
             st := &b.stmts[si]
             if st.kind != .Assign { continue }
-            if st.place >= 0 && st.place < b.places.len && loc_in_list(&locs, b.places[st.place].local) {
-                return false
-            }
             rv := &b.rvalues[st.rvalue]
+            mut rhs_uses_ptr_val := false
+            mut rhs_deref_read := false
             if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
-                if op_uses_any_local(&b, rv.a, &locs) { return false }
+                if op_uses_any_local(&b, rv.a, &locs) {
+                    if rv.kind == .Use && op_is_deref_of_any_local(&b, rv.a, &locs) {
+                        rhs_deref_read = true
+                    } else {
+                        rhs_uses_ptr_val = true
+                    }
+                }
             } else if rv.kind == .Binary {
-                if op_uses_any_local(&b, rv.a, &locs) || op_uses_any_local(&b, rv.b, &locs) { return false }
+                if op_uses_any_local(&b, rv.a, &locs) || op_uses_any_local(&b, rv.b, &locs) {
+                    if st.place >= 0 && st.place < b.places.len && b.places[st.place].ty == ht.TY_BOOL {
+                        saw_memop = true
+                    } else {
+                        rhs_uses_ptr_val = true
+                    }
+                }
             } else if rv.kind == .Ref || rv.kind == .Slice || rv.kind == .BytesView {
                 if rv.a >= 0 && rv.a < b.loans.len {
                     lpl := b.loans[rv.a].place
@@ -270,20 +404,51 @@ fn addr_of_only_used_in_non_escaping_memop_prog(prog: &hb.HirProgram, has_prog: 
                     if op_uses_any_local(&b, b.call_args[rv.op_start + oi], &locs) { return false }
                 }
             }
+            if rhs_uses_ptr_val { return false }
+            if rhs_deref_read { saw_memop = true }
+            if st.place >= 0 && st.place < b.places.len && loc_in_list(&locs, b.places[st.place].local) {
+                dpl := &b.places[st.place]
+                if dpl.proj_len > 0 && b.projs[dpl.proj_start].kind == .Deref {
+                    saw_memop = true
+                } else {
+                    return false
+                }
+            }
         }
-        tid := blk.term_id
-        if tid < 0 || tid >= b.terms.len { continue }
+    }
+    true
+}
+
+fn addr_of_only_used_in_non_escaping_memop_prog(prog: &hb.HirProgram, has_prog: bool, b: &mb.MirBody, def_si: i32, dst_place: i32) -> bool {
+    mut locs: []i32 = []
+    mut def_sis: []i32 = []
+    mut def_tids: []i32 = []
+    if !collect_non_escaping_ptr_locs(&prog.types, &b, def_si, dst_place, &mut locs, &mut def_sis, &mut def_tids) {
+        return false
+    }
+    mut saw_memop := false
+    if !check_ptr_locs_stmts_safe(&b, &locs, &def_sis, &mut saw_memop) { return false }
+    for bb in 0..b.blocks.len {
+        tid := b.blocks[bb].term_id
+        if tid < 0 || tid >= b.terms.len || loc_in_list(&def_tids, tid) { continue }
         tm := &b.terms[tid]
         if tm.kind == .Call {
-            is_memop := (tm.call_kind == .Intrinsic && is_non_escaping_memop_intrinsic(tm.callee)) ||
-                (has_prog && tm.call_kind == .Direct && is_stdlib_non_escaping_memop(&prog, tm.callee))
             if tm.place_or_op >= 0 && tm.place_or_op < b.places.len && loc_in_list(&locs, b.places[tm.place_or_op].local) {
                 return false
             }
             if tm.call_kind == .Indirect && op_uses_any_local(&b, tm.callee, &locs) { return false }
             for ai in 0..tm.arg_len {
                 if op_uses_any_local(&b, b.call_args[tm.arg_start + ai], &locs) {
-                    if !is_memop { return false }
+                    mut safe_arg := false
+                    if tm.call_kind == .Intrinsic {
+                        if is_non_escaping_memop_intrinsic(tm.callee) || is_ptr_read_or_query_intrinsic(tm.callee) ||
+                            (ai == 0 && is_ptr_dest_only_write_intrinsic(tm.callee)) {
+                            safe_arg = true
+                        }
+                    } else if has_prog && tm.call_kind == .Direct && is_stdlib_non_escaping_memop(&prog, tm.callee) {
+                        safe_arg = true
+                    }
+                    if !safe_arg { return false }
                     saw_memop = true
                 }
             }
@@ -296,66 +461,469 @@ fn addr_of_only_used_in_non_escaping_memop_prog(prog: &hb.HirProgram, has_prog: 
     saw_memop
 }
 
-fn addr_of_only_used_in_non_escaping_memop(b: &mb.MirBody, def_si: i32, dst_place: i32) -> bool {
-    if dst_place < 0 || dst_place >= b.places.len { return false }
-    pl := &b.places[dst_place]
-    if pl.proj_len != 0 { return false }
-    loc := pl.local
-    if loc <= 0 || loc >= b.locals.len { return false }
-    locs: []i32 = [loc]
+fn addr_of_only_used_in_non_escaping_memop(types: &ht.SealedTypeTable, b: &mb.MirBody, def_si: i32, dst_place: i32) -> bool {
+    mut locs: []i32 = []
+    mut def_sis: []i32 = []
+    mut def_tids: []i32 = []
+    if !collect_non_escaping_ptr_locs(&types, &b, def_si, dst_place, &mut locs, &mut def_sis, &mut def_tids) {
+        return false
+    }
     mut saw_memop := false
+    if !check_ptr_locs_stmts_safe(&b, &locs, &def_sis, &mut saw_memop) { return false }
     for bb in 0..b.blocks.len {
-        blk := &b.blocks[bb]
-        for si in blk.stmt_start..blk.stmt_end {
-            if si == def_si { continue }
-            st := &b.stmts[si]
-            if st.kind != .Assign { continue }
-            if st.place >= 0 && st.place < b.places.len && b.places[st.place].local == loc { return false }
-            rv := &b.rvalues[st.rvalue]
-            if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast || rv.kind == .Len || rv.kind == .Discriminant {
-                if op_uses_any_local(&b, rv.a, &locs) { return false }
-            } else if rv.kind == .Binary {
-                if op_uses_any_local(&b, rv.a, &locs) || op_uses_any_local(&b, rv.b, &locs) { return false }
-            } else if rv.kind == .Ref || rv.kind == .Slice || rv.kind == .BytesView {
-                if rv.a >= 0 && rv.a < b.loans.len {
-                    lpl := b.loans[rv.a].place
-                    if lpl >= 0 && lpl < b.places.len && b.places[lpl].local == loc { return false }
-                }
-                for oi in 0..rv.op_len {
-                    if op_uses_any_local(&b, b.call_args[rv.op_start + oi], &locs) { return false }
-                }
-            } else if rv.kind == .AddrOf {
-                if rv.a >= 0 && rv.a < b.places.len && b.places[rv.a].local == loc { return false }
-            } else if rv.kind == .Aggregate || rv.kind == .Closure {
-                for oi in 0..rv.op_len {
-                    if op_uses_any_local(&b, b.call_args[rv.op_start + oi], &locs) { return false }
-                }
-            }
-        }
-        tid := blk.term_id
-        if tid < 0 || tid >= b.terms.len { continue }
+        tid := b.blocks[bb].term_id
+        if tid < 0 || tid >= b.terms.len || loc_in_list(&def_tids, tid) { continue }
         tm := &b.terms[tid]
         if tm.kind == .Call {
-            is_memop := tm.call_kind == .Intrinsic && is_non_escaping_memop_intrinsic(tm.callee)
-            if tm.place_or_op >= 0 && tm.place_or_op < b.places.len && b.places[tm.place_or_op].local == loc { return false }
+            if tm.place_or_op >= 0 && tm.place_or_op < b.places.len && loc_in_list(&locs, b.places[tm.place_or_op].local) {
+                return false
+            }
             if tm.call_kind == .Indirect && op_uses_any_local(&b, tm.callee, &locs) { return false }
             for ai in 0..tm.arg_len {
                 if op_uses_any_local(&b, b.call_args[tm.arg_start + ai], &locs) {
-                    if !is_memop { return false }
+                    safe_arg := tm.call_kind == .Intrinsic && (
+                        is_non_escaping_memop_intrinsic(tm.callee) ||
+                        is_ptr_read_or_query_intrinsic(tm.callee) ||
+                        (ai == 0 && is_ptr_dest_only_write_intrinsic(tm.callee))
+                    )
+                    if !safe_arg { return false }
                     saw_memop = true
                 }
             }
         } else if tm.kind == .SwitchInt {
             if op_uses_any_local(&b, tm.place_or_op, &locs) { return false }
         } else if tm.kind == .Drop {
-            if tm.place_or_op >= 0 && tm.place_or_op < b.places.len && b.places[tm.place_or_op].local == loc { return false }
+            if tm.place_or_op >= 0 && tm.place_or_op < b.places.len && loc_in_list(&locs, b.places[tm.place_or_op].local) { return false }
         }
     }
     saw_memop
 }
 
-fn recompute_base_exposes_prog(prog: &hb.HirProgram, b: &mb.MirBody, masks: &[]u64) -> u64 {
-    mut out := u64(0)
+fn place_writes_indirect(types: &ht.SealedTypeTable, b: &mb.MirBody, pl: &mb.MirPlace) -> bool {
+    if pl.proj_len <= 0 { return false }
+    mut cur_ty := if pl.local >= 0 && pl.local < b.locals.len { b.locals[pl.local].ty } else { -1 }
+    mut downcast_var := -1
+    for pi in 0..pl.proj_len {
+        pj := &b.projs[pl.proj_start + pi]
+        if pj.kind == .Deref { return true }
+        if pj.kind == .Index {
+            downcast_var = -1
+            if cur_ty < 0 || cur_ty >= types.entries.len || types.entries[cur_ty].kind != .FixedArr {
+                return true
+            }
+            cur_ty = types.entries[cur_ty].inner_a
+        } else if pj.kind == .Downcast {
+            downcast_var = pj.index
+        } else if pj.kind == .Field {
+            if downcast_var >= 0 {
+                cur_ty = ht.variant_payload_type(&types, cur_ty, downcast_var, pj.index)
+                downcast_var = -1
+            } else {
+                cur_ty = ht.field_type(&types, cur_ty, pj.index)
+            }
+        }
+    }
+    false
+}
+
+fn is_raw_propagating_intrinsic(callee: i32) -> bool {
+    is_ptr_arith_intrinsic(callee) ||
+        callee == hb.INTRINSIC_PTR_ADDR || callee == hb.INTRINSIC_AS_PTR ||
+        callee == hb.INTRINSIC_AS_MUT_PTR || callee == hb.INTRINSIC_BOX_INTO_RAW ||
+        callee == hb.INTRINSIC_BOX_FROM_RAW || callee == hb.INTRINSIC_BOX_NEW
+}
+
+fn intrinsic_stored_val_arg_idx(callee: i32) -> i32 {
+    if callee == hb.INTRINSIC_PTR_WRITE || callee == hb.INTRINSIC_PTR_WRITE_UNALIGNED ||
+        callee == hb.INTRINSIC_STORE_PTR || callee == hb.INTRINSIC_STORE_I64 || callee == hb.INTRINSIC_STORE_U64 ||
+        callee == hb.INTRINSIC_SYS_ATOMIC_STORE || callee == hb.INTRINSIC_ARR_PUSH || callee == hb.INTRINSIC_ARR_TRY_PUSH ||
+        callee == hb.INTRINSIC_SET_INSERT {
+        return 1
+    }
+    if callee == hb.INTRINSIC_MAP_PUT || callee == hb.INTRINSIC_MAP_PUT_NEW ||
+        callee == hb.INTRINSIC_MAP_ENTRY_OR_INSERT || callee == hb.INTRINSIC_MAP_INSERT_SLOT {
+        return 2
+    }
+    -1
+}
+
+fn callee_stores_raw_arg(prog: &hb.HirProgram, callee_fid: i32, raw_param_idx: i32, mut_param_idx: i32, depth: i32) -> bool {
+    if depth >= 4 { return true }
+    if callee_fid < 0 || callee_fid >= prog.fns.len { return false }
+    if prog.fns[callee_fid].is_extern || prog.fns[callee_fid].body_stmt < 0 { return false }
+    mut bld := mir_build.new_builder()
+    mut dummy_diags: []diag.Diagnostic = []
+    mir_build.build_body_no_preds_into(&prog, callee_fid, &mut bld, &mut dummy_diags)
+    b := &bld.body
+    n := b.locals.len
+    raw_loc := raw_param_idx + 1
+    mut_loc := mut_param_idx + 1
+    if raw_loc <= 0 || raw_loc >= n || mut_loc <= 0 || mut_loc >= n { return false }
+    mut tainted: []bool = []
+    mut is_mut_out: []bool = []
+    tainted.reserve(n)
+    is_mut_out.reserve(n)
+    for _ in 0..n { tainted.push(false); is_mut_out.push(false) }
+    tainted[raw_loc] = true
+    is_mut_out[mut_loc] = true
+
+    mut changed := true
+    mut iter := 0
+    while changed && iter < 16 {
+        changed = false
+        iter += 1
+        for bb in 0..b.blocks.len {
+            blk := &b.blocks[bb]
+            for si in blk.stmt_start..blk.stmt_end {
+                st := &b.stmts[si]
+                if st.kind != .Assign || st.place < 0 || st.place >= b.places.len { continue }
+                dpl := &b.places[st.place]
+                dloc := dpl.local
+                rv := &b.rvalues[st.rvalue]
+                mut rhs_t := false
+                mut rhs_m := false
+                if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast {
+                    if rv.a >= 0 && rv.a < b.ops.len && b.ops[rv.a].kind != .Const && b.ops[rv.a].id >= 0 {
+                        sl := b.places[b.ops[rv.a].id].local
+                        if sl >= 0 && sl < n {
+                            if tainted[sl] { rhs_t = true }
+                            if is_mut_out[sl] { rhs_m = true }
+                        }
+                    }
+                } else if rv.kind == .Binary {
+                    if rv.a >= 0 && rv.a < b.ops.len && b.ops[rv.a].kind != .Const && b.ops[rv.a].id >= 0 {
+                        sl := b.places[b.ops[rv.a].id].local
+                        if sl >= 0 && sl < n && tainted[sl] { rhs_t = true }
+                    }
+                    if rv.b >= 0 && rv.b < b.ops.len && b.ops[rv.b].kind != .Const && b.ops[rv.b].id >= 0 {
+                        sl := b.places[b.ops[rv.b].id].local
+                        if sl >= 0 && sl < n && tainted[sl] { rhs_t = true }
+                    }
+                } else if rv.kind == .Ref || rv.kind == .Slice || rv.kind == .BytesView {
+                    if rv.a >= 0 && rv.a < b.loans.len {
+                        sl := b.places[b.loans[rv.a].place].local
+                        if sl >= 0 && sl < n {
+                            if tainted[sl] { rhs_t = true }
+                            if is_mut_out[sl] { rhs_m = true }
+                        }
+                    }
+                } else if rv.kind == .AddrOf {
+                    if rv.a >= 0 && rv.a < b.places.len {
+                        sl := b.places[rv.a].local
+                        if sl >= 0 && sl < n {
+                            if tainted[sl] { rhs_t = true }
+                            if is_mut_out[sl] { rhs_m = true }
+                        }
+                    }
+                } else if rv.kind == .Aggregate || rv.kind == .Closure {
+                    for oi in 0..rv.op_len {
+                        op_id := b.call_args[rv.op_start + oi]
+                        if op_id >= 0 && op_id < b.ops.len && b.ops[op_id].kind != .Const && b.ops[op_id].id >= 0 {
+                            sl := b.places[b.ops[op_id].id].local
+                            if sl >= 0 && sl < n && tainted[sl] { rhs_t = true }
+                        }
+                    }
+                }
+                if rhs_t {
+                    if place_writes_indirect(&prog.types, &b, dpl) &&
+                        (is_mut_out[dloc] || is_raw_ptr_ty(&prog.types, b.locals[dloc].ty)) {
+                        return true
+                    }
+                    if dloc >= 0 && dloc < n && !tainted[dloc] { tainted[dloc] = true; changed = true }
+                }
+                if rhs_m && dpl.proj_len == 0 && dloc >= 0 && dloc < n && !is_mut_out[dloc] {
+                    is_mut_out[dloc] = true; changed = true
+                }
+            }
+            tid := blk.term_id
+            if tid < 0 || tid >= b.terms.len { continue }
+            tm := &b.terms[tid]
+            if tm.kind != .Call { continue }
+            mut any_t := false
+            for ai in 0..tm.arg_len {
+                op_id := b.call_args[tm.arg_start + ai]
+                if op_id >= 0 && op_id < b.ops.len && b.ops[op_id].kind != .Const && b.ops[op_id].id >= 0 {
+                    sl := b.places[b.ops[op_id].id].local
+                    if sl >= 0 && sl < n && tainted[sl] { any_t = true; break }
+                }
+            }
+            if !any_t { continue }
+            if tm.call_kind == .Intrinsic {
+                v_idx := intrinsic_stored_val_arg_idx(tm.callee)
+                if v_idx >= 0 && v_idx < tm.arg_len {
+                    vop := b.call_args[tm.arg_start + v_idx]
+                    if vop >= 0 && vop < b.ops.len && b.ops[vop].kind != .Const && b.ops[vop].id >= 0 && tainted[b.places[b.ops[vop].id].local] {
+                        if tm.callee == hb.INTRINSIC_PTR_WRITE || tm.callee == hb.INTRINSIC_PTR_WRITE_UNALIGNED ||
+                            tm.callee == hb.INTRINSIC_STORE_PTR || tm.callee == hb.INTRINSIC_STORE_I64 ||
+                            tm.callee == hb.INTRINSIC_STORE_U64 || tm.callee == hb.INTRINSIC_SYS_ATOMIC_STORE {
+                            return true
+                        }
+                        if tm.arg_len > 0 {
+                            dop := b.call_args[tm.arg_start]
+                            if dop >= 0 && dop < b.ops.len && b.ops[dop].kind != .Const && b.ops[dop].id >= 0 {
+                                dl := b.places[b.ops[dop].id].local
+                                if dl >= 0 && dl < n {
+                                    if is_mut_out[dl] { return true }
+                                    if !tainted[dl] { tainted[dl] = true; changed = true }
+                                }
+                            }
+                        }
+                    }
+                } else if is_raw_propagating_intrinsic(tm.callee) && tm.place_or_op >= 0 && tm.place_or_op < b.places.len {
+                    dl := b.places[tm.place_or_op].local
+                    if dl >= 0 && dl < n && !tainted[dl] { tainted[dl] = true; changed = true }
+                }
+            } else if tm.call_kind == .Direct && tm.callee >= 0 && tm.callee < prog.fns.len && !prog.fns[tm.callee].is_extern {
+                if tm.place_or_op >= 0 && tm.place_or_op < b.places.len &&
+                    type_may_hold_raw_addr(&prog.types, b.places[tm.place_or_op].ty, 0) {
+                    dl := b.places[tm.place_or_op].local
+                    if dl >= 0 && dl < n && !tainted[dl] { tainted[dl] = true; changed = true }
+                }
+                for ai in 0..tm.arg_len {
+                    op_i := b.call_args[tm.arg_start + ai]
+                    if op_i < 0 || op_i >= b.ops.len || b.ops[op_i].kind == .Const || b.ops[op_i].id < 0 { continue }
+                    if !tainted[b.places[b.ops[op_i].id].local] { continue }
+                    for aj in 0..tm.arg_len {
+                        if aj == ai { continue }
+                        op_j := b.call_args[tm.arg_start + aj]
+                        if op_j < 0 || op_j >= b.ops.len || b.ops[op_j].kind == .Const || b.ops[op_j].id < 0 { continue }
+                        lj := b.places[b.ops[op_j].id].local
+                        if lj >= 0 && lj < n && is_mut_out[lj] {
+                            if callee_stores_raw_arg(&prog, tm.callee, ai, aj, depth + 1) { return true }
+                        }
+                    }
+                }
+            } else if tm.call_kind == .Indirect {
+                is_ext_sig := tm.sig_ty >= 0 && tm.sig_ty < prog.types.entries.len &&
+                    prog.types.entries[tm.sig_ty].kind == .ExternFn
+                if !is_ext_sig {
+                    for aj in 0..tm.arg_len {
+                        op_j := b.call_args[tm.arg_start + aj]
+                        if op_j >= 0 && op_j < b.ops.len && b.ops[op_j].kind != .Const && b.ops[op_j].id >= 0 {
+                            lj := b.places[b.ops[op_j].id].local
+                            if lj >= 0 && lj < n && is_mut_out[lj] { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn mut_param_bits(types: &ht.SealedTypeTable, b: &mb.MirBody) -> u64 {
+    mut m := u64(0)
+    for pi in 0..b.param_count {
+        if pi >= 60 { break }
+        loc := pi + 1
+        if loc < b.locals.len {
+            ty := b.locals[loc].ty
+            if ty >= 0 && ty < types.entries.len &&
+                (types.entries[ty].kind == .MutRef || types.entries[ty].kind == .MutSlice || is_raw_ptr_ty(&types, ty)) {
+                m = m.bit_or(u64(1).shl(pi))
+            }
+        }
+    }
+    m
+}
+
+fn propagate_raw_taint_escape(prog: &hb.HirProgram, b: &mb.MirBody, masks: &[]u64, raw_taint: &mut []u64) -> (u64, bool) {
+    n := b.locals.len
+    mut_p_mask := mut_param_bits(&prog.types, &b)
+    mut out_esc := u64(0)
+    mut has_mut_or_static := false
+    mut changed := true
+    mut iter := 0
+    while changed && iter < 16 {
+        changed = false
+        iter += 1
+        for bb in 0..b.blocks.len {
+            blk := &b.blocks[bb]
+            for si in blk.stmt_start..blk.stmt_end {
+                st := &b.stmts[si]
+                if st.kind != .Assign || st.place < 0 || st.place >= b.places.len { continue }
+                dpl := &b.places[st.place]
+                dloc := dpl.local
+                rv := &b.rvalues[st.rvalue]
+                mut rhs_rt := u64(0)
+                if rv.kind == .Use || rv.kind == .Unary || rv.kind == .Cast {
+                    rhs_rt = op_mask_prov(&prog.types, &b, &raw_taint, rv.a)
+                } else if rv.kind == .Binary {
+                    rhs_rt = op_mask_prov(&prog.types, &b, &raw_taint, rv.a).bit_or(op_mask_prov(&prog.types, &b, &raw_taint, rv.b))
+                } else if rv.kind == .Ref || rv.kind == .Slice || rv.kind == .BytesView {
+                    if rv.a >= 0 && rv.a < b.loans.len {
+                        sl := b.places[b.loans[rv.a].place].local
+                        if sl >= 0 && sl < n { rhs_rt = raw_taint[sl] }
+                    }
+                } else if rv.kind == .AddrOf {
+                    if rv.a >= 0 && rv.a < b.places.len {
+                        sl := b.places[rv.a].local
+                        if sl >= 0 && sl < n { rhs_rt = raw_taint[sl] }
+                    }
+                } else if rv.kind == .Aggregate || rv.kind == .Closure {
+                    for oi in 0..rv.op_len {
+                        rhs_rt = rhs_rt.bit_or(op_mask(&b, &raw_taint, b.call_args[rv.op_start + oi]))
+                    }
+                }
+                if rhs_rt == u64(0) { continue }
+                if place_writes_indirect(&prog.types, &b, dpl) {
+                    if (masks[dloc].bit_and(mut_p_mask) != u64(0)) || is_raw_ptr_ty(&prog.types, b.locals[dloc].ty) {
+                        out_esc = out_esc.bit_or(rhs_rt)
+                        has_mut_or_static = true
+                    } else if dloc >= 0 && dloc < n {
+                        old := raw_taint[dloc]
+                        nw := old.bit_or(rhs_rt)
+                        if nw != old { raw_taint[dloc] = nw; changed = true }
+                    }
+                } else if dloc >= 0 && dloc < n {
+                    old := raw_taint[dloc]
+                    nw := old.bit_or(rhs_rt)
+                    if nw != old { raw_taint[dloc] = nw; changed = true }
+                }
+            }
+            tid := blk.term_id
+            if tid < 0 || tid >= b.terms.len { continue }
+            tm := &b.terms[tid]
+            if tm.kind != .Call { continue }
+            mut arg_rt := u64(0)
+            for ai in 0..tm.arg_len {
+                arg_rt = arg_rt.bit_or(op_mask(&b, &raw_taint, b.call_args[tm.arg_start + ai]))
+            }
+            if arg_rt == u64(0) { continue }
+            if tm.call_kind == .Intrinsic {
+                v_idx := intrinsic_stored_val_arg_idx(tm.callee)
+                if v_idx >= 0 && v_idx < tm.arg_len {
+                    vrt := op_mask(&b, &raw_taint, b.call_args[tm.arg_start + v_idx])
+                    if vrt != u64(0) {
+                        if tm.callee == hb.INTRINSIC_PTR_WRITE || tm.callee == hb.INTRINSIC_PTR_WRITE_UNALIGNED ||
+                            tm.callee == hb.INTRINSIC_STORE_PTR || tm.callee == hb.INTRINSIC_STORE_I64 ||
+                            tm.callee == hb.INTRINSIC_STORE_U64 || tm.callee == hb.INTRINSIC_SYS_ATOMIC_STORE {
+                            out_esc = out_esc.bit_or(vrt)
+                            has_mut_or_static = true
+                        } else if tm.arg_len > 0 {
+                            dop := b.call_args[tm.arg_start]
+                            if dop >= 0 && dop < b.ops.len && b.ops[dop].kind != .Const && b.ops[dop].id >= 0 {
+                                dl := b.places[b.ops[dop].id].local
+                                if dl >= 0 && dl < n {
+                                    if masks[dl].bit_and(mut_p_mask) != u64(0) || is_raw_ptr_ty(&prog.types, b.locals[dl].ty) {
+                                        out_esc = out_esc.bit_or(vrt)
+                                        has_mut_or_static = true
+                                    } else {
+                                        old := raw_taint[dl]
+                                        nw := old.bit_or(vrt)
+                                        if nw != old { raw_taint[dl] = nw; changed = true }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if is_raw_propagating_intrinsic(tm.callee) && tm.place_or_op >= 0 && tm.place_or_op < b.places.len {
+                    dpl := &b.places[tm.place_or_op]
+                    dl := dpl.local
+                    if place_writes_indirect(&prog.types, &b, dpl) && dl >= 0 && dl < n &&
+                        (masks[dl].bit_and(mut_p_mask) != u64(0) || is_raw_ptr_ty(&prog.types, b.locals[dl].ty)) {
+                        out_esc = out_esc.bit_or(arg_rt)
+                        has_mut_or_static = true
+                    } else if dl >= 0 && dl < n {
+                        old := raw_taint[dl]
+                        nw := old.bit_or(arg_rt)
+                        if nw != old { raw_taint[dl] = nw; changed = true }
+                    }
+                }
+            } else if tm.call_kind == .Direct && tm.callee >= 0 && tm.callee < prog.fns.len && !prog.fns[tm.callee].is_extern {
+                if tm.place_or_op >= 0 && tm.place_or_op < b.places.len &&
+                    type_may_hold_raw_addr(&prog.types, b.places[tm.place_or_op].ty, 0) {
+                    dpl := &b.places[tm.place_or_op]
+                    dl := dpl.local
+                    if place_writes_indirect(&prog.types, &b, dpl) && dl >= 0 && dl < n &&
+                        (masks[dl].bit_and(mut_p_mask) != u64(0) || is_raw_ptr_ty(&prog.types, b.locals[dl].ty)) {
+                        out_esc = out_esc.bit_or(arg_rt)
+                        has_mut_or_static = true
+                    } else if dl >= 0 && dl < n {
+                        old := raw_taint[dl]
+                        nw := old.bit_or(arg_rt)
+                        if nw != old { raw_taint[dl] = nw; changed = true }
+                    }
+                }
+                for ai in 0..tm.arg_len {
+                    rt_i := op_mask(&b, &raw_taint, b.call_args[tm.arg_start + ai])
+                    if rt_i == u64(0) { continue }
+                    for aj in 0..tm.arg_len {
+                        if aj == ai { continue }
+                        op_j := b.ops[b.call_args[tm.arg_start + aj]]
+                        if op_j.kind != .Copy && op_j.kind != .Move { continue }
+                        aj_ty := b.places[op_j.id].ty
+                        if aj_ty >= 0 && aj_ty < prog.types.entries.len && prog.types.entries[aj_ty].kind == .MutRef &&
+                            type_may_hold_raw_addr(&prog.types, prog.types.entries[aj_ty].inner_a, 0) {
+                            if callee_stores_raw_arg(&prog, tm.callee, ai, aj, 0) {
+                                lj := b.places[op_j.id].local
+                                if lj >= 0 && lj < n && masks[lj].bit_and(mut_p_mask) != u64(0) {
+                                    out_esc = out_esc.bit_or(rt_i)
+                                    has_mut_or_static = true
+                                } else if lj >= 0 && lj < n {
+                                    old := raw_taint[lj]
+                                    nw := old.bit_or(rt_i)
+                                    if nw != old { raw_taint[lj] = nw; changed = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if tm.call_kind == .Indirect {
+                if tm.place_or_op >= 0 && tm.place_or_op < b.places.len &&
+                    type_may_hold_raw_addr(&prog.types, b.places[tm.place_or_op].ty, 0) {
+                    dpl := &b.places[tm.place_or_op]
+                    dl := dpl.local
+                    if place_writes_indirect(&prog.types, &b, dpl) && dl >= 0 && dl < n &&
+                        (masks[dl].bit_and(mut_p_mask) != u64(0) || is_raw_ptr_ty(&prog.types, b.locals[dl].ty)) {
+                        out_esc = out_esc.bit_or(arg_rt)
+                        has_mut_or_static = true
+                    } else if dl >= 0 && dl < n {
+                        old := raw_taint[dl]
+                        nw := old.bit_or(arg_rt)
+                        if nw != old { raw_taint[dl] = nw; changed = true }
+                    }
+                }
+                is_ext_sig := tm.sig_ty >= 0 && tm.sig_ty < prog.types.entries.len &&
+                    prog.types.entries[tm.sig_ty].kind == .ExternFn
+                if !is_ext_sig {
+                    for ai in 0..tm.arg_len {
+                        rt_i := op_mask(&b, &raw_taint, b.call_args[tm.arg_start + ai])
+                        if rt_i == u64(0) { continue }
+                        for aj in 0..tm.arg_len {
+                            if aj == ai { continue }
+                            op_j := b.ops[b.call_args[tm.arg_start + aj]]
+                            if op_j.kind != .Copy && op_j.kind != .Move { continue }
+                            aj_ty := b.places[op_j.id].ty
+                            if aj_ty >= 0 && aj_ty < prog.types.entries.len && prog.types.entries[aj_ty].kind == .MutRef &&
+                                type_may_hold_raw_addr(&prog.types, prog.types.entries[aj_ty].inner_a, 0) {
+                                lj := b.places[op_j.id].local
+                                if lj >= 0 && lj < n && masks[lj].bit_and(mut_p_mask) != u64(0) {
+                                    out_esc = out_esc.bit_or(rt_i)
+                                    has_mut_or_static = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if n > 0 && raw_taint[0] != u64(0) {
+        out_esc = out_esc.bit_or(raw_taint[0])
+    }
+    (out_esc, has_mut_or_static)
+}
+
+fn compute_body_raw_escape_masks(prog: &hb.HirProgram, b: &mb.MirBody, masks: &[]u64) -> (u64, u64, bool) {
+    mut base_exp := u64(0)
+    mut direct_out_esc := u64(0)
+    mut direct_has_mut := false
+    mut_p_mask := mut_param_bits(&prog.types, &b)
+    n := b.locals.len
+    mut raw_taint: []u64 = []
+    raw_taint.reserve(n)
+    for _ in 0..n { raw_taint.push(u64(0)) }
     for bb in 0..b.blocks.len {
         blk := &b.blocks[bb]
         for si in blk.stmt_start..blk.stmt_end {
@@ -364,11 +932,64 @@ fn recompute_base_exposes_prog(prog: &hb.HirProgram, b: &mb.MirBody, masks: &[]u
             rv := &b.rvalues[st.rvalue]
             if rv.kind == .AddrOf {
                 if addr_of_only_used_in_non_escaping_memop_prog(&prog, true, &b, si, st.place) { continue }
-                out = out.bit_or(addr_of_exposed_mask(&prog.types, &b, &masks, rv.a).bit_and(param_mask()))
+                pm := addr_of_exposed_mask(&prog.types, &b, &masks, rv.a).bit_and(param_mask())
+                if pm != u64(0) {
+                    base_exp = base_exp.bit_or(pm)
+                    if st.place >= 0 && st.place < b.places.len {
+                        dpl := &b.places[st.place]
+                        dloc := dpl.local
+                        if place_writes_indirect(&prog.types, &b, dpl) &&
+                            dloc >= 0 && dloc < n &&
+                            (masks[dloc].bit_and(mut_p_mask) != u64(0) || is_raw_ptr_ty(&prog.types, b.locals[dloc].ty)) {
+                            direct_out_esc = direct_out_esc.bit_or(pm)
+                            direct_has_mut = true
+                        } else if dloc >= 0 && dloc < n {
+                            raw_taint[dloc] = raw_taint[dloc].bit_or(pm)
+                        }
+                    }
+                }
             }
         }
     }
-    out
+    if base_exp == u64(0) { return (u64(0), u64(0), false) }
+    prop := propagate_raw_taint_escape(&prog, &b, &masks, &mut raw_taint)
+    mut base_esc := prop.0.bit_or(direct_out_esc)
+    if n > 0 && type_may_hold_raw_addr(&prog.types, b.locals[0].ty, 0) {
+        base_esc = base_esc.bit_or(base_exp)
+    }
+    (base_exp, base_esc, prop.1 || direct_has_mut)
+}
+
+fn call_result_escapes_caller(prog: &hb.HirProgram, b: &mb.MirBody, masks: &[]u64, tm: &mb.MirTerm,
+    callee_escapes_out: bool, extra_esc: u64) -> (bool, bool) {
+    if extra_esc == u64(0) { return (false, false) }
+    if callee_escapes_out {
+        return (true, true)
+    }
+    if b.locals.len > 0 && type_may_hold_raw_addr(&prog.types, b.locals[0].ty, 0) {
+        return (true, false)
+    }
+    if tm.place_or_op >= 0 && tm.place_or_op < b.places.len &&
+        type_may_hold_raw_addr(&prog.types, b.places[tm.place_or_op].ty, 0) {
+        dpl := &b.places[tm.place_or_op]
+        dloc := dpl.local
+        mut_p_mask := mut_param_bits(&prog.types, &b)
+        if place_writes_indirect(&prog.types, &b, dpl) && dloc >= 0 && dloc < b.locals.len &&
+            (masks[dloc].bit_and(mut_p_mask) != u64(0) || is_raw_ptr_ty(&prog.types, b.locals[dloc].ty)) {
+            return (true, true)
+        }
+        if dloc >= 0 && dloc < b.locals.len {
+            mut rt: []u64 = []
+            rt.reserve(b.locals.len)
+            for _ in 0..b.locals.len { rt.push(u64(0)) }
+            rt[dloc] = extra_esc
+            prop := propagate_raw_taint_escape(&prog, &b, &masks, &mut rt)
+            if prop.0 != u64(0) {
+                return (true, prop.1)
+            }
+        }
+    }
+    (false, false)
 }
 
 pub fn body_exposes_param_addr(types: &ht.SealedTypeTable, b: &mb.MirBody) -> bool {
@@ -385,7 +1006,7 @@ pub fn body_exposes_param_addr(types: &ht.SealedTypeTable, b: &mb.MirBody) -> bo
             if st.kind != .Assign { continue }
             rv := b.rvalues[st.rvalue]
             if rv.kind == .AddrOf {
-                if addr_of_only_used_in_non_escaping_memop(&b, si, st.place) { continue }
+                if addr_of_only_used_in_non_escaping_memop(&types, &b, si, st.place) { continue }
                 if addr_of_exposed_mask(&types, &b, &masks, rv.a).bit_and(param_mask()) != u64(0) {
                     return true
                 }
@@ -465,7 +1086,7 @@ pub fn prescan_body(types: &ht.SealedTypeTable, b: &mb.MirBody, orig_idx: i32, m
                 if st.kind != .Assign { continue }
                 rv := &b.rvalues[st.rvalue]
                 if rv.kind == .AddrOf {
-                    if addr_of_only_used_in_non_escaping_memop(&b, si, st.place) { continue }
+                    if addr_of_only_used_in_non_escaping_memop(&types, &b, si, st.place) { continue }
                     pm := addr_of_exposed_mask(&types, &b, &masks, rv.a).bit_and(param_mask())
                     if pm != u64(0) {
                         out.has_any_exposing = true
@@ -542,8 +1163,10 @@ fn compute_cl_targets(prog: &hb.HirProgram, b: &mb.MirBody, max_fn: i32) -> []i3
 }
 
 fn resolve_indirect_cmask_note(prog: &hb.HirProgram, bodies: &[]mb.MirBody, body_fn_ids: &[]i32, b: &mb.MirBody, tm: &mb.MirTerm,
-    cl_targets: &[]i32, exposes_fn: &[]u64, exposing_bodies: &[]i32, max_fn: i32) -> (u64, i32) {
+    cl_targets: &[]i32, exposes_fn: &[]u64, escapes_fn: &[]u64, escapes_out: &[]bool, exposing_bodies: &[]i32, max_fn: i32) -> (u64, u64, bool, i32) {
     mut cmask := u64(0)
+    mut emask := u64(0)
+    mut eout := false
     mut note_fid := -1
     mut resolved_exact := false
     if tm.callee >= 0 && tm.callee < b.ops.len {
@@ -552,6 +1175,8 @@ fn resolve_indirect_cmask_note(prog: &hb.HirProgram, bodies: &[]mb.MirBody, body
             if mb.const_str(&b, c) != "" && c.int_val >= 0 && i32(c.int_val) < max_fn {
                 cf := i32(c.int_val)
                 cmask = exposes_fn[cf]
+                emask = escapes_fn[cf]
+                eout = escapes_out[cf]
                 if cmask != u64(0) { note_fid = cf }
                 resolved_exact = true
             }
@@ -560,6 +1185,8 @@ fn resolve_indirect_cmask_note(prog: &hb.HirProgram, bodies: &[]mb.MirBody, body
             if cl_loc >= 0 && cl_loc < cl_targets.len && cl_targets[cl_loc] >= 0 && cl_targets[cl_loc] < max_fn {
                 cf := cl_targets[cl_loc]
                 cmask = exposes_fn[cf]
+                emask = escapes_fn[cf]
+                eout = escapes_out[cf]
                 if cmask != u64(0) { note_fid = cf }
                 resolved_exact = true
             }
@@ -574,10 +1201,12 @@ fn resolve_indirect_cmask_note(prog: &hb.HirProgram, bodies: &[]mb.MirBody, body
                 em := exposes_fn[ob_fid]
                 if em != u64(0) && note_fid < 0 { note_fid = ob_fid }
                 cmask = cmask.bit_or(em)
+                emask = emask.bit_or(escapes_fn[ob_fid])
+                if escapes_out[ob_fid] { eout = true }
             }
         }
     }
-    (cmask, note_fid)
+    (cmask, emask, eout, note_fid)
 }
 
 fn lookup_escape_note(base_exposers: &[]EscapeExposer, fid: i32, arg_idx: i32,
@@ -651,7 +1280,8 @@ fn type_may_hold_raw_addr(types: &ht.SealedTypeTable, ty: i32, depth: i32) -> bo
 fn check_escape_call_sites(
     prog: &hb.HirProgram, bodies: &[]mb.MirBody, body_slot: &[]i32, body_fn_ids: &[]i32, max_fn: i32,
     base_exposers: &[]EscapeExposer,
-    exposes_fn: &[]u64, expose_note_file: &[]i32, expose_note_start: &[]i32, expose_note_end: &[]i32,
+    exposes_fn: &[]u64, escapes_fn: &[]u64, escapes_out: &[]bool,
+    expose_note_file: &[]i32, expose_note_start: &[]i32, expose_note_end: &[]i32,
     exposing_bodies: &[]i32, body_needs_check: &[]bool,
     mask_idx: &mut []i32, mask_pool: &mut [][]u64,
     cl_idx: &mut []i32, cl_pool: &mut [][]i32,
@@ -668,15 +1298,18 @@ fn check_escape_call_sites(
             tm := &b.terms[b.blocks[bb].term_id]
             if tm.kind != .Call { continue }
             mut cmask := u64(0)
+            mut emask := u64(0)
             mut note_fid := -1
             if tm.call_kind == .Direct && tm.callee >= 0 && tm.callee < max_fn {
                 cmask = exposes_fn[tm.callee]
+                emask = escapes_fn[tm.callee]
                 note_fid = tm.callee
             } else if tm.call_kind == .Indirect {
                 ci := ensure_body_cl_idx(&prog, &b, bi, max_fn, &mut cl_idx, &mut cl_pool)
-                ires := resolve_indirect_cmask_note(&prog, &bodies, &body_fn_ids, &b, &tm, &cl_pool[ci], &exposes_fn, &exposing_bodies, max_fn)
+                ires := resolve_indirect_cmask_note(&prog, &bodies, &body_fn_ids, &b, &tm, &cl_pool[ci], &exposes_fn, &escapes_fn, &escapes_out, &exposing_bodies, max_fn)
                 cmask = ires.0
-                note_fid = ires.1
+                emask = ires.1
+                note_fid = ires.3
             }
             if cmask == u64(0) { continue }
             mi := ensure_body_masks_idx(&prog.types, &b, bi, &mut mask_idx, &mut mask_pool)
@@ -685,24 +1318,7 @@ fn check_escape_call_sites(
                 if ai < 60 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                     am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai])
                     is_reg := am.bit_and(region_bit()) != u64(0)
-                    ret_ty := if tm.place_or_op >= 0 && tm.place_or_op < b.places.len { b.places[tm.place_or_op].ty } else { -1 }
-                    mut has_mut_out_raw := false
-                    for aj in 0..tm.arg_len {
-                        if aj == ai { continue }
-                        op_j := b.ops[b.call_args[tm.arg_start + aj]]
-                        if op_j.kind == .Copy || op_j.kind == .Move {
-                            aj_ty := b.places[op_j.id].ty
-                            if aj_ty >= 0 && aj_ty < prog.types.entries.len &&
-                                prog.types.entries[aj_ty].kind == .MutRef {
-                                inn_j := prog.types.entries[aj_ty].inner_a
-                                if type_may_hold_raw_addr(&prog.types, inn_j, 0) {
-                                    has_mut_out_raw = true
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    can_escape := has_mut_out_raw || type_may_hold_raw_addr(&prog.types, ret_ty, 0)
+                    can_escape := emask.bit_and(u64(1).shl(ai)) != u64(0)
                     is_scoped := can_escape && am.bit_and(scoped_bit()) != u64(0)
                     is_tmp := can_escape && am.bit_and(temp_bit()) != u64(0)
                     if is_reg || is_scoped || is_tmp {
@@ -754,8 +1370,7 @@ fn check_escape_call_sites(
             if tm.call_kind == .Indirect && cmask.bit_and(env_cap_bit()) != u64(0) {
                 em := op_mask(&b, &masks, tm.callee)
                 is_reg_e := em.bit_and(region_bit()) != u64(0)
-                ret_ty_e := if tm.place_or_op >= 0 && tm.place_or_op < b.places.len { b.places[tm.place_or_op].ty } else { -1 }
-                can_esc_e := type_may_hold_raw_addr(&prog.types, ret_ty_e, 0)
+                can_esc_e := emask.bit_and(env_cap_bit()) != u64(0)
                 is_scoped_e := can_esc_e && em.bit_and(scoped_bit()) != u64(0)
                 is_tmp_e := can_esc_e && em.bit_and(temp_bit()) != u64(0)
                 if is_reg_e || is_scoped_e || is_tmp_e {
@@ -799,7 +1414,8 @@ fn check_escape_call_sites(
 fn finish_escape_check(
     prog: &hb.HirProgram, bodies: &[]mb.MirBody, max_fn: i32,
     base_exposers: &[]EscapeExposer,
-    exposes_fn: &mut []u64, expose_note_file: &mut []i32, expose_note_start: &mut []i32, expose_note_end: &mut []i32,
+    exposes_fn: &mut []u64, escapes_fn: &mut []u64, escapes_out: &mut []bool,
+    expose_note_file: &mut []i32, expose_note_start: &mut []i32, expose_note_end: &mut []i32,
     exposing_bodies: &mut []i32, in_exposing: &mut []bool,
     mask_idx: &mut []i32, mask_pool: &mut [][]u64,
     cl_idx: &mut []i32, cl_pool: &mut [][]i32,
@@ -828,6 +1444,8 @@ fn finish_escape_check(
             in_work_fn[callee_fid] = false
             cmask := exposes_fn[callee_fid]
             if cmask == u64(0) { continue }
+            emask := escapes_fn[callee_fid]
+            eout := escapes_out[callee_fid]
             cs := callee_start[callee_fid]
             ce := callee_end[callee_fid]
             for si in cs..ce {
@@ -838,16 +1456,27 @@ fn finish_escape_check(
                 masks := &mask_pool[mi]
                 tm := &b.terms[site.tid]
                 mut extra := u64(0)
+                mut extra_esc := u64(0)
                 for ai in 0..tm.arg_len {
                     if ai < 61 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                         am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai]).bit_and(param_mask())
                         extra = extra.bit_or(am)
+                        if emask.bit_and(u64(1).shl(ai)) != u64(0) {
+                            extra_esc = extra_esc.bit_or(am)
+                        }
                     }
                 }
+                esc_prop := call_result_escapes_caller(&prog, &b, &masks, &tm, eout, extra_esc)
                 old := exposes_fn[b.fn_id]
                 nw := old.bit_or(extra)
-                if nw != old {
+                old_esc := escapes_fn[b.fn_id]
+                nw_esc := if esc_prop.0 { old_esc.bit_or(extra_esc) } else { old_esc }
+                old_out := escapes_out[b.fn_id]
+                nw_out := old_out || esc_prop.1
+                if nw != old || nw_esc != old_esc || nw_out != old_out {
                     exposes_fn[b.fn_id] = nw
+                    escapes_fn[b.fn_id] = nw_esc
+                    escapes_out[b.fn_id] = nw_out
                     if expose_note_file[b.fn_id] < 0 && expose_note_file[callee_fid] >= 0 {
                         expose_note_file[b.fn_id] = expose_note_file[callee_fid]
                         expose_note_start[b.fn_id] = expose_note_start[callee_fid]
@@ -874,29 +1503,46 @@ fn finish_escape_check(
                 ci := ensure_body_cl_idx(&prog, &b, bi, max_fn, &mut cl_idx, &mut cl_pool)
                 tm := &b.terms[site.tid]
                 empty_i32_1: []i32 = []
-                ires := resolve_indirect_cmask_note(&prog, &bodies, &empty_i32_1, &b, &tm, &cl_pool[ci], &exposes_fn, &exposing_bodies, max_fn)
+                ires := resolve_indirect_cmask_note(&prog, &bodies, &empty_i32_1, &b, &tm, &cl_pool[ci], &exposes_fn, &escapes_fn, &escapes_out, &exposing_bodies, max_fn)
                 cmask := ires.0
                 if cmask == u64(0) { continue }
+                emask := ires.1
+                eout := ires.2
                 mi := ensure_body_masks_idx(&prog.types, &b, bi, &mut mask_idx, &mut mask_pool)
                 masks := &mask_pool[mi]
                 mut extra := u64(0)
+                mut extra_esc := u64(0)
                 for ai in 0..tm.arg_len {
                     if ai < 60 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                         am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai]).bit_and(param_mask())
                         extra = extra.bit_or(am)
+                        if emask.bit_and(u64(1).shl(ai)) != u64(0) {
+                            extra_esc = extra_esc.bit_or(am)
+                        }
                     }
                 }
                 if cmask.bit_and(env_cap_bit()) != u64(0) {
-                    extra = extra.bit_or(op_mask(&b, &masks, tm.callee).bit_and(param_mask()))
+                    em_p := op_mask(&b, &masks, tm.callee).bit_and(param_mask())
+                    extra = extra.bit_or(em_p)
+                    if emask.bit_and(env_cap_bit()) != u64(0) {
+                        extra_esc = extra_esc.bit_or(em_p)
+                    }
                 }
+                esc_prop := call_result_escapes_caller(&prog, &b, &masks, &tm, eout, extra_esc)
                 old := exposes_fn[b.fn_id]
                 nw := old.bit_or(extra)
-                if nw != old {
+                old_esc := escapes_fn[b.fn_id]
+                nw_esc := if esc_prop.0 { old_esc.bit_or(extra_esc) } else { old_esc }
+                old_out := escapes_out[b.fn_id]
+                nw_out := old_out || esc_prop.1
+                if nw != old || nw_esc != old_esc || nw_out != old_out {
                     exposes_fn[b.fn_id] = nw
-                    if expose_note_file[b.fn_id] < 0 && ires.1 >= 0 && expose_note_file[ires.1] >= 0 {
-                        expose_note_file[b.fn_id] = expose_note_file[ires.1]
-                        expose_note_start[b.fn_id] = expose_note_start[ires.1]
-                        expose_note_end[b.fn_id] = expose_note_end[ires.1]
+                    escapes_fn[b.fn_id] = nw_esc
+                    escapes_out[b.fn_id] = nw_out
+                    if expose_note_file[b.fn_id] < 0 && ires.3 >= 0 && expose_note_file[ires.3] >= 0 {
+                        expose_note_file[b.fn_id] = expose_note_file[ires.3]
+                        expose_note_start[b.fn_id] = expose_note_start[ires.3]
+                        expose_note_end[b.fn_id] = expose_note_end[ires.3]
                     }
                     if !in_exposing[bi] {
                         in_exposing[bi] = true
@@ -932,7 +1578,8 @@ fn finish_escape_check(
     check_escape_call_sites(
         &prog, &bodies, &empty_i32, &empty_i32, max_fn,
         &base_exposers,
-        &exposes_fn, &expose_note_file, &expose_note_start, &expose_note_end,
+        &exposes_fn, &escapes_fn, &escapes_out,
+        &expose_note_file, &expose_note_start, &expose_note_end,
         &exposing_bodies, &body_needs_check,
         &mut mask_idx, &mut mask_pool, &mut cl_idx, &mut cl_pool,
         &mut diags,
@@ -988,15 +1635,21 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
 
     max_fn := prog.fns.len
     mut exposes_fn: []u64 = []
+    mut escapes_fn: []u64 = []
+    mut escapes_out: []bool = []
     mut expose_note_file: []i32 = []
     mut expose_note_start: []i32 = []
     mut expose_note_end: []i32 = []
     exposes_fn.reserve(max_fn)
+    escapes_fn.reserve(max_fn)
+    escapes_out.reserve(max_fn)
     expose_note_file.reserve(max_fn)
     expose_note_start.reserve(max_fn)
     expose_note_end.reserve(max_fn)
     for _ in 0..max_fn {
         exposes_fn.push(u64(0))
+        escapes_fn.push(u64(0))
+        escapes_out.push(false)
         expose_note_file.push(-1)
         expose_note_start.push(0)
         expose_note_end.push(0)
@@ -1044,7 +1697,8 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
         bi := ex.orig_idx
         if ex.fn_id >= 0 && ex.fn_id < max_fn && bi >= 0 && bi < n_bodies {
             mi_e := ensure_body_masks_idx(&prog.types, &bodies[bi], bi, &mut mask_idx, &mut mask_pool)
-            eff_pm := recompute_base_exposes_prog(&prog, &bodies[bi], &mask_pool[mi_e])
+            eff := compute_body_raw_escape_masks(&prog, &bodies[bi], &mask_pool[mi_e])
+            eff_pm := eff.0
             if eff_pm == u64(0) { continue }
             if ex.note_file >= 0 && expose_note_file[ex.fn_id] < 0 {
                 expose_note_file[ex.fn_id] = ex.note_file
@@ -1052,6 +1706,8 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
                 expose_note_end[ex.fn_id] = ex.note_end
             }
             exposes_fn[ex.fn_id] = exposes_fn[ex.fn_id].bit_or(eff_pm)
+            escapes_fn[ex.fn_id] = escapes_fn[ex.fn_id].bit_or(eff.1)
+            if eff.2 { escapes_out[ex.fn_id] = true }
             if !in_exposing[bi] {
                 in_exposing[bi] = true
                 exposing_bodies.push(bi)
@@ -1091,22 +1747,35 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
             tid := i32(pk.bit_and(u64(4294967295)))
             callee_fid := hit_callees[hi]
             cmask := exposes_fn[callee_fid]
+            emask := escapes_fn[callee_fid]
+            eout := escapes_out[callee_fid]
             body_needs_check[bi] = true
             b := &bodies[bi]
             mi := ensure_body_masks_idx(&prog.types, &b, bi, &mut mask_idx, &mut mask_pool)
             masks := &mask_pool[mi]
             tm := &b.terms[tid]
             mut extra := u64(0)
+            mut extra_esc := u64(0)
             for ai in 0..tm.arg_len {
                 if ai < 61 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                     am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai]).bit_and(param_mask())
                     extra = extra.bit_or(am)
+                    if emask.bit_and(u64(1).shl(ai)) != u64(0) {
+                        extra_esc = extra_esc.bit_or(am)
+                    }
                 }
             }
+            esc_prop := call_result_escapes_caller(&prog, &b, &masks, &tm, eout, extra_esc)
             old := exposes_fn[b.fn_id]
             nw := old.bit_or(extra)
-            if nw != old {
+            old_esc := escapes_fn[b.fn_id]
+            nw_esc := if esc_prop.0 { old_esc.bit_or(extra_esc) } else { old_esc }
+            old_out := escapes_out[b.fn_id]
+            nw_out := old_out || esc_prop.1
+            if nw != old || nw_esc != old_esc || nw_out != old_out {
                 exposes_fn[b.fn_id] = nw
+                escapes_fn[b.fn_id] = nw_esc
+                escapes_out[b.fn_id] = nw_out
                 if expose_note_file[b.fn_id] < 0 && expose_note_file[callee_fid] >= 0 {
                     expose_note_file[b.fn_id] = expose_note_file[callee_fid]
                     expose_note_start[b.fn_id] = expose_note_start[callee_fid]
@@ -1126,29 +1795,46 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
             ci := ensure_body_cl_idx(&prog, &b, bi, max_fn, &mut cl_idx, &mut cl_pool)
             tm := &b.terms[site.tid]
             empty_i32_2: []i32 = []
-            ires := resolve_indirect_cmask_note(&prog, &bodies, &empty_i32_2, &b, &tm, &cl_pool[ci], &exposes_fn, &exposing_bodies, max_fn)
+            ires := resolve_indirect_cmask_note(&prog, &bodies, &empty_i32_2, &b, &tm, &cl_pool[ci], &exposes_fn, &escapes_fn, &escapes_out, &exposing_bodies, max_fn)
             cmask := ires.0
             if cmask == u64(0) { continue }
+            emask := ires.1
+            eout := ires.2
             mi := ensure_body_masks_idx(&prog.types, &b, bi, &mut mask_idx, &mut mask_pool)
             masks := &mask_pool[mi]
             mut extra := u64(0)
+            mut extra_esc := u64(0)
             for ai in 0..tm.arg_len {
                 if ai < 60 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                     am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai]).bit_and(param_mask())
                     extra = extra.bit_or(am)
+                    if emask.bit_and(u64(1).shl(ai)) != u64(0) {
+                        extra_esc = extra_esc.bit_or(am)
+                    }
                 }
             }
             if cmask.bit_and(env_cap_bit()) != u64(0) {
-                extra = extra.bit_or(op_mask(&b, &masks, tm.callee).bit_and(param_mask()))
+                em_p := op_mask(&b, &masks, tm.callee).bit_and(param_mask())
+                extra = extra.bit_or(em_p)
+                if emask.bit_and(env_cap_bit()) != u64(0) {
+                    extra_esc = extra_esc.bit_or(em_p)
+                }
             }
+            esc_prop := call_result_escapes_caller(&prog, &b, &masks, &tm, eout, extra_esc)
             old := exposes_fn[b.fn_id]
             nw := old.bit_or(extra)
-            if nw != old {
+            old_esc := escapes_fn[b.fn_id]
+            nw_esc := if esc_prop.0 { old_esc.bit_or(extra_esc) } else { old_esc }
+            old_out := escapes_out[b.fn_id]
+            nw_out := old_out || esc_prop.1
+            if nw != old || nw_esc != old_esc || nw_out != old_out {
                 exposes_fn[b.fn_id] = nw
-                if expose_note_file[b.fn_id] < 0 && ires.1 >= 0 && expose_note_file[ires.1] >= 0 {
-                    expose_note_file[b.fn_id] = expose_note_file[ires.1]
-                    expose_note_start[b.fn_id] = expose_note_start[ires.1]
-                    expose_note_end[b.fn_id] = expose_note_end[ires.1]
+                escapes_fn[b.fn_id] = nw_esc
+                escapes_out[b.fn_id] = nw_out
+                if expose_note_file[b.fn_id] < 0 && ires.3 >= 0 && expose_note_file[ires.3] >= 0 {
+                    expose_note_file[b.fn_id] = expose_note_file[ires.3]
+                    expose_note_start[b.fn_id] = expose_note_start[ires.3]
+                    expose_note_end[b.fn_id] = expose_note_end[ires.3]
                 }
                 if !in_exposing[bi] {
                     in_exposing[bi] = true
@@ -1167,7 +1853,8 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
         return check_escape_call_sites(
             &prog, &bodies, &empty_i32_3, &empty_i32_3, max_fn,
             &base_exposers,
-            &exposes_fn, &expose_note_file, &expose_note_start, &expose_note_end,
+            &exposes_fn, &escapes_fn, &escapes_out,
+            &expose_note_file, &expose_note_start, &expose_note_end,
             &exposing_bodies, &body_needs_check,
             &mut mask_idx, &mut mask_pool, &mut cl_idx, &mut cl_pool,
             &mut diags,
@@ -1216,7 +1903,8 @@ pub fn check_program_escapes_prescanned(prog: &hb.HirProgram, bodies: &[]mb.MirB
     finish_escape_check(
         &prog, &bodies, max_fn,
         &base_exposers,
-        &mut exposes_fn, &mut expose_note_file, &mut expose_note_start, &mut expose_note_end,
+        &mut exposes_fn, &mut escapes_fn, &mut escapes_out,
+        &mut expose_note_file, &mut expose_note_start, &mut expose_note_end,
         &mut exposing_bodies, &mut in_exposing,
         &mut mask_idx, &mut mask_pool, &mut cl_idx, &mut cl_pool,
         &callee_start, &callee_end, &direct_sites, &indirect_sites,
@@ -1355,15 +2043,21 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
 
     max_fn := prog.fns.len
     mut exposes_fn: []u64 = []
+    mut escapes_fn: []u64 = []
+    mut escapes_out: []bool = []
     mut expose_note_file: []i32 = []
     mut expose_note_start: []i32 = []
     mut expose_note_end: []i32 = []
     exposes_fn.reserve(max_fn)
+    escapes_fn.reserve(max_fn)
+    escapes_out.reserve(max_fn)
     expose_note_file.reserve(max_fn)
     expose_note_start.reserve(max_fn)
     expose_note_end.reserve(max_fn)
     for _ in 0..max_fn {
         exposes_fn.push(u64(0))
+        escapes_fn.push(u64(0))
+        escapes_out.push(false)
         expose_note_file.push(-1)
         expose_note_start.push(0)
         expose_note_end.push(0)
@@ -1417,7 +2111,8 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
         bi := ex.orig_idx
         if ex.fn_id >= 0 && ex.fn_id < max_fn && bi >= 0 && bi < n_bodies {
             bslot_e := ensure_lazy_body_with_masks(&prog, &concrete_ids, bi, &mut bld, &mut body_slot, &mut body_pool, &mut mask_idx, &mut mask_pool, &mut dummy_diags)
-            eff_pm := recompute_base_exposes_prog(&prog, &body_pool[bslot_e], &mask_pool[mask_idx[bi]])
+            eff := compute_body_raw_escape_masks(&prog, &body_pool[bslot_e], &mask_pool[mask_idx[bi]])
+            eff_pm := eff.0
             if eff_pm == u64(0) { continue }
             if ex.note_file >= 0 && expose_note_file[ex.fn_id] < 0 {
                 expose_note_file[ex.fn_id] = ex.note_file
@@ -1425,6 +2120,8 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
                 expose_note_end[ex.fn_id] = ex.note_end
             }
             exposes_fn[ex.fn_id] = exposes_fn[ex.fn_id].bit_or(eff_pm)
+            escapes_fn[ex.fn_id] = escapes_fn[ex.fn_id].bit_or(eff.1)
+            if eff.2 { escapes_out[ex.fn_id] = true }
             if !in_exposing[bi] {
                 in_exposing[bi] = true
                 exposing_bodies.push(bi)
@@ -1529,6 +2226,8 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
             in_work_fn[callee_fid] = false
             cmask := exposes_fn[callee_fid]
             if cmask == u64(0) { continue }
+            emask := escapes_fn[callee_fid]
+            eout := escapes_out[callee_fid]
             cs := callee_start[callee_fid]
             ce := callee_end[callee_fid]
             for si in cs..ce {
@@ -1541,16 +2240,27 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
                 masks := &mask_pool[mi]
                 tm := &b.terms[site.tid]
                 mut extra := u64(0)
+                mut extra_esc := u64(0)
                 for ai in 0..tm.arg_len {
                     if ai < 61 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                         am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai]).bit_and(param_mask())
                         extra = extra.bit_or(am)
+                        if emask.bit_and(u64(1).shl(ai)) != u64(0) {
+                            extra_esc = extra_esc.bit_or(am)
+                        }
                     }
                 }
+                esc_prop := call_result_escapes_caller(&prog, &b, &masks, &tm, eout, extra_esc)
                 old := exposes_fn[b.fn_id]
                 nw := old.bit_or(extra)
-                if nw != old {
+                old_esc := escapes_fn[b.fn_id]
+                nw_esc := if esc_prop.0 { old_esc.bit_or(extra_esc) } else { old_esc }
+                old_out := escapes_out[b.fn_id]
+                nw_out := old_out || esc_prop.1
+                if nw != old || nw_esc != old_esc || nw_out != old_out {
                     exposes_fn[b.fn_id] = nw
+                    escapes_fn[b.fn_id] = nw_esc
+                    escapes_out[b.fn_id] = nw_out
                     if expose_note_file[b.fn_id] < 0 && expose_note_file[callee_fid] >= 0 {
                         expose_note_file[b.fn_id] = expose_note_file[callee_fid]
                         expose_note_start[b.fn_id] = expose_note_start[callee_fid]
@@ -1578,29 +2288,46 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
                 b := &body_pool[bslot]
                 ci := ensure_body_cl_idx(&prog, &b, bi, max_fn, &mut cl_idx, &mut cl_pool)
                 tm := &b.terms[site.tid]
-                ires := resolve_indirect_cmask_note(&prog, &body_pool, &concrete_ids, &b, &tm, &cl_pool[ci], &exposes_fn, &exposing_bodies, max_fn)
+                ires := resolve_indirect_cmask_note(&prog, &body_pool, &concrete_ids, &b, &tm, &cl_pool[ci], &exposes_fn, &escapes_fn, &escapes_out, &exposing_bodies, max_fn)
                 cmask := ires.0
                 if cmask == u64(0) { continue }
+                emask := ires.1
+                eout := ires.2
                 mi := ensure_body_masks_idx(&prog.types, &b, bi, &mut mask_idx, &mut mask_pool)
                 masks := &mask_pool[mi]
                 mut extra := u64(0)
+                mut extra_esc := u64(0)
                 for ai in 0..tm.arg_len {
                     if ai < 60 && cmask.bit_and(u64(1).shl(ai)) != u64(0) {
                         am := op_mask(&b, &masks, b.call_args[tm.arg_start + ai]).bit_and(param_mask())
                         extra = extra.bit_or(am)
+                        if emask.bit_and(u64(1).shl(ai)) != u64(0) {
+                            extra_esc = extra_esc.bit_or(am)
+                        }
                     }
                 }
                 if cmask.bit_and(env_cap_bit()) != u64(0) {
-                    extra = extra.bit_or(op_mask(&b, &masks, tm.callee).bit_and(param_mask()))
+                    em_p := op_mask(&b, &masks, tm.callee).bit_and(param_mask())
+                    extra = extra.bit_or(em_p)
+                    if emask.bit_and(env_cap_bit()) != u64(0) {
+                        extra_esc = extra_esc.bit_or(em_p)
+                    }
                 }
+                esc_prop := call_result_escapes_caller(&prog, &b, &masks, &tm, eout, extra_esc)
                 old := exposes_fn[b.fn_id]
                 nw := old.bit_or(extra)
-                if nw != old {
+                old_esc := escapes_fn[b.fn_id]
+                nw_esc := if esc_prop.0 { old_esc.bit_or(extra_esc) } else { old_esc }
+                old_out := escapes_out[b.fn_id]
+                nw_out := old_out || esc_prop.1
+                if nw != old || nw_esc != old_esc || nw_out != old_out {
                     exposes_fn[b.fn_id] = nw
-                    if expose_note_file[b.fn_id] < 0 && ires.1 >= 0 && expose_note_file[ires.1] >= 0 {
-                        expose_note_file[b.fn_id] = expose_note_file[ires.1]
-                        expose_note_start[b.fn_id] = expose_note_start[ires.1]
-                        expose_note_end[b.fn_id] = expose_note_end[ires.1]
+                    escapes_fn[b.fn_id] = nw_esc
+                    escapes_out[b.fn_id] = nw_out
+                    if expose_note_file[b.fn_id] < 0 && ires.3 >= 0 && expose_note_file[ires.3] >= 0 {
+                        expose_note_file[b.fn_id] = expose_note_file[ires.3]
+                        expose_note_start[b.fn_id] = expose_note_start[ires.3]
+                        expose_note_end[b.fn_id] = expose_note_end[ires.3]
                     }
                     if !in_exposing[bi] {
                         in_exposing[bi] = true
@@ -1619,7 +2346,8 @@ pub fn check_program_escapes_prescanned_lazy(prog: &hb.HirProgram, concrete_ids:
     check_escape_call_sites(
         &prog, &body_pool, &body_slot, &concrete_ids, max_fn,
         &base_exposers,
-        &exposes_fn, &expose_note_file, &expose_note_start, &expose_note_end,
+        &exposes_fn, &escapes_fn, &escapes_out,
+        &expose_note_file, &expose_note_start, &expose_note_end,
         &exposing_bodies, &body_needs_check,
         &mut mask_idx, &mut mask_pool, &mut cl_idx, &mut cl_pool,
         &mut diags,
@@ -1636,15 +2364,21 @@ pub fn check_program_escapes(prog: &hb.HirProgram, bodies: &[]mb.MirBody, diags:
     }
 
     mut exposes_fn: []u64 = []
+    mut escapes_fn: []u64 = []
+    mut escapes_out: []bool = []
     mut expose_note_file: []i32 = []
     mut expose_note_start: []i32 = []
     mut expose_note_end: []i32 = []
     exposes_fn.reserve(max_fn)
+    escapes_fn.reserve(max_fn)
+    escapes_out.reserve(max_fn)
     expose_note_file.reserve(max_fn)
     expose_note_start.reserve(max_fn)
     expose_note_end.reserve(max_fn)
     for _ in 0..max_fn {
         exposes_fn.push(u64(0))
+        escapes_fn.push(u64(0))
+        escapes_out.push(false)
         expose_note_file.push(-1)
         expose_note_start.push(0)
         expose_note_end.push(0)
@@ -1704,6 +2438,9 @@ pub fn check_program_escapes(prog: &hb.HirProgram, bodies: &[]mb.MirBody, diags:
                 }
             }
             if exposes_fn[b.fn_id] != u64(0) {
+                eff := compute_body_raw_escape_masks(&prog, &b, &masks)
+                escapes_fn[b.fn_id] = escapes_fn[b.fn_id].bit_or(eff.1)
+                if eff.2 { escapes_out[b.fn_id] = true }
                 in_exposing[bi] = true
                 exposing_bodies.push(bi)
             }
@@ -1763,7 +2500,8 @@ pub fn check_program_escapes(prog: &hb.HirProgram, bodies: &[]mb.MirBody, diags:
     finish_escape_check(
         &prog, &bodies, max_fn,
         &base_exposers,
-        &mut exposes_fn, &mut expose_note_file, &mut expose_note_start, &mut expose_note_end,
+        &mut exposes_fn, &mut escapes_fn, &mut escapes_out,
+        &mut expose_note_file, &mut expose_note_start, &mut expose_note_end,
         &mut exposing_bodies, &mut in_exposing,
         &mut mask_idx, &mut mask_pool, &mut cl_idx, &mut cl_pool,
         &callee_start, &callee_end, &direct_sites, &indirect_sites,
