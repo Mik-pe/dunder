@@ -9,7 +9,6 @@ import std.time as time
 import ...stdlib.utf16 as wide
 import std.sys.winbase as winbase
 import std.sys.winprocess as win
-import sys
 
 pub fn ignore_sigpipe() {
     if !target_is("windows") {
@@ -88,7 +87,15 @@ unsafe fn host_environ() -> *const *const u8 {
         if !cell.is_null() { return cell.read() }
         return ffi.null<*const u8>()
     } else if target_is("linux") {
-        return ffi.from_ptr<*const u8>(sys.envp())
+        handle := os.dlopen(ffi.null<u8>(), 1)
+        if handle.is_null() { return ffi.null<*const u8>() }
+        sym := os.dlsym(handle, c"environ".as_ptr().cast<u8>())
+        mut result := ffi.null<*const u8>()
+        if !sym.is_null() {
+            result = sym.cast<*const *const u8>().read()
+        }
+        _ := os.dlclose(handle)
+        return result
     }
     ffi.null<*const u8>()
 }
@@ -403,13 +410,46 @@ unsafe fn drain_pipe_ready(fd: i32, group: i32, output: &mut GroupOutput) {
     }
 }
 
+unsafe fn win_handle_from_i64(v: i64) -> *mut ffi.c_void {
+    raw := v
+    ffi.from_addr_mut<ffi.c_void>(usize(addr_of(&raw).cast<u64>().read()))
+}
+
+unsafe fn win_write_fd(fd: i32, data: *const u8, count: usize) -> i64 {
+    if !target_is("windows") { return -1 }
+    raw := os.win_get_osfhandle(fd)
+    if raw == -1 || raw == 0 { return -1 }
+    handle := win_handle_from_i64(raw)
+    n := if count > 65536 { u32(65536) } else { u32(count) }
+    mut wrote := u32(0)
+    if os.win_write_file(handle, data, n, addr_of(&mut wrote), ffi.null_mut<ffi.c_void>()) == 0 {
+        return -1
+    }
+    i64(wrote)
+}
+
+unsafe fn win_read_pipe(fd: i32, data: *mut u8, count: i32) -> i64 {
+    if !target_is("windows") || fd < 0 || count <= 0 { return -1 }
+    available_bytes := win.available(fd)
+    if available_bytes <= 0 { return 0 }
+    raw := os.win_get_osfhandle(fd)
+    if raw == -1 || raw == 0 { return -1 }
+    handle := win_handle_from_i64(raw)
+    n := if available_bytes < i64(count) { u32(available_bytes) } else { u32(count) }
+    mut got := u32(0)
+    if os.win_read_file(handle, data, n, addr_of(&mut got), ffi.null_mut<ffi.c_void>()) == 0 {
+        return -1
+    }
+    i64(got)
+}
+
 fn write_stdout_bytes(data: &[]u8, start: i32, end: i32) {
     mut offset := start
     unsafe {
         while offset < end {
             mut count := i64(0)
             p := data.as_ptr().add(usize(offset))
-            if target_is("windows") { count = win.write(1, ptr(p), usize(end - offset)) }
+            if target_is("windows") { count = win_write_fd(1, p, usize(end - offset)) }
             else { count = os.write(1, p, usize(end - offset)) }
             if count <= 0 { break }
             offset += i32(count)
@@ -1215,8 +1255,9 @@ fn tests_windows(path: string, groups: &[]string, keys: &[]string, affected: boo
         values: []string = [budget.nested_child_jobs(total, slots).str()]
         unset: []bool = [false]
         streams := win.Streams { input: 0, output: 1, error_output: 4, output_path: "" }
-        mut processes: [*mut ffi.c_void; 64] = unsafe { [ffi.null_mut<ffi.c_void>(); 64] }
-        mut jobs: [*mut ffi.c_void; 64] = unsafe { [ffi.null_mut<ffi.c_void>(); 64] }
+        mut active_children: []Option<win.Spawn> = []
+        active_children.reserve(slots)
+        for _ in 0..slots { active_children.push(.None) }
         env := unsafe { win.environment(&names, &values, &unset, true, wide.terminated) }
         mut buf: [u8; 4096] = [0; 4096]
         while cursor < queue.len || active > 0 {
@@ -1227,39 +1268,42 @@ fn tests_windows(path: string, groups: &[]string, keys: &[]string, affected: boo
                 child := unsafe { win.start(path, &args, "", &env, &streams, false, wide.terminated) }
                 if child.error != 0 { continue }
                 group[s] = g
-                unsafe {
-                    processes[s] = ffi.from_ptr_mut<ffi.c_void>(child.process)
-                    jobs[s] = ffi.from_ptr_mut<ffi.c_void>(child.job)
-                }
+                active_children[s] = .Some(child)
                 pipes[s] = child.output
                 starts[s] = winbase.now_ms(); active += 1
             }
             mut progress := false
             for s in 0..slots {
                 g := group[s]; if g < 0 { continue }
-                mut code := 126
-                mut waited := unsafe { win.wait(ptr(processes[s]), 0, &mut code) }
-                if waited == 0 && timeout_ms > 0 && winbase.now_ms() - starts[s] >= timeout_ms {
-                    unsafe {
-                        _ := win.kill(ptr(jobs[s]), 124)
-                        _ := win.wait(ptr(processes[s]), -1, &mut code)
-                    }
-                    code = 124; waited = 1
-                }
-                while true {
-                    count := unsafe { win.read(pipes[s], ptr(addr_of(&mut buf[0])), 4096) }
-                    if count <= 0 { break }
-                    append_chunk(&mut output, g, &buf, i32(count)); progress = true
-                    if waited == 0 { break }
-                }
-                if waited != 0 {
-                    if waited > 0 { result[g] = code }
-                    unsafe {
-                        _ := win.close_fd(pipes[s])
-                        win.close(ptr(processes[s]))
-                        win.close(ptr(jobs[s]))
-                    }
-                    group[s] = -1; active -= 1; progress = true
+                match active_children[s] {
+                    .None => continue,
+                    .Some(ch) => {
+                        mut code := 126
+                        mut waited := unsafe { win.wait(ch.process, 0, &mut code) }
+                        if waited == 0 && timeout_ms > 0 && winbase.now_ms() - starts[s] >= timeout_ms {
+                            unsafe {
+                                _ := win.kill(ch.job, 124)
+                                _ := win.wait(ch.process, -1, &mut code)
+                            }
+                            code = 124; waited = 1
+                        }
+                        while true {
+                            count := unsafe { win_read_pipe(pipes[s], addr_of(&mut buf[0]), 4096) }
+                            if count <= 0 { break }
+                            append_chunk(&mut output, g, &buf, i32(count)); progress = true
+                            if waited == 0 { break }
+                        }
+                        if waited != 0 {
+                            if waited > 0 { result[g] = code }
+                            unsafe {
+                                _ := win.close_fd(pipes[s])
+                                win.close(ch.process)
+                                win.close(ch.job)
+                            }
+                            active_children[s] = .None
+                            group[s] = -1; active -= 1; progress = true
+                        }
+                    },
                 }
             }
             if active > 0 && !progress { winbase.sleep_ms(1) }
