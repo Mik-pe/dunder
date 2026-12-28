@@ -54,7 +54,7 @@ When you need independent thread lifetimes outside a lexical `task scope`, use s
 - Structured scoped threads (auto-joined on scope exit): `thread.scope(fn(s: &mut Scope) -> R)`, `thread.scope_ref(&shared, fn(s: &mut RefScope<T>) -> R)` (borrows `&T` where `T: Sync + Storable` across threads), `thread.scope_bytes(&data, fn(s: &mut BytesScope) -> R)` (borrows `&[]u8` / `spawn_range` / `run_range`), returning `@resource(dispose) ScopedJoinHandle<R>`
 - `JoinHandle<R>`: `.join(move self) -> Result<R, i32>`, `.detach(move self) -> Result<(), i32>`
 - Utilities: `thread.yield_now()`, `thread.sleep_ms(ms)`, `thread.sleep_us(us)`, `thread.current_id() -> u64`, `thread.available_parallelism() -> usize`
-- Low-level raw threads (`capability unsafe`): `thread.spawn_raw` / `spawn_raw_with_stack` returning `ThreadHandle`.
+- Low-level raw threads (`capability unsafe`): `thread.spawn_raw` / `spawn_raw_with_stack` (`entry: extern "C" fn(*mut ffi.c_void) -> *mut ffi.c_void`, `arg: *mut ffi.c_void`) returning `ThreadHandle` (`.join() -> Result<*mut ffi.c_void, i32>`, `.detach()`).
 
 ## Concurrency priority ladder (DOD)
 
@@ -92,11 +92,11 @@ m := sync.Mutex<i64>::new(0)
 - **`Published<T: Sendable + Sync>`**: lock-free snapshot publication (`.publish(move v)`, `.read() -> ReadGuard<T>`, `.get()`).
 - **`Semaphore` / `CancelToken`**: `Semaphore::new(n)` (`.acquire()`, `.try_acquire()`, `.release()`), `CancelToken::new()` (`.child()`, `.cancel()`, `.is_cancelled()`, `.on_shutdown_signals()`, `.wait()`, `.wait_timeout(ms)`).
 - **Atomics**: `AtomicI64`, `AtomicU32`, `AtomicBool` (`.new`, `.clone_handle`, `.load`, `.store`, `.swap`, `.compare_exchange -> (bool, T)`, `.fetch_add`, `.fetch_sub`).
-- **One-time init**: `Once`, `OnceU64`, `OncePtr`, `OnceCell<T>`, plus `.bss`-compatible `StaticOnce`, `StaticOnceU64`, `StaticOncePtr` (valid in module-level `static`).
+- **One-time init**: `Once`, `OnceU64`, `OncePtr` (`*mut ffi.c_void`), `OnceCell<T>`, plus `.bss`-compatible `StaticOnce`, `StaticOnceU64`, `StaticOncePtr` (`*mut ffi.c_void`, valid in module-level `static`).
 
 ## Foreign Function Interface (FFI) & `unsafe`
 
-Requires `capability unsafe` at line 1 of the module. Use typed FFI syntax (do NOT use legacy `ptr<T>`, `sizeof`, `cstr()`, `@c_layout`, or `@extern`):
+Requires `capability unsafe` at line 1 of the module. Use typed FFI syntax (do NOT use deprecated untyped `ptr`, `ptr(...)`, `addr(...)`, `load_*`/`store_*` (`W1010`), removed `ffi.from_ptr*`, or invalid `ptr<T>`, `sizeof`, `cstr()`, `@c_layout`, or `@extern`):
 
 ```dunder
 capability unsafe
@@ -144,15 +144,15 @@ fn demo() {
 }
 ```
 
-- **Typed raw pointers**: `*const T`, `*mut T`.
+- **Typed raw pointers**: `*const T`, `*mut T` (note `*mut T` does not implicitly coerce to `*const T`; call `.cast_const()`).
   - Safe methods: `.is_null()`, `.addr()`, `.cast<U>()`, `.cast_const()`, `.cast_mut()`.
   - Unsafe dereference & zero-copy fields: inside `unsafe`, `*p`, `(*p).field`, `p.field`, `p.field = v`, `(*p).field = v`, `p.x += 1`, and `addr_of_mut(p.field)` access/mutate fields directly at offset without copying the enclosing struct (writes through `*const T` are rejected `E4002`; non-`Copy` field overwrites run drop; call methods via `(*p).method()` so raw-ptr methods never collide).
   - Unsafe methods: `.add(n)`, `.sub(n)`, `.offset(n)`, `.byte_add(n)`, `.read()`, `.write(v)`, `.read_unaligned()`, `.write_unaligned(v)`, `.as_ref(&owner)`, `.as_mut(&mut owner)`.
-- **Layout & memory helpers**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`, `ffi.copy_bytes(dst, src, count)` (overlap-safe), `ffi.zero_bytes(dst, count)`.
-- **Function pointers & `ffi_fn`**: `extern "C" fn` supports `.addr() -> usize` and `.as_ptr() -> *const ffi.c_void`; `Option<extern "C" fn(...)>` is null-optimized and supports `= .None` in `static mut`. Convert a dynamic symbol pointer to a typed function inside `unsafe` with `ffi_fn<FnType>(sym)` (or via an explicitly typed binding `f: FnType = ffi_fn(sym)`); calling raw `ptr` directly is rejected (`E3001`).
-- **C strings & UTF-8 pointers**: `c"literal"` (`&ffi.CStr`, `.as_ptr()`, `.len()`), `w"literal"` (`&ffi.WStr`), owned `ffi.CString` / `ffi.WString` (accept `&str`), `ffi.from_cstr*` / `ffi.from_wstr*`, `ffi.cstr_to_string(p)`. For length-delimited C APIs, `string.as_ptr()` and `&str.as_ptr()` return `*const u8` (not NUL-terminated).
+- **Layout & memory helpers**: `size_of(T)`, `align_of(T)`, `offset_of(T, field)` (valid in `const`), `addr_of(&x)`, `addr_of(&mut x)` / `addr_of_mut(x)`, `ffi.zeroed<T>()`, `ffi.null<T>()`, `ffi.null_mut<T>()`, `ffi.from_addr<T>(usize)`, `ffi.from_addr_mut<T>(usize)`, `ffi.copy_bytes(dst, src, count)` (overlap-safe), `ffi.zero_bytes(dst, count)`. (`ffi.from_ptr`/`ffi.from_ptr_mut` were removed; use typed pointers directly or `.cast_const<T>()`/`.cast_mut<T>()` on legacy `ptr`.)
+- **Function pointers & `ffi_fn`**: `extern "C" fn` supports `.addr() -> usize` and `.as_ptr() -> *const ffi.c_void`; `Option<extern "C" fn(...)>` is null-optimized and supports `= .None` in `static mut`. Convert a dynamic symbol pointer (`*mut ffi.c_void`, `*const T`, or `usize`) to a typed function inside `unsafe` with `ffi_fn<FnType>(sym)` (or via an explicitly typed binding `f: FnType = ffi_fn(sym)`); calling a raw pointer directly is rejected (`E3001`).
+- **C strings & UTF-8 pointers**: `c"literal"` (`&ffi.CStr`, `.as_ptr() -> *const ffi.c_char`, `.len()`), `w"literal"` (`&ffi.WStr`, `.as_ptr() -> *const u16`), owned `ffi.CString` (`.as_ptr() -> *const ffi.c_char`) / `ffi.WString` (`.as_ptr() -> *const u16`) accepting `&str`, `ffi.c_strlen(*const ffi.c_char)` / `ffi.from_cstr*(*const ffi.c_char)` / `ffi.c_wstrlen(*const u16)` / `ffi.from_wstr*(*const u16)`, `ffi.cstr_to_string(p)`. For length-delimited C APIs, `string.as_ptr()` and `&str.as_ptr()` return `*const u8` (not NUL-terminated).
 - **Layout attributes**: `@repr(C)`, `@repr(C, packed)`, `@repr(C, packed(N))`, `@repr(C, align(N))`, `@repr(<int>)` for open C enums (`from_raw`/`try_from_raw`/`to_raw`).
 - **`extern` block attributes**: `@link(...)` (`weak = true`, `delay = true`), member attrs `pub`, `@link_name("sym")`, `@weak`, `@delay`, `@thread_safe`, `@requires(...)`. Functions inside `extern` blocks are implicitly unsafe (omit `unsafe` before `fn`); call them inside `unsafe { ... }`.
-- **Dynamic loading**: `std.dl` (`@resource(dispose) Library::open`, `.symbol`, `load_required_symbols`, `load_optional_symbols`).
+- **Dynamic loading**: `std.dl` (`@resource(dispose) Library::open`, `.raw_handle() -> *mut ffi.c_void`, `.symbol -> Result<*mut ffi.c_void, string>`, `load_required_symbols`, `load_optional_symbols`, `ProcResolver`/`ProcChain` with `*mut ffi.c_void` handles/contexts and `*const ffi.c_char` names).
 - **Exporting & linking native libraries**: mark C-ABI entry points with `@export("sym_name") extern "C" fn ...` (or `extern "system"`, requires `capability unsafe`) and build with `dunder build --staticlib` (`.a`/`.lib`, emitting dead-strippable Mach-O `MH_SUBSECTIONS_VIA_SYMBOLS` and ELF per-function `.text.<sym>` sections), `dunder build --dylib` (`.dylib`/`.so`/`.dll`), `--kind <bin|staticlib|dylib>`, or `kind = "staticlib" | "dylib"` in `dunder.toml`. Internal helpers remain local/hidden so multiple Dunder static libraries link cleanly into one host binary. Consume local shared libraries cross-platform with bare `@link("mylib")` plus `-L <dir>` / `--lib-dir <dir>`, `--link <path>`, or `[native] lib_dirs = [...]` in `dunder.toml` (supports runtime `delay = true` thunks on Windows): Dunder verifies target architecture and exported symbols at compile time (`E5003` with `"did you mean"` suggestions on both `build` and `check`), injects the matching RPATH automatically (`@executable_path`, `@loader_path`, `@executable_path/../Frameworks`, `$ORIGIN`), and stages the library beside the output binary (or inside `Contents/Frameworks/` for `--app`; opt out with `--no-stage` or `stage = false`).
 - **Dependency policy**: external dependencies with reachable `@link` items on the active target require explicit `native_libs = ["..."]` in the consumer's `dunder.toml` (`E5003`).

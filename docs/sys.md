@@ -76,17 +76,17 @@ fp_*_control,fuzz_cov_*}`) live in the
 | `sys.make_executable(path)` | `sys.Status` | Sets mode 0755; used for built executables. |
 | `sys.now_ms()` | `i64` | Monotonic clock in milliseconds. |
 | `sys.sleep_ms(ms)` | `()` | Pauses the current thread for at least `ms` milliseconds. |
-| `unsafe sys.envp()` | `ptr` | Current environment vector on Linux: libc's live `environ` when the program imports libc, otherwise the startup stack's `envp`. `null` on macOS and Windows. |
+| `unsafe sys.envp()` | `*const *const u8` | Current environment vector on Linux: libc's live `environ` when the program imports libc, otherwise the startup stack's `envp`. Null pointer on macOS and Windows. |
 | `unsafe sys.linux_syscall(nr, a0..a5)` | `i64` | Raw Linux syscall via ARM64-canonical syscall number (`nr: i64, a0..a5: i64`; automatically translated on `x86_64-linux`). |
-| `unsafe sys.memory_copy(destination, source, count)` | `()` | Copies `count: usize` bytes between valid memory regions; overlap is allowed. |
-| `unsafe sys.memory_equal(lhs, rhs, count)` | `bool` | Compares `count: usize` bytes in valid memory regions. |
-| `unsafe sys.memory_zero(dst, count)` | `()` | Zeroes `count: usize` bytes securely with a compiler barrier. |
-| `unsafe sys.atomic_*_i64` | `i64` / `()` | Hardware 64-bit atomics: `atomic_load_i64`, `atomic_cas_i64`, and `atomic_fetch_add_i64` (return `i64`), plus `atomic_store_i64` (returns `()`). |
-| `unsafe sys.atomic_*_u32` | `u32` / `()` | Hardware 32-bit atomics: `atomic_load_u32`, `atomic_cas_u32`, and `atomic_fetch_add_u32` (return `u32`), plus `atomic_store_u32` (returns `()`). |
+| `unsafe sys.memory_copy(destination: *mut u8, source: *const u8, count: usize)` | `()` | Copies `count` bytes between valid memory regions; overlap is allowed. |
+| `unsafe sys.memory_equal(lhs: *const u8, rhs: *const u8, count: usize)` | `bool` | Compares `count` bytes in valid memory regions. |
+| `unsafe sys.memory_zero(dst: *mut u8, count: usize)` | `()` | Zeroes `count` bytes securely with a compiler barrier. |
+| `unsafe sys.atomic_*_i64(p: *mut i64, ...)` | `i64` / `()` | Hardware 64-bit atomics: `atomic_load_i64`, `atomic_cas_i64`, and `atomic_fetch_add_i64` (return `i64`), plus `atomic_store_i64` (returns `()`). |
+| `unsafe sys.atomic_*_u32(p: *mut u32, ...)` | `u32` / `()` | Hardware 32-bit atomics: `atomic_load_u32`, `atomic_cas_u32`, and `atomic_fetch_add_u32` (return `u32`), plus `atomic_store_u32` (returns `()`). |
 | `unsafe sys.atomic_fence()` | `()` | Full hardware memory barrier. |
-| `unsafe sys.icache_invalidate(p, count)` | `()` | Invalidates instruction cache for `[p, p + count)` (required for JIT code on ARM64; no-op on x86-64). |
+| `unsafe sys.icache_invalidate(p: *mut u8, count: usize)` | `()` | Invalidates instruction cache for `[p, p + count)` (required for JIT code on ARM64; no-op on x86-64). |
 | `unsafe sys.fp_get_*`, `fp_set_*` | `u64` / `bool` / `FpRounding` / `()` | Hardware floating-point control (ARM64 FPCR / x86-64 MXCSR): `fp_get_control`, `fp_set_control`, `fp_get_flush_to_zero`, `fp_set_flush_to_zero`, `fp_get_rounding`, and `fp_set_rounding` (`FpRounding`: `NearestEven`, `TowardPosInf`, `TowardNegInf`, `TowardZero`). |
-| `sys.fuzz_cov_ptr()`, `fuzz_cov_len()`, `fuzz_cov_word(idx)`, `fuzz_cov_reset()` | `ptr` / `i32` / `u64` / `()` | Inspects (including safe bounds-checked 8-byte word reads via `fuzz_cov_word`) and resets the 64 KiB edge-coverage bitmap when built with `--fuzz-cov` (returns `ptr(0)` / `0` / no-op otherwise); see [Fuzzing](fuzzing.md). |
+| `sys.fuzz_cov_ptr()`, `fuzz_cov_len()`, `fuzz_cov_word(idx)`, `fuzz_cov_reset()` | `*const u8` / `i32` / `u64` / `()` | Inspects (including safe bounds-checked 8-byte word reads via `fuzz_cov_word`) and resets the 64 KiB edge-coverage bitmap when built with `--fuzz-cov` (returns a null `*const u8` / `0` / no-op otherwise); see [Fuzzing](fuzzing.md). |
 
 All paths and text arguments have type `string`:
 
@@ -176,18 +176,20 @@ valid intervals are equal. These functions require no `unsafe` capability.
 `extend`, `extend_range`, and `append_utf8` reserve capacity once and copy bytes
 in bulk; `extend_range` aborts on invalid intervals.
 
-`unsafe sys.memory_copy`, `unsafe sys.memory_equal`, and
-`unsafe sys.memory_zero` take raw pointers and a byte count of type `usize`. The
-caller is responsible for readable source memory and, for copying or zeroing,
-writable destination memory for the duration of the call. Overlapping copies
-work in both directions. Zero bytes reads or writes no memory and therefore
-allows null pointers; the comparison then returns `true`. The comparison makes
-no constant-time guarantee. `memory_copy` and `memory_equal` are also available
-as `std.bytes.copy_memory` and `std.bytes.equal_memory`. All are supported by
-all native targets and WebAssembly without a C library import.
+`unsafe sys.memory_copy(destination: *mut u8, source: *const u8, count: usize)`,
+`unsafe sys.memory_equal(lhs: *const u8, rhs: *const u8, count: usize)`, and
+`unsafe sys.memory_zero(dst: *mut u8, count: usize)` take typed raw pointers and
+a byte count of type `usize`. The caller is responsible for readable source
+memory and, for copying or zeroing, writable destination memory for the duration
+of the call. Overlapping copies work in both directions. Zero bytes reads or
+writes no memory and therefore allows null pointers; the comparison then returns
+`true`. The comparison makes no constant-time guarantee. These helpers are also
+available as `std.bytes.copy_memory`, `std.bytes.equal_memory`, and
+`std.bytes.zero_memory`. All are supported by all native targets and WebAssembly
+without a C library import.
 
-For general-purpose allocation, `unsafe sys.pool_alloc_try(size)` and
-`unsafe sys.pool_free(pointer)` are also provided. Unlike automatic array and
+For general-purpose allocation, `unsafe sys.pool_alloc_try(size: usize) -> *mut u8`
+and `unsafe sys.pool_free(p: *mut u8)` are also provided. Unlike automatic array and
 string growth, `pool_alloc_try` never traps: on ARM64 and x86-64/Linux it
 allocates via `mmap`/`munmap` and returns null on `size <= 0`, size overflow,
 or OS out-of-memory; on x86-64/Windows `pool_alloc_try` currently always returns
@@ -373,7 +375,7 @@ dependency libraries cannot silently acquire privileges.
 | `std.io` (standard streams) | `capability stdio` | `io.stdin()`, `io.stdout()`, `io.stderr()`, `io.read_stdin`, `io.read_stdin_bytes`, `io.read_stdin_limit` |
 | `std.net` | `capability network` | `TcpListener::listen`/`listen_addr`, `TcpStream::connect*`, `UdpSocket::bind`, `net.resolve` |
 | `std.process` | `capability process` | `Command::spawn`/`exec`, `Executable::grant`, `process.run`, `process.replace`, `process.env`, `process.current_exe`, `process.signal_pid` |
-| `std.dl`, `std.alloc.RawAllocator`, FFI | `capability unsafe` | `dl.open`/`dl.symbol` (`Library::open`/`symbol`), `RawAllocator::alloc`/`dealloc`, `extern`, `addr`, `ptr`, `bytes_view` |
+| `std.dl`, `std.alloc.RawAllocator`, FFI | `capability unsafe` | `dl.open`/`dl.symbol` (`Library::open`/`symbol`), `RawAllocator::alloc`/`dealloc`, `extern`, `addr_of`/`addr_of_mut`, `*const T`/`*mut T`, `bytes_view` |
 
 Note that `sys.read_text` and `sys.write_text` now also require
 `capability filesystem` in the caller (`@requires(filesystem)` in `sys.ddr`):

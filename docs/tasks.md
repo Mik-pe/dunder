@@ -224,10 +224,10 @@ between threads), while shared references across thread boundaries
 
 - Primitive numbers, `bool`, `rune`, `()`, `string`, and payloadless enums are both `Sendable` and `Sync`.
 - Payload enums (including `Result<T, E>`), owned/fixed arrays (`[]T`, `[T; N]`), transparent structs, and tuples inherit `Sendable` and `Sync` structurally from their parts.
-- **Verified safe `impl Sendable / Sync for Type {}`**: allowed in safe modules (without `capability unsafe`) for non-`@resource` `opaque struct` types (e.g., `Map<K, V>`, `Set<K>`, `MethodIndex`, `toml.Tree`, `alloc.Pool<T>`) and generic wrappers (`Reverse<T>`); the compiler structurally checks every private field and rejects `@resource` and raw pointers (`ptr`).
+- **Verified safe `impl Sendable / Sync for Type {}`**: allowed in safe modules (without `capability unsafe`) for non-`@resource` `opaque struct` types (e.g., `Map<K, V>`, `Set<K>`, `MethodIndex`, `toml.Tree`, `alloc.Pool<T>`) and generic wrappers (`Reverse<T>`); the compiler structurally checks every private field and rejects `@resource` and raw pointers (`*const T`, `*mut T`, and deprecated `ptr`).
 - **`unsafe impl Sendable / Sync for Type {}`** (requires `capability unsafe`): required for unchecked overrides (`@resource`, raw pointers, or interior mutability). Movable handle resources such as `TcpStream`, `TcpListener`, `UdpSocket`, `fs.File`, `sqlite.Database`, and `thread.ThreadHandle` have `unsafe impl Sendable` with strict `move` transfer (the sender's ownership slot is zeroed) but are **not** `Sync`, whereas thread-safe synchronization handles such as `sync.Sender<T>`, `sync.Receiver<T>`, `sync.Mutex<T>`, `sync.Condvar`, `sync.Published<T>`, `sync.Semaphore`, `sync.CancelToken`, `sync.AtomicI64`, `sync.AtomicU32`, `sync.AtomicBool`, `sync.Once`, `sync.OnceU64`, `sync.OncePtr`, `sync.OnceCell<T>`, `sync.StaticOnce`, `sync.StaticOnceU64`, `sync.StaticOncePtr`, and `net.Waker` declare both `unsafe impl Sendable` and `unsafe impl Sync`.
 
-Borrows, raw pointers (`ptr`), function values/closures, scratch views,
+Borrows, raw pointers (`*const T`, `*mut T`, and deprecated `ptr`), function values/closures, scratch views,
 `Task<R>`, and unclassified `@resource` or `opaque struct` types are neither
 `Sendable` nor `Sync` and are statically rejected. Strings, payload enums, and
 compound arrays go through dedicated isolated deep cloning so each thread gets

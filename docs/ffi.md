@@ -89,7 +89,9 @@ Creation and conversion:
 - Null pointers are created safely with `ffi.null<T>() -> *const T` and
   `ffi.null_mut<T>() -> *mut T`.
 - Address conversion: `p.addr() -> usize` (safe), `ffi.from_addr<T>(a: usize) -> *const T`,
-  and `ffi.from_addr_mut<T>(a: usize) -> *mut T` (requires `unsafe`).
+  and `ffi.from_addr_mut<T>(a: usize) -> *mut T` (requires `unsafe`). Note:
+  `ffi.from_ptr<T>` and `ffi.from_ptr_mut<T>` have been removed; use typed
+  pointers directly (or `.cast_const<T>()`/`.cast_mut<T>()` on legacy `ptr`).
 
 Methods on `*const T` and `*mut T`:
 
@@ -309,24 +311,24 @@ and `std.ffi` provide four complementary types:
   - `.as_units_with_nul() -> &[]u16` (including trailing NUL)
   - `.len() -> usize` (number of UTF-16 code units before NUL) and `.is_empty() -> bool`
 - **`ffi.CString`**: owned, heap-allocated, NUL-terminated UTF-8 string.
-  - `CString::new(text: string) -> Result<CString, NulError>` and
+  - `CString::new(value: &str) -> Result<CString, NulError>` and
     `CString::from_bytes(data: &[]u8) -> Result<CString, NulError>` (rejects embedded NUL).
-  - `.as_c_ptr() -> *const ffi.c_char` (and `.as_ptr() -> ptr`),
+  - `.as_ptr() -> *const ffi.c_char` (alias `.as_c_ptr() -> *const ffi.c_char`),
     `.as_bytes() -> &[]u8`, `.as_bytes_with_nul() -> &[]u8`,
     `.len() -> i32`, `.is_empty() -> bool`, `.to_string() -> Result<string, sys.IoError>`.
 - **`ffi.WString`**: owned, NUL-terminated UTF-16LE string for dynamic Win32 `*W`
   calls.
-  - `WString::new(text: string) -> Result<WString, NulError>` and
+  - `WString::new(value: &str) -> Result<WString, NulError>` and
     `WString::from_units(data: &[]u16) -> Result<WString, NulError>` (rejects embedded NUL).
-  - `.as_w_ptr() -> *const u16` (and `.as_ptr() -> ptr`), `.as_units_with_nul() -> &[]u16`, `.len() -> i32`,
+  - `.as_ptr() -> *const u16` (alias `.as_w_ptr() -> *const u16`), `.as_units_with_nul() -> &[]u16`, `.len() -> i32`,
     `.is_empty() -> bool`, `.to_string() -> Option<string>`.
 - **Reading from foreign string pointers and OS error codes** (all null-safe):
-  - `unsafe ffi.c_strlen(p: ptr)` / `unsafe ffi.c_strnlen(p: ptr, limit: usize)`
-  - `unsafe ffi.from_cstr(p: ptr)` / `from_cstr_ptr(p: *const c_char) -> Option<string>` (validates UTF-8)
-  - `unsafe ffi.from_cstr_bounded(p: ptr, max_bytes: usize)` / `from_cstr_ptr_bounded(p: *const c_char, max_bytes: usize) -> Option<string>`
-  - `unsafe ffi.from_cstr_lossy(p: ptr)` / `from_cstr_ptr_lossy(p: *const c_char) -> Option<string>`
-  - `unsafe ffi.c_wstrlen(p: ptr)` / `unsafe ffi.from_wstr(p: ptr)` / `from_wstr_ptr(p: *const u16)` /
-    `unsafe ffi.from_wstr_lossy(p: ptr)` / `from_wstr_ptr_lossy(p: *const u16) -> Option<string>` (decodes UTF-16LE)
+  - `unsafe ffi.c_strlen(p: *const ffi.c_char) -> usize` / `unsafe ffi.c_strnlen(p: *const ffi.c_char, limit: usize) -> usize`
+  - `unsafe ffi.from_cstr(p: *const ffi.c_char) -> Option<string>` (alias `from_cstr_ptr`; validates UTF-8)
+  - `unsafe ffi.from_cstr_bounded(p: *const ffi.c_char, max_bytes: usize) -> Option<string>` (alias `from_cstr_ptr_bounded`)
+  - `unsafe ffi.from_cstr_lossy(p: *const ffi.c_char) -> Option<string>` (alias `from_cstr_ptr_lossy`)
+  - `unsafe ffi.c_wstrlen(p: *const u16) -> usize` / `unsafe ffi.from_wstr(p: *const u16) -> Option<string>` (alias `from_wstr_ptr`) /
+    `unsafe ffi.from_wstr_lossy(p: *const u16) -> Option<string>` (alias `from_wstr_ptr_lossy`; decodes UTF-16LE)
   - `unsafe ffi.errno() -> i32`, `unsafe ffi.set_errno(value: i32)`,
     `unsafe ffi.last_os_error() -> i32`
 
@@ -533,13 +535,14 @@ vs. X11 in the same Linux binary), or load functions through a driver loader
 ```dunder
 capability unsafe
 import std.dl as dl
+import std.ffi as ffi
 
 unsafe fn open_vulkan() -> Result<(dl.Library, dl.ProcResolver), string> {
     lib := dl.Library::open_first(&["libvulkan.so.1", "libvulkan.so"], .Now)?
     resolver := dl.ProcResolver::from_library_context_proc_addr(
         &lib,
         "vkGetInstanceProcAddr",
-        ptr(0),
+        ffi.null_mut<ffi.c_void>(),
     )?
     .Ok((lib, resolver))
 }
@@ -555,20 +558,20 @@ Contract in `std.dl`:
   - `unsafe Library::open_lazy(path: string) -> Result<Library, string>`
   - `unsafe Library::open_first(candidates: &[]string, mode: LoadMode) -> Result<Library, string>` (alias `open_any`)
   - `unsafe Library::current() -> Result<Library, string>` (alias `current_process`)
-  - `lib.is_open() -> bool`, `lib.raw_handle() -> ptr`, `unsafe lib.close() -> bool`, `unsafe lib.leak() -> ptr`
-  - `unsafe lib.symbol(name: string) -> Result<ptr, string>` / `unsafe lib.try_symbol(name: string) -> Option<ptr>`
-  - `unsafe lib.load_required_symbols(names: &[]string) -> Result<[]ptr, string>` (alias `load_symbols`) — loads an entire group of required symbols and reports all missing names in a single aggregated error.
-  - `unsafe lib.load_optional_symbols(names: &[]string) -> []Option<ptr>` — returns `.Some(...)`/`.None` per symbol.
+  - `lib.is_open() -> bool`, `lib.raw_handle() -> *mut ffi.c_void`, `unsafe lib.close() -> bool`, `unsafe lib.leak() -> *mut ffi.c_void`
+  - `unsafe lib.symbol(name: string) -> Result<*mut ffi.c_void, string>` / `unsafe lib.try_symbol(name: string) -> Option<*mut ffi.c_void>`
+  - `unsafe lib.load_required_symbols(names: &[]string) -> Result<[]*mut ffi.c_void, string>` (alias `load_symbols`) — loads an entire group of required symbols and reports all missing names in a single aggregated error.
+  - `unsafe lib.load_optional_symbols(names: &[]string) -> []Option<*mut ffi.c_void>` — returns `.Some(...)`/`.None` per symbol.
   - `unsafe lib.resolver() -> ProcResolver` — creates a `ProcResolver` bound to the library.
   - `dispose` releases the handle (`dlclose` / `FreeLibrary`). The caller is
     responsible for keeping `Library` alive for as long as any resolved function
     pointer may be called.
 - **Unified lookup and chains (`ProcResolver` and `ProcChain`)**:
-  - `unsafe ProcResolver::from_library(&lib)` / `unsafe from_raw_library(handle: ptr)`
-  - `unsafe ProcResolver::from_proc_addr(get_proc)` / `unsafe from_proc_addr_ptr(raw_fn: ptr)` / `unsafe from_library_proc_addr(&lib, loader_symbol)` — for 1-argument lookups (e.g., `eglGetProcAddress`, `glXGetProcAddress`).
-  - `unsafe ProcResolver::from_context_proc_addr(context: ptr, get_proc)` / `unsafe from_context_proc_addr_ptr(context: ptr, raw_fn: ptr)` / `unsafe from_library_context_proc_addr(&lib, loader_symbol, context: ptr)` as well as `unsafe resolver.derive_context(loader_symbol, context: ptr)` — for 2-argument context lookups (e.g., `vkGetInstanceProcAddr` -> `vkGetDeviceProcAddr`).
-  - `ProcChain` (`new`, `from_resolvers`, `push`, `len`, `is_empty`, as well as `unsafe` `try_resolve`, `resolve`, `load_required_symbols`, `load_optional_symbols`) — ordered fallback chain of resolvers (e.g., device -> instance -> library).
-  - Module functions: `unsafe dl.load_required_symbols`, `unsafe dl.load_optional_symbols`, `unsafe dl.load_proc_symbols`, `unsafe dl.load_optional_proc_symbols` (as well as the low-level functions `dl.open`, `open_with_mode`, `open_default`, `open_lazy`, `open_now`, `open_self`, `symbol`, `symbol_named`, `close`).
+  - `unsafe ProcResolver::from_library(&lib)` / `unsafe from_raw_library(handle: *mut ffi.c_void)`
+  - `unsafe ProcResolver::from_proc_addr(get_proc: extern "C" fn(*const ffi.c_char) -> *mut ffi.c_void)` / `unsafe from_proc_addr_ptr(raw_fn: *mut ffi.c_void)` / `unsafe from_library_proc_addr(&lib, loader_symbol)` — for 1-argument lookups (e.g., `eglGetProcAddress`, `glXGetProcAddress`).
+  - `unsafe ProcResolver::from_context_proc_addr(context: *mut ffi.c_void, get_proc: extern "C" fn(*mut ffi.c_void, *const ffi.c_char) -> *mut ffi.c_void)` / `unsafe from_context_proc_addr_ptr(context: *mut ffi.c_void, raw_fn: *mut ffi.c_void)` / `unsafe from_library_context_proc_addr(&lib, loader_symbol, context: *mut ffi.c_void)` as well as `unsafe resolver.derive_context(loader_symbol, context: *mut ffi.c_void)` — for 2-argument context lookups (e.g., `vkGetInstanceProcAddr` -> `vkGetDeviceProcAddr`).
+  - `ProcChain` (`new`, `from_resolvers`, `push`, `len`, `is_empty`, as well as `unsafe` `try_resolve -> Option<*mut ffi.c_void>`, `resolve -> Result<*mut ffi.c_void, string>`, `load_required_symbols -> Result<[]*mut ffi.c_void, string>`, `load_optional_symbols -> []Option<*mut ffi.c_void>`) — ordered fallback chain of resolvers (e.g., device -> instance -> library).
+  - Module functions: `unsafe dl.load_required_symbols`, `unsafe dl.load_optional_symbols`, `unsafe dl.load_proc_symbols`, `unsafe dl.load_optional_proc_symbols`, plus the low-level typed functions `dl.open(path: *const ffi.c_char, flags: i32) -> *mut ffi.c_void`, `open_with_mode`/`open_default`/`open_lazy`/`open_now`/`open_self` (returning `*mut ffi.c_void`), `symbol(library: *mut ffi.c_void, name: *const ffi.c_char) -> *mut ffi.c_void`, `symbol_named(library: *mut ffi.c_void, name: string) -> *mut ffi.c_void`, and `close(library: *mut ffi.c_void) -> i32`.
 
 ---
 
@@ -1201,8 +1204,11 @@ extern "C" {
 
 ## 6. Low-level raw pointer primitives
 
-The untyped low-level primitives `ptr`, `addr(&x)`, `load_*`, `store_*`, and
-`ffi_fn` remain available for internal compatibility in `std.ffi` and `std.dl`,
-but new FFI code should prefer typed pointers (`*const T`, `*mut T`),
-`addr_of(&x)`, `.read()`/`.write()`/`.read_unaligned()`/`.write_unaligned()`,
-and `extern "<abi>" fn`.
+The legacy untyped primitives `ptr`, `ptr(...)`, `addr(&x)`, `load_*`, and
+`store_*` are deprecated (`W1010`) and no longer used in the standard library
+(`ffi.from_ptr`/`ffi.from_ptr_mut` have been removed; legacy `ptr` values can
+still be converted with `.cast_const<T>()`/`.cast_mut<T>()`). New and existing
+FFI code should use typed pointers (`*const T`, `*mut T`),
+`addr_of(&x)`/`addr_of_mut(x)`, `.read()`/`.write()`/`.read_unaligned()`/`.write_unaligned()`,
+`extern "<abi>" fn`, and `ffi_fn` (which directly accepts `*const T`, `*mut T`,
+or `usize`).
