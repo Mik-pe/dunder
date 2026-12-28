@@ -2246,6 +2246,7 @@ struct FusedMirSsaRO {
     masks: ssa_lower.StructPassMasks,
     sorted_orig_idx: []i32,
     sorted_fn_ids: []i32,
+    sorted_out_slot: []i32,
     batch_starts: []i32,
     batch_ends: []i32,
 }
@@ -2265,13 +2266,146 @@ struct FusedMirSsaIn {
 struct FusedMirSsaOut {
     ok: bool,
     escape_prescan: mir_escape.EscapePrescan,
-    orig_indices: []i32,
+    out_slots: []i32,
     maybe_struct: []bool,
     edges: PruneEdgeTable,
     diag_orig_idx: []i32,
     mir_diags: []diag.Diagnostic,
     ssa_diags: []diag.Diagnostic,
     pass_timer: ssa_opt.PassTimer,
+}
+
+// Conservative HIR-level reachability for codegen lowering: every function reachable from
+// entry_fn / @export / test roots (plus all dispose fns and eq/cmp/str/hash/format_float_bits
+// implicit hooks) returns true. Unreachable functions still run full MIR2 build/init/borrowck/
+// escape diagnostics, but skip elaborate_drops + ssa_lower + mem2reg before exact SSA pruning.
+fn compute_hir_codegen_reachable(hir: &hb.HirProgram, target: obj.TargetKind, is_lib: bool, reach_only_tests: bool) -> []bool {
+    n := hir.fns.len
+    mut reach: []bool = []
+    if n == 0 { return reach }
+    reach.reserve(n)
+    if hir.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 {
+        for _ in 0..n { reach.push(true) }
+        return reach
+    }
+    for _ in 0..n { reach.push(false) }
+    mut q: []i32 = []
+    q.reserve(n)
+
+    if !is_lib && hir.entry_fn >= 0 && hir.entry_fn < n && !reach[hir.entry_fn] {
+        reach[hir.entry_fn] = true
+        q.push(hir.entry_fn)
+    }
+    for fi in 0..n {
+        hf := &hir.fns[fi]
+        if hf.export_name != "" || (target == .Wasm32 && is_unqualified_root_fn(&hf)) ||
+            (reach_only_tests && hf.is_test) {
+            if !reach[fi] {
+                reach[fi] = true
+                q.push(fi)
+            }
+        }
+    }
+    if q.len == 0 {
+        for i in 0..n { reach[i] = true }
+        return reach
+    }
+
+    types := &hir.types
+    nt := types.entries.len
+    for ty in 0..nt {
+        df := ht.dispose_fn(&types, ty)
+        if df >= 0 && df < n && !reach[df] {
+            reach[df] = true
+            q.push(df)
+        }
+    }
+    for fi in 0..n {
+        hf := &hir.fns[fi]
+        if hf.is_extern || hf.is_generic_template || reach[fi] { continue }
+        nm := &hf.name
+        nlen := nm.len
+        mut tail_start := 0
+        mut k := nlen - 1
+        while k >= 0 {
+            if nm[k] == 58 || nm[k] == 46 { tail_start = k + 1; break }
+            k -= 1
+        }
+        tlen := nlen - tail_start
+        if tlen == 2 || tlen == 3 || tlen == 4 || nlen == 17 {
+            tail := nm[tail_start..nlen]
+            if tail == "eq" || tail == "cmp" || tail == "str" || tail == "hash" || nm[0..nlen] == "format_float_bits" {
+                reach[fi] = true
+                q.push(fi)
+            }
+        }
+    }
+
+    mut qi := 0
+    while qi < q.len {
+        cf := q[qi]
+        qi += 1
+        hf := &hir.fns[cf]
+        if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 { continue }
+        es := hf.expr_start
+        el := hf.expr_len
+        for ei in 0..el {
+            ex := &hir.exprs[es + ei]
+            ek := ex.kind
+            if ek == .Call {
+                if ex.c == 0 {
+                    tid := ex.a
+                    if tid >= 0 && tid < n && !reach[tid] {
+                        reach[tid] = true
+                        q.push(tid)
+                    }
+                }
+            } else if ek == .MethodCall || ek == .FnRef {
+                tid := ex.a
+                if tid >= 0 && tid < n && !reach[tid] {
+                    reach[tid] = true
+                    q.push(tid)
+                }
+            } else if ek == .Closure {
+                mut tid := ex.a
+                if tid < 0 && ex.ty >= 0 && ex.ty < nt {
+                    tid = ht.closure_fn_id(&types, ex.ty)
+                }
+                if tid >= 0 && tid < n && !reach[tid] {
+                    reach[tid] = true
+                    q.push(tid)
+                }
+            } else if ek == .Try {
+                tid := ex.b
+                if tid >= 0 && tid < n && !reach[tid] {
+                    reach[tid] = true
+                    q.push(tid)
+                }
+            } else if ek == .ConstRef && ex.ty >= 0 && ex.ty < nt {
+                ck := types.entries[ex.ty].kind
+                if ck == .FnPtr || ck == .ExternFn {
+                    tid := i32(ex.int_val)
+                    if tid >= 0 && tid < n && !reach[tid] {
+                        reach[tid] = true
+                        q.push(tid)
+                    }
+                }
+            }
+        }
+        ss := hf.stmt_start
+        sl := hf.stmt_len
+        for si in 0..sl {
+            st := &hir.stmts[ss + si]
+            if st.kind == .ForIter {
+                tid := st.expr_b
+                if tid >= 0 && tid < n && !reach[tid] {
+                    reach[tid] = true
+                    q.push(tid)
+                }
+            }
+        }
+    }
+    reach
 }
 
 @thread_safe
@@ -2289,7 +2423,7 @@ fn store_fused_ssa_func_at(out_funcs_addr: i64, out_len: i32, slot: i32, move sf
 
 @thread_safe
 fn fused_mir_ssa_steal_worker(move sh: FusedMirSsaIn) -> FusedMirSsaOut {
-    mut orig_indices: []i32 = []
+    mut out_slots: []i32 = []
     mut maybe_struct: []bool = []
     mut edges := empty_prune_edge_table()
     mut diag_orig_idx: []i32 = []
@@ -2329,6 +2463,7 @@ fn fused_mir_ssa_steal_worker(move sh: FusedMirSsaIn) -> FusedMirSsaOut {
                         for p in bs..be {
                             orig_idx := ro.sorted_orig_idx[p]
                             fn_id := ro.sorted_fn_ids[p]
+                            out_slot := ro.sorted_out_slot[p]
                             d_start := mir_diags.len
                             mir_build.build_body_into(&hir, fn_id, &mut mir_b, &mut mir_diags)
                             mut build_ok := true
@@ -2347,14 +2482,10 @@ fn fused_mir_ssa_steal_worker(move sh: FusedMirSsaIn) -> FusedMirSsaOut {
                             }
                             if !fn_ok {
                                 ok = false
-                                orig_indices.push(orig_idx)
-                                maybe_struct.push(false)
-                                edges.fid_starts.push(0); edges.fid_lens.push(0)
-                                edges.drop_starts.push(0); edges.drop_lens.push(0)
-                                edges.flags.push(0)
                                 continue
                             }
                             _ := mir_escape.prescan_body(&hir.types, &mir_b.body, orig_idx, max_fn, true, &mut esc_prescan)
+                            if out_slot < 0 { continue }
                             mir_drop_elab.elaborate_drops(&hir.types, &mut mir_b.body, &init)
                             hf := &hir.fns[fn_id]
                             mut sf := ssa_lower.lower_body_core_spans_scratch(&hir.types, hf.is_extern,
@@ -2385,9 +2516,9 @@ fn fused_mir_ssa_steal_worker(move sh: FusedMirSsaIn) -> FusedMirSsaOut {
                                 edges.drop_starts.push(0); edges.drop_lens.push(0)
                                 edges.flags.push(0)
                             }
-                            orig_indices.push(orig_idx)
+                            out_slots.push(out_slot)
                             maybe_struct.push(maybe)
-                            store_fused_ssa_func_at(sh.out_funcs_addr, sh.out_len, orig_idx, move sf)
+                            store_fused_ssa_func_at(sh.out_funcs_addr, sh.out_len, out_slot, move sf)
                         }
                     }
                 }
@@ -2400,7 +2531,7 @@ fn fused_mir_ssa_steal_worker(move sh: FusedMirSsaIn) -> FusedMirSsaOut {
     FusedMirSsaOut {
         ok: ok,
         escape_prescan: move esc_prescan,
-        orig_indices: move orig_indices,
+        out_slots: move out_slots,
         maybe_struct: move maybe_struct,
         edges: move edges,
         diag_orig_idx: move diag_orig_idx,
@@ -2421,16 +2552,27 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
         return fused_mir_fail(opts.target, move mir_diags, 0)
     }
 
+    is_lib := opts.output_kind != .Bin || opts.target == .Arm64Android
+    hir_reach := compute_hir_codegen_reachable(&hir, opts.target, is_lib, reach_only_tests)
     mut needed: []bool = []
     if reach_only_tests { needed = mir_check.compute_test_needed_fns(&hir) }
     mut concrete_ids: []i32 = []
+    mut conc_out_slot: []i32 = []
     concrete_ids.reserve(hir.fns.len)
+    conc_out_slot.reserve(hir.fns.len)
     mut total_weight := 0
+    mut n_reach := 0
     for fn_id in 0..hir.fns.len {
         f := &hir.fns[fn_id]
         if f.is_extern || f.is_generic_template || f.body_stmt < 0 { continue }
         if reach_only_tests && fn_id < needed.len && !needed[fn_id] { continue }
         concrete_ids.push(fn_id)
+        if fn_id < hir_reach.len && hir_reach[fn_id] {
+            conc_out_slot.push(n_reach)
+            n_reach += 1
+        } else {
+            conc_out_slot.push(-1)
+        }
         total_weight += f.stmt_len + f.expr_len
     }
     n_conc := concrete_ids.len
@@ -2441,19 +2583,19 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
     mut sp := ssa.new_program(hir.fns.len, hir.entry_fn)
     mut lower_edges := empty_prune_edge_table()
     mut maybe_mask: []bool = []
-    maybe_mask.reserve(n_conc)
-    lower_edges.fid_starts.reserve(n_conc)
-    lower_edges.fid_lens.reserve(n_conc)
-    lower_edges.drop_starts.reserve(n_conc)
-    lower_edges.drop_lens.reserve(n_conc)
-    lower_edges.flags.reserve(n_conc)
+    maybe_mask.reserve(n_reach)
+    lower_edges.fid_starts.reserve(n_reach)
+    lower_edges.fid_lens.reserve(n_reach)
+    lower_edges.drop_starts.reserve(n_reach)
+    lower_edges.drop_lens.reserve(n_reach)
+    lower_edges.flags.reserve(n_reach)
     mut ssa_diags: []diag.Diagnostic = []
     mut bvis_stamp: []i32 = []
     mut bq: []i32 = []
     mut cur_stamp := 0
     mut pt_a := ssa_opt.new_pass_timer(opts.time_passes)
     if opts.jobs <= 1 || target_is("windows") || n_conc <= 1 || (n_conc < 16 && total_weight < 2048) {
-        sp.funcs.reserve(n_conc)
+        sp.funcs.reserve(n_reach)
         mut mir_b := mir_build.new_builder()
         mut i_scratch := mir_init.new_init_scratch()
         mut init := mir_init.empty_init_state()
@@ -2482,8 +2624,8 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
                 continue
             }
             _ := mir_escape.prescan_body(&hir.types, &mir_b.body, orig_idx, max_fn, true, &mut esc_prescan)
+            if !mir_ok || conc_out_slot[orig_idx] < 0 { continue }
             mir_drop_elab.elaborate_drops(&hir.types, &mut mir_b.body, &init)
-            if !mir_ok { continue }
             hf := &hir.fns[fn_id]
             mut sf := ssa_lower.lower_body_core_spans_scratch(&hir.types, hf.is_extern,
                 hf.is_closure_body, hf.inline_hint, &mir_b.body, false, track_spans, false, &mut lsc, &mut ssa_diags)
@@ -2540,14 +2682,21 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
         order.reserve(n_conc)
         for idx in 0..n_conc {
             hf := &hir.fns[concrete_ids[idx]]
-            weights.push(hf.stmt_len + hf.expr_len + 1)
+            raw_w := hf.stmt_len + hf.expr_len + 1
+            weights.push(if conc_out_slot[idx] >= 0 { raw_w } else { raw_w / 2 + 1 })
             order.push(idx)
         }
         fused_sort_desc_by_weight(&mut order, &weights)
 
         mut sorted_fn_ids: []i32 = []
+        mut sorted_out_slot: []i32 = []
         sorted_fn_ids.reserve(n_conc)
-        for p in 0..n_conc { sorted_fn_ids.push(concrete_ids[order[p]]) }
+        sorted_out_slot.reserve(n_conc)
+        for p in 0..n_conc {
+            oi := order[p]
+            sorted_fn_ids.push(concrete_ids[oi])
+            sorted_out_slot.push(conc_out_slot[oi])
+        }
 
         mut batch_starts: []i32 = []
         mut batch_ends: []i32 = []
@@ -2563,8 +2712,8 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
         if n_workers > batch_starts.len { n_workers = batch_starts.len }
 
         mut out_funcs: []ssa.SsaFunc = []
-        out_funcs.reserve(n_conc)
-        for _ in 0..n_conc {
+        out_funcs.reserve(n_reach)
+        for _ in 0..n_reach {
             out_funcs.push(ssa.empty_func())
         }
 
@@ -2572,13 +2721,14 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
             masks: move masks,
             sorted_orig_idx: move order,
             sorted_fn_ids: move sorted_fn_ids,
+            sorted_out_slot: move sorted_out_slot,
             batch_starts: move batch_starts,
             batch_ends: move batch_ends,
         }
         counter := sync.AtomicI64::new(1)
         hir_addr := unsafe { hb.usize_to_i64_bits(addr_of(&hir).addr()) }
         ro_addr := unsafe { hb.usize_to_i64_bits(addr_of(&ro).addr()) }
-        out_funcs_addr := unsafe { hb.usize_to_i64_bits(out_funcs.as_mut_ptr().addr()) }
+        out_funcs_addr := if n_reach > 0 { unsafe { hb.usize_to_i64_bits(out_funcs.as_mut_ptr().addr()) } } else { 0 }
 
         mut outs: []FusedMirSsaOut = []
         outs.reserve(n_workers)
@@ -2591,7 +2741,7 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
                     hir_addr: hir_addr,
                     ro_addr: ro_addr,
                     out_funcs_addr: out_funcs_addr,
-                    out_len: n_conc,
+                    out_len: n_reach,
                     counter: counter.clone_handle(),
                     platform: platform,
                     track_spans: track_spans,
@@ -2603,7 +2753,7 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
                 hir_addr: hir_addr,
                 ro_addr: ro_addr,
                 out_funcs_addr: out_funcs_addr,
-                out_len: n_conc,
+                out_len: n_reach,
                 counter: move counter,
                 platform: platform,
                 track_spans: track_spans,
@@ -2669,17 +2819,17 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
             }
         }
 
-        // Reassemble edges, maybe_mask, and fn_id_to_idx in exact 0..n_conc deterministic order (ZERO SsaFunc moves!)
+        // Reassemble edges, maybe_mask, and fn_id_to_idx in exact 0..n_reach deterministic order (ZERO SsaFunc moves!)
         mut oi_chunk: []i32 = []
         mut oi_pos: []i32 = []
-        oi_chunk.reserve(n_conc)
-        oi_pos.reserve(n_conc)
-        for _ in 0..n_conc { oi_chunk.push(0); oi_pos.push(0) }
+        oi_chunk.reserve(n_reach)
+        oi_pos.reserve(n_reach)
+        for _ in 0..n_reach { oi_chunk.push(0); oi_pos.push(0) }
         mut chunk_fid_base: []i32 = []
         mut chunk_drop_base: []i32 = []
         for ci in 0..outs.len {
-            for p in 0..outs[ci].orig_indices.len {
-                oi := outs[ci].orig_indices[p]
+            for p in 0..outs[ci].out_slots.len {
+                oi := outs[ci].out_slots[p]
                 oi_chunk[oi] = ci
                 oi_pos[oi] = p
             }
@@ -2692,7 +2842,7 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
             chunk_drop_base.push(lower_edges.drop_tys.len)
             for k in 0..ce.drop_tys.len { lower_edges.drop_tys.push(ce.drop_tys[k]) }
         }
-        for oi in 0..n_conc {
+        for oi in 0..n_reach {
             ci := oi_chunk[oi]
             p := oi_pos[oi]
             maybe_mask.push(outs[ci].maybe_struct[p])

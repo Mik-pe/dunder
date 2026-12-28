@@ -1521,6 +1521,26 @@ pub fn lookup_tp(tp_stack: &[]TypeParamBinding, name: &str) -> i32 {
     -1
 }
 
+@inline
+fn lookup_tp_sym(tp_stack: &[]TypeParamBinding, sym: i32, name: &str) -> i32 {
+    mut i := tp_stack.len - 1
+    while i >= 0 {
+        if sym >= 0 && tp_stack[i].name_sym >= 0 {
+            if tp_stack[i].name_sym == sym { return tp_stack[i].ty }
+        } else if tp_stack[i].name == name {
+            return tp_stack[i].ty
+        }
+        i -= 1
+    }
+    -1
+}
+
+@inline
+fn pack_ctor_key_hr(tag: i32, a: i32, b: i32) -> u64 {
+    mask28: i64 = 268435455
+    u64(tag).shl(56).bit_or(u64(i64(a).bit_and(mask28)).shl(28)).bit_or(u64(i64(b).bit_and(mask28)))
+}
+
 fn is_sync_mod_path(p: &str) -> bool {
     p == "<stdlib/sync.ddr>" || p == "stdlib/sync.ddr" || str_has_suffix(p, "/stdlib/sync.ddr")
 }
@@ -1607,6 +1627,27 @@ fn instantiate_type_def_em(ws: &modules.ParsedWorkspace, world: &ResolvedWorld, 
         return world.type_defs[def_id].concrete_ty
     }
 
+    // Zero-allocation O(1) cache fast path: if this instantiation was already validated and
+    // recorded by `instantiate_type_def_em` (`ty_to_def[ty] == def_id`), return immediately
+    // without allocating string keys or probing `inst_cache_map` (also lets Pass 4 workers
+    // skip cloning `inst_cache` and `inst_cache_map` completely!).
+    if def_id == world.map_def && arg_tys.len == 2 {
+        ex_m := ts.tb.ctor_map.get_or(pack_ctor_key_hr(11, arg_tys[0], arg_tys[1]), -1)
+        if ex_m >= 0 && ex_m < ts.ty_to_def.len && ts.ty_to_def[ex_m] == def_id {
+            return ex_m
+        }
+    } else if def_id == world.set_def && arg_tys.len == 1 {
+        ex_s := ts.tb.ctor_map.get_or(pack_ctor_key_hr(12, arg_tys[0], arg_tys[0]), -1)
+        if ex_s >= 0 && ex_s < ts.ty_to_def.len && ts.ty_to_def[ex_s] == def_id {
+            return ex_s
+        }
+    } else if def_id != world.map_def && def_id != world.set_def {
+        ex_g := ht.builder_find_gen_inst_by_def_args(&ts.tb, def_id, &arg_tys)
+        if ex_g >= 0 && ex_g < ts.ty_to_def.len && ts.ty_to_def[ex_g] == def_id {
+            return ex_g
+        }
+    }
+
     mut key := ""
     for i in 0..arg_tys.len {
         if i > 0 { key += "," }
@@ -1621,18 +1662,6 @@ fn instantiate_type_def_em(ws: &modules.ParsedWorkspace, world: &ResolvedWorld, 
         emit_err(&mut diags, &mut ok, call_mod, .E3099, span_s, span_e,
             "generic type instantiation depth limit exceeded for '" + world.type_defs[def_id].name + "'")
         return ht.TY_ERROR
-    }
-
-    mut full_name := world.type_defs[def_id].name.clone()
-    if arg_tys.len > 0 {
-        full_name += "<"
-        for i in 0..arg_tys.len {
-            if i > 0 { full_name += ", " }
-            aty := arg_tys[i]
-            if aty >= 0 && aty < ts.tb.entries.len { full_name += ht.builder_type_name(&ts.tb, aty) }
-            else { full_name += "?" }
-        }
-        full_name += ">"
     }
 
     if def_id == world.map_def || def_id == world.set_def {
@@ -1728,6 +1757,18 @@ fn instantiate_type_def_em(ws: &modules.ParsedWorkspace, world: &ResolvedWorld, 
             }
         }
         return existing_ty
+    }
+
+    mut full_name := world.type_defs[def_id].name.clone()
+    if arg_tys.len > 0 {
+        full_name += "<"
+        for i in 0..arg_tys.len {
+            if i > 0 { full_name += ", " }
+            aty := arg_tys[i]
+            if aty >= 0 && aty < ts.tb.entries.len { full_name += ht.builder_type_name(&ts.tb, aty) }
+            else { full_name += "?" }
+        }
+        full_name += ">"
     }
 
     empty_f: []ht.FieldEntry = []
@@ -2387,8 +2428,10 @@ fn lower_type_node_em(ws: &modules.ParsedWorkspace, world: &ResolvedWorld, ex_mo
         if c_tail == "WStr" { return ht.TY_WSTR }
     }
 
-    tp := lookup_tp(&tp_stack, name)
-    if tp >= 0 { return tp }
+    if tp_stack.len > 0 {
+        tp := lookup_tp_sym(&tp_stack, tn.name, name)
+        if tp >= 0 { return tp }
+    }
 
     def_id := find_type_def_by_sym(&ws, &world, mod_id, tn.name)
     if def_id >= 0 {
@@ -5122,12 +5165,19 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
     ctx.world.fn_param_locals.reserve(n_fdefs * 4)
     ctx.world.fn_gen_tps.reserve(n_fdefs)
     ctx.world.fn_skel_tp_list.reserve(n_fdefs)
+    underscore_sym := ctx.world.interner.find("_")
     mut export_names: Map<string, bool> = Map<string, bool>::new()
     mut synth_trait_bind_syms: []i32 = []
     mut synth_trait_bind_names: []string = []
     mut synth_trait_bind_tys: []i32 = []
     mut impl_tp_names: []string = []
+    mut cached_utp_mod := -1
+    mut cached_utp_item := -1
+    mut cached_utp_owner := -2
+    mut cached_self_ty := -1
+    mut cached_self_name := ""
     mut params: []ht.ParamEntry = []
+    mut p_syms: []i32 = []
     mut p_names: []string = []
     mut p_tys: []i32 = []
     mut p_muts: []bool = []
@@ -5144,7 +5194,7 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
         is_unsafe := ctx.world.fn_defs[fdi].is_unsafe
         is_pub := ctx.world.fn_defs[fdi].is_pub
         req_caps := ctx.world.fn_defs[fdi].requires_caps
-        trait_name := ctx.world.fn_defs[fdi].trait_name.clone()
+        trait_name := if ctx.world.fn_defs[fdi].trait_name.len > 0 { ctx.world.fn_defs[fdi].trait_name.clone() } else { "" }
         fname := ctx.world.fn_defs[fdi].name.clone()
 
         m := if mod_id < ctx.world.n_ws_mods { mod_ast_ws(&ws, mod_id) } else { mod_ast_em(&ex_mods, ctx.world.n_ws_mods, mod_id) }
@@ -5179,14 +5229,16 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
             }
         } else if is_synth_trait_default {
+            cached_utp_mod = -1
             mem := &m.members[mem_idx]
             im_m := if impl_mod_id < ctx.world.n_ws_mods { mod_ast_ws(&ws, impl_mod_id) } else { mod_ast_em(&ex_mods, ctx.world.n_ws_mods, impl_mod_id) }
             im_it := &im_m.items[impl_it_idx]
             im_iex := &im_m.impl_extras[im_it.extra_idx]
             for gi in 0..im_iex.gen_count {
                 gp := &im_m.generic_params[im_iex.first_gen + gi]
-                gname := ctx.world.interner.get_str(gp.name)
-                if lookup_tp(&ctx.tp_stack, gname.as_str()) < 0 {
+                gref := ctx.world.interner.get_str_ref(gp.name)
+                if lookup_tp_sym(&ctx.tp_stack, gp.name, gref) < 0 {
+                    gname := gref.str()
                     tpty := ht.add_type_param(&mut ctx.ts.tb, gname.clone(), impl_mod_id)
                     ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
                 }
@@ -5211,8 +5263,9 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 dtex := &dm_a.type_extras[dit.extra_idx]
                 for gi in 0..dtex.gen_count {
                     gp := &dm_a.generic_params[dtex.first_gen + gi]
-                    gname := ctx.world.interner.get_str(gp.name)
-                    if lookup_tp(&ctx.tp_stack, gname.as_str()) < 0 {
+                    gref := ctx.world.interner.get_str_ref(gp.name)
+                    if lookup_tp_sym(&ctx.tp_stack, gp.name, gref) < 0 {
+                        gname := gref.str()
                         tpty := ht.add_type_param(&mut ctx.ts.tb, gname.clone(), impl_mod_id)
                         ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
                     }
@@ -5247,13 +5300,14 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
             }
             for gi in 0..mem.gen_count {
                 gp := &m.generic_params[mem.first_gen + gi]
-                gname := ctx.world.interner.get_str(gp.name)
-                if lookup_tp(&ctx.tp_stack, gname.as_str()) < 0 {
+                gref := ctx.world.interner.get_str_ref(gp.name)
+                if lookup_tp_sym(&ctx.tp_stack, gp.name, gref) < 0 {
+                    gname := gref.str()
                     tpty := ht.add_type_param(&mut ctx.ts.tb, gname.clone(), mod_id)
                     ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
                 } else {
                     emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E2001, gp.span.start, gp.span.end,
-                        "generic parameter '" + gname + "' shadows enclosing type parameter")
+                        "generic parameter '" + gref.str() + "' shadows enclosing type parameter")
                 }
             }
         } else {
@@ -5273,21 +5327,27 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
             }
             for gi in 0..impl_gen_cnt {
                 gp := &m.generic_params[impl_first_gen + gi]
-                gname := ctx.world.interner.get_str(gp.name)
-                if lookup_tp(&ctx.tp_stack, gname.as_str()) < 0 {
+                gref := ctx.world.interner.get_str_ref(gp.name)
+                if lookup_tp_sym(&ctx.tp_stack, gp.name, gref) < 0 {
+                    gname := gref.str()
                     tpty := ht.add_type_param(&mut ctx.ts.tb, gname.clone(), mod_id)
                     ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
                 }
             }
-            impl_tp_names.clear()
             if impl_target_ty >= 0 {
-                collect_type_node_unbound_tps(&ws, &ctx.world, &ex_mods, &m, mod_id, owner_def, impl_target_ty, &mut impl_tp_names, 0)
-            }
-            for ti in 0..impl_tp_names.len {
-                if lookup_tp(&ctx.tp_stack, impl_tp_names[ti].as_str()) < 0 {
-                    tpty := ht.add_type_param(&mut ctx.ts.tb, impl_tp_names[ti].clone(), mod_id)
-                    tsym := ctx.world.interner.intern(impl_tp_names[ti].as_str())
-                    ctx.tp_stack.push(TypeParamBinding { name_sym: tsym, name: impl_tp_names[ti].clone(), ty: tpty })
+                if mod_id != cached_utp_mod || item_idx != cached_utp_item || owner_def != cached_utp_owner {
+                    impl_tp_names.clear()
+                    collect_type_node_unbound_tps(&ws, &ctx.world, &ex_mods, &m, mod_id, owner_def, impl_target_ty, &mut impl_tp_names, 0)
+                    cached_utp_mod = mod_id
+                    cached_utp_item = item_idx
+                    cached_utp_owner = owner_def
+                }
+                for ti in 0..impl_tp_names.len {
+                    if lookup_tp(&ctx.tp_stack, impl_tp_names[ti].as_str()) < 0 {
+                        tpty := ht.add_type_param(&mut ctx.ts.tb, impl_tp_names[ti].clone(), mod_id)
+                        tsym := ctx.world.interner.intern(impl_tp_names[ti].as_str())
+                        ctx.tp_stack.push(TypeParamBinding { name_sym: tsym, name: impl_tp_names[ti].clone(), ty: tpty })
+                    }
                 }
             }
             target_has_args := impl_target_ty >= 0 && impl_target_ty < m.types.len && m.types[impl_target_ty].arg_count > 0
@@ -5299,8 +5359,9 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 dtex := &dm_a.type_extras[dit.extra_idx]
                 for gi in 0..dtex.gen_count {
                     gp := &dm_a.generic_params[dtex.first_gen + gi]
-                    gname := ctx.world.interner.get_str(gp.name)
-                    if lookup_tp(&ctx.tp_stack, gname.as_str()) < 0 {
+                    gref := ctx.world.interner.get_str_ref(gp.name)
+                    if lookup_tp_sym(&ctx.tp_stack, gp.name, gref) < 0 {
+                        gname := gref.str()
                         tpty := ht.add_type_param(&mut ctx.ts.tb, gname.clone(), mod_id)
                         ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
                     }
@@ -5308,13 +5369,14 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
             }
             for gi in 0..mem.gen_count {
                 gp := &m.generic_params[mem.first_gen + gi]
-                gname := ctx.world.interner.get_str(gp.name)
-                if lookup_tp(&ctx.tp_stack, gname.as_str()) < 0 {
+                gref := ctx.world.interner.get_str_ref(gp.name)
+                if lookup_tp_sym(&ctx.tp_stack, gp.name, gref) < 0 {
+                    gname := gref.str()
                     tpty := ht.add_type_param(&mut ctx.ts.tb, gname.clone(), mod_id)
                     ctx.tp_stack.push(TypeParamBinding { name_sym: gp.name, name: move gname, ty: tpty })
                 } else {
                     emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E2001, gp.span.start, gp.span.end,
-                        "generic parameter '" + gname + "' shadows enclosing type parameter")
+                        "generic parameter '" + gref.str() + "' shadows enclosing type parameter")
                 }
             }
         }
@@ -5396,6 +5458,7 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
         }
 
         params.clear()
+        p_syms.clear()
         p_names.clear()
         p_tys.clear()
         p_muts.clear()
@@ -5419,38 +5482,52 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 pmode = .MoveVal
             } else {
                 pty = ctx_lower_type_node(&mut ctx, &ws, &ex_mods, &ex_srcs, mod_id, pr.ty)
-                is_affine_mut_agg := pty >= 0 && pty < ctx.ts.tb.entries.len &&
-                    ctx.ts.tb.entries[pty].kind != .Ref &&
-                    ctx.ts.tb.entries[pty].kind != .MutRef &&
-                    !(ctx.ts.tb.entries[pty].kind == .ClosureEnv && ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_BORROWED)) &&
-                    type_contains_mut_ref(&ctx.ts.tb, pty, 0)
-                if pr.is_move || is_affine_mut_agg || (pty >= 0 && pty < ctx.ts.tb.entries.len &&
-                    ctx.ts.tb.entries[pty].kind == .ClosureEnv &&
-                    ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_ONCE)) {
+                if pr.is_move {
                     pmode = .MoveVal
-                } else if pty >= 0 && pty < ctx.ts.tb.entries.len &&
-                    (ctx.ts.tb.entries[pty].kind == .MutRef ||
-                        (ctx.ts.tb.entries[pty].kind == .ClosureEnv &&
-                            ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_MUT) &&
-                            ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_BORROWED))) {
-                    pmode = .MutBorrow
-                } else if pty >= 0 && pty < ctx.ts.tb.entries.len && ctx.ts.tb.entries[pty].kind == .Ref {
-                    pmode = .SharedBorrow
+                } else if pty >= 21 && pty < ctx.ts.tb.entries.len {
+                    pk := ctx.ts.tb.entries[pty].kind
+                    if pk == .Ref {
+                        pmode = .SharedBorrow
+                    } else if pk == .MutRef {
+                        pmode = .MutBorrow
+                    } else if pk == .ClosureEnv {
+                        if ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_ONCE) {
+                            pmode = .MoveVal
+                        } else if ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_BORROWED) {
+                            pmode = if ht.builder_has_flag(&ctx.ts.tb, pty, ht.TF_CLOSURE_MUT) { .MutBorrow } else { .BorrowOrCopy }
+                        } else if type_contains_mut_ref(&ctx.ts.tb, pty, 0) {
+                            pmode = .MoveVal
+                        } else {
+                            pmode = .BorrowOrCopy
+                        }
+                    } else if type_contains_mut_ref(&ctx.ts.tb, pty, 0) {
+                        pmode = .MoveVal
+                    } else {
+                        pmode = .BorrowOrCopy
+                    }
                 } else {
                     pmode = .BorrowOrCopy
                 }
             }
-            pname := ctx.world.interner.get_str(pr.name)
             if pr.receiver == .None && pr.is_mut && !pr.is_move {
-                ht.compute_layouts(&mut ctx.ts.tb)
-                if pmode == .SharedBorrow || pmode == .MutBorrow || !ht.builder_is_copy(&ctx.ts.tb, pty) {
+                if pmode == .SharedBorrow || pmode == .MutBorrow {
                     emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E1002, pr.span.start, pr.span.end,
                         "mutable parameter requires 'mut move' or '&mut'")
+                } else if !(pty >= 0 && pty < 21 && pty != ht.TY_STRING) {
+                    if pty >= ctx.ts.tb.dirty_from {
+                        ht.compute_layouts(&mut ctx.ts.tb)
+                    }
+                    if !ht.builder_is_copy(&ctx.ts.tb, pty) {
+                        emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E1002, pr.span.start, pr.span.end,
+                            "mutable parameter requires 'mut move' or '&mut'")
+                    }
                 }
             }
-            if pname != "" && pname != "_" {
-                for prev_pi in 0..p_names.len {
-                    if p_names[prev_pi] == pname {
+            psym := pr.name
+            pname := ctx.world.interner.get_str(psym)
+            if psym >= 0 && psym != underscore_sym && pname.len > 0 && pname != "_" {
+                for prev_pi in 0..p_syms.len {
+                    if p_syms[prev_pi] == psym {
                         emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E2001, pr.span.start, pr.span.end,
                             "duplicate parameter '" + pname + "'")
                         break
@@ -5458,6 +5535,7 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 }
             }
             params.push(ht.ParamEntry { ty: pty, mode: pmode })
+            p_syms.push(psym)
             p_names.push(move pname)
             p_tys.push(pty)
             p_muts.push(pr.is_mut || pr.receiver == .MutRef)
@@ -5466,12 +5544,16 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
         }
 
         ret_ty := if ret_node >= 0 { ctx_lower_type_node(&mut ctx, &ws, &ex_mods, &ex_srcs, mod_id, ret_node) } else { ht.TY_UNIT }
-        if ctx.ts.tb.dirty_from < ctx.ts.tb.entries.len {
+        if (from_count > 0 || (ret_ty >= 21 && ret_ty >= ctx.ts.tb.dirty_from)) &&
+            ctx.ts.tb.dirty_from < ctx.ts.tb.entries.len {
             ht.compute_layouts(&mut ctx.ts.tb)
         }
 
-        if from_count > 0 || ht.builder_origin_count(&ctx.ts.tb, ret_ty) > 0 {
-            is_iter_next := trait_name == "Iterator" && fname == "next"
+        if from_count > 0 || (ret_ty >= 21 && ht.builder_origin_count(&ctx.ts.tb, ret_ty) > 0) {
+            if ctx.ts.tb.dirty_from < ctx.ts.tb.entries.len {
+                ht.compute_layouts(&mut ctx.ts.tb)
+            }
+            is_iter_next := trait_name.len == 8 && trait_name == "Iterator" && fname == "next"
             lower_from_clauses(&mut ctx, &m, mod_id, first_from, from_count, &p_names, &params, ret_ty, is_iter_next, sp.start, sp.end, &mut from_edges)
         } else {
             from_edges.clear()
@@ -5488,33 +5570,49 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 "C variadic function requires at least one fixed parameter before '...'")
         }
 
-        full_fn_name := if owner_def >= 0 {
-            owner_prefix := if ctx.world.type_defs[owner_def].gen_count > 0 && !is_generic && self_ty >= 0 && self_ty < ctx.ts.tb.entries.len {
-                ht.builder_type_name(&ctx.ts.tb, self_ty)
-            } else {
-                ctx.world.type_defs[owner_def].name.clone()
-            }
-            if (trait_name == "From" || str_has_suffix(trait_name.as_str(), ".From")) && params.len == 1 {
-                owner_prefix + "::" + fname + "<" + ht.builder_type_name(&ctx.ts.tb, params[0].ty) + ">"
-            } else {
-                owner_prefix + "::" + fname
-            }
-        }
-        else if mem_idx >= 0 && self_ty >= 0 && self_ty < ctx.ts.tb.entries.len {
-            if (trait_name == "From" || str_has_suffix(trait_name.as_str(), ".From")) && params.len == 1 {
-                ht.builder_type_name(&ctx.ts.tb, self_ty) + "::" + fname + "<" + ht.builder_type_name(&ctx.ts.tb, params[0].ty) + ">"
-            } else {
-                ht.builder_type_name(&ctx.ts.tb, self_ty) + "::" + fname
-            }
-        }
-        else { fname.clone() }
+        is_from_trait := trait_name.len >= 4 && params.len == 1 &&
+            (trait_name == "From" || str_has_suffix(trait_name.as_str(), ".From"))
+        is_dispose_name := owner_def >= 0 && fname == "dispose"
+        is_main_entry := mod_id == 0 && owner_def < 0 && fname == "main" && !targets.is_android(ctx.world.platform)
+
         fid := ctx.world.fn_skels.len
-        mut hf := hb.new_fn(fid, full_fn_name, mod_id, sig_ty, ret_ty, params.len)
+        mut hf := if owner_def >= 0 {
+            use_self_name := ctx.world.type_defs[owner_def].gen_count > 0 && !is_generic && self_ty >= 0 && self_ty < ctx.ts.tb.entries.len
+            full_fn_name := if use_self_name {
+                if self_ty != cached_self_ty {
+                    cached_self_ty = self_ty
+                    cached_self_name = ht.builder_type_name(&ctx.ts.tb, self_ty)
+                }
+                if is_from_trait {
+                    cached_self_name + "::" + fname + "<" + ht.builder_type_name(&ctx.ts.tb, params[0].ty) + ">"
+                } else {
+                    cached_self_name + "::" + fname
+                }
+            } else if is_from_trait {
+                ctx.world.type_defs[owner_def].name + "::" + fname + "<" + ht.builder_type_name(&ctx.ts.tb, params[0].ty) + ">"
+            } else {
+                ctx.world.type_defs[owner_def].name + "::" + fname
+            }
+            hb.new_fn(fid, full_fn_name, mod_id, sig_ty, ret_ty, params.len)
+        } else if mem_idx >= 0 && self_ty >= 0 && self_ty < ctx.ts.tb.entries.len {
+            if self_ty != cached_self_ty {
+                cached_self_ty = self_ty
+                cached_self_name = ht.builder_type_name(&ctx.ts.tb, self_ty)
+            }
+            full_fn_name := if is_from_trait {
+                cached_self_name + "::" + fname + "<" + ht.builder_type_name(&ctx.ts.tb, params[0].ty) + ">"
+            } else {
+                cached_self_name + "::" + fname
+            }
+            hb.new_fn(fid, full_fn_name, mod_id, sig_ty, ret_ty, params.len)
+        } else {
+            hb.new_fn(fid, fname, mod_id, sig_ty, ret_ty, params.len)
+        }
         if mem_idx >= 0 {
             hf.owner_ty = self_ty
             hf.owner_def = owner_def
-            hf.method_name = fname.clone()
-            hf.trait_name = trait_name.clone()
+            hf.method_name = move fname
+            hf.trait_name = move trait_name
         } else {
             hf.owner_ty = -1
             hf.owner_def = -1
@@ -5581,10 +5679,10 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 hf.extern_lib = move ext_lib
                 hf.link_weak = ext_weak
                 hf.link_delay = ext_delay
-                hf.extern_symbol = fname.clone()
+                hf.extern_symbol = ctx.world.fn_defs[fdi].name.clone()
             }
             if it.attr_count > 0 {
-                mut ext_sym := hf.extern_symbol.clone()
+                mut ext_sym := if hf.extern_symbol.len > 0 { hf.extern_symbol.clone() } else { "" }
                 mut ts_f := false
                 mut is_t := false
                 mut tg := ""
@@ -5593,35 +5691,35 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
                 hf.is_thread_safe = ts_f
                 hf.is_test = is_t
                 hf.test_group = move tg
-            }
-            for ai in 0..it.attr_count {
-                attr := &m.attrs[it.first_attr + ai]
-                if !ctx.world.interner.eq_sym(attr.name, "export") { continue }
-                abi_ok := fex.abi >= 0 && (ctx.world.interner.eq_sym(fex.abi, "C") || ctx.world.interner.eq_sym(fex.abi, "system"))
-                if is_extern || !is_it_extern || !abi_ok || is_generic || hf.is_test || hf.export_name != "" {
-                    emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E5003, attr.span.start, attr.span.end,
-                        "@export requires a concrete extern \"C\" or extern \"system\" function definition")
-                    continue
+                for ai in 0..it.attr_count {
+                    attr := &m.attrs[it.first_attr + ai]
+                    if !ctx.world.interner.eq_sym(attr.name, "export") { continue }
+                    abi_ok := fex.abi >= 0 && (ctx.world.interner.eq_sym(fex.abi, "C") || ctx.world.interner.eq_sym(fex.abi, "system"))
+                    if is_extern || !is_it_extern || !abi_ok || is_generic || hf.is_test || hf.export_name != "" {
+                        emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E5003, attr.span.start, attr.span.end,
+                            "@export requires a concrete extern \"C\" or extern \"system\" function definition")
+                        continue
+                    }
+                    ename := if attr.arg_count == 1 && m.attr_args[attr.first_arg].kind == .Positional {
+                        ctx.world.interner.get_str(m.attr_args[attr.first_arg].value)
+                    } else { "" }
+                    if !export_symbol_name(&ename) {
+                        emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E1002, attr.span.start, attr.span.end, "@export requires one C symbol name")
+                        continue
+                    }
+                    mut compatible := export_type(&ctx.ts.tb, ret_ty)
+                    for p in &params { compatible = compatible && export_type(&ctx.ts.tb, p.ty) && p.ty != ht.TY_UNIT }
+                    if !compatible {
+                        emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E3099, attr.span.start, attr.span.end, "@export requires C-ABI compatible parameters and return type")
+                        continue
+                    }
+                    if export_names.contains(ename) {
+                        emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E2001, attr.span.start, attr.span.end, "duplicate export symbol '" + ename + "'")
+                        continue
+                    }
+                    export_names.put(ename.clone(), true)
+                    hf.export_name = move ename
                 }
-                ename := if attr.arg_count == 1 && m.attr_args[attr.first_arg].kind == .Positional {
-                    ctx.world.interner.get_str(m.attr_args[attr.first_arg].value)
-                } else { "" }
-                if !export_symbol_name(&ename) {
-                    emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E1002, attr.span.start, attr.span.end, "@export requires one C symbol name")
-                    continue
-                }
-                mut compatible := export_type(&ctx.ts.tb, ret_ty)
-                for p in &params { compatible = compatible && export_type(&ctx.ts.tb, p.ty) && p.ty != ht.TY_UNIT }
-                if !compatible {
-                    emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E3099, attr.span.start, attr.span.end, "@export requires C-ABI compatible parameters and return type")
-                    continue
-                }
-                if export_names.contains(ename) {
-                    emit_err(&mut ctx.diagnostics, &mut ctx.ok, mod_id, .E2001, attr.span.start, attr.span.end, "duplicate export symbol '" + ename + "'")
-                    continue
-                }
-                export_names.put(ename.clone(), true)
-                hf.export_name = move ename
             }
         } else {
             mem_a := &m.members[mem_idx]
@@ -5652,15 +5750,18 @@ fn lower_fn_signatures(ctx: &mut ResolveCtx, ws: &modules.ParsedWorkspace, ex_mo
 
         ctx.world.fn_skels.push(move hf)
         ctx.world.fn_defs[fdi].hir_fn_id = fid
-        if owner_def >= 0 && fname == "dispose" && self_ty >= 0 && self_ty < ctx.ts.tb.entries.len {
+        if is_dispose_name && self_ty >= 0 && self_ty < ctx.ts.tb.entries.len {
             ht.set_dispose_fn(&mut ctx.ts.tb, self_ty, fid)
         }
-        if mod_id == 0 && owner_def < 0 && fname == "main" && !targets.is_android(ctx.world.platform) {
+        if is_main_entry {
             ctx.world.entry_fn = fid
         }
 
         ctx.self_ty = -1
         while ctx.tp_stack.len > saved_tp_len { _ := ctx.tp_stack.pop() }
+    }
+    if ctx.ts.tb.dirty_from < ctx.ts.tb.entries.len {
+        ht.compute_layouts(&mut ctx.ts.tb)
     }
 
     // Validate @resource(cleanup) methods

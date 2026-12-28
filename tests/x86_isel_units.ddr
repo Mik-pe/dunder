@@ -27,6 +27,7 @@ import ..selfhost.backend.x86_isel as x86_isel
 import std.simd as simd
 import std.fs as fs
 import std.process as proc
+import sys
 
 struct CompiledSsa {
     ok: bool,
@@ -1553,3 +1554,190 @@ fn run_x86_linux_exit_code(src: string, tag: &str) -> i32 {
         }
     }
 }
+
+fn read_i32_le(buf: &[]u8, off: i32) -> i32 {
+    u := read_u32_le(&buf, off)
+    if u >= 2147483648 { i32(u - 4294967296) } else { i32(u) }
+}
+
+@test fn x86_enc_finish_relaxed_align_coalesce_and_table() {
+    // Verify O(1) mark-time label_ev, orig_pad==0 align_nop before/after mark, long+short branch coalescing, and table_delta32.
+    mut b := x64.new()
+    l_short_fwd := x64.label(&mut b)
+    l_long_fwd := x64.label(&mut b)
+    l_before_align := x64.label(&mut b)
+    l_after_align := x64.label(&mut b)
+    l_base := x64.label(&mut b)
+    l_end := x64.label(&mut b)
+
+    // Short forward jcc (6B -> 2B)
+    _ := x64.jcc_lbl(&mut b, x64.CC_E, l_short_fwd)
+    // Long forward jmp (stays 5B, coalesced with surrounding code)
+    _ := x64.jmp_lbl(&mut b, l_long_fwd)
+    x64.mark(&mut b, l_short_fwd)
+    // Pad up to exact 16-byte boundary before marking l_before_align so align_nop(16) has orig_pad == 0
+    while x64.byte_len(&b) % 16 != 0 { x64.nop(&mut b) }
+    x64.mark(&mut b, l_before_align)
+    x64.align_nop(&mut b, 16)
+    x64.mark(&mut b, l_after_align)
+    // Emit >160 bytes so l_long_fwd cannot shrink to rel8, plus a short backward jcc inside
+    l_back := x64.label(&mut b)
+    x64.mark(&mut b, l_back)
+    for _ in 0..8 { x64.nop(&mut b) }
+    _ := x64.jcc_lbl(&mut b, x64.CC_NE, l_back)
+    for _ in 0..160 { x64.nop(&mut b) }
+    x64.mark(&mut b, l_long_fwd)
+    x64.mark(&mut b, l_base)
+    x64.table_delta32(&mut b, l_after_align, l_base)
+    x64.table_delta32(&mut b, l_end, l_base)
+    x64.ret(&mut b)
+    x64.mark(&mut b, l_end)
+
+    orig_len := x64.byte_len(&b)
+    orig_base := x64.label_byte(&b, l_base)
+    orig_end := x64.label_byte(&b, l_end)
+    mut sc := x64.new_relax_scratch()
+    code := x64.finish_relaxed_with_scratch(&mut b, &mut sc)
+    // Both short jccs shrunk (-4 each) and align_nop adjusted so l_after_align stays 16-byte aligned!
+    assert(code.len < orig_len)
+    assert(code[0] == u8(0x74)) // JE rel8
+    assert(code[2] == u8(0xe9)) // long JMP rel32 preserved intact
+    // Verify remap_off_scratch maps orig_base and orig_end consistently with table_delta32 entries
+    new_base := x64.remap_off_scratch(orig_base, &sc)
+    new_end := x64.remap_off_scratch(orig_end, &sc)
+    assert(new_end == code.len)
+    t1 := read_i32_le(&code, new_base + 4)
+    assert(new_base + t1 == new_end)
+    // Verify l_after_align target from table entry 0 is 16-byte aligned
+    t0 := read_i32_le(&code, new_base)
+    new_after_align := new_base + t0
+    assert(new_after_align % 16 == 0)
+    // Long JMP rel32 at offset 2 must point exactly to new_base (l_long_fwd == l_base)
+    long_disp := read_i32_le(&code, 3)
+    assert(2 + 5 + long_disp == new_base)
+}
+
+@test fn x86_empty_array_sentinel_and_pow2_32b_arena() {
+    src := "fn make_empty() -> []i32 { [] }\n" +
+        "fn main() -> i32 {\n" +
+        "    // 1. Empty sentinel operations (copy & non-Copy element types)\n" +
+        "    mut a: []i32 = make_empty()\n" +
+        "    assert(a.len == 0 && a.cap() == 0)\n" +
+        "    a.clear()\n" +
+        "    a.truncate(0)\n" +
+        "    a.reserve(0)\n" +
+        "    assert(a.len == 0 && a.cap() == 0)\n" +
+        "    a_cl := a.clone()\n" +
+        "    assert(a_cl.len == 0 && a_cl.cap() == 0)\n" +
+        "    assert(!a.try_push(99))\n" +
+        "    a.push(7)\n" +
+        "    assert(a.len == 1 && a[0] == 7 && a.cap() == 8)\n" +
+        "    // Empty []string (non-Copy exp_drop_fn + clear + grow)\n" +
+        "    mut s: []string = []\n" +
+        "    s.clear()\n" +
+        "    s.truncate(0)\n" +
+        "    assert(s.len == 0 && s.cap() == 0)\n" +
+        "    s.push(\"ok\" + 1.str())\n" +
+        "    assert(s.len == 1 && s[0] == \"ok1\")\n" +
+        "    // Exact reserve contract preserved\n" +
+        "    mut r64: []i64 = []\n" +
+        "    r64.reserve(64)\n" +
+        "    assert(r64.cap() == 64 && r64.len == 0)\n" +
+        "    // try_reserve from empty sentinel\n" +
+        "    mut tr: []i32 = []\n" +
+        "    assert(tr.try_reserve(16) == .Ok && tr.cap() == 16)\n" +
+        "    // 2. Churn empty arrays (zero heap traffic) + exercise all 16 pow2+32B ThreadArena classes up to 512 KiB & >512 KiB large mmap\n" +
+        "    mut drop_sum := 0\n" +
+        "    for _ in 0..500 {\n" +
+        "        tmp: []i32 = []\n" +
+        "        drop_sum += tmp.len\n" +
+        "    }\n" +
+        "    assert(drop_sum == 0)\n" +
+        "    // Class 14 (256 KiB + 24B = 65536 i32) & Class 15 (512 KiB + 24B = 131072 i32) & Large mmap (>512 KiB = 140000 i32)\n" +
+        "    for round in 0..2 {\n" +
+        "        mut big: []i32 = []\n" +
+        "        for i in 0..140000 { big.push(i + round) }\n" +
+        "        assert(big.len == 140000 && big[0] == round && big[65535] == 65535 + round && big[131071] == 131071 + round && big[139999] == 139999 + round)\n" +
+        "    }\n" +
+        "    0\n" +
+        "}\n"
+
+    // Verify make_empty() emits ZERO calls to __dunder_alloc / __dunder_mem_zero (uses BSS sentinel LEA!)
+    mut c := compile_ssa_for(src, 2, true)
+    assert(c.ok)
+    mut ss := sources.new_store()
+    m := x86_isel.emit_program_native_jobs_mut_lib_fuzz(&mut c.ssa_prog, &mut c.hir, .X86_64Linux, &mut ss, false, false, 1, false, false, false)
+    me_si := obj.find_symbol(&m, "make_empty")
+    al_si := obj.find_symbol(&m, "__dunder_alloc")
+    assert(me_si >= 0 && al_si >= 0 && m.symbols[me_si].size > 0)
+    me_off := i32(m.symbols[me_si].offset)
+    me_sz := i32(m.symbols[me_si].size)
+    mut calls_alloc := false
+    for r in &m.relocs {
+        if r.sym_id == al_si && r.offset >= me_off && r.offset < me_off + me_sz {
+            calls_alloc = true
+        }
+    }
+    assert(!calls_alloc)
+    // Also verify Win64 PE32+ emits cleanly
+    win_img := x86_isel.emit_executable(&c.ssa_prog, &c.hir, .X86_64Windows)
+    assert_valid_pe32_plus_x86(&win_img)
+
+    if target_is("linux") && target_is("x86_64") {
+        assert(run_x86_linux_exit_code(src, "empty_arr_arena") == 0)
+    }
+}
+
+fn push_test_ascii(buf: &mut []u8, n: i32) {
+    for i in 0..n { buf.push(u8(65 + (i % 26))) }
+}
+
+@test fn x86_utf8_valid_sse2_fast_path_and_edge_cases() {
+    // Pure ASCII lengths across scalar, 16B, 32B, and 64B+ boundaries
+    for n in [0, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 129, 257] {
+        mut b: []u8 = []
+        push_test_ascii(&mut b, n)
+        assert(sys.decode_u8(&b).ok)
+    }
+    // Valid 2-byte (C3 A5), 3-byte (E2 82 AC), 4-byte (F0 9F 9A 80) and invalid sequences at every alignment offset 0..64
+    for off in [0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 47, 48, 63, 64] {
+        mut b2: []u8 = []
+        push_test_ascii(&mut b2, off); b2.push(u8(0xc3)); b2.push(u8(0xa5)); push_test_ascii(&mut b2, 35)
+        assert(sys.decode_u8(&b2).ok)
+        mut b3: []u8 = []
+        push_test_ascii(&mut b3, off); b3.push(u8(0xe2)); b3.push(u8(0x82)); b3.push(u8(0xac)); push_test_ascii(&mut b3, 35)
+        assert(sys.decode_u8(&b3).ok)
+        mut b4: []u8 = []
+        push_test_ascii(&mut b4, off); b4.push(u8(0xf0)); b4.push(u8(0x9f)); b4.push(u8(0x9a)); b4.push(u8(0x80)); push_test_ascii(&mut b4, 35)
+        assert(sys.decode_u8(&b4).ok)
+        // Invalid: lone continuation 0x80
+        mut i1: []u8 = []
+        push_test_ascii(&mut i1, off); i1.push(u8(0x80)); push_test_ascii(&mut i1, 20)
+        assert(!sys.decode_u8(&i1).ok)
+        // Invalid: overlong 2-byte C0 80
+        mut i2: []u8 = []
+        push_test_ascii(&mut i2, off); i2.push(u8(0xc0)); i2.push(u8(0x80)); push_test_ascii(&mut i2, 20)
+        assert(!sys.decode_u8(&i2).ok)
+        // Invalid: overlong 3-byte E0 9F 80
+        mut i2b: []u8 = []
+        push_test_ascii(&mut i2b, off); i2b.push(u8(0xe0)); i2b.push(u8(0x9f)); i2b.push(u8(0x80)); push_test_ascii(&mut i2b, 20)
+        assert(!sys.decode_u8(&i2b).ok)
+        // Invalid: UTF-16 surrogate ED A0 80
+        mut i3: []u8 = []
+        push_test_ascii(&mut i3, off); i3.push(u8(0xed)); i3.push(u8(0xa0)); i3.push(u8(0x80)); push_test_ascii(&mut i3, 20)
+        assert(!sys.decode_u8(&i3).ok)
+        // Invalid: >U+10FFFF F4 90 80 80
+        mut i4: []u8 = []
+        push_test_ascii(&mut i4, off); i4.push(u8(0xf4)); i4.push(u8(0x90)); i4.push(u8(0x80)); i4.push(u8(0x80)); push_test_ascii(&mut i4, 20)
+        assert(!sys.decode_u8(&i4).ok)
+        // Invalid: overlong 4-byte F0 8F 80 80
+        mut i4b: []u8 = []
+        push_test_ascii(&mut i4b, off); i4b.push(u8(0xf0)); i4b.push(u8(0x8f)); i4b.push(u8(0x80)); i4b.push(u8(0x80)); push_test_ascii(&mut i4b, 20)
+        assert(!sys.decode_u8(&i4b).ok)
+        // Invalid: truncated 3-byte at EOF
+        mut i5: []u8 = []
+        push_test_ascii(&mut i5, off); i5.push(u8(0xe2)); i5.push(u8(0x82))
+        assert(!sys.decode_u8(&i5).ok)
+    }
+}
+

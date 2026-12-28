@@ -182,6 +182,10 @@ fn is_promotable_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
     false
 }
 
+pub fn is_promotable_ty_pub(types: &ht.SealedTypeTable, ty: i32) -> bool {
+    is_promotable_ty(&types, ty)
+}
+
 
 @inline(always)
 pub fn is_container_handle_ty(types: &ht.SealedTypeTable, ty: i32) -> bool {
@@ -723,7 +727,12 @@ pub struct Mem2RegScratch {
     unreach_reach: []bool,
     unreach_q: []i32,
     unreach_bb_map: []i32,
+    cfg_is_tramp: []bool,
+    cfg_dead_bb: []bool,
+    cfg_pred_cnt: []i32,
+    cfg_chain: []i32,
     promoted_addr_slot: bool,
+    saw_intrinsic_slot: bool,
     compact: CompactScratch,
 }
 
@@ -779,7 +788,12 @@ pub fn new_mem2reg_scratch() -> Mem2RegScratch {
         unreach_reach: [],
         unreach_q: [],
         unreach_bb_map: [],
+        cfg_is_tramp: [],
+        cfg_dead_bb: [],
+        cfg_pred_cnt: [],
+        cfg_chain: [],
         promoted_addr_slot: false,
+        saw_intrinsic_slot: false,
         compact: new_compact_scratch(),
     }
 }
@@ -1022,7 +1036,9 @@ fn rename_walk(f: &mut ssa.SsaFunc, types: &ht.SealedTypeTable, dom: &ssa.DomTre
 
 pub fn pass_mem2reg(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc) -> bool {
     mut msc := new_mem2reg_scratch()
-    pass_mem2reg_with_scratch(&types, &mut f, &mut msc)
+    ch := pass_mem2reg_with_scratch(&types, &mut f, &mut msc)
+    ssa.ensure_preds(&mut f)
+    ch
 }
 
 @inline(never)
@@ -1554,6 +1570,7 @@ fn mem2reg_bitset_liveness_and_idf(f: &mut ssa.SsaFunc, dom: &ssa.DomTree, df: &
             }
             if !ok_slot {
                 msc.promotable[s] = false
+                f.has_phi_blocked_slot = true
                 continue
             }
             for pi in 0..msc.phi_bbs.len {
@@ -1811,7 +1828,12 @@ fn mem2reg_fused_scan_validate_du(types: &ht.SealedTypeTable, f: &ssa.SsaFunc,
                 v := f.val_args[tm.arg_start + ai]
                 if v >= 0 {
                     slv := msc.val_addr_slot[v]
-                    if slv >= 0 { msc.promotable[slv] = false }
+                    if slv >= 0 {
+                        if tm.kind == .IntrinsicCall && msc.promotable[slv] {
+                            msc.saw_intrinsic_slot = true
+                        }
+                        msc.promotable[slv] = false
+                    }
                 }
             }
             for ai in 0..tm.arg2_len {
@@ -1927,10 +1949,395 @@ fn fold_stage_a_prepass(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, check_s
                 f.preds_dirty = true
                 f.reachable_clean = false
                 folded_br = true
+            } else if f.terms[tid].target_a == f.terms[tid].target_b &&
+                f.terms[tid].arg_len == 0 && f.terms[tid].arg2_len == 0 {
+                f.terms[tid].kind = .Goto
+                f.terms[tid].cond_val = -1
+                f.terms[tid].target_b = -1
+                f.terms[tid].arg2_start = 0
+                f.terms[tid].arg2_len = 0
+                f.preds_dirty = true
+                f.reachable_clean = false
+                folded_br = true
             }
         }
     }
     folded_br
+}
+
+// Fast O(B) pre-mem2reg trivial CFG collapse:
+// 1. Thread empty 0-param/0-arg Goto trampolines ONLY through Goto/Branch/Switch (preserving Call/Intrinsic can_phi_bb!).
+// 2. Fused reachability BFS from block 0 + reachable-edge predecessor counting.
+// 3. Merge single-pred 0-param Goto chains into their predecessor (zero-copy when one side is empty).
+// 4. Single unified in-place block compaction (neutralizing unreachable blocks).
+// Returns (any_cfg_changed, removed_unreachable_blocks).
+@inline(never)
+fn collapse_trivial_cfg_pre_mem2reg(f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch) -> (bool, bool) {
+    n := f.blocks.len
+    if n <= 1 {
+        f.reachable_clean = true
+        return (false, false)
+    }
+
+    // Step 1: identify empty 0-param, 0-arg Goto trampolines (m > 0)
+    zero_bool_prefix(&mut msc.cfg_is_tramp, n)
+    mut any_tramp := false
+    for m in 1..n {
+        if f.blocks[m].params_len != 0 { continue }
+        tid_m := f.blocks[m].term_id
+        if tid_m < 0 || f.terms[tid_m].kind != .Goto || f.terms[tid_m].arg_len != 0 { continue }
+        t := f.terms[tid_m].target_a
+        if t < 0 || t >= n || t == m { continue }
+        in0 := f.blocks[m].inst_len
+        mut empty := true
+        if in0 > 0 {
+            is0 := f.blocks[m].inst_start
+            for idx in 0..in0 {
+                if f.insts[f.block_insts[is0 + idx]].kind != .Nop {
+                    empty = false
+                    break
+                }
+            }
+        }
+        if empty {
+            msc.cfg_is_tramp[m] = true
+            any_tramp = true
+        }
+    }
+
+    mut threaded := false
+    if any_tramp {
+        for p in 0..n {
+            tid_p := f.blocks[p].term_id
+            if tid_p < 0 { continue }
+            pk := f.terms[tid_p].kind
+            if pk == .Goto {
+                if f.terms[tid_p].arg_len == 0 {
+                    orig_t := f.terms[tid_p].target_a
+                    mut cur := orig_t
+                    mut hops := 0
+                    while hops < 16 && cur > 0 && cur != p && cur < n && msc.cfg_is_tramp[cur] {
+                        nxt := f.terms[f.blocks[cur].term_id].target_a
+                        if nxt == cur { break }
+                        cur = nxt
+                        hops += 1
+                    }
+                    if cur != orig_t {
+                        f.terms[tid_p].target_a = cur
+                        threaded = true
+                    }
+                }
+            } else if pk == .Branch {
+                if f.terms[tid_p].arg_len == 0 {
+                    orig_a := f.terms[tid_p].target_a
+                    mut cur := orig_a
+                    mut hops := 0
+                    while hops < 16 && cur > 0 && cur != p && cur < n && msc.cfg_is_tramp[cur] {
+                        nxt := f.terms[f.blocks[cur].term_id].target_a
+                        if nxt == cur || nxt == p { break }
+                        cur = nxt
+                        hops += 1
+                    }
+                    if cur != orig_a {
+                        f.terms[tid_p].target_a = cur
+                        threaded = true
+                    }
+                }
+                if f.terms[tid_p].arg2_len == 0 {
+                    orig_b := f.terms[tid_p].target_b
+                    mut cur := orig_b
+                    mut hops := 0
+                    while hops < 16 && cur > 0 && cur != p && cur < n && msc.cfg_is_tramp[cur] {
+                        nxt := f.terms[f.blocks[cur].term_id].target_a
+                        if nxt == cur || nxt == p { break }
+                        cur = nxt
+                        hops += 1
+                    }
+                    if cur != orig_b {
+                        f.terms[tid_p].target_b = cur
+                        threaded = true
+                    }
+                }
+                if f.terms[tid_p].target_a == f.terms[tid_p].target_b &&
+                    f.terms[tid_p].arg_len == 0 && f.terms[tid_p].arg2_len == 0 {
+                    f.terms[tid_p].kind = .Goto
+                    f.terms[tid_p].cond_val = -1
+                    f.terms[tid_p].target_b = -1
+                    f.terms[tid_p].arg2_start = 0
+                    f.terms[tid_p].arg2_len = 0
+                    threaded = true
+                }
+            } else if pk == .Switch {
+                if f.terms[tid_p].arg_len == 0 {
+                    orig_d := f.terms[tid_p].target_a
+                    mut cur := orig_d
+                    mut hops := 0
+                    while hops < 16 && cur > 0 && cur != p && cur < n && msc.cfg_is_tramp[cur] {
+                        nxt := f.terms[f.blocks[cur].term_id].target_a
+                        if nxt == cur || nxt == p { break }
+                        cur = nxt
+                        hops += 1
+                    }
+                    if cur != orig_d {
+                        f.terms[tid_p].target_a = cur
+                        threaded = true
+                    }
+                }
+                cs := f.terms[tid_p].case_start
+                cl := f.terms[tid_p].case_len
+                for ci in 0..cl {
+                    if f.switch_arg_lens[cs + ci] == 0 {
+                        orig_s := f.switch_bbs[cs + ci]
+                        mut cur := orig_s
+                        mut hops := 0
+                        while hops < 16 && cur > 0 && cur != p && cur < n && msc.cfg_is_tramp[cur] {
+                            nxt := f.terms[f.blocks[cur].term_id].target_a
+                            if nxt == cur || nxt == p { break }
+                            cur = nxt
+                            hops += 1
+                        }
+                        if cur != orig_s {
+                            f.switch_bbs[cs + ci] = cur
+                            threaded = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: fused reachability BFS from block 0 + reachable predecessor counting
+    zero_bool_prefix(&mut msc.unreach_reach, n)
+    zero_i32_prefix(&mut msc.cfg_pred_cnt, n)
+    msc.unreach_q.clear()
+    msc.unreach_q.reserve(n)
+    msc.unreach_q.push(0)
+    msc.unreach_reach[0] = true
+    mut head := 0
+    terms_len := f.terms.len
+    while head < msc.unreach_q.len {
+        bb := msc.unreach_q[head]
+        head += 1
+        tid := f.blocks[bb].term_id
+        if tid < 0 || tid >= terms_len { continue }
+        tm := &f.terms[tid]
+        tk := tm.kind
+        if tk == .Branch {
+            sa := tm.target_a
+            if sa >= 0 && sa < n {
+                msc.cfg_pred_cnt[sa] += 1
+                if !msc.unreach_reach[sa] { msc.unreach_reach[sa] = true; msc.unreach_q.push(sa) }
+            }
+            sb := tm.target_b
+            if sb >= 0 && sb < n {
+                msc.cfg_pred_cnt[sb] += 1
+                if !msc.unreach_reach[sb] { msc.unreach_reach[sb] = true; msc.unreach_q.push(sb) }
+            }
+        } else if tk == .Switch {
+            cs := tm.case_start
+            cl := tm.case_len
+            for ci in 0..cl {
+                s := f.switch_bbs[cs + ci]
+                if s >= 0 && s < n {
+                    msc.cfg_pred_cnt[s] += 1
+                    if !msc.unreach_reach[s] { msc.unreach_reach[s] = true; msc.unreach_q.push(s) }
+                }
+            }
+            sd := tm.target_a
+            if sd >= 0 && sd < n {
+                msc.cfg_pred_cnt[sd] += 1
+                if !msc.unreach_reach[sd] { msc.unreach_reach[sd] = true; msc.unreach_q.push(sd) }
+            }
+        } else if tk != .Return && tk != .Trap {
+            s := tm.target_a
+            if s >= 0 && s < n {
+                msc.cfg_pred_cnt[s] += 1
+                if !msc.unreach_reach[s] { msc.unreach_reach[s] = true; msc.unreach_q.push(s) }
+            }
+        }
+    }
+    removed_unreach := msc.unreach_q.len < n
+
+    // Step 3: single-pred 0-param Goto chain merging over reachable blocks
+    mut any_mergeable := false
+    for qi in 0..msc.unreach_q.len {
+        a := msc.unreach_q[qi]
+        tid_a := f.blocks[a].term_id
+        if tid_a >= 0 && f.terms[tid_a].kind == .Goto && f.terms[tid_a].arg_len == 0 {
+            b := f.terms[tid_a].target_a
+            if b > 0 && b != a && b < n && msc.cfg_pred_cnt[b] == 1 && f.blocks[b].params_len == 0 {
+                any_mergeable = true
+                break
+            }
+        }
+    }
+
+    mut merged := false
+    if any_mergeable {
+        zero_bool_prefix(&mut msc.cfg_dead_bb, n)
+        for a in 0..n {
+            if !msc.unreach_reach[a] || msc.cfg_dead_bb[a] { continue }
+            msc.cfg_chain.clear()
+            mut tail := a
+            while true {
+                tid_t := f.blocks[tail].term_id
+                if tid_t < 0 || f.terms[tid_t].kind != .Goto || f.terms[tid_t].arg_len != 0 { break }
+                b := f.terms[tid_t].target_a
+                if b <= 0 || b == a || b == tail || b >= n || !msc.unreach_reach[b] || msc.cfg_dead_bb[b] { break }
+                if msc.cfg_pred_cnt[b] != 1 || f.blocks[b].params_len != 0 { break }
+                msc.cfg_dead_bb[b] = true
+                msc.cfg_chain.push(b)
+                tail = b
+            }
+            if msc.cfg_chain.len > 0 {
+                merged = true
+                as0 := f.blocks[a].inst_start
+                an0 := f.blocks[a].inst_len
+                mut non_empty_cnt := if an0 > 0 { 1 } else { 0 }
+                mut single_cb := -1
+                mut chain_insts := 0
+                for ci in 0..msc.cfg_chain.len {
+                    cb := msc.cfg_chain[ci]
+                    bn := f.blocks[cb].inst_len
+                    if bn > 0 {
+                        non_empty_cnt += 1
+                        single_cb = cb
+                        chain_insts += bn
+                    }
+                }
+                if chain_insts > 0 {
+                    if an0 == 0 && non_empty_cnt == 1 && single_cb >= 0 {
+                        bs := f.blocks[single_cb].inst_start
+                        bn := f.blocks[single_cb].inst_len
+                        for i in 0..bn {
+                            r := f.insts[f.block_insts[bs + i]].res
+                            if r >= 0 { f.vals[r].def_bb = a }
+                        }
+                        f.blocks[a].inst_start = bs
+                        f.blocks[a].inst_len = bn
+                        f.blocks[single_cb].inst_len = 0
+                    } else {
+                        new_s := f.block_insts.len
+                        f.block_insts.reserve(new_s + an0 + chain_insts)
+                        for i in 0..an0 {
+                            f.block_insts.push(f.block_insts[as0 + i])
+                        }
+                        for ci in 0..msc.cfg_chain.len {
+                            cb := msc.cfg_chain[ci]
+                            bs := f.blocks[cb].inst_start
+                            bn := f.blocks[cb].inst_len
+                            for i in 0..bn {
+                                iid := f.block_insts[bs + i]
+                                f.block_insts.push(iid)
+                                r := f.insts[iid].res
+                                if r >= 0 { f.vals[r].def_bb = a }
+                            }
+                            f.blocks[cb].inst_len = 0
+                        }
+                        f.blocks[a].inst_start = new_s
+                        f.blocks[a].inst_len = an0 + chain_insts
+                    }
+                }
+                tid_last := f.blocks[tail].term_id
+                f.blocks[a].term_id = tid_last
+                if tid_last >= 0 && f.terms[tid_last].dest_val >= 0 {
+                    f.vals[f.terms[tid_last].dest_val].def_bb = a
+                }
+                for ci in 0..msc.cfg_chain.len {
+                    f.blocks[msc.cfg_chain[ci]].term_id = -1
+                }
+            }
+        }
+    }
+
+    if !removed_unreach && !merged {
+        f.reachable_clean = true
+        if threaded { f.preds_dirty = true }
+        return (threaded, false)
+    }
+
+    // Step 4: single unified in-place block compaction
+    msc.unreach_bb_map.clear()
+    msc.unreach_bb_map.reserve(n)
+    mut w_bb := 0
+    mut first_dead := n
+    mut killed_any_inst := false
+    for bb in 0..n {
+        is_merged := merged && msc.cfg_dead_bb[bb]
+        if msc.unreach_reach[bb] && !is_merged {
+            msc.unreach_bb_map.push(w_bb)
+            if w_bb != bb { f.blocks[w_bb] = f.blocks[bb] }
+            w_bb += 1
+        } else {
+            if bb < first_dead { first_dead = bb }
+            if !msc.unreach_reach[bb] {
+                is0 := f.blocks[bb].inst_start
+                in0 := f.blocks[bb].inst_len
+                if in0 > 0 {
+                    killed_any_inst = true
+                    for i in 0..in0 {
+                        iid := f.block_insts[is0 + i]
+                        f.insts[iid].kind = .Nop
+                        f.insts[iid].res = -1
+                    }
+                }
+                dtid := f.blocks[bb].term_id
+                if dtid >= 0 && dtid < f.terms.len {
+                    f.terms[dtid].kind = .Trap
+                    f.terms[dtid].cond_val = -1
+                    f.terms[dtid].env_val = -1
+                    f.terms[dtid].dest_val = -1
+                    f.terms[dtid].arg_len = 0
+                    f.terms[dtid].arg2_len = 0
+                    f.terms[dtid].case_len = 0
+                }
+            }
+            msc.unreach_bb_map.push(-1)
+        }
+    }
+    while f.blocks.len > w_bb { _ := f.blocks.pop() }
+    f.collapsed_blocks += n - w_bb
+
+    nv := f.vals.len
+    for bb in first_dead..f.blocks.len {
+        ps := f.blocks[bb].params_start
+        pn := f.blocks[bb].params_len
+        for pi in 0..pn {
+            pv := f.block_params[ps + pi]
+            if pv >= 0 && pv < nv { f.vals[pv].def_bb = bb }
+        }
+        is0 := f.blocks[bb].inst_start
+        in0 := f.blocks[bb].inst_len
+        for i in 0..in0 {
+            r := f.insts[f.block_insts[is0 + i]].res
+            if r >= 0 && r < nv { f.vals[r].def_bb = bb }
+        }
+        tid := f.blocks[bb].term_id
+        if tid >= 0 && f.terms[tid].dest_val >= 0 && f.terms[tid].dest_val < nv {
+            f.vals[f.terms[tid].dest_val].def_bb = bb
+        }
+    }
+    for bb in 0..f.blocks.len {
+        tid := f.blocks[bb].term_id
+        if tid < 0 { continue }
+        ta := f.terms[tid].target_a
+        tb := f.terms[tid].target_b
+        if ta >= 0 && ta < msc.unreach_bb_map.len { f.terms[tid].target_a = msc.unreach_bb_map[ta] }
+        if tb >= 0 && tb < msc.unreach_bb_map.len { f.terms[tid].target_b = msc.unreach_bb_map[tb] }
+        if f.terms[tid].kind == .Switch {
+            cs0 := f.terms[tid].case_start
+            cl0 := f.terms[tid].case_len
+            for ci in 0..cl0 {
+                old_t := f.switch_bbs[cs0 + ci]
+                if old_t >= 0 && old_t < msc.unreach_bb_map.len {
+                    f.switch_bbs[cs0 + ci] = msc.unreach_bb_map[old_t]
+                }
+            }
+        }
+    }
+    f.preds_dirty = true
+    f.reachable_clean = true
+    (true, killed_any_inst)
 }
 
 pub fn pass_mem2reg_with_scratch_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, check_size_align: bool) -> bool {
@@ -1939,15 +2346,26 @@ pub fn pass_mem2reg_with_scratch_ex(types: &ht.SealedTypeTable, f: &mut ssa.SsaF
 
 pub fn pass_mem2reg_with_scratch_flags(types: &ht.SealedTypeTable, f: &mut ssa.SsaFunc, msc: &mut Mem2RegScratch, check_size_align: bool, fold_const_br: bool) -> bool {
     msc.promoted_addr_slot = false
+    msc.saw_intrinsic_slot = false
+    f.has_phi_blocked_slot = false
     n_slots := f.slots.len
     if f.blocks.len == 0 { return false }
     folded_br := fold_stage_a_prepass(&types, &mut f, check_size_align, fold_const_br)
     mut removed_unreach := false
-    if folded_br || !f.reachable_clean {
-        removed_unreach = remove_unreachable_blocks_scratch(&mut f, &mut msc.unreach_reach, &mut msc.unreach_q, &mut msc.unreach_bb_map)
-        if folded_br { ssa.ensure_preds(&mut f) }
+    mut cfg_collapsed := false
+    if fold_const_br {
+        f.stage_a_slots = n_slots
+        if f.blocks.len > 1 {
+            (c_ch, c_killed) := collapse_trivial_cfg_pre_mem2reg(&mut f, &mut msc)
+            cfg_collapsed = c_ch
+            removed_unreach = c_killed
+        } else {
+            f.reachable_clean = true
+        }
+        if n_slots == 0 { return folded_br || cfg_collapsed }
+    } else if n_slots == 0 {
+        return folded_br
     }
-    if n_slots == 0 { return folded_br }
 
     // Step 1: Identify strictly promotable slots (verify EVERY use of SlotAddr(slot)!)
     cap_cnt := if f.is_closure_body && f.sig_ty >= 0 && f.sig_ty < types.entries.len { types.entries[f.sig_ty].count } else { 0 }
@@ -1961,7 +2379,12 @@ pub fn pass_mem2reg_with_scratch_flags(types: &ht.SealedTypeTable, f: &mut ssa.S
         if ok { any_promo = true }
         msc.promotable.push(ok)
     }
-    if !any_promo { return false }
+    if !any_promo { return folded_br || cfg_collapsed }
+
+    if !fold_const_br && (folded_br || !f.reachable_clean) {
+        removed_unreach = remove_unreachable_blocks_scratch(&mut f, &mut msc.unreach_reach, &mut msc.unreach_q, &mut msc.unreach_bb_map)
+        if folded_br { ssa.ensure_preds(&mut f) }
+    }
 
     mut is_single_acyclic := false
     if f.blocks.len == 1 {
@@ -1975,13 +2398,14 @@ pub fn pass_mem2reg_with_scratch_flags(types: &ht.SealedTypeTable, f: &mut ssa.S
         }
         return true
     }
+    if msc.saw_intrinsic_slot { f.has_phi_blocked_slot = true }
     du_collected := !is_single_acyclic
 
     any_promo = false
     for s in 0..n_slots { if msc.promotable[s] { any_promo = true; break } }
     if !any_promo {
         reset_mem2reg_dirty(&mut msc)
-        return false
+        return folded_br || cfg_collapsed
     }
 
     // Fast path for single-block acyclic functions: skip preds/doms/DF/IDF entirely!

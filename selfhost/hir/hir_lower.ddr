@@ -32,10 +32,45 @@ struct LowerShared {
     batch_ends: []i32,
 }
 
+struct WorkerTsSnap {
+    has_ts: bool,
+    ts: hr.TypeLowerState,
+    n_entries: i32,
+    n_fields: i32,
+    n_variants: i32,
+    n_params: i32,
+    n_froms: i32,
+    n_map_insts: i32,
+    n_gen_insts: i32,
+    n_gen_inst_args: i32,
+    n_type_names: i32,
+    n_struct_words: i32,
+    n_struct_keys: i32,
+}
+
+fn empty_worker_ts_snap(platform: i32) -> WorkerTsSnap {
+    WorkerTsSnap {
+        has_ts: false,
+        ts: hr.new_type_lower_state(platform),
+        n_entries: 0,
+        n_fields: 0,
+        n_variants: 0,
+        n_params: 0,
+        n_froms: 0,
+        n_map_insts: 0,
+        n_gen_insts: 0,
+        n_gen_inst_args: 0,
+        n_type_names: 0,
+        n_struct_words: 0,
+        n_struct_keys: 0,
+    }
+}
+
 struct LowerStealIn {
     counter: sync.AtomicI64,
     first_batch: i32,
     sh_addr: i64,
+    worker_ts: WorkerTsSnap,
 }
 
 struct LowerItemOut {
@@ -81,6 +116,7 @@ struct LowerChunkOut {
     delta_args: []i32,
     delta_params: []ht.ParamEntry,
     delta_froms: []ht.FromEdge,
+    worker_ts: WorkerTsSnap,
 }
 
 struct SerialScatterItem {
@@ -97,6 +133,7 @@ struct ScatterJob {
     pend_remaps: [][]i32,
     n_tys_inits: []i32,
     n_fns_inits: []i32,
+    drop_ts: []WorkerTsSnap,
 }
 
 fn empty_lower_chunk_out() -> LowerChunkOut {
@@ -113,6 +150,7 @@ fn empty_lower_chunk_out() -> LowerChunkOut {
         delta_args: [],
         delta_params: [],
         delta_froms: [],
+        worker_ts: empty_worker_ts_snap(0),
     }
 }
 
@@ -332,21 +370,21 @@ fn copy_diag_item(d: &diag.Diagnostic) -> diag.Diagnostic {
         file: d.file,
         start: d.start,
         end: d.end,
-        message: d.message.clone(),
+        message: if d.message.len > 0 { d.message.clone() } else { "" },
         note_file: d.note_file,
         note_start: d.note_start,
         note_end: d.note_end,
-        note_message: d.note_message.clone(),
-        help: d.help.clone(),
+        note_message: if d.note_message.len > 0 { d.note_message.clone() } else { "" },
+        help: if d.help.len > 0 { d.help.clone() } else { "" },
     }
 }
 
 fn copy_hir_fn_meta(f: &hb.HirFn, new_id: i32) -> hb.HirFn {
-    mut out := hb.new_fn(new_id, f.name.clone(), f.owner_mod, f.sig_ty, f.ret_ty, f.param_count)
+    mut out := hb.new_fn(new_id, f.name, f.owner_mod, f.sig_ty, f.ret_ty, f.param_count)
     out.owner_ty = f.owner_ty
     out.owner_def = f.owner_def
-    out.method_name = f.method_name.clone()
-    out.trait_name = f.trait_name.clone()
+    if f.method_name.len > 0 { out.method_name = f.method_name.clone() }
+    if f.trait_name.len > 0 { out.trait_name = f.trait_name.clone() }
     out.is_pub = f.is_pub
     out.is_unsafe = f.is_unsafe
     out.is_extern = f.is_extern
@@ -354,9 +392,9 @@ fn copy_hir_fn_meta(f: &hb.HirFn, new_id: i32) -> hb.HirFn {
     out.is_trait_default = f.is_trait_default
     out.is_closure_body = f.is_closure_body
     out.requires_caps = f.requires_caps
-    out.extern_lib = f.extern_lib.clone()
-    out.extern_symbol = f.extern_symbol.clone()
-    out.export_name = f.export_name.clone()
+    if f.extern_lib.len > 0 { out.extern_lib = f.extern_lib.clone() }
+    if f.extern_symbol.len > 0 { out.extern_symbol = f.extern_symbol.clone() }
+    if f.export_name.len > 0 { out.export_name = f.export_name.clone() }
     out.variadic_fixed = f.variadic_fixed
     out.link_weak = f.link_weak
     out.link_delay = f.link_delay
@@ -366,7 +404,7 @@ fn copy_hir_fn_meta(f: &hb.HirFn, new_id: i32) -> hb.HirFn {
     out.is_iram = f.is_iram
     out.inline_hint = f.inline_hint
     out.is_test = f.is_test
-    out.test_group = f.test_group.clone()
+    if f.test_group.len > 0 { out.test_group = f.test_group.clone() }
     out.body_stmt = f.body_stmt
     out.span_start = f.span_start
     out.span_end = f.span_end
@@ -443,6 +481,192 @@ fn sort_lower_cands_desc(cand: &mut []i32, wts: &mut []i32) {
     wts = move sorted_wts
 }
 
+// Builds a lean worker-local copy of `base_ts` on Wave 1:
+// - Skips Pass 2/3-only maps & arrays (`inst_cache`, `inst_cache_map`, `inst_arg_tys`,
+//   `ty_to_inst`, `ty_to_map_args`, `map_types`, `extra_closure_fn`, `safe_send_sync_checks`,
+//   `deferred_where`, `deferred_where_args`) — Pass 4 cache hits resolve in O(1) via
+//   `ctor_map`/`struct_buckets` + `ty_to_def`.
+// - Skips cloning empty `""` strings in `type_names`, `fields`, and `variants`.
+fn clone_base_ts_for_worker(base: &hr.TypeLowerState) -> hr.TypeLowerState {
+    stb := &base.tb
+    mut fields: []ht.FieldEntry = []
+    fields.reserve(stb.fields.len + 64)
+    for i in 0..stb.fields.len {
+        f := &stb.fields[i]
+        fields.push(ht.FieldEntry {
+            name: if f.name.len > 0 { f.name.clone() } else { "" },
+            ty: f.ty,
+            offset: f.offset,
+            is_pub: f.is_pub,
+            origin_slot: f.origin_slot,
+        })
+    }
+    mut variants: []ht.VariantEntry = []
+    variants.reserve(stb.variants.len + 32)
+    for i in 0..stb.variants.len {
+        v := &stb.variants[i]
+        variants.push(ht.VariantEntry {
+            name: if v.name.len > 0 { v.name.clone() } else { "" },
+            tag_value: v.tag_value,
+            payload_start: v.payload_start,
+            payload_count: v.payload_count,
+        })
+    }
+    mut type_names: []string = []
+    type_names.reserve(stb.type_names.len + 64)
+    for i in 0..stb.type_names.len {
+        if stb.type_names[i].len > 0 {
+            type_names.push(stb.type_names[i].clone())
+        } else {
+            type_names.push("")
+        }
+    }
+    wtb := ht.TypeTableBuilder {
+        entries: stb.entries.clone(),
+        fields: move fields,
+        variants: move variants,
+        params: stb.params.clone(),
+        from_edges: stb.from_edges.clone(),
+        map_insts: stb.map_insts.clone(),
+        gen_insts: stb.gen_insts.clone(),
+        gen_inst_args: stb.gen_inst_args.clone(),
+        type_names: move type_names,
+        extra_dispose: stb.extra_dispose.clone(),
+        extra_repr: stb.extra_repr.clone(),
+        extra_closure_fn: Map<i32, i32>::new(),
+        extra_map_inst: stb.extra_map_inst.clone(),
+        extra_gen_inst: stb.extra_gen_inst.clone(),
+        extra_using_fields: stb.extra_using_fields.clone(),
+        ctor_map: stb.ctor_map.clone(),
+        fat_str_ty: stb.fat_str_ty,
+        struct_words: stb.struct_words.clone(),
+        struct_keys: stb.struct_keys.clone(),
+        struct_buckets: stb.struct_buckets.clone(),
+        dirty_from: stb.dirty_from,
+        platform: stb.platform,
+    }
+    hr.TypeLowerState {
+        tb: move wtb,
+        inst_cache: [],
+        inst_arg_tys: [],
+        inst_cache_map: Map<string, i32>::new(),
+        ty_to_def: base.ty_to_def.clone(),
+        ty_to_inst: [],
+        ty_to_map_args: [],
+        map_types: [],
+        safe_send_sync_checks: [],
+        defer_where_checks: false,
+        deferred_where: [],
+        deferred_where_args: [],
+        alias_depth: 0,
+        inst_depth: 0,
+    }
+}
+
+// Incrementally rolls back worker-local deltas from the previous wave and appends only
+// new base entries from `sh.base_ts` — avoids re-cloning 15,000+ base field/variant/type_name strings!
+fn sync_worker_ts(snap: &mut WorkerTsSnap, base: &hr.TypeLowerState) {
+    stb := &base.tb
+    wtb := &mut snap.ts.tb
+    w_entries_grew := wtb.entries.len != snap.n_entries
+    w_struct_grew := wtb.struct_keys.len != snap.n_struct_keys
+    w_map_grew := wtb.map_insts.len != snap.n_map_insts
+    w_gen_grew := wtb.gen_insts.len != snap.n_gen_insts
+
+    while wtb.entries.len > snap.n_entries { _ := wtb.entries.pop() }
+    for i in snap.n_entries..stb.entries.len { wtb.entries.push(stb.entries[i]) }
+
+    while wtb.fields.len > snap.n_fields { _ := wtb.fields.pop() }
+    for i in snap.n_fields..stb.fields.len {
+        f := &stb.fields[i]
+        wtb.fields.push(ht.FieldEntry {
+            name: if f.name.len > 0 { f.name.clone() } else { "" },
+            ty: f.ty, offset: f.offset, is_pub: f.is_pub, origin_slot: f.origin_slot,
+        })
+    }
+
+    while wtb.variants.len > snap.n_variants { _ := wtb.variants.pop() }
+    for i in snap.n_variants..stb.variants.len {
+        v := &stb.variants[i]
+        wtb.variants.push(ht.VariantEntry {
+            name: if v.name.len > 0 { v.name.clone() } else { "" },
+            tag_value: v.tag_value, payload_start: v.payload_start, payload_count: v.payload_count,
+        })
+    }
+
+    while wtb.params.len > snap.n_params { _ := wtb.params.pop() }
+    for i in snap.n_params..stb.params.len { wtb.params.push(stb.params[i]) }
+
+    while wtb.from_edges.len > snap.n_froms { _ := wtb.from_edges.pop() }
+    for i in snap.n_froms..stb.from_edges.len { wtb.from_edges.push(stb.from_edges[i]) }
+
+    while wtb.map_insts.len > snap.n_map_insts { _ := wtb.map_insts.pop() }
+    for i in snap.n_map_insts..stb.map_insts.len { wtb.map_insts.push(stb.map_insts[i]) }
+
+    while wtb.gen_insts.len > snap.n_gen_insts { _ := wtb.gen_insts.pop() }
+    for i in snap.n_gen_insts..stb.gen_insts.len { wtb.gen_insts.push(stb.gen_insts[i]) }
+
+    while wtb.gen_inst_args.len > snap.n_gen_inst_args { _ := wtb.gen_inst_args.pop() }
+    for i in snap.n_gen_inst_args..stb.gen_inst_args.len { wtb.gen_inst_args.push(stb.gen_inst_args[i]) }
+
+    while wtb.type_names.len > snap.n_type_names { _ := wtb.type_names.pop() }
+    for i in snap.n_type_names..stb.type_names.len {
+        if stb.type_names[i].len > 0 { wtb.type_names.push(stb.type_names[i].clone()) }
+        else { wtb.type_names.push("") }
+    }
+
+    while wtb.struct_words.len > snap.n_struct_words { _ := wtb.struct_words.pop() }
+    for i in snap.n_struct_words..stb.struct_words.len { wtb.struct_words.push(stb.struct_words[i]) }
+
+    while wtb.struct_keys.len > snap.n_struct_keys { _ := wtb.struct_keys.pop() }
+    for i in snap.n_struct_keys..stb.struct_keys.len { wtb.struct_keys.push(stb.struct_keys[i]) }
+
+    if w_entries_grew || stb.entries.len != snap.n_entries {
+        wtb.ctor_map = stb.ctor_map.clone()
+    }
+    if w_struct_grew || stb.struct_keys.len != snap.n_struct_keys {
+        wtb.struct_buckets = stb.struct_buckets.clone()
+    }
+    if w_map_grew || stb.map_insts.len != snap.n_map_insts {
+        wtb.extra_map_inst = stb.extra_map_inst.clone()
+    }
+    if w_gen_grew || stb.gen_insts.len != snap.n_gen_insts {
+        wtb.extra_gen_inst = stb.extra_gen_inst.clone()
+        wtb.extra_using_fields = stb.extra_using_fields.clone()
+        wtb.extra_dispose = stb.extra_dispose.clone()
+        wtb.extra_repr = stb.extra_repr.clone()
+    }
+    wtb.extra_closure_fn.clear()
+    wtb.fat_str_ty = stb.fat_str_ty
+    wtb.dirty_from = stb.dirty_from
+
+    snap.ts.inst_cache.clear()
+    snap.ts.inst_arg_tys.clear()
+    snap.ts.inst_cache_map.clear()
+    snap.ts.ty_to_def = base.ty_to_def.clone()
+    snap.ts.ty_to_inst.clear()
+    snap.ts.ty_to_map_args.clear()
+    snap.ts.map_types.clear()
+    snap.ts.safe_send_sync_checks.clear()
+    snap.ts.defer_where_checks = false
+    snap.ts.deferred_where.clear()
+    snap.ts.deferred_where_args.clear()
+    snap.ts.alias_depth = 0
+    snap.ts.inst_depth = 0
+
+    snap.n_entries = stb.entries.len
+    snap.n_fields = stb.fields.len
+    snap.n_variants = stb.variants.len
+    snap.n_params = stb.params.len
+    snap.n_froms = stb.from_edges.len
+    snap.n_map_insts = stb.map_insts.len
+    snap.n_gen_insts = stb.gen_insts.len
+    snap.n_gen_inst_args = stb.gen_inst_args.len
+    snap.n_type_names = stb.type_names.len
+    snap.n_struct_words = stb.struct_words.len
+    snap.n_struct_keys = stb.struct_keys.len
+}
+
 @thread_safe
 fn lower_steal_worker_addr(move win: LowerStealIn) -> LowerChunkOut {
     sh_anchor := 0
@@ -454,7 +678,26 @@ fn lower_steal_worker_addr(move win: LowerStealIn) -> LowerChunkOut {
 }
 
 fn lower_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerChunkOut {
-    mut wctx := bu.new_worker_ctx(sh.base_ts.clone(), sh.n_fns_init, 0)
+    mut wsnap := move win.worker_ts
+    if wsnap.has_ts {
+        sync_worker_ts(&mut wsnap, &sh.base_ts)
+    } else {
+        stb := &sh.base_ts.tb
+        wsnap.ts = clone_base_ts_for_worker(&sh.base_ts)
+        wsnap.has_ts = true
+        wsnap.n_entries = stb.entries.len
+        wsnap.n_fields = stb.fields.len
+        wsnap.n_variants = stb.variants.len
+        wsnap.n_params = stb.params.len
+        wsnap.n_froms = stb.from_edges.len
+        wsnap.n_map_insts = stb.map_insts.len
+        wsnap.n_gen_insts = stb.gen_insts.len
+        wsnap.n_gen_inst_args = stb.gen_inst_args.len
+        wsnap.n_type_names = stb.type_names.len
+        wsnap.n_struct_words = stb.struct_words.len
+        wsnap.n_struct_keys = stb.struct_keys.len
+    }
+    mut wctx := bu.new_worker_ctx(move wsnap.ts, sh.n_fns_init, 0)
     empty_prefix: []i32 = []
     mut items: []LowerItemOut = []
     mut enq_events: []i32 = []
@@ -802,6 +1045,22 @@ fn lower_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerChunkOut
     mut dparams: []ht.ParamEntry = []
     mut dfroms: []ht.FromEdge = []
     he.extract_delta_types(&wctx.ts.tb, sh.n_tys_init, &mut dtys, &mut dargs, &mut dparams, &mut dfroms)
+    stb_out := &sh.base_ts.tb
+    out_snap := WorkerTsSnap {
+        has_ts: true,
+        ts: move wctx.ts,
+        n_entries: stb_out.entries.len,
+        n_fields: stb_out.fields.len,
+        n_variants: stb_out.variants.len,
+        n_params: stb_out.params.len,
+        n_froms: stb_out.from_edges.len,
+        n_map_insts: stb_out.map_insts.len,
+        n_gen_insts: stb_out.gen_insts.len,
+        n_gen_inst_args: stb_out.gen_inst_args.len,
+        n_type_names: stb_out.type_names.len,
+        n_struct_words: stb_out.struct_words.len,
+        n_struct_keys: stb_out.struct_keys.len,
+    }
     LowerChunkOut {
         items: move items,
         pending: move wctx.pending,
@@ -815,6 +1074,7 @@ fn lower_steal_worker(move win: LowerStealIn, sh: &LowerShared) -> LowerChunkOut
         delta_args: move dargs,
         delta_params: move dparams,
         delta_froms: move dfroms,
+        worker_ts: move out_snap,
     }
 }
 
@@ -853,7 +1113,7 @@ fn try_find_existing_delta_ty(
         if k_t >= 0 && v_t >= 0 { found = tb.ctor_map.get_or(pack_dt_ctor_key(11, k_t, v_t), -1) }
     } else if dt.tag == 4 {
         k_t := try_find_existing_delta_ty(&tb, n_tys_init, &out, &mut remap, dt.inner_a)
-        if k_t >= 0 { found = tb.ctor_map.get_or(pack_dt_ctor_key(12, k_t, 0), -1) }
+        if k_t >= 0 { found = tb.ctor_map.get_or(pack_dt_ctor_key(12, k_t, k_t), -1) }
     } else if dt.tag == 5 {
         if dt.gen_def >= 0 {
             mut args: []i32 = []
@@ -2149,44 +2409,101 @@ fn no_alloc_bad_intrinsic_help(intr: i32, name: &str) -> string {
     ""
 }
 
-fn no_alloc_blame_chain(prog: &hb.HirProgram, start_fid: i32, alloc_via: &[]i32, alloc_why: &[]string) -> (string, i32) {
+fn no_alloc_blame_chain(prog: &hb.HirProgram, start_fid: i32, vis_slot: &[]i32, alloc_via: &[]i32, alloc_why: &[]string) -> (string, i32) {
     mut cur := start_fid
     mut chain := ""
     mut steps := 0
-    while cur >= 0 && cur < alloc_via.len && alloc_via[cur] >= 0 && steps < 8 {
-        nxt := alloc_via[cur]
+    while cur >= 0 && cur < vis_slot.len && steps < 8 {
+        cs := vis_slot[cur]
+        if cs < 0 || cs >= alloc_via.len || alloc_via[cs] < 0 { break }
+        nxt := alloc_via[cs]
         if nxt == cur { break }
         if chain.len > 0 { chain += " -> " }
         chain += "'" + prog.fns[nxt].name + "'"
         cur = nxt
         steps += 1
     }
-    why := if cur >= 0 && cur < alloc_why.len && alloc_why[cur].len > 0 { alloc_why[cur].clone() } else { "heap allocation" }
+    cs_end := if cur >= 0 && cur < vis_slot.len { vis_slot[cur] } else { -1 }
+    why := if cs_end >= 0 && cs_end < alloc_why.len && alloc_why[cs_end].len > 0 { alloc_why[cs_end].clone() } else { "heap allocation" }
     if chain.len > 0 {
         return ("allocates via " + chain + ": " + why, cur)
     }
     (why, cur)
 }
 
+fn no_alloc_sift_down(order: &mut []i32, start: i32, end: i32, fids: &[]i32) {
+    mut root := start
+    while root * 2 + 1 < end {
+        mut child := root * 2 + 1
+        if child + 1 < end && fids[order[child]] < fids[order[child + 1]] {
+            child += 1
+        }
+        if fids[order[root]] < fids[order[child]] {
+            tmp := order[root]
+            order[root] = order[child]
+            order[child] = tmp
+            root = child
+        } else {
+            return
+        }
+    }
+}
+
 fn verify_no_alloc(prog: &mut hb.HirProgram) {
     n_fns := prog.fns.len
     n_tys := prog.types.entries.len
 
-    // 1. Local non-allocation analysis + call/dispose edge collection
+    // 0. Demand-driven root discovery: only walk call graphs reachable from
+    // explicit @no_alloc (or @export) non-extern functions with bodies.
+    mut bfs_roots: []i32 = []
+    mut explicit_roots: []i32 = []
+    for fi in 0..n_fns {
+        is_na := prog.fns[fi].is_no_alloc
+        is_ext := prog.fns[fi].is_extern
+        has_body := prog.fns[fi].body_stmt >= 0
+        if is_na && (is_ext || !has_body) {
+            prog.fns[fi].inferred_no_alloc = true
+        }
+        if is_na && !is_ext && has_body {
+            explicit_roots.push(fi)
+            bfs_roots.push(fi)
+        } else if !is_ext && has_body && prog.fns[fi].export_name.len > 0 {
+            bfs_roots.push(fi)
+        }
+    }
+    if bfs_roots.len == 0 { return }
+
+    // 1. Demand-driven BFS: local non-allocation analysis + call/dispose edge collection
+    mut vis_slot: []i32 = []
+    vis_slot.reserve(n_fns)
+    for _ in 0..n_fns { vis_slot.push(-1) }
+    mut vis_fids: []i32 = []
+    vis_fids.reserve(bfs_roots.len * 4)
+    for ri in 0..bfs_roots.len {
+        rf := bfs_roots[ri]
+        if vis_slot[rf] < 0 {
+            vis_slot[rf] = vis_fids.len
+            vis_fids.push(rf)
+        }
+    }
+
     mut no_alloc: []bool = []
     mut alloc_via: []i32 = []
     mut alloc_why: []string = []
     mut edge_starts: []i32 = []
     mut edge_lens: []i32 = []
     mut edges: []i32 = []
-    no_alloc.reserve(n_fns)
-    alloc_via.reserve(n_fns)
-    alloc_why.reserve(n_fns)
-    edge_starts.reserve(n_fns)
-    edge_lens.reserve(n_fns)
-    edges.reserve(n_fns * 4)
+    no_alloc.reserve(bfs_roots.len * 4)
+    alloc_via.reserve(bfs_roots.len * 4)
+    alloc_why.reserve(bfs_roots.len * 4)
+    edge_starts.reserve(bfs_roots.len * 4)
+    edge_lens.reserve(bfs_roots.len * 4)
+    edges.reserve(bfs_roots.len * 8)
 
-    for fi in 0..n_fns {
+    mut qi := 0
+    while qi < vis_fids.len {
+        fi := vis_fids[qi]
+        qi += 1
         estart := edges.len
         edge_starts.push(estart)
         if prog.fns[fi].is_extern {
@@ -2223,13 +2540,17 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
             }
         }
 
-        if local_ok {
+        if local_ok || is_explicit {
             for li in 0..prog.fns[fi].local_len {
                 lty := hb.fn_local(&prog, fi, li).ty
                 if lty >= 0 && lty < n_tys && ht.has_flag(&prog.types, lty, ht.TF_SELF_DISPOSE) {
                     dfid := ht.dispose_fn(&prog.types, lty)
                     if dfid >= 0 && dfid < n_fns {
                         edges.push(dfid)
+                        if vis_slot[dfid] < 0 {
+                            vis_slot[dfid] = vis_fids.len
+                            vis_fids.push(dfid)
+                        }
                     }
                 }
             }
@@ -2245,14 +2566,19 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
                 earg_len := ex.arg_len
 
                 if ek == .Binary && ety == ht.TY_STRING && (ec == hb.BINOP_ADD || ex.text == "+") {
-                    local_ok = false; why = "string concatenation with '+'"; break
+                    if local_ok { local_ok = false; why = "string concatenation with '+'" }
+                    if !is_explicit { break }
+                    continue
                 }
                 if ek == .ArrayLit && earg_len > 0 && ety >= 0 && ety < n_tys && prog.types.entries[ety].kind == .Array {
-                    local_ok = false; why = "non-empty '[]T' array literal"; break
+                    if local_ok { local_ok = false; why = "non-empty '[]T' array literal" }
+                    if !is_explicit { break }
+                    continue
                 }
                 if ek == .Closure && ety >= 0 && ety < n_tys {
                     if !ht.has_flag(&prog.types, ety, ht.TF_CLOSURE_BORROWED) && prog.types.entries[ety].count > 0 {
-                        local_ok = false; why = "escaping capturing closure"; break
+                        if local_ok { local_ok = false; why = "escaping capturing closure" }
+                        if !is_explicit { break }
                     }
                     continue
                 }
@@ -2262,13 +2588,17 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
                         if ea >= 0 && ea < prog.fns[fi].expr_len {
                             sty := hb.fn_expr(&prog, fi, ea).ty
                             if sty >= 0 && sty < n_tys && prog.types.entries[sty].kind == .FnPtr {
-                                local_ok = false; why = "closure environment allocation"; break
+                                if local_ok { local_ok = false; why = "closure environment allocation" }
+                                if !is_explicit { break }
+                                continue
                             }
                         }
                     } else if dk == .Array && ea >= 0 && ea < prog.fns[fi].expr_len {
                         sty := hb.fn_expr(&prog, fi, ea).ty
                         if sty >= 0 && sty < n_tys && prog.types.entries[sty].kind == .RegionSlice {
-                            local_ok = false; why = "region slice conversion to array"; break
+                            if local_ok { local_ok = false; why = "region slice conversion to array" }
+                            if !is_explicit { break }
+                            continue
                         }
                     }
                 }
@@ -2281,16 +2611,22 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
                         }
                     }
                     if no_alloc_intrinsic_allocates(&prog.types, ea, ety, arg0_ty) {
-                        ename := if ex.text.len > 0 { ex.text.clone() } else { no_alloc_intrinsic_name(ea) }
-                        local_ok = false; why = "'" + ename + "' allocates on the heap"; break
+                        if local_ok {
+                            ename := if ex.text.len > 0 { ex.text.clone() } else { no_alloc_intrinsic_name(ea) }
+                            local_ok = false; why = "'" + ename + "' allocates on the heap"
+                        }
+                        if !is_explicit { break }
                     }
                     continue
                 }
                 if ek == .MethodCall && ea < 0 && ec == 1 {
                     if ea == hb.INTRINSIC_ARR_PUSH || ea == hb.INTRINSIC_ARR_RESERVE || ea == hb.INTRINSIC_ARR_TRY_RESERVE ||
                         (ea == -1 && (ex.text == "push" || ex.text == "reserve" || ex.text == "try_reserve")) {
-                        mname := if ex.text.len > 0 { ex.text.clone() } else { no_alloc_intrinsic_name(ea) }
-                        local_ok = false; why = "'." + mname + "()' allocates on the heap"; break
+                        if local_ok {
+                            mname := if ex.text.len > 0 { ex.text.clone() } else { no_alloc_intrinsic_name(ea) }
+                            local_ok = false; why = "'." + mname + "()' allocates on the heap"
+                        }
+                        if !is_explicit { break }
                     }
                     continue
                 }
@@ -2298,12 +2634,17 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
                     is_raw_fn := eb >= 0 && eb < n_tys &&
                         (prog.types.entries[eb].kind == .FnPtr || prog.types.entries[eb].kind == .ExternFn)
                     if !(is_explicit && ex.in_unsafe && is_raw_fn) {
-                        local_ok = false; why = "indirect or dynamic call"; break
+                        if local_ok { local_ok = false; why = "indirect or dynamic call" }
+                        if !is_explicit { break }
                     }
                     continue
                 }
                 if ((ek == .Call && (ec == 0 || ec == 2)) || ek == .MethodCall) && ea >= 0 && ea < n_fns {
                     edges.push(ea)
+                    if vis_slot[ea] < 0 {
+                        vis_slot[ea] = vis_fids.len
+                        vis_fids.push(ea)
+                    }
                 }
             }
         }
@@ -2314,19 +2655,42 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
         edge_lens.push(edges.len - estart)
     }
 
-    // 2. Interprocedural greatest-fixed-point propagation across call/dispose edges
+    // 2. Interprocedural greatest-fixed-point propagation across reachable call/dispose edges
+    //    (sorted in ascending fn_id order so blame chains match full-program order identically).
+    nv := vis_fids.len
+    mut order: []i32 = []
+    order.reserve(nv)
+    for i in 0..nv { order.push(i) }
+    if nv > 1 {
+        mut st_h := nv / 2 - 1
+        while st_h >= 0 {
+            no_alloc_sift_down(&mut order, st_h, nv, &vis_fids)
+            st_h -= 1
+        }
+        mut ed_h := nv - 1
+        while ed_h > 0 {
+            tmp := order[0]
+            order[0] = order[ed_h]
+            order[ed_h] = tmp
+            no_alloc_sift_down(&mut order, 0, ed_h, &vis_fids)
+            ed_h -= 1
+        }
+    }
+
     mut changed := true
     while changed {
         changed = false
-        for fi in 0..n_fns {
-            if !no_alloc[fi] { continue }
-            es := edge_starts[fi]
-            el := edge_lens[fi]
+        for oi in 0..nv {
+            vs := order[oi]
+            if !no_alloc[vs] { continue }
+            es := edge_starts[vs]
+            el := edge_lens[vs]
             for k in 0..el {
                 tgt := edges[es + k]
-                if tgt >= 0 && tgt < n_fns && !no_alloc[tgt] {
-                    no_alloc[fi] = false
-                    alloc_via[fi] = tgt
+                ts := if tgt >= 0 && tgt < n_fns { vis_slot[tgt] } else { -1 }
+                if ts >= 0 && !no_alloc[ts] {
+                    no_alloc[vs] = false
+                    alloc_via[vs] = tgt
                     changed = true
                     break
                 }
@@ -2334,13 +2698,13 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
         }
     }
 
-    for fi in 0..n_fns {
-        prog.fns[fi].inferred_no_alloc = no_alloc[fi]
+    for vs in 0..nv {
+        prog.fns[vis_fids[vs]].inferred_no_alloc = no_alloc[vs]
     }
 
     // 3. Enforce explicit @no_alloc contracts and emit precise E5005 diagnostics
-    for fi in 0..n_fns {
-        if !prog.fns[fi].is_no_alloc || prog.fns[fi].is_extern { continue }
+    for ri in 0..explicit_roots.len {
+        fi := explicit_roots[ri]
         mod_id := prog.fns[fi].owner_mod
         fn_name := prog.fns[fi].name.clone()
 
@@ -2370,9 +2734,10 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
             }
             if lty >= 0 && lty < n_tys && ht.has_flag(&prog.types, lty, ht.TF_SELF_DISPOSE) {
                 dfid := ht.dispose_fn(&prog.types, lty)
-                if dfid >= 0 && dfid < n_fns && !no_alloc[dfid] {
+                dslot := if dfid >= 0 && dfid < n_fns { vis_slot[dfid] } else { -1 }
+                if dslot >= 0 && !no_alloc[dslot] {
                     dname := prog.fns[dfid].name.clone()
-                    (blame, root_fid) := no_alloc_blame_chain(&prog, dfid, &alloc_via, &alloc_why)
+                    (blame, root_fid) := no_alloc_blame_chain(&prog, dfid, &vis_slot, &alloc_via, &alloc_why)
                     help := if root_fid >= 0 && root_fid < n_fns && prog.fns[root_fid].is_extern {
                         "mark extern fn '" + prog.fns[root_fid].name + "' with '@no_alloc' if it does not allocate"
                     } else {
@@ -2505,9 +2870,10 @@ fn verify_no_alloc(prog: &mut hb.HirProgram) {
                 continue
             }
             if ((ek == .Call && (ec == 0 || ec == 2)) || ek == .MethodCall) && ea >= 0 && ea < n_fns {
-                if !no_alloc[ea] {
+                eslot := vis_slot[ea]
+                if eslot >= 0 && !no_alloc[eslot] {
                     cname := prog.fns[ea].name.clone()
-                    (blame, root_fid) := no_alloc_blame_chain(&prog, ea, &alloc_via, &alloc_why)
+                    (blame, root_fid) := no_alloc_blame_chain(&prog, ea, &vis_slot, &alloc_via, &alloc_why)
                     help := if root_fid >= 0 && root_fid < n_fns && prog.fns[root_fid].is_extern {
                         "mark extern fn '" + prog.fns[root_fid].name + "' with '@no_alloc' if it does not allocate"
                     } else if root_fid >= 0 && root_fid < n_fns {
@@ -3198,6 +3564,7 @@ fn launch_lower_wave(
     is_gen_tpl: &mut []bool,
     is_miss_link: &mut []bool,
     use_scatter: bool,
+    worker_ts_pool: &mut []WorkerTsSnap,
     pre_outs: &mut []LowerChunkOut,
     pre_remaps: &mut [][]i32,
     pre_pend_remaps: &mut [][]i32,
@@ -3259,12 +3626,22 @@ fn launch_lower_wave(
     }
     if n_workers > batch_starts.len { n_workers = batch_starts.len }
 
+    // Ensure base TypeTableBuilder layouts are clean once before spawning workers,
+    // so workers never redundantly recompute layouts on base types and sync_worker_ts stays exact!
+    if main_wctx.ts.tb.dirty_from < main_wctx.ts.tb.entries.len {
+        ht.compute_layouts(&mut main_wctx.ts.tb)
+    }
+    plat := world.platform
+    while worker_ts_pool.len < n_workers {
+        worker_ts_pool.push(empty_worker_ts_snap(plat))
+    }
+
     while is_gen_tpl.len < prog_fns_len { is_gen_tpl.push(false) }
     while is_miss_link.len < prog_fns_len { is_miss_link.push(false) }
     n_tys_w := main_wctx.ts.tb.entries.len
     n_fns_w := prog_fns_len
     moved_ws := replace(&mut ws_mut, modules.empty_workspace())
-    moved_ts := replace(&mut main_wctx.ts, hr.new_type_lower_state(world.platform))
+    moved_ts := replace(&mut main_wctx.ts, hr.new_type_lower_state(plat))
     moved_gt := replace(&mut is_gen_tpl, [])
     moved_ml := replace(&mut is_miss_link, [])
     mut sh := LowerShared {
@@ -3288,18 +3665,22 @@ fn launch_lower_wave(
     task scope lower_workers(n_workers - 1) {
         mut tasks: []Task<LowerChunkOut> = []
         tasks.reserve(n_workers - 1)
-        for _ in 1..n_workers {
+        for wi_w in 1..n_workers {
+            wts_in := replace(&mut worker_ts_pool[wi_w], empty_worker_ts_snap(plat))
             win := LowerStealIn {
                 counter: counter.clone_handle(),
                 first_batch: -1,
                 sh_addr: sh_addr,
+                worker_ts: move wts_in,
             }
             tasks.push(lower_workers.spawn(lower_steal_worker_addr, move win))
         }
+        wts0 := replace(&mut worker_ts_pool[0], empty_worker_ts_snap(plat))
         main_in := LowerStealIn {
             counter: move counter,
             first_batch: 0,
             sh_addr: sh_addr,
+            worker_ts: move wts0,
         }
         wave_outs.push(lower_steal_worker(move main_in, &sh))
         for _ in 1..n_workers {
@@ -3320,7 +3701,8 @@ fn launch_lower_wave(
     ci_base := pre_outs.len
     for wi_c in 0..wave_outs.len {
         ci := ci_base + wi_c
-        out_c := replace(&mut wave_outs[wi_c], empty_lower_chunk_out())
+        mut out_c := replace(&mut wave_outs[wi_c], empty_lower_chunk_out())
+        worker_ts_pool[wi_c] = replace(&mut out_c.worker_ts, empty_worker_ts_snap(plat))
         for pos in 0..out_c.items.len {
             fdi := out_c.items[pos].fdi
             pre_chunk[fdi] = ci
@@ -3411,6 +3793,7 @@ fn lower_bodies_parallel(
         is_miss_link.push(ml)
     }
 
+    mut worker_ts_pool: []WorkerTsSnap = []
     mut pre_outs: []LowerChunkOut = []
     mut pre_remaps: [][]i32 = []
     mut pre_pend_remaps: [][]i32 = []
@@ -3424,7 +3807,7 @@ fn lower_bodies_parallel(
 
     if jobs > 1 && !target_is("windows") && work.len >= 32 {
         world = launch_lower_wave(&mut ws_mut, move world, &mut main_wctx, prog.fns.len, &work, 0, jobs,
-            has_any_miss_link, &mut is_gen_tpl, &mut is_miss_link, want_scatter,
+            has_any_miss_link, &mut is_gen_tpl, &mut is_miss_link, want_scatter, &mut worker_ts_pool,
             &mut pre_outs, &mut pre_remaps, &mut pre_pend_remaps, &mut chunk_n_tys_init, &mut chunk_n_fns_init,
             &mut chunk_dests, &mut pre_chunk, &mut pre_pos)
         if pre_outs.len > 0 && !want_scatter {
@@ -3514,7 +3897,7 @@ fn lower_bodies_parallel(
         if pre_outs.len > 0 && jobs > 1 && !target_is("windows") &&
             fdi < pre_chunk.len && pre_chunk[fdi] < 0 && work.len - wi >= 32 {
             world = launch_lower_wave(&mut ws_mut, move world, &mut main_wctx, prog.fns.len, &work, wi, jobs,
-                has_any_miss_link, &mut is_gen_tpl, &mut is_miss_link, use_scatter,
+                has_any_miss_link, &mut is_gen_tpl, &mut is_miss_link, use_scatter, &mut worker_ts_pool,
                 &mut pre_outs, &mut pre_remaps, &mut pre_pend_remaps, &mut chunk_n_tys_init, &mut chunk_n_fns_init,
                 &mut chunk_dests, &mut pre_chunk, &mut pre_pos)
         }
@@ -3835,6 +4218,7 @@ fn lower_bodies_parallel(
             jobs_arr.push(ScatterJob {
                 chunks: [], dests_list: [], bases: bases,
                 ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+                drop_ts: [],
             })
         }
         for ci in 0..n_sc {
@@ -3846,6 +4230,11 @@ fn lower_bodies_parallel(
             jobs_arr[w].n_tys_inits.push(chunk_n_tys_init[ci])
             jobs_arr[w].n_fns_inits.push(chunk_n_fns_init[ci])
         }
+        for wti in 0..worker_ts_pool.len {
+            w := wti % n_sw
+            jobs_arr[w].drop_ts.push(replace(&mut worker_ts_pool[wti], empty_worker_ts_snap(0)))
+        }
+        worker_ts_pool.clear()
         if n_sw > 1 {
             task scope scatter_workers(n_sw - 1) {
                 mut stasks: []Task<i32> = []
@@ -3854,12 +4243,14 @@ fn lower_bodies_parallel(
                     sj := replace(&mut jobs_arr[w], ScatterJob {
                         chunks: [], dests_list: [], bases: bases,
                         ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+                        drop_ts: [],
                     })
                     stasks.push(scatter_workers.spawn(scatter_chunk_worker, move sj))
                 }
                 sj0 := replace(&mut jobs_arr[0], ScatterJob {
                     chunks: [], dests_list: [], bases: bases,
                     ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+                    drop_ts: [],
                 })
                 _ := scatter_chunk_worker(move sj0)
                 for sbi in 0..serial_bufs.len {
@@ -3874,6 +4265,7 @@ fn lower_bodies_parallel(
             sj0 := replace(&mut jobs_arr[0], ScatterJob {
                 chunks: [], dests_list: [], bases: bases,
                 ty_remaps: [], pend_remaps: [], n_tys_inits: [], n_fns_inits: [],
+                drop_ts: [],
             })
             _ := scatter_chunk_worker(move sj0)
             for sbi in 0..serial_bufs.len {

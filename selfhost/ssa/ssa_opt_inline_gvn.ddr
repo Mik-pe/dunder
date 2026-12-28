@@ -29,12 +29,50 @@ fn remap_val(vmap: &[]i32, v: i32) -> i32 {
     vmap[v]
 }
 
+fn val_traces_to_promotable_slot(caller: &ssa.SsaFunc, is_promotable_ty: &[]bool, v: i32) -> bool {
+    if caller.slots.len == 0 { return false }
+    mut cur := v
+    for _ in 0..8 {
+        if cur < 0 || cur >= caller.vals.len { return false }
+        di := caller.vals[cur].def_inst
+        if di < 0 || di >= caller.insts.len { return false }
+        ins := &caller.insts[di]
+        ik := ins.kind
+        if ik == .SlotAddr {
+            si := ins.aux
+            if si >= 0 && si < caller.slots.len && !caller.slots[si].dead && !caller.slots[si].is_sret {
+                sty := caller.slots[si].ty
+                return sty >= 0 && sty < is_promotable_ty.len && is_promotable_ty[sty]
+            }
+            return false
+        }
+        if ik == .Copy || ik == .Cast {
+            cur = ins.op_a
+            continue
+        }
+        return false
+    }
+    false
+}
+
 fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32,
-    caller_remap: &mut []i32, any_remapped: &mut bool) -> bool {
+    is_promotable_ty: &[]bool, caller_remap: &mut []i32, any_remapped: &mut bool,
+    need_mem2reg: &mut bool) -> bool {
     tid := caller.blocks[call_bb].term_id
     if tid < 0 || caller.terms[tid].kind != .Call { return false }
     ctm := caller.terms[tid]
     if ctm.arg_len != callee.param_vals.len { return false }
+    mut arg_has_promo_slot := caller.has_phi_blocked_slot
+    if !arg_has_promo_slot && !need_mem2reg && caller.slots.len > caller.stage_a_slots {
+        s0 := if caller.stage_a_slots >= 0 { caller.stage_a_slots } else { 0 }
+        for si in s0..caller.slots.len {
+            sl := &caller.slots[si]
+            if !sl.dead && !sl.is_sret && sl.ty >= 0 && sl.ty < is_promotable_ty.len && is_promotable_ty[sl.ty] {
+                arg_has_promo_slot = true
+                break
+            }
+        }
+    }
     for pi in 0..callee.param_vals.len {
         mut av := caller.val_args[ctm.arg_start + pi]
         if av >= 0 && av < caller_remap.len && caller_remap[av] >= 0 {
@@ -43,10 +81,14 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
         pv := callee.param_vals[pi]
         if av < 0 || av >= caller.vals.len || pv < 0 || pv >= callee.vals.len { return false }
         if caller.vals[av].ty != callee.vals[pv].ty { return false }
+        if !arg_has_promo_slot && !need_mem2reg && val_traces_to_promotable_slot(&caller, &is_promotable_ty, av) {
+            arg_has_promo_slot = true
+        }
     }
     if ctm.dest_val >= 0 && callee.ret_ty != ht.TY_UNIT {
         if caller.vals[ctm.dest_val].ty != callee.ret_ty { return false }
     }
+    if arg_has_promo_slot { need_mem2reg = true }
 
     // 1. Clone non-dead StackSlots from callee into caller
     mut slot_map: []i32 = []
@@ -55,6 +97,9 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
         if sl.dead {
             slot_map.push(-1)
         } else {
+            if !need_mem2reg && sl.ty >= 0 && sl.ty < is_promotable_ty.len && is_promotable_ty[sl.ty] {
+                need_mem2reg = true
+            }
             ns := ssa.add_slot(&mut caller, sl.ty, sl.size, sl.align, sl.addr_taken, false, false, ssa.slot_name(&callee, s))
             slot_map.push(ns)
         }
@@ -238,6 +283,7 @@ fn inline_call_site(caller: &mut ssa.SsaFunc, callee: &ssa.SsaFunc, call_bb: i32
 
     // 6. Rewrite call_bb terminator to Goto(entry of cloned callee) & batch dest_val -> merge_val
     _ := ssa.set_goto(&mut caller, call_bb, bb_map[0], &empty_args, ctm.span_start, ctm.span_end)
+    caller.collapsed_blocks += callee.collapsed_blocks
     caller.reachable_clean = false
     if callee.has_simd { caller.has_simd = true }
     if has_ret_val && merge_val >= 0 && ctm.dest_val >= 0 && ctm.dest_val != merge_val {
@@ -253,6 +299,7 @@ pub struct InlineReadOnly {
     fn_id_to_idx: []i32,
     metrics: []FnMetrics,
     is_copy_drop_ty: []bool,
+    is_promotable_ty: []bool,
     is_callee: []bool,
     sorted_idx: []i32,
     batch_starts: []i32,
@@ -293,15 +340,16 @@ struct InlineMetricsOut {
 fn measure_inline_func_metrics(f: &ssa.SsaFunc, fn_id_to_idx: &[]i32, nf: i32,
     m: &mut FnMetrics, called_cidxs: &mut []i32) {
     nb := f.blocks.len
-    m.block_count = nb
+    eff_nb := nb + f.collapsed_blocks
+    m.block_count = eff_nb
     hint := f.inline_hint
     max_measure_bb := if hint == hb.INLINE_ALWAYS { 256 }
     else if hint == hb.INLINE_HINT { 160 }
     else { 48 }
-    need_measure := !f.is_extern && !f.is_closure_body && hint != hb.INLINE_NEVER && nb > 0 && nb <= max_measure_bb
+    need_measure := !f.is_extern && !f.is_closure_body && hint != hb.INLINE_NEVER && nb > 0 && eff_nb <= max_measure_bb
     mut ic := 0
     mut cc := 0
-    mut cfg_bc := 0
+    mut cfg_bc := f.collapsed_blocks
     mut has_sc := false
     mut self_rec := false
     mut has_cd := false
@@ -425,30 +473,31 @@ fn has_fixed_arr_ref_param(types: &ht.SealedTypeTable, f: &ssa.SsaFunc) -> bool 
 
 fn is_potential_inline_callee(types: &ht.SealedTypeTable, f: &ssa.SsaFunc, m: &FnMetrics) -> bool {
     hint := f.inline_hint
+    eff_nb := f.blocks.len + f.collapsed_blocks
     if hint == hb.INLINE_NEVER || f.is_extern || f.is_closure_body ||
         f.blocks.len == 0 || m.self_recursive || m.has_scope {
         return false
     }
     if hint == hb.INLINE_ALWAYS {
-        return m.inst_count <= 280 && m.cfg_block_count <= 48 && m.live_inst_count <= 320 && f.blocks.len <= 256
+        return m.inst_count <= 280 && m.cfg_block_count <= 48 && m.live_inst_count <= 320 && eff_nb <= 256
     }
     if hint == hb.INLINE_HINT {
-        return m.inst_count <= 160 && m.cfg_block_count <= 28 && m.live_inst_count <= 192 && f.blocks.len <= 160
+        return m.inst_count <= 160 && m.cfg_block_count <= 28 && m.live_inst_count <= 192 && eff_nb <= 160
     }
-    is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && m.live_inst_count <= 24 && f.blocks.len <= 12
-    is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && m.live_inst_count <= 44 && f.blocks.len <= 24
+    is_tiny := m.inst_count <= 14 && m.cfg_block_count <= 2 && m.live_inst_count <= 24 && eff_nb <= 12
+    is_small := m.inst_count <= 28 && m.cfg_block_count <= 6 && m.live_inst_count <= 44 && eff_nb <= 24
     is_med := (m.call_count == 0 || m.caller_count == 1) &&
-        m.inst_count <= 64 && m.cfg_block_count <= 14 && m.live_inst_count <= 80 && f.blocks.len <= 40
+        m.inst_count <= 64 && m.cfg_block_count <= 14 && m.live_inst_count <= 80 && eff_nb <= 40
     is_straight_helper := m.cfg_block_count <= 12 && m.call_count <= 8 &&
-        m.inst_count <= 140 && m.live_inst_count <= 160 && f.blocks.len <= 96 &&
+        m.inst_count <= 140 && m.live_inst_count <= 160 && eff_nb <= 96 &&
         has_fixed_arr_ref_param(&types, &f)
     is_tiny || is_small || is_med || is_straight_helper
 }
 
 @thread_safe
 pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_addr: i64, nf: i32,
-    fn_id_to_idx: &[]i32, metrics: &[]FnMetrics, is_copy_drop_ty: &[]bool, is_callee: &[]bool,
-    verify_each: bool) -> (bool, bool, i32) {
+    fn_id_to_idx: &[]i32, metrics: &[]FnMetrics, is_copy_drop_ty: &[]bool, is_promotable_ty: &[]bool,
+    is_callee: &[]bool, verify_each: bool) -> (bool, bool, i32) {
     was_preds_dirty := caller.preds_dirty
     mut caller_ic := 0
     for bb in 0..caller.blocks.len { caller_ic += caller.blocks[bb].inst_len }
@@ -461,8 +510,9 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
     mut any_remapped := false
     mut drop_folded := false
     mut did_inline := false
+    mut need_mem2reg := false
 
-    while scan_bb < caller.blocks.len && inlines_here < 512 && caller_ic < 32000 && caller.blocks.len < 4096 {
+    while scan_bb < caller.blocks.len && inlines_here < 512 && caller_ic < 32000 && (caller.blocks.len + caller.collapsed_blocks) < 4096 {
         tid := caller.blocks[scan_bb].term_id
         if tid >= 0 && caller.terms[tid].kind == .Call {
             cfid := caller.terms[tid].callee
@@ -477,8 +527,8 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
                             m := metrics[cidx]
                             hint := callee.inline_hint
                             live_ic := m.live_inst_count
-                            live_bc := callee.blocks.len
-                            caller_bc := caller.blocks.len
+                            live_bc := callee.blocks.len + callee.collapsed_blocks
+                            caller_bc := caller.blocks.len + caller.collapsed_blocks
                             cur_depth := if scan_bb < block_depth.len { block_depth[scan_bb] } else { 0 }
 
                             mut trans_ok := true
@@ -493,7 +543,7 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
 
                             base_ok := trans_ok && hint != hb.INLINE_NEVER &&
                                 !callee.is_extern && !callee.is_closure_body &&
-                                live_bc > 0 && !m.self_recursive && !m.has_scope
+                                callee.blocks.len > 0 && !m.self_recursive && !m.has_scope
 
                             mut eligible := false
                             if base_ok {
@@ -528,7 +578,7 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
                                         al0 := caller.terms[tid].arg_len
                                         if as0 >= 0 && as0 + al0 <= caller.val_args.len {
                                             for ai in 0..al0 {
-                                                mut av := caller.val_args[as0 + ai]
+                                                av := caller.val_args[as0 + ai]
                                                 mut c_cur := av
                                                 for _ in 0..3 {
                                                     if c_cur < 0 || c_cur >= caller.vals.len { break }
@@ -572,7 +622,7 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
                                 }
                                 prev_nbb := caller.blocks.len
                                 prev_ni := caller.insts.len
-                                if inline_call_site(&mut caller, &callee, scan_bb, &mut caller_remap, &mut any_remapped) {
+                                if inline_call_site(&mut caller, &callee, scan_bb, &is_promotable_ty, &mut caller_remap, &mut any_remapped, &mut need_mem2reg) {
                                     caller_ic += caller.insts.len - prev_ni
                                     new_nbb := caller.blocks.len
                                     for nb_i in prev_nbb..new_nbb {
@@ -620,6 +670,12 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
                 }
             }
             if fold_drop {
+                if !need_mem2reg && caller.terms[tid].arg_len >= 1 {
+                    dv := caller.val_args[caller.terms[tid].arg_start]
+                    if val_traces_to_promotable_slot(&caller, &is_promotable_ty, dv) {
+                        need_mem2reg = true
+                    }
+                }
                 next_bb := caller.terms[tid].target_a
                 empty_args: []i32 = []
                 _ := ssa.set_goto(&mut caller, scan_bb, next_bb, &empty_args,
@@ -638,7 +694,7 @@ pub fn inline_into_caller_addr(caller: &mut ssa.SsaFunc, caller_idx: i32, funcs_
     } else if drop_folded && !was_preds_dirty {
         caller.preds_dirty = false
     }
-    (did_inline || drop_folded, did_inline, caller_ic)
+    (did_inline || drop_folded, need_mem2reg, caller_ic)
 }
 
 @thread_safe
@@ -649,9 +705,9 @@ pub fn inline_one_in_place(funcs_addr: i64, idx: i32, nf: i32, ro: &InlineReadOn
     opt_f := unsafe { hb.i64_bits_to_ptr(funcs_addr).cast_mut<ssa.SsaFunc>().add(usize(idx)).as_mut(&mut anchor) }
     match opt_f {
         .Some(caller) => {
-            (ch, inl, _) := inline_into_caller_addr(&mut caller, idx, funcs_addr, nf,
-                &ro.fn_id_to_idx, &ro.metrics, &ro.is_copy_drop_ty, &ro.is_callee, verify_each)
-            (ch, inl)
+            (ch, need_m2r, _) := inline_into_caller_addr(&mut caller, idx, funcs_addr, nf,
+                &ro.fn_id_to_idx, &ro.metrics, &ro.is_copy_drop_ty, &ro.is_promotable_ty, &ro.is_callee, verify_each)
+            (ch, need_m2r)
         }
         .None => (false, false),
     }
@@ -675,9 +731,9 @@ fn inline_steal_worker(move sh: InlineStealIn) -> InlineStealOut {
                 be := ro.batch_ends[b]
                 for p in bs..be {
                     idx := ro.sorted_idx[p]
-                    (ch, inl) := inline_one_in_place(sh.funcs_addr, idx, sh.nf, &ro, sh.verify_each)
+                    (ch, need_m2r) := inline_one_in_place(sh.funcs_addr, idx, sh.nf, &ro, sh.verify_each)
                     if ch { any_changed = true }
-                    if inl { inlined_idxs.push(idx) }
+                    if need_m2r { inlined_idxs.push(idx) }
                 }
             }
         }
@@ -697,17 +753,20 @@ pub fn prepare_inline_phase1(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgr
     for _ in 0..nf { fn_inlined.push(false) }
     if nf == 0 {
         return (InlineReadOnly {
-            fn_id_to_idx: [], metrics: [], is_copy_drop_ty: [], is_callee: [],
+            fn_id_to_idx: [], metrics: [], is_copy_drop_ty: [], is_promotable_ty: [], is_callee: [],
             sorted_idx: [], batch_starts: [], batch_ends: [],
         }, false)
     }
 
     mut is_copy_drop_ty: []bool = []
+    mut is_promotable_ty: []bool = []
     is_copy_drop_ty.reserve(types.entries.len)
+    is_promotable_ty.reserve(types.entries.len)
     for ty in 0..types.entries.len {
         k := types.entries[ty].kind
         is_copy_drop_ty.push((ht.is_copy(&types, ty) && k != .FnPtr && k != .ClosureEnv) ||
             ht.is_borrowed_callable_ref(&types, ty))
+        is_promotable_ty.push(m2r.is_promotable_ty_pub(&types, ty))
     }
 
     mut metrics: []FnMetrics = []
@@ -788,10 +847,10 @@ pub fn prepare_inline_phase1(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgr
     for i in 0..nf {
         if !is_callee[i] || !metrics[i].has_call_or_drop { continue }
         mut caller := replace(&mut prog.funcs[i], ssa.empty_func())
-        (ch, inl, final_ic) := inline_into_caller_addr(&mut caller, i, funcs_addr, nf,
-            &prog.fn_id_to_idx, &metrics, &is_copy_drop_ty, &is_callee, verify_each)
+        (ch, need_m2r, final_ic) := inline_into_caller_addr(&mut caller, i, funcs_addr, nf,
+            &prog.fn_id_to_idx, &metrics, &is_copy_drop_ty, &is_promotable_ty, &is_callee, verify_each)
         if ch { changed = true }
-        if inl { fn_inlined[i] = true }
+        if need_m2r { fn_inlined[i] = true }
         metrics[i].live_inst_count = final_ic
         prog.funcs[i] = move caller
     }
@@ -800,6 +859,7 @@ pub fn prepare_inline_phase1(types: &ht.SealedTypeTable, prog: &mut ssa.SsaProgr
         fn_id_to_idx: replace(&mut prog.fn_id_to_idx, []),
         metrics: move metrics,
         is_copy_drop_ty: move is_copy_drop_ty,
+        is_promotable_ty: move is_promotable_ty,
         is_callee: move is_callee,
         sorted_idx: [],
         batch_starts: [],
@@ -819,10 +879,10 @@ pub fn pass_inline_tracked_jobs(types: &ht.SealedTypeTable, prog: &mut ssa.SsaPr
         for i in 0..nf {
             if ro.is_callee[i] || !ro.metrics[i].has_call_or_drop { continue }
             mut caller := replace(&mut prog.funcs[i], ssa.empty_func())
-            (ch, inl, _) := inline_into_caller_addr(&mut caller, i, funcs_addr, nf,
-                &prog.fn_id_to_idx, &ro.metrics, &ro.is_copy_drop_ty, &ro.is_callee, verify_each)
+            (ch, need_m2r, _) := inline_into_caller_addr(&mut caller, i, funcs_addr, nf,
+                &prog.fn_id_to_idx, &ro.metrics, &ro.is_copy_drop_ty, &ro.is_promotable_ty, &ro.is_callee, verify_each)
             if ch { changed = true }
-            if inl { fn_inlined[i] = true }
+            if need_m2r { fn_inlined[i] = true }
             prog.funcs[i] = move caller
         }
         return changed
@@ -848,10 +908,10 @@ pub fn pass_inline_tracked_jobs(types: &ht.SealedTypeTable, prog: &mut ssa.SsaPr
         prog.fn_id_to_idx = replace(&mut ro.fn_id_to_idx, [])
         idx := par_cands[0]
         mut caller := replace(&mut prog.funcs[idx], ssa.empty_func())
-        (ch, inl, _) := inline_into_caller_addr(&mut caller, idx, funcs_addr, nf,
-            &prog.fn_id_to_idx, &ro.metrics, &ro.is_copy_drop_ty, &ro.is_callee, verify_each)
+        (ch, need_m2r, _) := inline_into_caller_addr(&mut caller, idx, funcs_addr, nf,
+            &prog.fn_id_to_idx, &ro.metrics, &ro.is_copy_drop_ty, &ro.is_promotable_ty, &ro.is_callee, verify_each)
         if ch { changed = true }
-        if inl { fn_inlined[idx] = true }
+        if need_m2r { fn_inlined[idx] = true }
         prog.funcs[idx] = move caller
         return changed
     }

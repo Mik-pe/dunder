@@ -1,6 +1,8 @@
 // Facade runner for the Phase 1 MIR2 verification pipeline (`mir_check.ddr`).
 // Runs: mir_build -> mir_verify -> mir_init -> mir_borrowck -> mir_escape -> mir_drop_elab -> mir_verify.
 
+capability unsafe
+
 import std.sync as sync
 import ..frontend.diagnostics as diag
 import ..hir.hir_types as ht
@@ -19,9 +21,7 @@ pub struct CheckResult {
     diagnostics: []diag.Diagnostic,
 }
 
-struct CheckStealIn {
-    counter: sync.AtomicI64,
-    first_batch: i32,
+struct CheckStealRo {
     sorted_orig_idx: []i32,
     sorted_fn_ids: []i32,
     batch_starts: []i32,
@@ -30,9 +30,15 @@ struct CheckStealIn {
     keep_bodies: bool,
 }
 
+struct CheckStealIn {
+    counter: sync.AtomicI64,
+    first_batch: i32,
+    hir_addr: i64,
+    ro_addr: i64,
+}
+
 struct CheckStealOut {
     ok: bool,
-    exposing_fn_ids: []i32,
     orig_indices: []i32,
     bodies: []mb.MirBody,
     diag_orig_idx: []i32,
@@ -296,71 +302,94 @@ pub fn is_frozen_std_fn(prog: &hb.HirProgram, fn_id: i32) -> bool {
     p == "<core_prelude>" || p == "<sys>" || str_has_prefix_mc(p, "<stdlib/")
 }
 
-fn check_steal_worker(move win: CheckStealIn, prog: &hb.HirProgram) -> CheckStealOut {
+fn empty_check_steal_out() -> CheckStealOut {
+    CheckStealOut {
+        ok: true,
+        orig_indices: [],
+        bodies: [],
+        diag_orig_idx: [],
+        diagnostics: [],
+        escape_prescan: mir_escape.new_escape_prescan(),
+    }
+}
+
+@thread_safe
+fn check_steal_worker_addr(move win: CheckStealIn) -> CheckStealOut {
+    h_anchor := 0
+    ro_anchor := 0
+    opt_hir := unsafe { hb.i64_bits_to_ptr(win.hir_addr).cast_const<hb.HirProgram>().as_ref(&h_anchor) }
+    opt_ro := unsafe { hb.i64_bits_to_ptr(win.ro_addr).cast_const<CheckStealRo>().as_ref(&ro_anchor) }
+    match opt_hir {
+        .Some(prog) => match opt_ro {
+            .Some(ro) => check_steal_worker(move win, prog, ro),
+            .None => empty_check_steal_out(),
+        },
+        .None => empty_check_steal_out(),
+    }
+}
+
+fn check_steal_worker(move win: CheckStealIn, prog: &hb.HirProgram, ro: &CheckStealRo) -> CheckStealOut {
     mut orig_indices: []i32 = []
     mut bodies: []mb.MirBody = []
     mut diag_orig_idx: []i32 = []
     mut diags: []diag.Diagnostic = []
-    mut exposing_fn_ids: []i32 = []
     mut ok := true
+    mut mir_b := mir_build.new_builder()
     mut v_scratch := mir_verify.new_verify_scratch()
     mut i_scratch := mir_init.new_init_scratch()
     mut init := mir_init.empty_init_state()
     mut b_scratch := mir_borrowck.new_borrowck_scratch()
     mut esc_prescan := mir_escape.new_escape_prescan()
     max_fn := prog.fns.len
-    n_batches := win.batch_starts.len
+    n_batches := ro.batch_starts.len
     mut next_pinned := win.first_batch
     while true {
         mut b := next_pinned
         if b >= 0 { next_pinned = -1 } else { b = i32(win.counter.fetch_add(1)) }
         if b >= n_batches { break }
-        bs := win.batch_starts[b]
-        be := win.batch_ends[b]
+        bs := ro.batch_starts[b]
+        be := ro.batch_ends[b]
         for p in bs..be {
-            orig_idx := win.sorted_orig_idx[p]
-            fn_id := win.sorted_fn_ids[p]
+            orig_idx := ro.sorted_orig_idx[p]
+            fn_id := ro.sorted_fn_ids[p]
             d_start := diags.len
             d_build0 := diags.len
-            mut body := mir_build.build_body(&prog, fn_id, &mut diags)
+            mir_build.build_body_into(&prog, fn_id, &mut mir_b, &mut diags)
             for bi_d in d_build0..diags.len {
                 if diags[bi_d].severity == .Error { ok = false; break }
             }
             frozen_std := is_frozen_std_fn(&prog, fn_id)
             mut v1 := true
             if !frozen_std {
-                v1 = mir_verify.verify_body_with_scratch(&prog.types, &body, &mut diags, &mut v_scratch)
+                v1 = mir_verify.verify_body_with_scratch(&prog.types, &mir_b.body, &mut diags, &mut v_scratch)
                 if !v1 { ok = false }
             }
-            mir_init.check_init_into(&prog.types, &body, &mut diags, &mut i_scratch, &mut init)
+            mir_init.check_init_into(&prog.types, &mir_b.body, &mut diags, &mut i_scratch, &mut init)
             if !init.ok { ok = false }
             mut bc_ok := true
             if !frozen_std && v1 {
-                bc_ok = mir_borrowck.check_borrows_with_scratch(&prog.types, &body, &init, &mut diags, &mut b_scratch)
+                bc_ok = mir_borrowck.check_borrows_with_scratch(&prog.types, &mir_b.body, &init, &mut diags, &mut b_scratch)
                 if !bc_ok { ok = false }
             }
             attach_mono_notes(&prog, fn_id, &mut diags, d_start)
             if !frozen_std && v1 && init.ok && bc_ok {
-                check_unused_mut_warnings(&prog, fn_id, &body, &init, &mut diags)
+                check_unused_mut_warnings(&prog, fn_id, &mir_b.body, &init, &mut diags)
             }
-            if !win.check_only {
-                mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
+            if !ro.check_only {
+                mir_drop_elab.elaborate_drops(&prog.types, &mut mir_b.body, &init)
             }
             for _ in d_start..diags.len {
                 diag_orig_idx.push(orig_idx)
             }
-            if win.keep_bodies {
-                _ := mir_escape.prescan_body(&prog.types, &body, orig_idx, max_fn, true, &mut esc_prescan)
+            _ := mir_escape.prescan_body(&prog.types, &mir_b.body, orig_idx, max_fn, true, &mut esc_prescan)
+            if ro.keep_bodies {
                 orig_indices.push(orig_idx)
-                bodies.push(move body)
-            } else if win.check_only && mir_escape.prescan_body(&prog.types, &body, orig_idx, max_fn, false, &mut esc_prescan) {
-                exposing_fn_ids.push(fn_id)
+                bodies.push(replace(&mut mir_b.body, mb.new_body(-1, -1, "", "", -1, ht.TY_UNIT, 0, false)))
             }
         }
     }
     CheckStealOut {
         ok: ok,
-        exposing_fn_ids: move exposing_fn_ids,
         orig_indices: move orig_indices,
         bodies: move bodies,
         diag_orig_idx: move diag_orig_idx,
@@ -610,7 +639,7 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
     keep_bodies := !check_only
 
     if jobs <= 1 || target_is("windows") || concrete_ids.len <= 1 || (concrete_ids.len < 16 && total_weight < 2048) {
-        mut exposing_fn_ids: []i32 = []
+        mut mir_b := mir_build.new_builder()
         mut v_scratch := mir_verify.new_verify_scratch()
         mut i_scratch := mir_init.new_init_scratch()
         mut init := mir_init.empty_init_state()
@@ -622,42 +651,40 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
             fn_id := concrete_ids[idx]
             d_start := diags.len
             d_build0 := diags.len
-            mut body := mir_build.build_body(&prog, fn_id, &mut diags)
+            mir_build.build_body_into(&prog, fn_id, &mut mir_b, &mut diags)
             for bi_d in d_build0..diags.len {
                 if diags[bi_d].severity == .Error { ok = false; break }
             }
             frozen_std := is_frozen_std_fn(&prog, fn_id)
             mut v1 := true
             if !frozen_std {
-                v1 = mir_verify.verify_body_with_scratch(&prog.types, &body, &mut diags, &mut v_scratch)
+                v1 = mir_verify.verify_body_with_scratch(&prog.types, &mir_b.body, &mut diags, &mut v_scratch)
                 if !v1 { ok = false }
             }
-            mir_init.check_init_into(&prog.types, &body, &mut diags, &mut i_scratch, &mut init)
+            mir_init.check_init_into(&prog.types, &mir_b.body, &mut diags, &mut i_scratch, &mut init)
             if !init.ok { ok = false }
             mut bc_ok := true
             if !frozen_std && v1 {
-                bc_ok = mir_borrowck.check_borrows_with_scratch(&prog.types, &body, &init, &mut diags, &mut b_scratch)
+                bc_ok = mir_borrowck.check_borrows_with_scratch(&prog.types, &mir_b.body, &init, &mut diags, &mut b_scratch)
                 if !bc_ok { ok = false }
             }
             attach_mono_notes(&prog, fn_id, &mut diags, d_start)
             if !frozen_std && v1 && init.ok && bc_ok {
-                check_unused_mut_warnings(&prog, fn_id, &body, &init, &mut diags)
+                check_unused_mut_warnings(&prog, fn_id, &mir_b.body, &init, &mut diags)
             }
             if !check_only {
-                mir_drop_elab.elaborate_drops(&prog.types, &mut body, &init)
+                mir_drop_elab.elaborate_drops(&prog.types, &mut mir_b.body, &init)
             }
+            _ := mir_escape.prescan_body(&prog.types, &mir_b.body, idx, max_fn, true, &mut esc_prescan)
             if keep_bodies {
-                _ := mir_escape.prescan_body(&prog.types, &body, idx, max_fn, true, &mut esc_prescan)
-                bodies.push(move body)
-            } else if check_only && mir_escape.prescan_body(&prog.types, &body, idx, max_fn, false, &mut esc_prescan) {
-                exposing_fn_ids.push(fn_id)
+                bodies.push(replace(&mut mir_b.body, mb.new_body(-1, -1, "", "", -1, ht.TY_UNIT, 0, false)))
             }
         }
+        prescans: []mir_escape.EscapePrescan = [move esc_prescan]
         if keep_bodies {
-            prescans: []mir_escape.EscapePrescan = [move esc_prescan]
             if !mir_escape.check_program_escapes_prescanned(&prog, &bodies, &prescans, &mut diags) { ok = false }
-        } else if check_only && exposing_fn_ids.len > 0 {
-            if !run_escape_check_only(&prog, &concrete_ids, &exposing_fn_ids, &mut diags) { ok = false }
+        } else if check_only {
+            if !mir_escape.check_program_escapes_prescanned_lazy(&prog, &concrete_ids, &prescans, 1, &mut diags) { ok = false }
         }
         return CheckResult { ok: ok, bodies: move bodies, diagnostics: move diags }
     } else {
@@ -700,37 +727,42 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
             bp = bend
         }
 
+        ro := CheckStealRo {
+            sorted_orig_idx: move order,
+            sorted_fn_ids: move sorted_fn_ids,
+            batch_starts: move batch_starts,
+            batch_ends: move batch_ends,
+            check_only: check_only,
+            keep_bodies: keep_bodies,
+        }
+        hir_addr := unsafe { hb.usize_to_i64_bits(addr_of(&prog).addr()) }
+        ro_addr := unsafe { hb.usize_to_i64_bits(addr_of(&ro).addr()) }
+
         // Pin batch 0 (heaviest function) to the main thread (guaranteed P-core on heterogeneous CPUs)
         // while workers immediately steal batches 1..n_batches!
+        // ZERO `shared` clause -> zero-copy read-only `&HirProgram` & `&CheckStealRo`!
         counter := sync.AtomicI64::new(1)
         mut outs: []CheckStealOut = []
         outs.reserve(n_workers)
-        task scope mir_workers(n_workers - 1, shared prog) {
+        task scope mir_workers(n_workers - 1) {
             mut tasks: []Task<CheckStealOut> = []
+            tasks.reserve(n_workers - 1)
             for _ in 1..n_workers {
                 win := CheckStealIn {
                     counter: counter.clone_handle(),
                     first_batch: -1,
-                    sorted_orig_idx: order.clone(),
-                    sorted_fn_ids: sorted_fn_ids.clone(),
-                    batch_starts: batch_starts.clone(),
-                    batch_ends: batch_ends.clone(),
-                    check_only: check_only,
-                    keep_bodies: keep_bodies,
+                    hir_addr: hir_addr,
+                    ro_addr: ro_addr,
                 }
-                tasks.push(mir_workers.spawn(check_steal_worker, move win))
+                tasks.push(mir_workers.spawn(check_steal_worker_addr, move win))
             }
             main_in := CheckStealIn {
                 counter: move counter,
                 first_batch: 0,
-                sorted_orig_idx: move order,
-                sorted_fn_ids: move sorted_fn_ids,
-                batch_starts: move batch_starts,
-                batch_ends: move batch_ends,
-                check_only: check_only,
-                keep_bodies: keep_bodies,
+                hir_addr: hir_addr,
+                ro_addr: ro_addr,
             }
-            outs.push(check_steal_worker(move main_in, &prog))
+            outs.push(check_steal_worker(move main_in, &prog, &ro))
             for _ in 1..n_workers {
                 outs.push(tasks.remove(0).join())
             }
@@ -738,12 +770,8 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
 
         // Reassemble bodies and diagnostics in EXACT deterministic 0..n_conc fn_id order!
         mut total_worker_diags := 0
-        mut exposing_fn_ids: []i32 = []
         for wi in 0..outs.len {
             if !outs[wi].ok { ok = false }
-            for efi in 0..outs[wi].exposing_fn_ids.len {
-                exposing_fn_ids.push(outs[wi].exposing_fn_ids[efi])
-            }
             total_worker_diags += outs[wi].diagnostics.len
         }
         if total_worker_diags > 0 {
@@ -780,6 +808,11 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
                 diags.push(copy_diag_item(&outs[dw[s]].diagnostics[dp[s]]))
             }
         }
+        mut prescans: []mir_escape.EscapePrescan = []
+        prescans.reserve(outs.len)
+        for wi in 0..outs.len {
+            prescans.push(replace(&mut outs[wi].escape_prescan, mir_escape.new_escape_prescan()))
+        }
         if keep_bodies {
             // Move bodies out via pop() + in-place O(n_conc) cycle-sort via swap():
             // zero dummy MirBody allocations and zero dummy drops!
@@ -800,16 +833,11 @@ fn check_program_mode(prog: &hb.HirProgram, jobs: i32, check_only: bool, reach_o
                     cur_oi[j] = j
                 }
             }
-            mut prescans: []mir_escape.EscapePrescan = []
-            prescans.reserve(outs.len)
-            for wi in 0..outs.len {
-                prescans.push(replace(&mut outs[wi].escape_prescan, mir_escape.new_escape_prescan()))
-            }
             if !mir_escape.check_program_escapes_prescanned(&prog, &bodies, &prescans, &mut diags) {
                 ok = false
             }
-        } else if check_only && exposing_fn_ids.len > 0 {
-            if !run_escape_check_only(&prog, &concrete_ids, &exposing_fn_ids, &mut diags) {
+        } else if check_only {
+            if !mir_escape.check_program_escapes_prescanned_lazy(&prog, &concrete_ids, &prescans, jobs, &mut diags) {
                 ok = false
             }
         }
