@@ -76,7 +76,7 @@ members = ["crates/*"]          # multi-package workspace: shared dunder.lock & 
   - `dunder upgrade [--check] [--version tag] [--force]`
   - `dunder lsp [--stdio]`
   - `dunder shim zsh`
-  - `dunder fuzz <list|run|repro|shrink>` (external `dunder-fuzz` extension; build with `--fuzz-cov` for 64 KiB SSA edge-coverage-guided fuzzing across `lexer`/`parser`/`fmt`/`frontend`/`ssa`/`stdlib`/`diff`/`diff-wasm` with ddmin shrinking)
+  - `dunder fuzz <list|run|repro|shrink>` (external `dunder-fuzz` extension; build with `--fuzz-cov` for 64 KiB SSA edge-coverage-guided fuzzing across `lexer`/`parser`/`fmt`/`frontend`/`ssa`/`borrowck`/`leak`/`concurrency`/`diff-x86`/`stdlib`/`diff`/`diff-wasm` with ddmin shrinking)
 - **Packages & registries**:
   - `dunder add <pkg>[@<req>] [--registry <name>] [--as <alias>] [--cap <cap>]... [--native-lib <lib>]... [--offline] [--locked]`
   - `dunder pack [-o <path>]`

@@ -46,9 +46,9 @@ pub opaque struct Counter { value: i32 } // exported type; construction & field 
 - **Fixed arrays `[T; N]`**: inline stack/aggregate storage (max 1,048,575 bytes); `Copy` if `T: Copy`; repeat literal `[val; N]`.
 - **Dynamic arrays `[]T`**: heap-owned, move-only, POD elements stored unboxed/contiguously. Empty `[]` requires a type annotation (`mut xs: []i32 = []`).
 - **Owned heap pointer `Box<T>`**: pointer-sized, move-only heap allocation (`Box::new(move v)`, `b.as_ref()`, `b.as_mut()`, `Box::into_inner(move b)`, `Box::into_raw(move b) -> *mut T`, `unsafe Box::from_raw(p)`). Breaks recursive type cycles (`struct Node { next: Option<Box<Node>> }`), auto-derefs for fields/indexing/methods, runs inner `dispose`, and handles ZSTs and over-aligned types (`align > 16`).
-- **Borrowed slices `&[]T`**: 2-word `Copy` `(ptr, len)` view created with `&arr` or `&arr[a..b]`. Bare `arr[a..b]` without `&` is rejected (use `(&arr[a..b]).clone()` for an owned copy).
+- **Borrowed slices `&[]T` & `&mut [T]`**: 2-word `(ptr, len)` views created with `&arr` / `&arr[a..b]` (`&[]T`, `Copy`) or `&mut arr` / `&mut arr[a..b]` (`&mut [T]`, exclusive non-`Copy`, auto-reborrowing on calls). `&mut []T`, `&mut [T; N]`, and `&mut` POD `region` slices coerce to `&mut [T]`; `&mut [T]` coerces to `&[]T`. Both expose `.len`, `.cap()`, `.clone()`, `.iter()`, `.as_ptr()` (`&mut [T]` adds `.swap(i, j)`, `.as_mut_ptr()`, and bounds-checked `.split_at_mut(mid) -> (&mut [T], &mut [T])`, trapping `103` on OOB; resizing methods like `.push()` are rejected `E2003`). Bare `arr[a..b]` without `&`/`&mut` is rejected.
 - **Flat struct composition (`using`)**: mark an inline struct field with contextual `using` (`struct Button { using base: WidgetHeader, label: string }`) to promote fields & methods and coerce `&Button -> &WidgetHeader` / `&mut Button -> &mut WidgetHeader` with zero vtables and `@repr(C)` compatibility (direct fields shadow; ambiguous diamond `using` is `E3001`; `using` remains valid as a variable/parameter name).
-- **Enum discriminant**: `e.discriminant() -> i32` returns the integer tag of any unit, payload (without moving), `@repr(<int>)`, `Option`, or `Result` enum (auto-derefs `&Enum`/`Box<Enum>`).
+- **Enum discriminant & compile-time type queries**: `e.discriminant() -> i32` returns the integer tag of any unit, payload (without moving), `@repr(<int>)`, `Option`, or `Result` enum (auto-derefs `&Enum`/`Box<Enum>`). `size_of(T)`, `align_of(T)`, `offset_of(T, field)`, and `needs_drop(T) -> bool` fold at compile time (valid in `const`, `@no_alloc`, and generics).
 - **Ranges**: `a..b` (half-open), `a..=b` (inclusive) over `i32` (and integer range patterns in `match`).
 - **Numeric rules**:
   - No implicit conversions: write `i64(x)`, `f64(n)`, `u8(v)`. Untyped numeric literals unify bidirectionally across `if`/`match` branches (e.g. `if x > 10.0 { 10.0 } else { x }` for `x: f32`). Narrowing checks range and traps (`101`); float-to-int traps (`107`) on NaN/Inf/out-of-range.
@@ -114,12 +114,22 @@ impl Describe for Item {            // omit `pub` inside `impl Trait for Type`
 @derive(Encode, Decode)             // requires `import std.json` (also Decode(deny_duplicate_fields))
 struct User { name: string, age: i32 }
 
-// Generics & where bounds (monomorphized; no `dyn Trait` / vtables)
+// Generics, const generics & where bounds (monomorphized; no `dyn Trait` / vtables)
 struct Wrapper<T> where T: Storable { value: T }
 impl Wrapper<T> where T: Display {
     pub fn show(&self) -> string { self.value.str() }
 }
 fn label<T: Ordered + Display>(x: T) -> string { f"{x.describe()}:{x}" }
+
+@repr(align(64))
+struct CacheLine<T> { value: T }                    // generic @repr(align(N)) (power-of-two N; E3099 otherwise)
+struct FixedVec<T, const N: usize> { data: [T; N], len: usize }
+impl<T, const N: usize> FixedVec<T, N> {            // shorthand `impl FixedVec<T, N>` also supported
+    pub fn cap(&self) -> usize { N }
+}
+struct Grid<T, const R: usize, const C: usize> { cells: [T; R * C] }
+fn sum_arr<const N: usize>(a: &[i32; N]) -> i32 { ... } // N inferred from &[i32; 4] or passed as sum_arr<4>(&a)
+fn choose<const FLAG: bool>(a: i32, b: i32) -> i32 { if FLAG { a } else { b } } // brace exprs: FixedVec<i32, {2 + 3}>
 
 // Function values & closures (parameter/return types inferred from call contexts & combinators)
 raw_fn: fn(i32) -> i32 = double                          // non-capturing fn(...) is Copy

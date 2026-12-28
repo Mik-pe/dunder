@@ -2,6 +2,21 @@
 
 ## Dunder 2.8
 
+### Unreleased
+
+- **Data-oriented language & compiler upgrades (`selfhost/{frontend,hir,mir2,ssa}/*`, `tests/suites/test_dod_compiler.ddr`)**:
+  - Added first-class mutable sub-slices `&mut [T]` (`&mut arr[lo..hi]`, coercions from `&mut []T`/`&mut [T; N]`/POD `region` slices and down to `&[]T`, auto-reborrowing, pure-SSA bounds-checked `.split_at_mut(mid) -> (&mut [T], &mut [T])`, and `unsafe` `slice_view` / `slice_view_mut`), full `const` generics (`const N: usize`, `const FLAG: bool`, `[T; N]`, `[T; R * C]`, brace expressions, inferred & explicit args), compile-time `needs_drop(T) -> bool`, generic `@repr(align(N))` propagation, and `region` `&[]Pod` / `&mut [Pod]` views for `!needs_drop(T)` structs.
+  - Upgraded `task scope (shared ...)` to borrow `@resource` / `@resource(dispose)` `Sync` handles and explicit `shared &place` zero-copy with full MIR2 borrowck locking until `TaskScopeJoin` (preserving legacy snapshot semantics for plain non-resource by-value `shared`), eliminated hidden `INTRINSIC_CLONE` on read-only `for s in strings`, expanded `W1009` to `RwLock`/`Barrier`/`WaitGroup`, and fixed three soundness bugs: aggregate `Fn` closure `.clone()` retaining closure envs, `for` loops never destructively moving out of borrowed slices returned by calls, and `unsafe` `@resource(dispose)` destructuring suppressing `dispose()`.
+- **Runtime RC, `ThreadArena`, over-alignment & `std.thread` data parallelism (`selfhost/backend/*`, `stdlib/thread.ddr`, `tests/suites/test_dod_runtime.ddr`)**:
+  - Added sound single-owner `rc == 1` non-atomic drop fast paths on `string` and `ClosureEnv` (x86-64 TSO load, ARM64 `ldar`), atomic ARM64 `ClosureEnv` RC, and zero-retain moves for owned `Option<string>` / `Result<string, E>` `unwrap*`.
+  - Fixed x86-64 `ThreadArena.next_arena` offset, added global cross-thread freelist reclamation and `extern "C" fn` / `std.thread` arena recycling (`__dunder_rt_arena_release`), wired `TaskScopeJoin` to free `SHARED_CLONE` snapshots (`ScopeHdr` 96 B), added dynamic stack-slot and `[]T` over-alignment (`> 16 B`), and added 64-bit `sys.atomic_*_i64` lowering in `wasm_isel.ddr` and `xtensa_isel.ddr`.
+  - Added `std.thread.{scope_slice, scope_mut_slice, SliceScope, MutSliceScope, par_for, par_for_shared, par_for_slice, par_for_slice_mut}`.
+- **Unified `std.sync` & DoD standard library expansion (`stdlib/{sync,alloc,sparse,intern,deque,path,fs,simd}.ddr`, `selfhost/driver/modules.ddr`, `tests/suites/test_dod_{sync,stdlib}.ddr`)**:
+  - Unified `Arc<T>` and `Published<T>` (`from_arc`, `publish_arc`, `load -> Arc<T>`, 16-stripe 64B-padded readers), added writer-preferring `RwLock<T>` (futex / Windows `SRWLOCK`), reusable `Barrier`, `WaitGroup`, `MemOrder`, `sync.fence`, zero-heap inline `Atomic{U32,I64,U64,Bool}Cell`, and `@repr(align(64)) CachePadded<T>`.
+  - Added `std.intern` (`StringInterner`, `Sym`) and `std.deque` (`Deque<T>`, `RingBuf<T>`), upgraded `std.alloc` (`Sendable + Sync` `FrozenArena<A>` with `try_freeze`/`thaw`, `StrSpan`/`.str()`, `ArenaRef<T>`/`ArenaSlice<T>`, `Bump::mark()/rewind()`, `@no_alloc FixedBufAllocator`, `SecondaryMap<T, U>`, `Pool::ids/values_mut/retain`, `Capped<A>` `Sendable + Sync`, Windows `System` `VirtualAlloc`), upgraded `std.sparse` (2-level 4096-entry paged `SparseSet<T>`, `with_pair_mut`/`retain`, `BitSet::ones`/`prev_set`/set ops), added zero-alloc `std.path.*_view` helpers, `fs.Mmap::{window, as_bytes}`, and `std.simd` `from_slice`/`copy_to_slice` across all 7 vector types.
+- **Expanded 12-target fuzzing suite & test registration (`tools/fuzz/*`, `tools/verify.ddr`, `tests/suites/test_fuzz.ddr`, `docs/fuzzing.md`)**:
+  - Added the multi-threaded `concurrency` fuzz target (`gen_concurrency.ddr`), expanded `eval_stdlib` with differential state-machine oracles for all new DoD containers, extended `borrowck`/`leak`/`ssa`/`diff-x86`/`gen` generators, and registered `test_dod_{compiler,sync,stdlib,runtime}` in `tools/verify.ddr`.
+
 ### 2.8.4
 
 - **Token-efficient, LLM-actionable compiler diagnostics (`selfhost/frontend/`, `selfhost/hir/`, `selfhost/mir2/`, `selfhost/driver/`, `selfhost/backend/`, `docs/diagnostics.md`)**:

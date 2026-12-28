@@ -274,6 +274,16 @@ requirements are checked when one of their methods is used. For conditional
 trait implementations, the implementation is enabled only for type arguments
 that satisfy the requirements.
 
+Generic declarations also support compile-time **`const` parameters** (integer
+types such as `const N: usize` and `const FLAG: bool`) on structs, enums,
+functions, and `impl` blocks (`impl<T, const N: usize> FixedVec<T, N>` or
+shorthand `impl FixedVec<T, N>`). Const parameters may size fixed arrays
+(`[T; N]`, `[T; R * C]`) and repeat initializers (`[0; N]`), accept literal,
+named `const`, or braced constant expressions (`FixedVec<i32, {2 + 3}>`), and
+are inferred from fixed-array arguments (`fn sum_arr<const N: usize>(a: &[i32; N])`)
+or supplied explicitly (`add_consts<3, 7>()`, `choose<true>(a, b)`). Type/const
+kind mismatches are rejected (`E3001`).
+
 ## Traits and impl Trait for Type
 
 A `trait` declaration names a static contract with zero or more method
@@ -1046,8 +1056,18 @@ address, and its `len` and `cap()` equal the range length. Fixed arrays and
 already-borrowed views can be sliced in the same way. Bounds are evaluated once
 from left to right; a range outside `0 <= start <= end <= values.len` exits
 with status 103. The view is immutable and borrows the entire array until its
-last read; `values[start..end]` without `&` is rejected for arrays — use
+last read; `values[start..end]` without `&` or `&mut` is rejected for arrays — use
 `(&values[start..end]).clone()` when an independent owned array is needed.
+
+Mutable sub-slices are written `s := &mut values[start..end]` (type `&mut [T]`,
+an exclusive non-`Copy` 2-word `(ptr, len)` fat slice). `&mut []T`, `&mut [T; N]`,
+and `&mut` POD `region` slices coerce automatically to `&mut [T]`, `&mut [T]`
+coerces to `&[]T`, and existing `&mut [T]` bindings auto-reborrow on calls.
+`&mut [T]` supports indexing, `.len`, `.cap()`, `.swap(i, j)`, `.clone()`,
+`.iter()`, `.as_ptr()`, `.as_mut_ptr()`, and bounds-checked
+`.split_at_mut(mid) -> (&mut [T], &mut [T])` (splitting into two disjoint mutable
+halves while locking the parent until both halves end, trapping `103` if
+`mid < 0` or `mid > len`), while rejecting resizing methods like `.push()` (`E2003`).
 
 For iteration, `for` borrows by default but locks only the field's own
 ownership path (so `for x in record.left` allows mutating `record.right`), and
@@ -1264,13 +1284,20 @@ an invalid `rune(number)`. [Memory contract and runnable tests](memory.md).
 
 `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, as well
 as typed raw pointers (`*const T`, `*mut T`) and opaque `extern type`
-declarations, can be used in variables, fields, and collections. `@repr(C)` on `struct` and `union` (as well as the modifiers `packed`,
-`packed(N)`, `align(N)`, and `simd` for register-resident 128-bit vectors)
-specifies C field layout, and `@repr(<integer>) enum` declares open C-ABI enums. Static C and UTF-16 string literals are written `c"..."`
+declarations, can be used in variables, fields, and collections. `@repr(align(N))`
+(power-of-two `N`, including on generic structs) raises type alignment, `@repr(C)`
+on `struct` and `union` (as well as the modifiers `packed`, `packed(N)`,
+`align(N)`, and `simd` for register-resident 128-bit vectors) specifies C field
+layout, and `@repr(<integer>) enum` declares open C-ABI enums. Compile-time
+layout queries `size_of(T)`, `align_of(T)`, `offset_of(T, field)`, and
+`needs_drop(T) -> bool` fold in `const`, `@no_alloc`, and generic contexts.
+Static C and UTF-16 string literals are written `c"..."`
 (`&ffi.CStr`) and `w"..."` (`&ffi.WStr`). A module with `capability unsafe` can
 use `unsafe fn` (also in `trait` and `impl Trait for Type`), `unsafe { ... }`,
 `unsafe impl Sendable` / `unsafe impl Sync`,
 `addr_of(&place)` / `addr_of(&mut place)`, `bytes_view(&owner, base, length)`,
+`slice_view(&owner, base, length) -> &[]T`,
+`slice_view_mut(&mut owner, base, length) -> &mut [T]`,
 `@link(...) extern "<abi>" { ... }` (including `"C"` and `"system"` calling
 conventions, variadic `...` parameters, and `static`/`static mut` data symbols),
 `@export("name")` C-ABI entry points, module-level `static mut`, as well as
@@ -1282,9 +1309,10 @@ delegable OS handles (all `sys.fd_*` as well as `sys.net_read`,
 `std.sys` are `unsafe fn`). `@resource(dispose)` supports the cleanup method
 `fn dispose(&self)` or `fn dispose(&mut self)`; destructuring a
 `@resource(dispose)` struct is rejected in safe code and allowed only inside
-`unsafe { ... }` in the declaring module. A `pub opaque struct` exposes the type
-while letting the defining module own construction and field access — in
-`std.alloc`, `OwnedBuf<A>`, `Bump<A>`, `Arena<A>`, `FrozenArena<A>`,
-`Capped<A>`, `Block`, and `Layout` are sealed as `pub opaque struct` with safe
-read methods (`.len()`, `.cap()`, `.size()`, `.align()`, `.used()`,
-`.remaining()`). [Language contract and examples](ffi.md)
+`unsafe { ... }` in the declaring module (suppressing `dispose()` while dropping
+ignored `_` non-`Copy` fields and enforcing use-after-move `E4001`). A
+`pub opaque struct` exposes the type while letting the defining module own
+construction and field access — in `std.alloc`, `OwnedBuf<A>`, `Bump<A>`,
+`FixedBufAllocator`, `Arena<A>`, `FrozenArena<A>`, `Capped<A>`, `Block`, and
+`Layout` are sealed as `pub opaque struct` with safe read methods (`.len()`,
+`.cap()`, `.size()`, `.align()`, `.used()`, `.remaining()`). [Language contract and examples](ffi.md)

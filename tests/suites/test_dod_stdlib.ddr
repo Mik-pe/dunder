@@ -1,0 +1,681 @@
+capability filesystem, unsafe
+
+import std.alloc as alloc
+import std.bytes as bytes
+import std.deque as deque
+import std.fs as fs
+import std.intern as intern
+import std.path as path
+import std.simd as simd
+import std.sparse as sparse
+import std.sync as sync
+import std.thread as thread
+import sys
+
+@repr(C, align(64))
+struct Aligned64 {
+    tag: u64,
+    val: i64,
+}
+
+@repr(C)
+struct PodRec {
+    a: i32,
+    b: i64,
+    c: u8,
+}
+
+struct EmptyZst {}
+
+@resource(dispose)
+struct TrackedDrop {
+    id: i32,
+    drops: sync.AtomicI64,
+}
+
+impl TrackedDrop {
+    fn new(id: i32, drops: &sync.AtomicI64) -> Self {
+        Self { id: id, drops: drops.clone_handle() }
+    }
+
+    fn dispose(&self) {
+        _ := self.drops.fetch_add(1)
+    }
+}
+
+struct FrozenSnap {
+    arena: alloc.FrozenArena<alloc.System>,
+    title: alloc.StrSpan,
+    rec: alloc.ArenaRef<PodRec>,
+    nums: alloc.ArenaSlice<i32>,
+}
+
+struct GlobalSnap {
+    arena: alloc.FrozenArena<alloc.Global>,
+    label: alloc.StrSpan,
+    nums: alloc.ArenaSlice<i64>,
+}
+
+struct ArcWorkerArg {
+    snap: sync.Arc<GlobalSnap>,
+    worker_id: i32,
+}
+
+fn read_arc_snap(move arg: ArcWorkerArg) -> i64 {
+    s := arg.snap.as_ref()
+    assert(s.arena.str(s.label) == "shared-arena-åäö")
+    sl := s.arena.slice(s.nums)
+    mut sum: i64 = 0
+    for i in 0..sl.len {
+        sum += sl[i]
+    }
+    sum + i64(arg.worker_id)
+}
+
+struct PubWorkerArg {
+    pub_snap: sync.Published<FrozenSnap>,
+    iters: i32,
+}
+
+fn read_pub_snap(move arg: PubWorkerArg) -> i64 {
+    mut total: i64 = 0
+    for _ in 0..arg.iters {
+        g := arg.pub_snap.read()
+        s := g.get()
+        t := s.arena.str(s.title)
+        assert(t == "gen-1" || t == "gen-2")
+        r := s.arena.get(s.rec)
+        sl := s.arena.slice(s.nums)
+        total += r.b + i64(sl[0]) + i64(sl[sl.len - 1])
+    }
+    total
+}
+
+fn drop_on_worker(move a: alloc.FrozenArena<alloc.System>) -> usize {
+    a.total_bytes()
+}
+
+struct InternWorkerArg {
+    interner: sync.Arc<intern.StringInterner>,
+    s0: intern.Sym,
+    s1: intern.Sym,
+}
+
+fn read_interner_worker(move arg: InternWorkerArg) -> i32 {
+    it := arg.interner.as_ref()
+    assert(it.get(arg.s0) == "alpha")
+    assert(it.get(arg.s1) == "åäö🌍")
+    assert(it.lookup("alpha") == .Some(arg.s0))
+    assert(it.lookup("missing").is_none())
+    it.len()
+}
+
+fn read_scoped_arena_str(a: &alloc.FrozenArena<alloc.System>, move span: alloc.StrSpan) -> i32 {
+    a.str(span).len
+}
+
+fn read_scoped_mmap_byte(m: &fs.Mmap, move range_pair: (usize, usize, i32)) -> i32 {
+    (start, end, idx) := range_pair
+    i32(m.window(start, end)[idx])
+}
+
+@test fn arena_freeze_thaw_alignment_typed_and_strings() {
+    // Empty freeze/thaw roundtrip (0 chunks)
+    {
+        empty := alloc.Arena<alloc.Tracking<alloc.Global>>::default()
+        f_empty := empty.freeze()
+        assert(f_empty.chunk_count() == 0 && f_empty.total_bytes() == usize(0))
+        assert(f_empty.bytes(alloc.Span::empty()).len == 0)
+        assert(f_empty.str(alloc.StrSpan::empty()) == "")
+        assert(f_empty.str_from_span(alloc.Span::empty()) == .Ok(""))
+        assert(f_empty.slice<i32>(alloc.ArenaSlice<i32>::empty()).len == 0)
+        mut t_empty := f_empty.thaw()
+        assert(t_empty.chunk_count() == 0 && t_empty.total_bytes() == usize(0))
+        assert(t_empty.allocator().stats().allocs == u64(0))
+        t_empty.release_all()
+    }
+
+    // Single-chunk freeze/thaw (inline_chunk fast path: zero extra table alloc)
+    {
+        mut single := alloc.Arena<alloc.Tracking<alloc.Global>>::with_chunk_size(alloc.Tracking<alloc.Global>::default(), usize(256))
+        s_str := single.alloc_str("single-chunk-utf8-åäö").unwrap()
+        r_pod := single.alloc_val<PodRec>(PodRec { a: 7, b: 99, c: u8(3) }).unwrap()
+        assert(single.chunk_count() == 1)
+        allocs_before := single.allocator().stats().allocs
+        f1 := single.freeze()
+        assert(f1.chunk_count() == 1)
+        assert(f1.allocator().stats().allocs == allocs_before)
+        assert(f1.str(s_str) == "single-chunk-utf8-åäö")
+        assert(f1.get(r_pod).a == 7 && f1.get(r_pod).b == 99 && f1.get(r_pod).c == u8(3))
+        mut t1 := alloc.thaw_arena<alloc.Tracking<alloc.Global>>(move f1)
+        assert(t1.chunk_count() == 1 && t1.str(s_str) == "single-chunk-utf8-åäö")
+        t1.release_all()
+        assert(t1.allocator().stats().live_bytes == usize(0))
+        assert(t1.allocator().stats().allocs == t1.allocator().stats().deallocs)
+    }
+
+    // Multi-chunk freeze/thaw + alignment + ZST + invalid UTF-8 + slice_fill
+    {
+        mut arena := alloc.Arena<alloc.Tracking<alloc.Global>>::with_chunk_size(alloc.Tracking<alloc.Global>::default(), usize(64))
+        _ := arena.push_bytes(&[u8(1), u8(2), u8(3)]).unwrap()
+        sp64 := arena.alloc_aligned(usize(32), usize(64)).unwrap()
+        {
+            b := arena.bytes(sp64)
+            assert(b.len == 32 && b.as_ptr().addr().bit_and(usize(63)) == usize(0))
+            assert(b[0] == u8(0) && b[31] == u8(0))
+        }
+        assert(arena.alloc_aligned(usize(16), usize(3)).is_err())
+
+        r64 := arena.alloc_val<Aligned64>(Aligned64 { tag: u64(0xdeadbeef), val: -42 }).unwrap()
+        {
+            ref64 := arena.get(r64)
+            p := unsafe { addr_of(&* ref64).addr() }
+            assert(p.bit_and(usize(63)) == usize(0))
+            assert(ref64.tag == u64(0xdeadbeef) && ref64.val == -42)
+        }
+        sl64 := arena.alloc_slice<Aligned64>(&[Aligned64 { tag: u64(1), val: 2 }, Aligned64 { tag: u64(3), val: 4 }]).unwrap()
+        {
+            s64 := arena.slice(sl64)
+            assert(s64.len == 2 && s64.as_ptr().addr().bit_and(usize(63)) == usize(0) && s64[1].val == 4)
+        }
+
+        rz := arena.alloc_val<EmptyZst>(EmptyZst {}).unwrap()
+        _ := arena.get(rz)
+        sz_empty := arena.alloc_slice<EmptyZst>(&[EmptyZst {}, EmptyZst {}, EmptyZst {}]).unwrap()
+        assert(arena.slice(sz_empty).len == 3)
+
+        sf := arena.alloc_slice_fill<i32>(12, 77).unwrap()
+        assert(sf.len() == 12 && !sf.is_empty())
+        assert(arena.slice_get(sf, 0) == 77 && arena.slice_get(sf, 11) == 77)
+        arena.slice_get_mut(sf, 5) = 555
+        assert(arena.slice(sf)[5] == 555)
+
+        st := arena.alloc_str("hello 🌍!").unwrap()
+        assert(st.len() == usize(11) && !st.is_empty())
+        assert(arena.str(st) == "hello 🌍!")
+        assert(arena.str_from_span(st.as_span()) == .Ok("hello 🌍!"))
+
+        bad_utf8 := arena.push_bytes(&[u8(0xff), u8(0xfe)]).unwrap()
+        assert(arena.str_from_span(bad_utf8).is_err())
+        assert(arena.chunk_count() >= 2)
+
+        frozen := arena.freeze()
+        assert(frozen.chunk_count() >= 2)
+        assert(frozen.str(st) == "hello 🌍!")
+        assert(frozen.str_from_span(bad_utf8).is_err())
+        assert(frozen.get(r64).tag == u64(0xdeadbeef))
+        assert(frozen.slice(sf)[5] == 555 && frozen.slice_get(sf, 11) == 77)
+        assert(frozen.slice(sz_empty).len == 3)
+
+        mut thawed := frozen.thaw()
+        assert(thawed.str(st) == "hello 🌍!")
+        s_more := thawed.alloc_str("post-thaw").unwrap()
+        assert(thawed.str(s_more) == "post-thaw")
+        thawed.release_all()
+        assert(thawed.allocator().stats().live_bytes == usize(0))
+        assert(thawed.allocator().stats().allocs == thawed.allocator().stats().deallocs)
+    }
+
+    // Capped<Global> try_freeze failure cleans up cleanly without leaking
+    {
+        cap_alloc := alloc.Capped<alloc.Global>::new(alloc.Global::new(), usize(128))
+        mut ca := alloc.Arena<alloc.Capped<alloc.Global>>::with_chunk_size(move cap_alloc, usize(64))
+        _ := ca.alloc_zeroed(usize(64)).unwrap()
+        _ := ca.alloc_zeroed(usize(64)).unwrap()
+        assert(ca.chunk_count() == 2)
+        // 128/128 used, so packing 2-chunk table into Capped fails cleanly with LimitExceeded
+        assert(ca.try_freeze().is_err())
+    }
+}
+
+@test fn frozen_arena_multithreaded_arc_published_and_scope_ref() {
+    // 1. Arc<GlobalSnap> shared across OS threads
+    mut ga := alloc.Arena<alloc.Global>::with_chunk_size(alloc.Global::new(), usize(64))
+    label := ga.alloc_str("shared-arena-åäö").unwrap()
+    nums := ga.alloc_slice<i64>(&[i64(10), i64(20), i64(30), i64(40), i64(50), i64(60), i64(70), i64(80), i64(90)]).unwrap()
+    assert(ga.chunk_count() >= 2)
+    arc := sync.Arc<GlobalSnap>::new(GlobalSnap { arena: ga.freeze(), label: label, nums: nums })
+
+    mut handles: []thread.JoinHandle<i64> = []
+    for w in 0..4 {
+        h := thread.spawn<ArcWorkerArg, i64>(read_arc_snap, ArcWorkerArg { snap: arc.clone_handle(), worker_id: w }).unwrap()
+        handles.push(move h)
+    }
+    mut sum_all: i64 = 0
+    for h in move handles {
+        sum_all += h.join().unwrap()
+    }
+    assert(sum_all == i64(4 * 450 + 0 + 1 + 2 + 3))
+
+    // 2. Published<FrozenSnap> (backed by System mmap) across concurrent readers + snapshot swap
+    mut sa1 := alloc.Arena<alloc.System>::with_chunk_size(alloc.System::new(), usize(64))
+    t1 := sa1.alloc_str("gen-1").unwrap()
+    r1 := sa1.alloc_val<PodRec>(PodRec { a: 1, b: 100, c: u8(1) }).unwrap()
+    n1 := sa1.alloc_slice_fill<i32>(32, 5).unwrap()
+    pub_snap := sync.Published<FrozenSnap>::new(FrozenSnap { arena: sa1.freeze(), title: t1, rec: r1, nums: n1 })
+
+    mut phandles: []thread.JoinHandle<i64> = []
+    for _ in 0..3 {
+        ph := thread.spawn<PubWorkerArg, i64>(read_pub_snap, PubWorkerArg { pub_snap: pub_snap.clone_handle(), iters: 50 }).unwrap()
+        phandles.push(move ph)
+    }
+
+    mut sa2 := alloc.Arena<alloc.System>::with_chunk_size(alloc.System::new(), usize(64))
+    t2 := sa2.alloc_str("gen-2").unwrap()
+    r2 := sa2.alloc_val<PodRec>(PodRec { a: 2, b: 200, c: u8(2) }).unwrap()
+    n2 := sa2.alloc_slice_fill<i32>(64, 10).unwrap()
+    pub_snap.publish(FrozenSnap { arena: sa2.freeze(), title: t2, rec: r2, nums: n2 })
+
+    for ph in move phandles {
+        got := ph.join().unwrap()
+        assert(got >= i64(50 * 110))
+    }
+
+    // 3. Cross-thread drop of multi-chunk FrozenArena<System>
+    mut sa3 := alloc.Arena<alloc.System>::with_chunk_size(alloc.System::new(), usize(64))
+    _ := sa3.alloc_zeroed(usize(64)).unwrap()
+    _ := sa3.alloc_zeroed(usize(128)).unwrap()
+    _ := sa3.alloc_zeroed(usize(256)).unwrap()
+    assert(sa3.chunk_count() == 3)
+    dh := thread.spawn<alloc.FrozenArena<alloc.System>, usize>(drop_on_worker, sa3.freeze()).unwrap()
+    assert(dh.join().unwrap() == usize(448))
+
+    // 4. thread.scope_ref borrowing &FrozenArena<System>
+    mut sa4 := alloc.Arena<alloc.System>::new(alloc.System::new())
+    st4 := sa4.alloc_str("scoped-ref-read").unwrap()
+    fa4 := sa4.freeze()
+    scoped_len := thread.scope_ref<alloc.FrozenArena<alloc.System>, i32>(&fa4, fn[st4](s: &mut thread.RefScope<alloc.FrozenArena<alloc.System>>) -> i32 {
+        h1 := s.spawn<alloc.StrSpan, i32>(read_scoped_arena_str, st4).unwrap()
+        h2 := s.spawn<alloc.StrSpan, i32>(read_scoped_arena_str, st4).unwrap()
+        h1.join().unwrap() + h2.join().unwrap()
+    })
+    assert(scoped_len == 30)
+}
+
+@no_alloc
+fn fixed_buf_no_alloc_pipeline() -> i32 {
+    mut buf: [u8; 512] = [u8(0); 512]
+    fa := unsafe { alloc.FixedBufAllocator::from_raw_parts(addr_of_mut(buf[0]), usize(512)) }
+    assert(fa.capacity() == usize(512) && fa.used() == usize(0) && fa.remaining() == usize(512))
+    mut ob := alloc.OwnedBuf<alloc.FixedBufAllocator>::new(move fa)
+    // Repeated growth triggers in-place realloc inside the 512B stack buffer with zero heap allocs
+    for _ in 0..8 {
+        assert(ob.extend_str("0123456789abcdef").is_ok())
+    }
+    assert(ob.len() == usize(128))
+    mut fa_back := ob.into_allocator()
+    m1 := fa_back.mark()
+    unsafe {
+        l64 := alloc.Layout::from_size_align(usize(64), usize(32)).unwrap()
+        b := fa_back.alloc(l64).unwrap()
+        assert(b.address().addr().bit_and(usize(31)) == usize(0))
+        fa_back.rewind(m1)
+        assert(fa_back.used() == m1)
+    }
+    128
+}
+
+@test fn bump_mark_rewind_and_fixed_buf_allocator() {
+    mut bump := alloc.Bump<alloc.Tracking<alloc.Global>>::with_slab_size(alloc.Tracking<alloc.Global>::default(), usize(64))
+    m_empty := bump.mark()
+    assert(m_empty.bytes_allocated() == usize(0) && m_empty.slab_count() == 0)
+
+    // Repeated nested frame mark/rewind loops stay bounded
+    for _ in 0..10 {
+        m_frame := bump.mark()
+        unsafe {
+            l32 := alloc.Layout::from_size_align(usize(32), usize(8)).unwrap()
+            l128 := alloc.Layout::from_size_align(usize(128), usize(16)).unwrap()
+            _ := bump.alloc(l32).unwrap()
+            m_inner := bump.mark()
+            _ := bump.alloc(l32).unwrap()
+            _ := bump.alloc(l128).unwrap()
+            assert(bump.slab_count() == 2 && bump.allocated_bytes() == usize(192))
+            bump.rewind(m_inner)
+            assert(bump.slab_count() == 1 && bump.allocated_bytes() == usize(32))
+            bump.rewind(m_frame)
+            assert(bump.slab_count() == 0 && bump.allocated_bytes() == usize(0))
+        }
+    }
+    assert(bump.backing().stats().live_bytes == usize(0))
+    assert(bump.backing().stats().allocs == bump.backing().stats().deallocs)
+
+    assert(fixed_buf_no_alloc_pipeline() == 128)
+
+    // Safe scoped with_fixed_buf on a caller-provided []u8
+    mut backing := bytes.zeroed(96)
+    res := alloc.with_fixed_buf<i32>(&mut backing, fn(fa: &mut alloc.FixedBufAllocator) -> i32 {
+        unsafe {
+            l32 := alloc.Layout::from_size_align(usize(32), usize(16)).unwrap()
+            b1 := fa.alloc(l32).unwrap()
+            assert(b1.address().addr().bit_and(usize(15)) == usize(0))
+            b2 := fa.alloc(l32).unwrap()
+            // Exceeds remaining 96B buffer -> OutOfMemory
+            assert(fa.alloc(alloc.Layout::bytes(usize(64)).unwrap()).is_err())
+            fa.dealloc(b2, l32)
+            fa.reset()
+            assert(fa.used() == usize(0) && fa.remaining() == usize(96))
+            _ := b1
+        }
+        99
+    })
+    assert(res == 99)
+}
+
+@test fn pool_ids_retain_slice_mut_and_secondary_map() {
+    drops := sync.AtomicI64::new(0)
+    {
+        mut pool := alloc.Pool<TrackedDrop>::new()
+        inv: alloc.Id<TrackedDrop> = alloc.Id<TrackedDrop>::default()
+        assert(inv == alloc.Id<TrackedDrop>::invalid() && inv.is_invalid() && !inv.is_valid())
+        assert(f"{inv}" == "Id(invalid)" && !pool.contains(inv))
+
+        id0 := pool.insert(TrackedDrop::new(10, &drops))
+        id1 := pool.insert(TrackedDrop::new(20, &drops))
+        id2 := pool.insert(TrackedDrop::new(30, &drops))
+        id3 := pool.insert(TrackedDrop::new(40, &drops))
+        assert(id0 < id1 && id1 < id2 && id2 < id3 && f"{id0}" == "Id(0v1)")
+        assert(pool.ids().len == 4 && pool.ids()[0] == id0 && pool.ids()[3] == id3)
+
+        // SliceMut via values_mut()
+        {
+            mut sm := pool.values_mut()
+            assert(sm.len() == 4 && !sm.is_empty())
+            sm.at_mut(1).id = 25
+            mut sub := sm.subslice(2, 4)
+            assert(sub.len() == 2)
+            sub.for_each_mut(fn(v: &mut TrackedDrop) { v.id += 1 })
+        }
+        assert(pool.at(id1).id == 25 && pool.at(id2).id == 31 && pool.at(id3).id == 41)
+
+        // SecondaryMap attaching cold @resource(dispose) components to Id<TrackedDrop>
+        sec_drops := sync.AtomicI64::new(0)
+        {
+            mut sec := alloc.SecondaryMap<TrackedDrop, TrackedDrop>::with_capacity(4)
+            assert(sec.is_empty() && !sec.contains(inv) && sec.get(inv).is_none() && sec.remove(inv).is_none())
+            assert(sec.insert(id0, TrackedDrop::new(100, &sec_drops)).is_none())
+            assert(sec.insert(id1, TrackedDrop::new(200, &sec_drops)).is_none())
+            assert(sec.insert(id2, TrackedDrop::new(300, &sec_drops)).is_none())
+            assert(sec.len() == 3 && sec.contains(id1) && !sec.contains(id3))
+
+            // Updating live entity returns old value
+            {
+                old := sec.insert(id1, TrackedDrop::new(250, &sec_drops)).unwrap()
+                assert(old.id == 200 && sec_drops.load() == 0)
+            }
+            assert(sec_drops.load() == 1 && sec.at(id1).id == 250)
+
+            // Remove id1 from pool and reuse its slot with a new generation
+            _ := pool.remove(id1).unwrap()
+            assert(drops.load() == 1)
+            id1_new := pool.insert(TrackedDrop::new(222, &drops))
+            assert(id1_new.index() == id1.index() && id1_new.generation() != id1.generation())
+            // Stale entry in SecondaryMap is NOT visible under id1_new
+            assert(!sec.contains(id1_new) && sec.get(id1_new).is_none() && sec.remove(id1_new).is_none())
+            // Inserting under id1_new drops stale component and returns .None
+            assert(sec.insert(id1_new, TrackedDrop::new(2220, &sec_drops)).is_none())
+            assert(sec_drops.load() == 2 && sec.contains(id1_new) && sec.at(id1_new).id == 2220 && !sec.contains(id1))
+
+            sec.retain(fn(_id: alloc.Id<TrackedDrop>, v: &TrackedDrop) -> bool { v.id >= 300 })
+            assert(sec.len() == 2 && !sec.contains(id0) && sec.contains(id2) && sec.contains(id1_new))
+            assert(sec_drops.load() == 3)
+
+            sec.clear()
+            assert(sec.is_empty() && sec_drops.load() == 5)
+        }
+        assert(sec_drops.load() == 5)
+
+        // Pool::retain disposes filtered-out resources cleanly
+        pool.retain(fn(_id: alloc.Id<TrackedDrop>, v: &TrackedDrop) -> bool { v.id >= 40 })
+        assert(pool.len() == 2 && drops.load() == 3)
+    }
+    assert(drops.load() == 5)
+}
+
+@test fn paged_sparse_set_and_bitset_upgrades() {
+    // Paged SparseSet handles huge scattered IDs with minimal pages
+    mut ss := sparse.SparseSet<i32>::new()
+    ids_in: []u32 = [u32(0), u32(4095), u32(4096), u32(1000000), u32(50000000)]
+    for i in 0..ids_in.len {
+        assert(ss.insert(ids_in[i], (i + 1) * 10).is_none())
+    }
+    assert(ss.len() == 5 && ss.page_count() == 4)
+    for i in 0..ids_in.len {
+        assert(ss.contains(ids_in[i]) && ss.at(ids_in[i]) == (i + 1) * 10)
+    }
+    assert(!ss.contains(u32(4097)) && !ss.contains(u32(3000000000)))
+
+    assert(!ss.with_pair_mut(u32(0), u32(0), fn(a: &mut i32, b: &mut i32) { a += b }))
+    assert(!ss.with_pair_mut(u32(0), u32(9999), fn(a: &mut i32, b: &mut i32) { a += b }))
+    assert(ss.with_pair_mut(u32(0), u32(50000000), fn(a: &mut i32, b: &mut i32) {
+        a += b
+        b = 999
+    }))
+    assert(ss.at(u32(0)) == 60 && ss.at(u32(50000000)) == 999)
+
+    ss.retain(fn(id: u32, _v: &i32) -> bool { id >= u32(4096) })
+    assert(ss.len() == 3 && !ss.contains(u32(0)) && !ss.contains(u32(4095)))
+    ss.retain_mut(fn(_id: u32, v: &mut i32) -> bool {
+        v += 1
+        v > 40
+    })
+    assert(ss.len() == 2 && ss.at(u32(1000000)) == 41 && ss.at(u32(50000000)) == 1000)
+
+    // BitSet ones(), prev_set, is_disjoint, is_subset, is_superset, symmetric_difference
+    mut a := sparse.BitSet::new()
+    for bit in [0, 1, 63, 64, 127, 255, 512] { a.set(bit) }
+    mut fwd: []i32 = []
+    for bit in a.ones() { fwd.push(bit) }
+    assert(fwd == [0, 1, 63, 64, 127, 255, 512])
+
+    mut bwd: []i32 = []
+    mut cur := a.prev_set(9999)
+    while cur >= 0 {
+        bwd.push(cur)
+        cur = a.prev_set(cur - 1)
+    }
+    assert(bwd == [512, 255, 127, 64, 63, 1, 0])
+    assert(a.prev_set(-1) == -1 && a.prev_set(0) == 0 && a.prev_set(62) == 1 && a.prev_set(63) == 63)
+
+    mut b := sparse.BitSet::new()
+    b.set(63)
+    b.set(200)
+    b.set(512)
+    b.set(700)
+    assert(!a.is_disjoint(&b) && !a.is_subset(&b) && !b.is_subset(&a))
+
+    mut sub := sparse.BitSet::new()
+    sub.set(1)
+    sub.set(127)
+    sub.set(900)
+    sub.clear_bit(900) // trailing zero words must not break is_subset
+    assert(sub.is_subset(&a) && a.is_superset(&sub) && sub.is_disjoint(&b))
+
+    sym := a.symmetric_difference(&b)
+    mut sym_bits: []i32 = []
+    for bit in sym.ones() { sym_bits.push(bit) }
+    assert(sym_bits == [0, 1, 64, 127, 200, 255, 700])
+}
+
+@test fn string_interner_and_multithreaded_reads() {
+    assert(size_of(intern.Sym) == usize(4))
+    mut it := intern.StringInterner::with_capacity(32, 256)
+    s0 := it.intern("alpha")
+    s1 := it.intern("åäö🌍")
+    s2 := it.intern("")
+    assert(it.intern("alpha") == s0 && s0 < s1 && s1 < s2)
+    assert(it.get(s0) == "alpha" && it.get(s1) == "åäö🌍" && it.get(s2) == "")
+
+    // Usable as Map key via Hash + Eq
+    mut m := Map<intern.Sym, i32>::new()
+    m.put(s0, 10)
+    m.put(s1, 20)
+    assert(m.get(s0) == .Some(10) && m.get(s1) == .Some(20))
+
+    // Concurrent reads across threads via Arc<StringInterner>
+    arc_it := sync.Arc<intern.StringInterner>::new(move it)
+    mut hs: []thread.JoinHandle<i32> = []
+    for _ in 0..4 {
+        hs.push(thread.spawn<InternWorkerArg, i32>(read_interner_worker, InternWorkerArg {
+            interner: arc_it.clone_handle(),
+            s0: s0,
+            s1: s1,
+        }).unwrap())
+    }
+    for h in move hs {
+        assert(h.join().unwrap() == 3)
+    }
+}
+
+@test fn deque_and_ringbuf_resources_and_wraparound() {
+    drops := sync.AtomicI64::new(0)
+    {
+        mut dq := deque.Deque<TrackedDrop>::with_capacity(4)
+        assert(dq.capacity() == 8 && dq.is_empty())
+        for i in 0..12 {
+            if i % 2 == 0 {
+                dq.push_back(TrackedDrop::new(i, &drops))
+            } else {
+                dq.push_front(TrackedDrop::new(i, &drops))
+            }
+        }
+        assert(dq.len() == 12 && dq.capacity() == 16 && drops.load() == 0)
+        assert(dq.front().unwrap().id == 11 && dq.back().unwrap().id == 10)
+        {
+            p := dq.pop_front().unwrap()
+            assert(p.id == 11)
+        }
+        assert(drops.load() == 1)
+        dq.clear()
+        assert(dq.is_empty() && drops.load() == 12)
+    }
+    assert(drops.load() == 12)
+
+    // Logical equality across differing physical ring offsets
+    mut d1 := deque.Deque<i32>::with_capacity(8)
+    d1.push_back(1); d1.push_back(2); d1.push_back(3)
+    mut d2 := deque.Deque<i32>::with_capacity(8)
+    d2.push_back(99); d2.push_back(98); _ := d2.pop_front(); _ := d2.pop_front()
+    d2.push_front(2); d2.push_front(1); d2.push_back(3)
+    assert(d1 == d2)
+
+    // RingBuf capacity 1, bounded try_push, and push_overwrite drop tracking
+    rdrops := sync.AtomicI64::new(0)
+    {
+        mut r1 := deque.RingBuf<TrackedDrop>::with_capacity(1)
+        assert(r1.capacity() == 1 && !r1.is_full())
+        assert(r1.try_push_back(TrackedDrop::new(1, &rdrops)).is_ok())
+        assert(r1.is_full())
+        {
+            ev := r1.push_overwrite(TrackedDrop::new(2, &rdrops)).unwrap()
+            assert(ev.id == 1 && rdrops.load() == 0)
+        }
+        assert(rdrops.load() == 1 && r1.front().unwrap().id == 2)
+    }
+    assert(rdrops.load() == 2)
+}
+
+@no_alloc
+fn path_views_zero_alloc_check(p: &str) -> bool {
+    path.is_absolute(p) &&
+        path.basename_view(p) == "archive.tar.gz" &&
+        path.dirname_view(p) == "/var/data" &&
+        path.stem_view(p) == "archive.tar" &&
+        path.extension_view(p) == .Some("gz") &&
+        path.has_extension(p, "gz") &&
+        path.has_extension(p, ".gz") &&
+        !path.has_extension(p, "tar")
+}
+
+@test fn path_zero_alloc_views_and_parity() {
+    assert(path_views_zero_alloc_check("/var/data/archive.tar.gz"))
+    assert(path.dirname("C:\\main.ddr") == "C:/")
+    assert(path.normalize("\\\\host\\share\\a\\..\\b") == "//host/share/b")
+    assert(path.join("C:\\", "dir\\file.ddr") == "C:/dir/file.ddr")
+    assert(path.extension("/dir/.hidden").is_none())
+    assert(path.with_extension("/tmp/app.v1.ddr", "o") == "/tmp/app.v1.o")
+}
+
+@test fn fs_mmap_zero_copy_window() {
+    tmp := fs.temp_dir("dunder-dod-mmap-")
+    assert(tmp.ok)
+    dir := tmp.value
+    defer { _ := fs.remove_all(dir) }
+
+    fpath := path.join(dir, "sample.bin")
+    payload := "0123456789abcdefghijklmnopqrstuvwxyz"
+    assert(sys.write(fpath, payload).is_ok())
+    mm := fs.Mmap::open(fpath).unwrap()
+    assert(mm.len() == usize(payload.len))
+    {
+        w := mm.window(usize(10), usize(16))
+        assert(w.len == 6 && w[0] == b'a' && w[5] == b'f')
+        e := mm.window(usize(5), usize(5))
+        assert(e.len == 0)
+        all := mm.as_bytes()
+        assert(all.len == payload.len && all[0] == b'0' && all[all.len - 1] == b'z')
+    }
+
+    // Scoped cross-thread zero-copy reads on Mmap::window
+    sum := thread.scope_ref<fs.Mmap, i32>(&mm, fn(s: &mut thread.RefScope<fs.Mmap>) -> i32 {
+        h1 := s.spawn<(usize, usize, i32), i32>(read_scoped_mmap_byte, (usize(0), usize(10), 5)).unwrap()
+        h2 := s.spawn<(usize, usize, i32), i32>(read_scoped_mmap_byte, (usize(10), usize(36), 0)).unwrap()
+        h1.join().unwrap() + h2.join().unwrap()
+    })
+    assert(sum == i32(b'5') + i32(b'a'))
+
+    // Empty file mmap window(0, 0)
+    epath := path.join(dir, "empty.bin")
+    assert(sys.write(epath, "").is_ok())
+    emm := fs.Mmap::open(epath).unwrap()
+    assert(emm.is_empty() && emm.window(usize(0), usize(0)).len == 0)
+}
+
+@no_alloc
+fn simd_all_slice_ops_no_alloc() -> bool {
+    v_in: [u8; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    vv := simd.V128::from_slice(&v_in, 3)
+    if vv.lo_u64() == u64(0) { return false }
+
+    f32_in: [f32; 6] = [f32(1.0), f32(2.0), f32(3.0), f32(4.0), f32(5.0), f32(6.0)]
+    fv := simd.F32x4::from_slice(&f32_in, 1)
+    if fv.get(usize(0)) != f32(2.0) || fv.get(usize(3)) != f32(5.0) { return false }
+
+    f64_in: [f64; 4] = [10.0, 20.0, 30.0, 40.0]
+    dv := simd.F64x2::from_slice(&f64_in, 1)
+    if dv.get(usize(0)) != 20.0 || dv.get(usize(1)) != 30.0 { return false }
+
+    i32_in: [i32; 6] = [-2, -1, 0, 1, 2, 3]
+    iv := simd.I32x4::from_slice(&i32_in, 1)
+    if iv.get(usize(0)) != -1 || iv.get(usize(3)) != 2 { return false }
+
+    u16_in: [u16; 10] = [u16(10), u16(20), u16(30), u16(40), u16(50), u16(60), u16(70), u16(80), u16(90), u16(100)]
+    uv := simd.U16x8::from_slice(&u16_in, 1)
+    uv.get(usize(0)) == u16(20) && uv.get(usize(7)) == u16(90)
+}
+
+@test fn simd_complete_slice_ops() {
+    assert(simd_all_slice_ops_no_alloc())
+
+    mut vb_out := bytes.zeroed(20)
+    mut vb_in: []u8 = []
+    for i in 0..20 { vb_in.push(u8(i + 10)) }
+    simd.V128::from_slice(&vb_in, 2).copy_to_slice(&mut vb_out, 3)
+    for i in 0..16 { assert(vb_out[3 + i] == u8(i + 12)) }
+
+    mut f32_out: []f32 = [f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)]
+    simd.F32x4::from_slice(&[f32(1.0), f32(2.0), f32(3.0), f32(4.0), f32(5.0)], 1).copy_to_slice(&mut f32_out, 1)
+    assert(f32_out[1] == f32(2.0) && f32_out[4] == f32(5.0))
+
+    mut f64_out: []f64 = [0.0, 0.0, 0.0]
+    simd.F64x2::from_slice(&[1.5, 2.5, 3.5], 1).copy_to_slice(&mut f64_out, 1)
+    assert(f64_out[1] == 2.5 && f64_out[2] == 3.5)
+
+    mut i32_out: []i32 = [0, 0, 0, 0, 0]
+    simd.I32x4::from_slice(&[-5, -4, -3, -2, -1], 1).copy_to_slice(&mut i32_out, 1)
+    assert(i32_out[1] == -4 && i32_out[4] == -1)
+
+    mut u16_out: []u16 = [u16(0), u16(0), u16(0), u16(0), u16(0), u16(0), u16(0), u16(0), u16(0)]
+    simd.U16x8::from_slice(&[u16(1), u16(2), u16(3), u16(4), u16(5), u16(6), u16(7), u16(8), u16(9)], 1).copy_to_slice(&mut u16_out, 1)
+    assert(u16_out[1] == u16(2) && u16_out[8] == u16(9))
+}

@@ -1,35 +1,45 @@
-// Data-oriented sparse containers: SparseSet<T> and BitSet.
+// Data-oriented sparse containers: paged SparseSet<T> and BitSet.
 //
 // SparseSet<T> pairs a dense contiguous value column (`[]T`) and parallel ID
-// column (`[]u32`) with an O(1) sparse index table (`[]i32`). Lookups,
-// insertions, replacements, and swap-removals are O(1), while scans over
-// `ids()` / `values()` iterate packed contiguous memory with zero holes.
+// column (`[]u32`) with a 2-level paged sparse index (4096-entry pages packed
+// in a flat `[]i32` pool). High or sparse entity IDs allocate only the pages
+// actually touched while keeping O(1) lookup, insertion, swap-removal, and
+// contiguous `ids()` / `values()` scans with zero holes.
 //
 // BitSet packs boolean flags into contiguous 64-bit words (`[]u64`) with
-// hardware `count_ones` and `trailing_zeros` word-skipping scans.
+// hardware `count_ones`, `trailing_zeros`, and `leading_zeros` word-skipping
+// scans, an allocation-free `ones()` iterator, and set algebra operations.
+capability unsafe
+
+const SPARSE_PAGE_SHIFT: i32 = 12
+const SPARSE_PAGE_SIZE: i32 = 4096
+const SPARSE_PAGE_MASK: u32 = u32(4095)
+
+@inline
+unsafe fn sparse_from_addr(a: usize) -> *mut u8 { __ffi_from_addr(a) }
 
 pub opaque struct SparseSet<T> where T: Storable {
     dense_ids: []u32,
     dense_vals: []T,
-    sparse: []i32,
+    page_dir: []i32,
+    pages: []i32,
+    page_count: i32,
 }
 
 impl SparseSet<T> {
     pub fn new() -> Self {
-        Self { dense_ids: [], dense_vals: [], sparse: [] }
+        Self { dense_ids: [], dense_vals: [], page_dir: [], pages: [], page_count: 0 }
     }
 
     pub fn with_capacity(cap: i32) -> Self {
         assert(cap >= 0)
         mut dense_ids: []u32 = []
         mut dense_vals: []T = []
-        mut sparse: []i32 = []
         if cap > 0 {
             dense_ids.reserve(cap)
             dense_vals.reserve(cap)
-            sparse.reserve(cap)
         }
-        Self { dense_ids: dense_ids, dense_vals: dense_vals, sparse: sparse }
+        Self { dense_ids: move dense_ids, dense_vals: move dense_vals, page_dir: [], pages: [], page_count: 0 }
     }
 
     @inline
@@ -41,6 +51,9 @@ impl SparseSet<T> {
     @inline
     pub fn capacity(&self) -> i32 { self.dense_vals.cap() }
 
+    @inline
+    pub fn page_count(&self) -> i32 { self.page_count }
+
     pub fn reserve(&mut self, additional: i32) {
         assert(additional >= 0)
         if additional == 0 { return }
@@ -49,9 +62,51 @@ impl SparseSet<T> {
         self.dense_vals.reserve(needed)
     }
 
+    @inline
+    fn lookup_dense(&self, id: u32) -> i32 {
+        page_idx := i32(id.shr(SPARSE_PAGE_SHIFT))
+        if page_idx >= self.page_dir.len { return -1 }
+        pool_idx := self.page_dir[page_idx]
+        if pool_idx < 0 { return -1 }
+        off := i32(id.bit_and(SPARSE_PAGE_MASK))
+        self.pages[pool_idx.shl(SPARSE_PAGE_SHIFT) + off]
+    }
+
+    fn ensure_page_slot(&mut self, id: u32) -> i32 {
+        page_idx := i32(id.shr(SPARSE_PAGE_SHIFT))
+        if page_idx >= self.page_dir.len {
+            need := page_idx + 1
+            self.page_dir.reserve(need)
+            while self.page_dir.len < need {
+                self.page_dir.push(-1)
+            }
+        }
+        mut pool_idx := self.page_dir[page_idx]
+        if pool_idx < 0 {
+            assert(self.page_count < 524288)
+            pool_idx = self.page_count
+            self.page_count += 1
+            new_len := self.page_count.shl(SPARSE_PAGE_SHIFT)
+            self.pages.reserve(new_len)
+            while self.pages.len < new_len {
+                self.pages.push(-1)
+            }
+            self.page_dir[page_idx] = pool_idx
+        }
+        pool_idx.shl(SPARSE_PAGE_SHIFT) + i32(id.bit_and(SPARSE_PAGE_MASK))
+    }
+
+    @inline
+    fn sparse_slot_existing(&self, id: u32) -> i32 {
+        page_idx := i32(id.shr(SPARSE_PAGE_SHIFT))
+        pool_idx := self.page_dir[page_idx]
+        pool_idx.shl(SPARSE_PAGE_SHIFT) + i32(id.bit_and(SPARSE_PAGE_MASK))
+    }
+
     pub fn clear(&mut self) {
         for i in 0..self.dense_ids.len {
-            self.sparse[i32(self.dense_ids[i])] = -1
+            slot := self.sparse_slot_existing(self.dense_ids[i])
+            self.pages[slot] = -1
         }
         self.dense_ids.clear()
         self.dense_vals.clear()
@@ -59,77 +114,118 @@ impl SparseSet<T> {
 
     @inline
     pub fn contains(&self, id: u32) -> bool {
-        if i64(id) >= i64(self.sparse.len) { return false }
-        self.sparse[i32(id)] >= 0
+        self.lookup_dense(id) >= 0
     }
 
     pub fn insert(&mut self, id: u32, move value: T) -> Option<T> {
-        assert(i64(id) < i64(2147483647))
-        idx := i32(id)
-        if idx < self.sparse.len {
-            dense_idx := self.sparse[idx]
-            if dense_idx >= 0 {
-                prev := replace(&mut self.dense_vals[dense_idx], move value)
-                return .Some(prev)
-            }
-        } else {
-            need := idx + 1
-            self.sparse.reserve(need)
-            while self.sparse.len < need {
-                self.sparse.push(-1)
-            }
+        slot := self.ensure_page_slot(id)
+        dense_idx := self.pages[slot]
+        if dense_idx >= 0 {
+            prev := replace(&mut self.dense_vals[dense_idx], move value)
+            return .Some(prev)
         }
-        dense_idx := self.dense_ids.len
+        next_idx := self.dense_ids.len
         self.dense_ids.push(id)
         self.dense_vals.push(move value)
-        self.sparse[idx] = dense_idx
+        self.pages[slot] = next_idx
         .None
     }
 
-    pub fn remove(&mut self, id: u32) -> Option<T> {
-        if i64(id) >= i64(self.sparse.len) { return .None }
-        idx := i32(id)
-        dense_idx := self.sparse[idx]
-        if dense_idx < 0 { return .None }
+    fn remove_at_dense(&mut self, dense_idx: i32) -> T {
+        id := self.dense_ids[dense_idx]
+        slot := self.sparse_slot_existing(id)
         last := self.dense_ids.len - 1
         if dense_idx < last {
             self.dense_ids.swap(dense_idx, last)
             self.dense_vals.swap(dense_idx, last)
-            moved_id := i32(self.dense_ids[dense_idx])
-            self.sparse[moved_id] = dense_idx
+            moved_id := self.dense_ids[dense_idx]
+            moved_slot := self.sparse_slot_existing(moved_id)
+            self.pages[moved_slot] = dense_idx
         }
         _ := self.dense_ids.pop()
         removed := self.dense_vals.pop()
-        self.sparse[idx] = -1
-        .Some(removed)
+        self.pages[slot] = -1
+        removed
+    }
+
+    pub fn remove(&mut self, id: u32) -> Option<T> {
+        dense_idx := self.lookup_dense(id)
+        if dense_idx < 0 { return .None }
+        .Some(self.remove_at_dense(dense_idx))
     }
 
     @inline
     pub fn at(&self, id: u32) -> &T from self {
-        assert(self.contains(id))
-        &self.dense_vals[self.sparse[i32(id)]]
+        dense_idx := self.lookup_dense(id)
+        assert(dense_idx >= 0)
+        &self.dense_vals[dense_idx]
     }
 
     @inline
     pub fn at_mut(&mut self, id: u32) -> &mut T from self {
-        assert(self.contains(id))
-        &mut self.dense_vals[self.sparse[i32(id)]]
+        dense_idx := self.lookup_dense(id)
+        assert(dense_idx >= 0)
+        &mut self.dense_vals[dense_idx]
     }
 
     @inline
     pub fn get(&self, id: u32) -> Option<&T> from self {
-        if i64(id) >= i64(self.sparse.len) { return .None }
-        dense_idx := self.sparse[i32(id)]
+        dense_idx := self.lookup_dense(id)
         if dense_idx < 0 { return .None }
         .Some(&self.dense_vals[dense_idx])
     }
 
     @inline
     pub fn get_mut(&mut self, id: u32) -> Option<&mut T> from self {
-        if i64(id) >= i64(self.sparse.len) { return .None }
-        dense_idx := self.sparse[i32(id)]
+        dense_idx := self.lookup_dense(id)
         if dense_idx < 0 { return .None }
         .Some(&mut self.dense_vals[dense_idx])
+    }
+
+    pub fn with_pair_mut(&mut self, a: u32, b: u32, f: &mut FnMut(&mut T, &mut T)) -> bool {
+        if a == b { return false }
+        da := self.lookup_dense(a)
+        db := self.lookup_dense(b)
+        if da < 0 || db < 0 || da == db { return false }
+        unsafe {
+            base := self.dense_vals.as_mut_ptr()
+            mut pa := base
+            mut pb := base
+            if size_of(T) == usize(0) {
+                al := align_of(T)
+                pa = sparse_from_addr(if al > usize(0) { al } else { usize(1) }).cast<T>()
+                pb = pa
+            } else {
+                pa = base.add(usize(da))
+                pb = base.add(usize(db))
+            }
+            ra := pa.as_mut(&mut self.dense_vals).unwrap()
+            rb := pb.as_mut(&mut self.dense_ids).unwrap()
+            f(ra, rb)
+        }
+        true
+    }
+
+    pub fn retain(&mut self, pred: &mut FnMut(u32, &T) -> bool) {
+        mut i := 0
+        while i < self.dense_ids.len {
+            if pred(self.dense_ids[i], &self.dense_vals[i]) {
+                i += 1
+            } else {
+                _ := self.remove_at_dense(i)
+            }
+        }
+    }
+
+    pub fn retain_mut(&mut self, pred: &mut FnMut(u32, &mut T) -> bool) {
+        mut i := 0
+        while i < self.dense_ids.len {
+            if pred(self.dense_ids[i], &mut self.dense_vals[i]) {
+                i += 1
+            } else {
+                _ := self.remove_at_dense(i)
+            }
+        }
     }
 
     @inline
@@ -157,6 +253,25 @@ impl Default for SparseSet<T> where T: Storable {
 
 impl Sendable for SparseSet<T> where T: Storable + Sendable {}
 impl Sync for SparseSet<T> where T: Storable + Sync {}
+
+pub opaque struct BitSetOnes {
+    words: &[]u64,
+    word_idx: i32,
+    cur_word: u64,
+}
+
+impl Iterator for BitSetOnes {
+    fn next(&mut self) -> Option<i32> {
+        while self.cur_word == u64(0) {
+            self.word_idx += 1
+            if self.word_idx >= self.words.len { return .None }
+            self.cur_word = self.words[self.word_idx]
+        }
+        tz := self.cur_word.trailing_zeros()
+        self.cur_word = self.cur_word.bit_and(self.cur_word - u64(1))
+        .Some(self.word_idx * 64 + tz)
+    }
+}
 
 pub opaque struct BitSet {
     words: []u64,
@@ -256,6 +371,13 @@ impl BitSet {
         total
     }
 
+    pub fn ones(&self) -> BitSetOnes from self {
+        if self.words.len == 0 {
+            return BitSetOnes { words: &self.words, word_idx: 0, cur_word: u64(0) }
+        }
+        BitSetOnes { words: &self.words, word_idx: 0, cur_word: self.words[0] }
+    }
+
     pub fn next_set(&self, from: i32) -> i32 {
         start := if from < 0 { 0 } else { from }
         mut word_idx := start / 64
@@ -274,6 +396,54 @@ impl BitSet {
             word_idx += 1
         }
         -1
+    }
+
+    pub fn prev_set(&self, from: i32) -> i32 {
+        if from < 0 || self.words.len == 0 { return -1 }
+        max_bit := self.words.len * 64 - 1
+        start := if from > max_bit { max_bit } else { from }
+        mut word_idx := start / 64
+        bit_off := start % 64
+        mask := if bit_off == 63 {
+            u64(0).wrapping_sub(u64(1))
+        } else {
+            u64(1).shl(bit_off + 1) - u64(1)
+        }
+        first := self.words[word_idx].bit_and(mask)
+        if first != u64(0) {
+            return word_idx * 64 + (63 - first.leading_zeros())
+        }
+        while word_idx > 0 {
+            word_idx -= 1
+            w := self.words[word_idx]
+            if w != u64(0) {
+                return word_idx * 64 + (63 - w.leading_zeros())
+            }
+        }
+        -1
+    }
+
+    pub fn is_disjoint(&self, other: &BitSet) -> bool {
+        common := if self.words.len < other.words.len { self.words.len } else { other.words.len }
+        for i in 0..common {
+            if self.words[i].bit_and(other.words[i]) != u64(0) { return false }
+        }
+        true
+    }
+
+    pub fn is_subset(&self, other: &BitSet) -> bool {
+        common := if self.words.len < other.words.len { self.words.len } else { other.words.len }
+        for i in 0..common {
+            if self.words[i].bit_and(other.words[i].bit_not()) != u64(0) { return false }
+        }
+        for i in common..self.words.len {
+            if self.words[i] != u64(0) { return false }
+        }
+        true
+    }
+
+    pub fn is_superset(&self, other: &BitSet) -> bool {
+        other.is_subset(self)
     }
 
     pub fn union_with(&mut self, other: &BitSet) {
@@ -312,6 +482,28 @@ impl BitSet {
         }
     }
 
+    pub fn symmetric_difference_with(&mut self, other: &BitSet) {
+        common := if self.words.len < other.words.len { self.words.len } else { other.words.len }
+        for i in 0..common {
+            self.words[i] = self.words[i].bit_xor(other.words[i])
+        }
+        if other.words.len > self.words.len {
+            self.words.reserve(other.words.len)
+            for i in common..other.words.len {
+                self.words.push(other.words[i])
+            }
+        }
+        if other.bit_len > self.bit_len {
+            self.bit_len = other.bit_len
+        }
+    }
+
+    pub fn symmetric_difference(&self, other: &BitSet) -> BitSet {
+        mut out := self.clone()
+        out.symmetric_difference_with(other)
+        out
+    }
+
     @inline
     pub fn words(&self) -> &[]u64 from self { &self.words }
 }
@@ -337,16 +529,18 @@ impl Sync for BitSet {}
 
 @test fn sparse_set_dense_packing_and_operations() {
     mut s := SparseSet<i32>::with_capacity(4)
-    assert(s.is_empty() && s.len() == 0 && s.capacity() >= 4)
+    assert(s.is_empty() && s.len() == 0 && s.capacity() >= 4 && s.page_count() == 0)
     assert(!s.contains(u32(0)) && s.get(u32(999)).is_none())
 
     assert(s.insert(u32(10), 100).is_none())
     assert(s.insert(u32(42), 420).is_none())
     assert(s.insert(u32(7), 70).is_none())
-    assert(s.len() == 3 && s.contains(u32(10)) && s.contains(u32(42)) && s.contains(u32(7)))
+    assert(s.insert(u32(5000000), 5000).is_none())
+    assert(s.len() == 4 && s.page_count() == 2)
+    assert(s.contains(u32(10)) && s.contains(u32(42)) && s.contains(u32(7)) && s.contains(u32(5000000)))
 
     assert(s.insert(u32(42), 421) == .Some(420))
-    assert(s.len() == 3 && s.at(u32(42)) == 421)
+    assert(s.len() == 4 && s.at(u32(42)) == 421)
 
     s.at_mut(u32(7)) = 77
     match s.get_mut(u32(10)) {
@@ -355,25 +549,34 @@ impl Sync for BitSet {}
     }
     assert(s.at(u32(7)) == 77 && s.at(u32(10)) == 101)
 
+    assert(!s.with_pair_mut(u32(7), u32(7), fn(a: &mut i32, b: &mut i32) { a += b }))
+    assert(s.with_pair_mut(u32(7), u32(5000000), fn(a: &mut i32, b: &mut i32) {
+        a += 10
+        b -= 10
+    }))
+    assert(s.at(u32(7)) == 87 && s.at(u32(5000000)) == 4990)
+
     assert(s.remove(u32(10)) == .Some(101))
     assert(!s.contains(u32(10)) && s.remove(u32(10)).is_none())
-    assert(s.len() == 2 && s.ids().len == 2 && s.values().len == 2)
-    assert(s.at(u32(7)) == 77 && s.at(u32(42)) == 421)
+    assert(s.len() == 3 && s.ids().len == 3 && s.values().len == 3)
+    assert(s.at(u32(7)) == 87 && s.at(u32(42)) == 421 && s.at(u32(5000000)) == 4990)
 
-    mut acc := 0
-    s.for_each(fn[&mut acc](id: u32, v: &i32) { acc += i32(id) + v })
-    assert(acc == 7 + 77 + 42 + 421)
+    s.retain(fn(id: u32, _v: &i32) -> bool { id != u32(5000000) })
+    assert(s.len() == 2 && !s.contains(u32(5000000)) && s.at(u32(7)) == 87 && s.at(u32(42)) == 421)
 
-    s.for_each_mut(fn(_id: u32, v: &mut i32) { v += 1 })
-    assert(s.at(u32(7)) == 78 && s.at(u32(42)) == 422)
+    s.retain_mut(fn(_id: u32, v: &mut i32) -> bool {
+        v += 1
+        v > 100
+    })
+    assert(s.len() == 1 && !s.contains(u32(7)) && s.at(u32(42)) == 422)
 
     s.clear()
-    assert(s.is_empty() && s.len() == 0 && !s.contains(u32(7)) && !s.contains(u32(42)))
+    assert(s.is_empty() && s.len() == 0 && !s.contains(u32(42)))
 }
 
 @test fn bitset_word_boundaries_scans_and_set_algebra() {
     mut a := BitSet::with_capacity(260)
-    assert(a.is_empty() && a.len() == 0 && a.count_ones() == 0 && a.next_set(0) == -1)
+    assert(a.is_empty() && a.len() == 0 && a.count_ones() == 0 && a.next_set(0) == -1 && a.prev_set(255) == -1)
 
     a.set(0)
     a.set(63)
@@ -385,13 +588,17 @@ impl Sync for BitSet {}
     assert(a.test(0) && a.test(63) && a.test(64) && a.test(127) && a.test(128) && a.test(255))
     assert(!a.test(-1) && !a.test(1) && !a.test(62) && !a.test(256))
 
-    mut found: []i32 = []
-    mut cur := a.next_set(0)
+    mut iter_found: []i32 = []
+    for bit in a.ones() { iter_found.push(bit) }
+    assert(iter_found == [0, 63, 64, 127, 128, 255])
+
+    mut rev: []i32 = []
+    mut cur := a.prev_set(1000)
     while cur >= 0 {
-        found.push(cur)
-        cur = a.next_set(cur + 1)
+        rev.push(cur)
+        cur = a.prev_set(cur - 1)
     }
-    assert(found == [0, 63, 64, 127, 128, 255])
+    assert(rev == [255, 128, 127, 64, 63, 0])
 
     assert(!a.toggle(63) && !a.test(63) && a.count_ones() == 5)
     assert(a.toggle(63) && a.test(63) && a.count_ones() == 6)
@@ -401,6 +608,18 @@ impl Sync for BitSet {}
     mut b := BitSet::new()
     b.set(64)
     b.set(192)
+    assert(!a.is_disjoint(&b))
+    assert(!b.is_subset(&a))
+
+    mut sub := BitSet::new()
+    sub.set(0)
+    sub.set(255)
+    assert(sub.is_subset(&a) && a.is_superset(&sub) && sub.is_disjoint(&b))
+
+    sym := a.symmetric_difference(&b)
+    assert(!sym.test(64) && sym.test(0) && sym.test(63) && sym.test(128) && sym.test(192) && sym.test(255))
+    assert(sym.count_ones() == 5)
+
     mut u := a.clone()
     u.union_with(&b)
     assert(u.count_ones() == 6 && u.test(192) && u.test(0) && u.test(255))

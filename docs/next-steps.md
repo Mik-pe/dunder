@@ -11,7 +11,7 @@ Dunder targets **1,000,000 non-blank source lines per second (1M LOC/s)** on cle
 
 ## Incremental compilation expansion
 
-CLI `--incremental` is wired to the packed content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, parallel blob merging, and sound fallbacks — currently ~109 ms warm and ~126 ms on a single-function leaf edit across the ~169k-LOC self-host compiler), `--timings=json` emits structured v1 JSON phase timings, `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports, `--time-passes` prints lock-free per-pass SSA optimizer timings and stragglers, and `--fuzz-cov` provides 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`) for `dunder-fuzz`. Remaining work:
+CLI `--incremental` is wired to the packed content-hashed per-function cache in [`ssa_fragments.ddr`](../selfhost/backend/ssa_fragments.ddr) (with compiler binary identity, cross-module canonical symbol keys, `@embed_bytes`/statics hashing, parallel blob merging, and sound fallbacks — currently ~109 ms warm and ~126 ms on a single-function leaf edit across the ~169k-LOC self-host compiler), `--timings=json` emits structured v1 JSON phase timings, `--profile-compiler` emits single-line `dunder-compiler-profile-v1` JSON phase and top-20 per-function profiling reports, `--time-passes` prints lock-free per-pass SSA optimizer timings and stragglers, and `--fuzz-cov` provides 64 KiB SSA edge-coverage instrumentation (`cov=edge64k`) across all 12 `dunder-fuzz` targets (including `borrowck`, `leak`, `concurrency`, and `diff-x86`). Remaining work:
 
 1. Extend incremental fragment reuse to cover additional build configurations (custom link configs, parallel fragment emission, and library outputs) and benchmark a private leaf edit on a 100k-line corpus against the interactive latency target of **p95 ≤ 100 ms** end-to-end (including relinking and signing). [Incremental compilation](incremental.md) · [Measurement protocol](performance.md)
 
@@ -21,10 +21,10 @@ Run the zeroing, array-memory, and row-comparison workloads on physical Linux an
 
 ## Windows platform hardening
 
-Native Windows host verification of the cross-compiled `x86_64-windows` compiler (deterministic single-/multi-job self-builds, Unicode/spaces CLI & LSP & Win64 callback checks, in-use binary upgrade, console-mode restoration, and local-calendar DST/FILETIME tests) is complete, and Win64 multithreaded `task scope` persistent worker-pool code generation (`CreateThread` + `SRWLOCK` / `CONDITION_VARIABLE`) is implemented. Remaining work:
+Native Windows host verification of the cross-compiled `x86_64-windows` compiler (deterministic single-/multi-job self-builds, Unicode/spaces CLI & LSP & Win64 callback checks, in-use binary upgrade, console-mode restoration, and local-calendar DST/FILETIME tests) is complete, and Win64 multithreaded `task scope` persistent worker-pool code generation (`CreateThread` + `SRWLOCK` / `CONDITION_VARIABLE`), `std.sync.RwLock` (`SRWLOCK`), and `std.alloc.System` (`VirtualAlloc` / `VirtualFree`) are implemented. Remaining work:
 
 1. Define and verify a contract for **Windows private-file ACLs/DACLs** (tested under a second user account) and investigate what guarantees a **durable directory rename** can provide across a reboot. [File permissions and sync](sys.md)
-2. Execute the multithreaded `task scope` runtime suite on a native Windows host (beyond PE32+ codegen verification).
+2. Execute the multithreaded `task scope` and DoD sync/alloc runtime suites on a native Windows host (beyond PE32+ codegen verification).
 
 ## Measure deadlines across system sleep
 

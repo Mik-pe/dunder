@@ -677,13 +677,20 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         _ := x64.jcc_lbl(&mut ab, x64.CC_E, al_slow)
 
         // Lock-free per-thread freelist[R9] at [rdx + 16 + r9 * 8]
+        al_retry_arena := x64.label(&mut ab)
+        al_reuse_init := x64.label(&mut ab)
+        x64.mark(&mut ab, al_retry_arena)
         x64.mov_load_sib(&mut ab, x64.RAX, x64.RDX, x64.R9, 8, 16, 8, false)
         al_bump := x64.label(&mut ab)
         x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
         _ := x64.jcc_lbl(&mut ab, x64.CC_E, al_bump)
-        // Pop freelist head (REUSE HIT!)
+        // Pop freelist head (REUSE HIT!) & decrement freelist_count[R9] at [rdx + r9 + 144]
         x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RAX, 0, 8, false)
         x64.mov_store_sib(&mut ab, x64.RDX, x64.R9, 8, 16, abi.SCRATCH_B, 8)
+        x64.mov_load_sib(&mut ab, abi.SCRATCH_B, x64.RDX, x64.R9, 1, 184, 1, false)
+        x64.sub_ri(&mut ab, false, abi.SCRATCH_B, 1)
+        x64.mov_store_sib(&mut ab, x64.RDX, x64.R9, 1, 184, abi.SCRATCH_B, 1)
+        x64.mark(&mut ab, al_reuse_init)
         x64.mov_store(&mut ab, x64.RAX, -16, x64.R9, 8)
         x64.mov_imm(&mut ab, true, abi.SCRATCH_B, 0x534D414C)
         x64.mov_store(&mut ab, x64.RAX, -8, abi.SCRATCH_B, 8)
@@ -730,9 +737,63 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         }
         x64.ret(&mut ab)
 
-        // Small/medium slow path: first slab = 64 KiB when cls_sz <= 65360 (carves 176B ThreadArena, prlimit-friendly),
-        // otherwise 4 MiB refills with 64 KiB fallback for small classes
+        // Small/medium slow path: first try recycled warm ThreadArena (when R15==0) & fair pop-1 global freelist refill,
+        // then 64 KiB first slab when cls_sz <= 65328 (carves 208B ThreadArena, prlimit-friendly) / 4 MiB refills with 64 KiB fallback
         x64.mark(&mut ab, al_slow)
+        if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+            al_try_gfl := x64.label(&mut ab)
+            al_ap_empty := x64.label(&mut ab)
+            al_need_slab := x64.label(&mut ab)
+            al_gfl_empty := x64.label(&mut ab)
+            al_gfl_unlock := x64.label(&mut ab)
+            g_al_pool := x64.lea_rip(&mut ab, x64.RDI, -1)
+            a_globs.push(abi.PendingGlobal { local_off: g_al_pool, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+            x64.mov_rr(&mut ab, true, x64.RDX, abi.ARENA_REG)
+            x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_NE, al_try_gfl)
+            x64.mov_load(&mut ab, x64.RAX, x64.RDI, 8, 8, false)
+            x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, al_try_gfl)
+            emit_x86_spin_lock(&mut ab, x64.RDI, abi.SCRATCH_A)
+            x64.mov_load(&mut ab, x64.RDX, x64.RDI, 8, 8, false)
+            x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, al_ap_empty)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RDX, 176, 8, false)
+            x64.mov_store(&mut ab, x64.RDI, 8, abi.SCRATCH_B, 8)
+            x64.xor_rr(&mut ab, false, abi.SCRATCH_B, abi.SCRATCH_B)
+            x64.mov_store(&mut ab, x64.RDX, 176, abi.SCRATCH_B, 8)
+            x64.mov_rr(&mut ab, true, abi.ARENA_REG, x64.RDX)
+            emit_x86_spin_unlock(&mut ab, x64.RDI, abi.SCRATCH_A)
+            _ := x64.jmp_lbl(&mut ab, al_retry_arena)
+            x64.mark(&mut ab, al_ap_empty)
+            emit_x86_spin_unlock(&mut ab, x64.RDI, abi.SCRATCH_A)
+            x64.mark(&mut ab, al_try_gfl)
+            x64.mov_rr(&mut ab, true, x64.RCX, x64.R9)
+            x64.mov_imm(&mut ab, true, abi.SCRATCH_A, 1)
+            x64.shl_cl(&mut ab, true, abi.SCRATCH_A)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RDI, 144, 8, false)
+            x64.test_rr(&mut ab, true, abi.SCRATCH_B, abi.SCRATCH_A)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, al_need_slab)
+            emit_x86_spin_lock(&mut ab, x64.RDI, abi.SCRATCH_B)
+            x64.mov_load_sib(&mut ab, x64.RAX, x64.RDI, x64.R9, 8, 16, 8, false)
+            x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, al_gfl_empty)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RAX, 0, 8, false) // rest
+            // Fair O(1) pop-1 from global_freelist[R9] (clears mask bit only if list becomes empty)
+            x64.mov_store_sib(&mut ab, x64.RDI, x64.R9, 8, 16, abi.SCRATCH_B, 8)
+            x64.test_rr(&mut ab, true, abi.SCRATCH_B, abi.SCRATCH_B)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_NE, al_gfl_unlock)
+            x64.not_r(&mut ab, true, abi.SCRATCH_A)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RDI, 144, 8, false)
+            x64.and_rr(&mut ab, true, abi.SCRATCH_B, abi.SCRATCH_A)
+            x64.mov_store(&mut ab, x64.RDI, 144, abi.SCRATCH_B, 8)
+            x64.mark(&mut ab, al_gfl_unlock)
+            emit_x86_spin_unlock(&mut ab, x64.RDI, abi.SCRATCH_B)
+            _ := x64.jmp_lbl(&mut ab, al_reuse_init)
+            x64.mark(&mut ab, al_gfl_empty)
+            emit_x86_spin_unlock(&mut ab, x64.RDI, abi.SCRATCH_B)
+            x64.mark(&mut ab, al_need_slab)
+        }
         x64.emit_prologue(&mut ab, 48, false)
         x64.mov_store(&mut ab, x64.RBP, -8, x64.RSI, 8) // cls_sz
         x64.mov_store(&mut ab, x64.RBP, -24, x64.R9, 8) // class_idx
@@ -742,7 +803,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         al_do_mmap := x64.label(&mut ab)
         x64.test_rr(&mut ab, true, abi.SCRATCH_A, abi.SCRATCH_A)
         _ := x64.jcc_lbl(&mut ab, x64.CC_NE, al_use_big)
-        x64.cmp_ri(&mut ab, true, x64.RSI, 65360)
+        x64.cmp_ri(&mut ab, true, x64.RSI, 65328)
         _ := x64.jcc_lbl(&mut ab, x64.CC_A, al_use_big)
         x64.mov_imm(&mut ab, true, x64.RSI, abi.ARENA_FIRST_BYTES)
         _ := x64.jmp_lbl(&mut ab, al_do_mmap)
@@ -764,7 +825,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         x64.cmp_ri(&mut ab, true, x64.RSI, abi.ARENA_FIRST_BYTES)
         _ := x64.jcc_lbl(&mut ab, x64.CC_BE, al_oom)
         x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RBP, -8, 8, false) // cls_sz
-        x64.cmp_ri(&mut ab, true, abi.SCRATCH_B, 65360)
+        x64.cmp_ri(&mut ab, true, abi.SCRATCH_B, 65328)
         _ := x64.jcc_lbl(&mut ab, x64.CC_A, al_oom)
         x64.mov_imm(&mut ab, true, x64.RSI, abi.ARENA_FIRST_BYTES)
         x64.mov_store(&mut ab, x64.RBP, -16, x64.RSI, 8)
@@ -787,10 +848,11 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         al_have_arena := x64.label(&mut ab)
         x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
         _ := x64.jcc_lbl(&mut ab, x64.CC_NE, al_have_arena)
-        // First slab on this thread: carve 176B zero-initialized ThreadArena (16B cur/end + 16*8B freelists + 4*8B 1-deep large cache)
+        // First slab on this thread: carve 208B zero-initialized ThreadArena:
+        // [0..15]=cur/end, [16..143]=freelist[0..15], [144..175]=large_cache[0..3], [176]=next_arena, [184..199]=freelist_count[0..15]
         x64.mov_rr(&mut ab, true, abi.ARENA_REG, x64.RAX)
         x64.mov_rr(&mut ab, true, x64.RDX, x64.RAX)
-        x64.add_ri(&mut ab, true, x64.RAX, 176)
+        x64.add_ri(&mut ab, true, x64.RAX, 208)
         x64.mark(&mut ab, al_have_arena)
         x64.mov_load(&mut ab, abi.SCRATCH_A, x64.RBP, -8, 8, false) // cls_sz
         x64.add_rr(&mut ab, true, abi.SCRATCH_A, x64.RAX) // new_cur = block + cls_sz
@@ -940,12 +1002,19 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_slow)
 
         // Freelist pop [rdx + 16 + r9*8]
+        wal_retry_arena := x64.label(&mut ab)
+        wal_reuse_init := x64.label(&mut ab)
+        x64.mark(&mut ab, wal_retry_arena)
         x64.mov_load_sib(&mut ab, x64.RAX, x64.RDX, x64.R9, 8, 16, 8, false)
         wal_bump := x64.label(&mut ab)
         x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
         _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_bump)
         x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RAX, 0, 8, false)
         x64.mov_store_sib(&mut ab, x64.RDX, x64.R9, 8, 16, abi.SCRATCH_B, 8)
+        x64.mov_load_sib(&mut ab, abi.SCRATCH_B, x64.RDX, x64.R9, 1, 184, 1, false)
+        x64.sub_ri(&mut ab, false, abi.SCRATCH_B, 1)
+        x64.mov_store_sib(&mut ab, x64.RDX, x64.R9, 1, 184, abi.SCRATCH_B, 1)
+        x64.mark(&mut ab, wal_reuse_init)
         x64.mov_store(&mut ab, x64.RAX, -16, x64.R9, 8)
         x64.mov_imm(&mut ab, true, abi.SCRATCH_B, 0x534D414C)
         x64.mov_store(&mut ab, x64.RAX, -8, abi.SCRATCH_B, 8)
@@ -966,8 +1035,62 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         x64.add_ri(&mut ab, true, x64.RAX, 16)
         x64.ret(&mut ab)
 
-        // Small/medium slow path: VirtualAlloc 64 KiB first slab when cls_sz <= 65392, 4 MiB refills with 64 KiB fallback
+        // Small/medium slow path: try recycled warm ThreadArena & fair pop-1 global freelist refill before VirtualAlloc
         x64.mark(&mut ab, wal_slow)
+        if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+            wal_try_gfl := x64.label(&mut ab)
+            wal_ap_empty := x64.label(&mut ab)
+            wal_need_slab := x64.label(&mut ab)
+            wal_gfl_empty := x64.label(&mut ab)
+            wal_gfl_unlock := x64.label(&mut ab)
+            x64.mov_rr(&mut ab, true, x64.RCX, x64.R9)
+            x64.mov_imm(&mut ab, true, abi.SCRATCH_A, 1)
+            x64.shl_cl(&mut ab, true, abi.SCRATCH_A) // SCRATCH_A = 1 << R9 (preserved across spinlock!)
+            g_wal_pool := x64.lea_rip(&mut ab, x64.RCX, -1) // RCX = &pool (preserves RSI/RDI/R8/R9!)
+            a_globs.push(abi.PendingGlobal { local_off: g_wal_pool, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+            x64.mov_rr(&mut ab, true, x64.RDX, abi.ARENA_REG)
+            x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_try_gfl)
+            x64.mov_load(&mut ab, x64.RAX, x64.RCX, 8, 8, false)
+            x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_try_gfl)
+            emit_x86_spin_lock(&mut ab, x64.RCX, abi.SCRATCH_B)
+            x64.mov_load(&mut ab, x64.RDX, x64.RCX, 8, 8, false)
+            x64.test_rr(&mut ab, true, x64.RDX, x64.RDX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_ap_empty)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RDX, 176, 8, false)
+            x64.mov_store(&mut ab, x64.RCX, 8, abi.SCRATCH_B, 8)
+            x64.xor_rr(&mut ab, false, abi.SCRATCH_B, abi.SCRATCH_B)
+            x64.mov_store(&mut ab, x64.RDX, 176, abi.SCRATCH_B, 8)
+            x64.mov_rr(&mut ab, true, abi.ARENA_REG, x64.RDX)
+            emit_x86_spin_unlock(&mut ab, x64.RCX, abi.SCRATCH_B)
+            _ := x64.jmp_lbl(&mut ab, wal_retry_arena)
+            x64.mark(&mut ab, wal_ap_empty)
+            emit_x86_spin_unlock(&mut ab, x64.RCX, abi.SCRATCH_B)
+            x64.mark(&mut ab, wal_try_gfl)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RCX, 144, 8, false)
+            x64.test_rr(&mut ab, true, abi.SCRATCH_B, abi.SCRATCH_A)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_need_slab)
+            emit_x86_spin_lock(&mut ab, x64.RCX, abi.SCRATCH_B)
+            x64.mov_load_sib(&mut ab, x64.RAX, x64.RCX, x64.R9, 8, 16, 8, false)
+            x64.test_rr(&mut ab, true, x64.RAX, x64.RAX)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_E, wal_gfl_empty)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RAX, 0, 8, false) // rest
+            // Fair O(1) pop-1 from global_freelist[R9] (clears mask bit only if list becomes empty)
+            x64.mov_store_sib(&mut ab, x64.RCX, x64.R9, 8, 16, abi.SCRATCH_B, 8)
+            x64.test_rr(&mut ab, true, abi.SCRATCH_B, abi.SCRATCH_B)
+            _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_gfl_unlock)
+            x64.not_r(&mut ab, true, abi.SCRATCH_A)
+            x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RCX, 144, 8, false)
+            x64.and_rr(&mut ab, true, abi.SCRATCH_B, abi.SCRATCH_A)
+            x64.mov_store(&mut ab, x64.RCX, 144, abi.SCRATCH_B, 8)
+            x64.mark(&mut ab, wal_gfl_unlock)
+            emit_x86_spin_unlock(&mut ab, x64.RCX, abi.SCRATCH_B)
+            _ := x64.jmp_lbl(&mut ab, wal_reuse_init)
+            x64.mark(&mut ab, wal_gfl_empty)
+            emit_x86_spin_unlock(&mut ab, x64.RCX, abi.SCRATCH_B)
+            x64.mark(&mut ab, wal_need_slab)
+        }
         x64.emit_prologue(&mut ab, 32, true)
         x64.mov_store(&mut ab, x64.RBP, -8, x64.R8, 8) // cls_sz
         x64.mov_store(&mut ab, x64.RBP, -24, x64.R9, 8) // class_idx
@@ -976,7 +1099,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         wal_do_va := x64.label(&mut ab)
         x64.test_rr(&mut ab, true, abi.SCRATCH_A, abi.SCRATCH_A)
         _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_use_big)
-        x64.cmp_ri(&mut ab, true, x64.R8, 65392)
+        x64.cmp_ri(&mut ab, true, x64.R8, 65328)
         _ := x64.jcc_lbl(&mut ab, x64.CC_A, wal_use_big)
         x64.mov_imm(&mut ab, true, x64.RDX, abi.ARENA_FIRST_BYTES)
         _ := x64.jmp_lbl(&mut ab, wal_do_va)
@@ -996,7 +1119,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         x64.cmp_ri(&mut ab, true, x64.RDX, abi.ARENA_FIRST_BYTES)
         _ := x64.jcc_lbl(&mut ab, x64.CC_BE, wal_oom)
         x64.mov_load(&mut ab, abi.SCRATCH_B, x64.RBP, -8, 8, false) // cls_sz
-        x64.cmp_ri(&mut ab, true, abi.SCRATCH_B, 65392)
+        x64.cmp_ri(&mut ab, true, abi.SCRATCH_B, 65328)
         _ := x64.jcc_lbl(&mut ab, x64.CC_A, wal_oom)
         x64.mov_imm(&mut ab, true, x64.RDX, abi.ARENA_FIRST_BYTES)
         x64.mov_store(&mut ab, x64.RBP, -16, x64.RDX, 8)
@@ -1019,7 +1142,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         _ := x64.jcc_lbl(&mut ab, x64.CC_NE, wal_have_arena)
         x64.mov_rr(&mut ab, true, abi.ARENA_REG, x64.RAX)
         x64.mov_rr(&mut ab, true, x64.RDX, x64.RAX)
-        x64.add_ri(&mut ab, true, x64.RAX, 144)
+        x64.add_ri(&mut ab, true, x64.RAX, 208)
         x64.mark(&mut ab, wal_have_arena)
         x64.mov_load(&mut ab, abi.SCRATCH_A, x64.RBP, -8, 8, false) // cls_sz
         x64.add_rr(&mut ab, true, abi.SCRATCH_A, x64.RAX) // new_cur = block + cls_sz
@@ -1069,13 +1192,23 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     if ctx.is_lib && !ctx.needs_host_alloc {
         x64.ret(&mut fb)
     } else if ctx.is_lib {
+        hf_entry := x64.label(&mut fb)
         hf_done := x64.label(&mut fb)
         hf_uaf := x64.label(&mut fb)
+        hf_norm := x64.label(&mut fb)
+        x64.mark(&mut fb, hf_entry)
         x64.test_rr(&mut fb, true, arg0, arg0)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, hf_done)
         x64.mov_load(&mut fb, abi.SCRATCH_A, arg0, -8, 8, false)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x46524545)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, hf_uaf)
+        x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x414C4947)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_NE, hf_norm)
+        x64.mov_imm(&mut fb, true, abi.SCRATCH_B, 0x46524545)
+        x64.mov_store(&mut fb, arg0, -8, abi.SCRATCH_B, 8)
+        x64.mov_load(&mut fb, arg0, arg0, -16, 8, false)
+        _ := x64.jmp_lbl(&mut fb, hf_entry)
+        x64.mark(&mut fb, hf_norm)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x4C415247)
         _ := x64.jcc_lbl(&mut fb, x64.CC_NE, hf_done)
         x64.mov_imm(&mut fb, true, abi.SCRATCH_B, 0x46524545)
@@ -1148,14 +1281,26 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         f_relocs.push(abi.PendingReloc { local_off: hfu_c, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_TRAP]), addend: 0 })
         x64.ud2(&mut fb)
     } else if !ctx.is_win64 && ctx.bss_args_off >= 0 {
+        fr_entry := x64.label(&mut fb)
+        fr_norm := x64.label(&mut fb)
         fr_done := x64.label(&mut fb)
         fr_large := x64.label(&mut fb)
+        fr_global := x64.label(&mut fb)
         fr_uaf := x64.label(&mut fb)
+        x64.mark(&mut fb, fr_entry)
         x64.test_rr(&mut fb, true, x64.RDI, x64.RDI)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, fr_done)
         x64.mov_load(&mut fb, abi.SCRATCH_A, x64.RDI, -8, 8, false)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x46524545)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, fr_uaf)
+        // Unwrap over-aligned interior pointers ([ptr - 8] == 0x414C4947, [ptr - 16] == raw_base)
+        x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x414C4947)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_NE, fr_norm)
+        x64.mov_imm(&mut fb, true, abi.SCRATCH_B, 0x46524545)
+        x64.mov_store(&mut fb, x64.RDI, -8, abi.SCRATCH_B, 8)
+        x64.mov_load(&mut fb, x64.RDI, x64.RDI, -16, 8, false)
+        _ := x64.jmp_lbl(&mut fb, fr_entry)
+        x64.mark(&mut fb, fr_norm)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x4C415247)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, fr_large)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x534D414C)
@@ -1178,10 +1323,34 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         }
         x64.mov_rr(&mut fb, true, x64.RDX, abi.ARENA_REG)
         x64.test_rr(&mut fb, true, x64.RDX, x64.RDX)
-        _ := x64.jcc_lbl(&mut fb, x64.CC_E, fr_done)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_E, fr_global)
+        // Bounded per-class local cache (cap = 8): spill excess freed blocks directly to global_freelist[R9]
+        x64.mov_load_sib(&mut fb, abi.SCRATCH_B, x64.RDX, x64.R9, 1, 184, 1, false)
+        x64.cmp_ri(&mut fb, false, abi.SCRATCH_B, 8)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_AE, fr_global)
+        x64.add_ri(&mut fb, false, abi.SCRATCH_B, 1)
+        x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 1, 184, abi.SCRATCH_B, 1)
         x64.mov_load_sib(&mut fb, abi.SCRATCH_B, x64.RDX, x64.R9, 8, 16, 8, false)
         x64.mov_store(&mut fb, x64.RDI, 0, abi.SCRATCH_B, 8)
         x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 8, 16, x64.RDI, 8)
+        x64.ret(&mut fb)
+        // R15 == 0 or local freelist cap reached: push to global_freelist[R9] under pool.lock
+        x64.mark(&mut fb, fr_global)
+        if ctx.bss_alloc_pool_off >= 0 {
+            g_fr_pool := x64.lea_rip(&mut fb, x64.RDX, -1)
+            f_globs.push(abi.PendingGlobal { local_off: g_fr_pool, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+            emit_x86_spin_lock(&mut fb, x64.RDX, abi.SCRATCH_A)
+            x64.mov_load_sib(&mut fb, abi.SCRATCH_B, x64.RDX, x64.R9, 8, 16, 8, false)
+            x64.mov_store(&mut fb, x64.RDI, 0, abi.SCRATCH_B, 8)
+            x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 8, 16, x64.RDI, 8)
+            x64.mov_rr(&mut fb, true, x64.RCX, x64.R9)
+            x64.mov_imm(&mut fb, true, abi.SCRATCH_A, 1)
+            x64.shl_cl(&mut fb, true, abi.SCRATCH_A)
+            x64.mov_load(&mut fb, abi.SCRATCH_B, x64.RDX, 144, 8, false)
+            x64.or_rr(&mut fb, true, abi.SCRATCH_B, abi.SCRATCH_A)
+            x64.mov_store(&mut fb, x64.RDX, 144, abi.SCRATCH_B, 8)
+            emit_x86_spin_unlock(&mut fb, x64.RDX, abi.SCRATCH_A)
+        }
         x64.ret(&mut fb)
         // Large block: cache up to 1 freed pow2 block per bucket (512 KiB..4 MiB) in ThreadArena[144 + lslot*8], else munmap
         x64.mark(&mut fb, fr_large)
@@ -1231,19 +1400,30 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         f_relocs.push(abi.PendingReloc { local_off: fru_c, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_TRAP]), addend: 0 })
         x64.ud2(&mut fb)
     } else {
+        wfr_entry := x64.label(&mut fb)
+        wfr_norm := x64.label(&mut fb)
         wfr_done := x64.label(&mut fb)
         wfr_large := x64.label(&mut fb)
+        wfr_global := x64.label(&mut fb)
         wfr_uaf := x64.label(&mut fb)
+        x64.mark(&mut fb, wfr_entry)
         x64.test_rr(&mut fb, true, x64.RCX, x64.RCX)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_done)
         x64.mov_load(&mut fb, abi.SCRATCH_A, x64.RCX, -8, 8, false)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x46524545)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_uaf)
+        x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x414C4947)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_NE, wfr_norm)
+        x64.mov_imm(&mut fb, true, abi.SCRATCH_B, 0x46524545)
+        x64.mov_store(&mut fb, x64.RCX, -8, abi.SCRATCH_B, 8)
+        x64.mov_load(&mut fb, x64.RCX, x64.RCX, -16, 8, false)
+        _ := x64.jmp_lbl(&mut fb, wfr_entry)
+        x64.mark(&mut fb, wfr_norm)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x4C415247)
         _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_large)
         x64.cmp_ri(&mut fb, true, abi.SCRATCH_A, 0x534D414C)
         _ := x64.jcc_lbl(&mut fb, x64.CC_NE, wfr_done)
-        // Small/medium block: push onto ThreadArena freelist[R9]
+        // Small/medium block: push onto ThreadArena freelist[R9] (cap = 8, else spill to global_freelist[R9])
         x64.mov_load(&mut fb, x64.R9, x64.RCX, -16, 8, false)
         x64.cmp_ri(&mut fb, true, x64.R9, 15)
         _ := x64.jcc_lbl(&mut fb, x64.CC_A, wfr_done)
@@ -1251,10 +1431,34 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
         x64.mov_store(&mut fb, x64.RCX, -8, abi.SCRATCH_B, 8)
         x64.mov_rr(&mut fb, true, x64.RDX, abi.ARENA_REG)
         x64.test_rr(&mut fb, true, x64.RDX, x64.RDX)
-        _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_done)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_E, wfr_global)
+        x64.mov_load_sib(&mut fb, abi.SCRATCH_B, x64.RDX, x64.R9, 1, 184, 1, false)
+        x64.cmp_ri(&mut fb, false, abi.SCRATCH_B, 8)
+        _ := x64.jcc_lbl(&mut fb, x64.CC_AE, wfr_global)
+        x64.add_ri(&mut fb, false, abi.SCRATCH_B, 1)
+        x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 1, 184, abi.SCRATCH_B, 1)
         x64.mov_load_sib(&mut fb, abi.SCRATCH_B, x64.RDX, x64.R9, 8, 16, 8, false)
         x64.mov_store(&mut fb, x64.RCX, 0, abi.SCRATCH_B, 8)
         x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 8, 16, x64.RCX, 8)
+        x64.ret(&mut fb)
+        // Win64 R15 == 0: push to global_freelist[R9] (preserves RSI/RDI!)
+        x64.mark(&mut fb, wfr_global)
+        if ctx.bss_alloc_pool_off >= 0 {
+            x64.mov_rr(&mut fb, true, x64.R8, x64.RCX) // R8 = block ptr
+            g_wfr_pool := x64.lea_rip(&mut fb, x64.RDX, -1)
+            f_globs.push(abi.PendingGlobal { local_off: g_wfr_pool, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+            emit_x86_spin_lock(&mut fb, x64.RDX, abi.SCRATCH_A)
+            x64.mov_load_sib(&mut fb, abi.SCRATCH_B, x64.RDX, x64.R9, 8, 16, 8, false)
+            x64.mov_store(&mut fb, x64.R8, 0, abi.SCRATCH_B, 8)
+            x64.mov_store_sib(&mut fb, x64.RDX, x64.R9, 8, 16, x64.R8, 8)
+            x64.mov_rr(&mut fb, true, x64.RCX, x64.R9)
+            x64.mov_imm(&mut fb, true, abi.SCRATCH_A, 1)
+            x64.shl_cl(&mut fb, true, abi.SCRATCH_A)
+            x64.mov_load(&mut fb, abi.SCRATCH_B, x64.RDX, 144, 8, false)
+            x64.or_rr(&mut fb, true, abi.SCRATCH_B, abi.SCRATCH_A)
+            x64.mov_store(&mut fb, x64.RDX, 144, abi.SCRATCH_B, 8)
+            emit_x86_spin_unlock(&mut fb, x64.RDX, abi.SCRATCH_A)
+        }
         x64.ret(&mut fb)
         // Large block: VirtualFree(raw - 16, 0, MEM_RELEASE=0x8000)
         x64.mark(&mut fb, wfr_large)
@@ -1318,14 +1522,18 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.ud2(&mut srb)
     _ := commit_code_block(&mut ctx, ctx.rt_syms[abi.RT_STR_RETAIN], &mut srb, &sret_r, &empty_i, 16)
 
-    // 3d. __dunder_rt_str_drop(s: ptr) — compact out-of-line leaf string RC release + RC_FREED(-1) poison/trap 110
+    // 3d. __dunder_rt_str_drop(s: ptr) — compact out-of-line leaf string RC release + sound rc==1 fast path + RC_FREED(-1) poison/trap 110
     mut sdb := x64.new()
     mut sdb_r: []abi.PendingReloc = []
     sd_done := x64.label(&mut sdb)
+    sd_free_fast := x64.label(&mut sdb)
     sd_uaf := x64.label(&mut sdb)
     x64.test_rr(&mut sdb, true, arg0, arg0)
     _ := x64.jcc_lbl(&mut sdb, x64.CC_E, sd_done)
     x64.mov_load(&mut sdb, abi.SCRATCH_B, arg0, -24, 8, false)
+    // Sound x86-64 TSO rc == 1 fast path: plain load is acquire; rc == 1 proves sole remaining owner (no atomic RMW needed!)
+    x64.cmp_ri(&mut sdb, true, abi.SCRATCH_B, 1)
+    _ := x64.jcc_lbl(&mut sdb, x64.CC_E, sd_free_fast)
     x64.test_rr(&mut sdb, true, abi.SCRATCH_B, abi.SCRATCH_B)
     _ := x64.jcc_lbl(&mut sdb, x64.CC_E, sd_done)
     x64.cmp_ri(&mut sdb, true, abi.SCRATCH_B, -1)
@@ -1337,6 +1545,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.lock_xadd(&mut sdb, true, abi.SCRATCH_A, 0, abi.SCRATCH_B)
     x64.cmp_ri(&mut sdb, true, abi.SCRATCH_B, 1)
     _ := x64.jcc_lbl(&mut sdb, x64.CC_NE, sd_done)
+    x64.mark(&mut sdb, sd_free_fast)
     x64.mov_store_imm(&mut sdb, arg0, -24, -1, 8) // poison RC_FREED = -1
     x64.sub_ri(&mut sdb, true, arg0, 24)
     sd_jf := x64.jmp_lbl(&mut sdb, -1)
@@ -1377,11 +1586,12 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.ud2(&mut adb)
     _ := commit_code_block(&mut ctx, ctx.rt_syms[abi.RT_ARR_DROP], &mut adb, &adb_r, &empty_i, 16)
 
-    // 3f. __dunder_rt_closure_drop(env: ptr) — compact out-of-line ClosureEnv/FnPtr RC release + RC_FREED(-1) trap 110
+    // 3f. __dunder_rt_closure_drop(env: ptr) — compact out-of-line ClosureEnv/FnPtr RC release + sound rc==1 fast path + RC_FREED(-1) trap 110
     mut cdb := x64.new()
     mut cdb_r: []abi.PendingReloc = []
     cd_done := x64.label(&mut cdb)
     cd_heap := x64.label(&mut cdb)
+    cd_free_fast := x64.label(&mut cdb)
     cd_free_only := x64.label(&mut cdb)
     cd_uaf := x64.label(&mut cdb)
     x64.test_rr(&mut cdb, true, arg0, arg0)
@@ -1399,6 +1609,8 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     _ := x64.jcc_lbl(&mut cdb, x64.CC_NE, cd_done)
     x64.mark(&mut cdb, cd_heap)
     x64.mov_load(&mut cdb, abi.SCRATCH_B, arg0, -16, 8, false)
+    x64.cmp_ri(&mut cdb, true, abi.SCRATCH_B, 1)
+    _ := x64.jcc_lbl(&mut cdb, x64.CC_E, cd_free_fast)
     x64.cmp_ri(&mut cdb, true, abi.SCRATCH_B, -1)
     _ := x64.jcc_lbl(&mut cdb, x64.CC_E, cd_uaf)
     x64.test_rr(&mut cdb, true, abi.SCRATCH_B, abi.SCRATCH_B)
@@ -1408,6 +1620,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.lock_xadd(&mut cdb, true, abi.SCRATCH_A, 0, abi.SCRATCH_B)
     x64.cmp_ri(&mut cdb, true, abi.SCRATCH_B, 1)
     _ := x64.jcc_lbl(&mut cdb, x64.CC_NE, cd_done)
+    x64.mark(&mut cdb, cd_free_fast)
     x64.mov_store_imm(&mut cdb, arg0, -16, -1, 8) // poison RC_FREED = -1
     x64.mov_load(&mut cdb, abi.SCRATCH_B, arg0, 8, 8, false) // drop_fn
     x64.test_rr(&mut cdb, true, abi.SCRATCH_B, abi.SCRATCH_B)
@@ -1433,6 +1646,77 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     cdb_r.push(abi.PendingReloc { local_off: cd_uc, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_TRAP]), addend: 0 })
     x64.ud2(&mut cdb)
     _ := commit_code_block(&mut ctx, ctx.rt_syms[abi.RT_CLOSURE_DROP], &mut cdb, &cdb_r, &empty_i, 16)
+
+    // 3g. __dunder_rt_arena_release() — drain ThreadArena freelists to global pool & recycle R15 (preserves RAX/RDX/RSI/RDI/XMM*!)
+    mut arb := x64.new()
+    mut ar_globs: []abi.PendingGlobal = []
+    if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
+        ar_done := x64.label(&mut arb)
+        ar_cls := x64.label(&mut arb)
+        ar_next := x64.label(&mut arb)
+        ar_tail := x64.label(&mut arb)
+        ar_got_tail := x64.label(&mut arb)
+        x64.mov_rr(&mut arb, true, abi.SCRATCH_A, abi.ARENA_REG)
+        x64.test_rr(&mut arb, true, abi.SCRATCH_A, abi.SCRATCH_A)
+        _ := x64.jcc_lbl(&mut arb, x64.CC_E, ar_done)
+        x64.push_r(&mut arb, x64.RCX)
+        x64.push_r(&mut arb, x64.RDX)
+        x64.push_r(&mut arb, x64.R8)
+        x64.push_r(&mut arb, x64.R9)
+        x64.mov_rr(&mut arb, true, x64.R8, abi.ARENA_REG) // R8 = arena
+        x64.xor_rr(&mut arb, false, abi.ARENA_REG, abi.ARENA_REG)
+        x64.xor_rr(&mut arb, false, abi.SCRATCH_A, abi.SCRATCH_A)
+        x64.mov_store(&mut arb, x64.R8, 184, abi.SCRATCH_A, 8) // clear freelist_count[0..7]
+        x64.mov_store(&mut arb, x64.R8, 192, abi.SCRATCH_A, 8) // clear freelist_count[8..15]
+        g_ar_pool := x64.lea_rip(&mut arb, x64.RDX, -1) // RDX = &pool
+        ar_globs.push(abi.PendingGlobal { local_off: g_ar_pool, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
+        x64.xor_rr(&mut arb, false, x64.RCX, x64.RCX) // RCX = class_idx (0..15)
+        x64.mark(&mut arb, ar_cls)
+        x64.mov_load_sib(&mut arb, abi.SCRATCH_A, x64.R8, x64.RCX, 8, 16, 8, false) // head
+        x64.test_rr(&mut arb, true, abi.SCRATCH_A, abi.SCRATCH_A)
+        _ := x64.jcc_lbl(&mut arb, x64.CC_E, ar_next)
+        x64.xor_rr(&mut arb, false, abi.SCRATCH_B, abi.SCRATCH_B)
+        x64.mov_store_sib(&mut arb, x64.R8, x64.RCX, 8, 16, abi.SCRATCH_B, 8) // clear local head
+        // Find tail outside lock (arena is thread-private)
+        x64.mov_rr(&mut arb, true, x64.R9, abi.SCRATCH_A)
+        x64.mark(&mut arb, ar_tail)
+        x64.mov_load(&mut arb, abi.SCRATCH_B, x64.R9, 0, 8, false)
+        x64.test_rr(&mut arb, true, abi.SCRATCH_B, abi.SCRATCH_B)
+        _ := x64.jcc_lbl(&mut arb, x64.CC_E, ar_got_tail)
+        x64.mov_rr(&mut arb, true, x64.R9, abi.SCRATCH_B)
+        _ := x64.jmp_lbl(&mut arb, ar_tail)
+        x64.mark(&mut arb, ar_got_tail)
+        // Splice head..R9 onto pool.global_freelist[RCX] under pool.lock
+        emit_x86_spin_lock(&mut arb, x64.RDX, abi.SCRATCH_B)
+        x64.mov_load_sib(&mut arb, abi.SCRATCH_B, x64.RDX, x64.RCX, 8, 16, 8, false)
+        x64.mov_store(&mut arb, x64.R9, 0, abi.SCRATCH_B, 8) // tail->next = old_global_head
+        x64.mov_store_sib(&mut arb, x64.RDX, x64.RCX, 8, 16, abi.SCRATCH_A, 8) // global_head = head
+        x64.mov_imm(&mut arb, true, abi.SCRATCH_A, 1)
+        x64.shl_cl(&mut arb, true, abi.SCRATCH_A)
+        x64.mov_load(&mut arb, abi.SCRATCH_B, x64.RDX, 144, 8, false)
+        x64.or_rr(&mut arb, true, abi.SCRATCH_B, abi.SCRATCH_A)
+        x64.mov_store(&mut arb, x64.RDX, 144, abi.SCRATCH_B, 8)
+        emit_x86_spin_unlock(&mut arb, x64.RDX, abi.SCRATCH_B)
+        x64.mark(&mut arb, ar_next)
+        x64.add_ri(&mut arb, true, x64.RCX, 1)
+        x64.cmp_ri(&mut arb, true, x64.RCX, 16)
+        _ := x64.jcc_lbl(&mut arb, x64.CC_B, ar_cls)
+        // Return warm ThreadArena (preserving its 4-slot large_cache[144..175]) to pool.arena_head using offset 176!
+        emit_x86_spin_lock(&mut arb, x64.RDX, abi.SCRATCH_A)
+        x64.mov_load(&mut arb, abi.SCRATCH_B, x64.RDX, 8, 8, false)
+        x64.mov_store(&mut arb, x64.R8, 176, abi.SCRATCH_B, 8)
+        x64.mov_store(&mut arb, x64.RDX, 8, x64.R8, 8)
+        emit_x86_spin_unlock(&mut arb, x64.RDX, abi.SCRATCH_A)
+        x64.pop_r(&mut arb, x64.R9)
+        x64.pop_r(&mut arb, x64.R8)
+        x64.pop_r(&mut arb, x64.RDX)
+        x64.pop_r(&mut arb, x64.RCX)
+        x64.mark(&mut arb, ar_done)
+        x64.ret(&mut arb)
+    } else {
+        x64.ret(&mut arb)
+    }
+    _ := commit_code_block_g(&mut ctx, ctx.rt_syms[abi.RT_ARENA_RELEASE], &mut arb, &empty_r, &empty_i, &ar_globs, 16)
 
     // 4. __dunder_mem_copy(dst, src, len) -> dst (overlap-safe, 128B/64B SSE2 + branchless <=64B head/tail)
     mut cb := x64.new()
@@ -1898,7 +2182,55 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.emit_epilogue(&mut aa)
     _ := commit_code_block_g(&mut ctx, ctx.rt_syms[abi.RT_ARR_ALLOC], &mut aa, &aa_r, &empty_i, &aa_g, 16)
 
-    // 10. __dunder_arr_grow(old_ptr, need_cap, stride) -> new_ptr
+    // 9b. __dunder_arr_alloc_aligned(cap, stride, align) -> align-aligned ptr to elem 0
+    //     Header immediately before elem 0: [-48]=align, [-40]=raw_base, [-32]=0x414C4947, [-24]=rc(1), [-16]=cap, [-8]=len(0)
+    mut aaa := x64.new()
+    mut aaa_r: []abi.PendingReloc = []
+    x64.emit_prologue(&mut aaa, 32, ctx.is_win64)
+    x64.mov_store(&mut aaa, x64.RBP, -8, a0, 8)  // cap
+    x64.mov_store(&mut aaa, x64.RBP, -16, a1, 8) // stride
+    x64.mov_store(&mut aaa, x64.RBP, -24, a2, 8) // align (>= 16, power of 2)
+    x64.mov_rr(&mut aaa, true, abi.SCRATCH_A, a0)
+    x64.cmp_ri(&mut aaa, true, abi.SCRATCH_A, 0)
+    aaa_ok := x64.label(&mut aaa)
+    aaa_nz := x64.label(&mut aaa)
+    _ := x64.jcc_lbl(&mut aaa, x64.CC_G, aaa_nz)
+    x64.mov_imm(&mut aaa, true, abi.SCRATCH_A, 0)
+    _ := x64.jmp_lbl(&mut aaa, aaa_ok)
+    x64.mark(&mut aaa, aaa_nz)
+    x64.cmp_ri(&mut aaa, true, abi.SCRATCH_A, 8)
+    _ := x64.jcc_lbl(&mut aaa, x64.CC_GE, aaa_ok)
+    x64.mov_imm(&mut aaa, true, abi.SCRATCH_A, 8)
+    x64.mark(&mut aaa, aaa_ok)
+    x64.mov_store(&mut aaa, x64.RBP, -8, abi.SCRATCH_A, 8)
+    x64.imul_rr(&mut aaa, true, abi.SCRATCH_A, a1)
+    x64.add_rr(&mut aaa, true, abi.SCRATCH_A, a2)
+    x64.add_ri(&mut aaa, true, abi.SCRATCH_A, 48)
+    x64.mov_rr(&mut aaa, true, a0, abi.SCRATCH_A)
+    ac_aaa := x64.call_lbl(&mut aaa, -1)
+    aaa_r.push(abi.PendingReloc { local_off: ac_aaa, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ALLOC]), addend: 0 })
+    // arr = (raw + 48 + align - 1) & -align
+    x64.mov_load(&mut aaa, abi.SCRATCH_B, x64.RBP, -24, 8, false) // align
+    x64.lea_disp(&mut aaa, abi.SCRATCH_A, x64.RAX, 47)
+    x64.add_rr(&mut aaa, true, abi.SCRATCH_A, abi.SCRATCH_B)
+    x64.neg_r(&mut aaa, true, abi.SCRATCH_B)
+    x64.and_rr(&mut aaa, true, abi.SCRATCH_A, abi.SCRATCH_B) // SCRATCH_A = arr (aligned)
+    x64.mov_load(&mut aaa, abi.SCRATCH_B, x64.RBP, -24, 8, false)
+    x64.mov_store(&mut aaa, abi.SCRATCH_A, -48, abi.SCRATCH_B, 8) // align
+    x64.mov_store(&mut aaa, abi.SCRATCH_A, -40, x64.RAX, 8)       // raw_base
+    x64.mov_imm(&mut aaa, true, abi.SCRATCH_B, 0x414C4947)
+    x64.mov_store(&mut aaa, abi.SCRATCH_A, -32, abi.SCRATCH_B, 8) // ALIG magic
+    x64.mov_imm(&mut aaa, true, abi.SCRATCH_B, 1)
+    x64.mov_store(&mut aaa, abi.SCRATCH_A, -24, abi.SCRATCH_B, 8) // rc = 1
+    x64.mov_load(&mut aaa, abi.SCRATCH_B, x64.RBP, -8, 8, false)
+    x64.mov_store(&mut aaa, abi.SCRATCH_A, -16, abi.SCRATCH_B, 8) // cap
+    x64.mov_imm(&mut aaa, true, abi.SCRATCH_B, 0)
+    x64.mov_store(&mut aaa, abi.SCRATCH_A, -8, abi.SCRATCH_B, 8)  // len = 0
+    x64.mov_rr(&mut aaa, true, x64.RAX, abi.SCRATCH_A)
+    x64.emit_epilogue(&mut aaa)
+    _ := commit_code_block(&mut ctx, ctx.rt_syms[abi.RT_ARR_ALLOC_ALIGNED], &mut aaa, &aaa_r, &empty_i, 16)
+
+    // 10. __dunder_arr_grow(old_ptr, need_cap, stride) -> new_ptr (preserves >8B alignment if [old_ptr - 32] == 0x414C4947)
     mut ag := x64.new()
     mut ag_r: []abi.PendingReloc = []
     x64.mov_load(&mut ag, abi.SCRATCH_A, a0, -16, 8, false) // old_cap
@@ -1925,8 +2257,20 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.mark(&mut ag, ag_min)
     x64.mov_rr(&mut ag, true, a0, abi.SCRATCH_A)
     x64.mov_load(&mut ag, a1, x64.RBP, -24, 8, false)
+    x64.mov_load(&mut ag, abi.SCRATCH_A, x64.RBP, -8, 8, false) // old_ptr
+    x64.mov_load(&mut ag, abi.SCRATCH_B, abi.SCRATCH_A, -32, 8, false)
+    ag_aligned := x64.label(&mut ag)
+    ag_got_new := x64.label(&mut ag)
+    x64.cmp_ri(&mut ag, true, abi.SCRATCH_B, 0x414C4947)
+    _ := x64.jcc_lbl(&mut ag, x64.CC_E, ag_aligned)
     ac_ag := x64.call_lbl(&mut ag, -1)
     ag_r.push(abi.PendingReloc { local_off: ac_ag, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ARR_ALLOC]), addend: 0 })
+    _ := x64.jmp_lbl(&mut ag, ag_got_new)
+    x64.mark(&mut ag, ag_aligned)
+    x64.mov_load(&mut ag, a2, abi.SCRATCH_A, -48, 8, false) // align
+    ac_aga := x64.call_lbl(&mut ag, -1)
+    ag_r.push(abi.PendingReloc { local_off: ac_aga, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ARR_ALLOC_ALIGNED]), addend: 0 })
+    x64.mark(&mut ag, ag_got_new)
     x64.mov_store(&mut ag, x64.RBP, -32, x64.RAX, 8) // new_ptr
     x64.mov_load(&mut ag, abi.SCRATCH_A, x64.RBP, -8, 8, false) // old_ptr
     x64.mov_load(&mut ag, abi.SCRATCH_B, abi.SCRATCH_A, -8, 8, false) // old_len
@@ -1941,7 +2285,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     mc_ag := x64.call_lbl(&mut ag, -1)
     ag_r.push(abi.PendingReloc { local_off: mc_ag, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_COPY]), addend: 0 })
     x64.mark(&mut ag, ag_nocopy)
-    // Reclaim old array buffer ONLY if rc32 != 0 (skip immortal static empty-array sentinel!)
+    // Reclaim old array buffer ONLY if rc32 != 0 (skip immortal static empty-array sentinel; RT_FREE unwraps 0x414C4947)
     x64.mov_load(&mut ag, a0, x64.RBP, -8, 8, false)
     x64.mov_load(&mut ag, abi.SCRATCH_B, a0, -24, 4, true)
     ag_nofree := x64.label(&mut ag)
@@ -1955,7 +2299,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.emit_epilogue(&mut ag)
     _ := commit_code_block(&mut ctx, ctx.rt_syms[abi.RT_ARR_GROW], &mut ag, &ag_r, &empty_i, 16)
 
-    // 10b. __dunder_arr_try_grow(old_ptr, need_cap, stride) -> new_ptr (or 0 on OOM)
+    // 10b. __dunder_arr_try_grow(old_ptr, need_cap, stride) -> new_ptr (or 0 on OOM; preserves >8B alignment)
     mut atg := x64.new()
     mut atg_r: []abi.PendingReloc = []
     x64.mov_load(&mut atg, abi.SCRATCH_A, a0, -16, 8, false) // old_cap
@@ -1965,7 +2309,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.mov_rr(&mut atg, true, x64.RAX, a0)
     x64.ret(&mut atg)
     x64.mark(&mut atg, atg_do_grow)
-    x64.emit_prologue(&mut atg, 48, ctx.is_win64)
+    x64.emit_prologue(&mut atg, 64, ctx.is_win64)
     x64.mov_store(&mut atg, x64.RBP, -8, a0, 8) // old_ptr
     x64.mov_store(&mut atg, x64.RBP, -16, a1, 8) // need_cap
     x64.mov_store(&mut atg, x64.RBP, -24, a2, 8) // stride
@@ -1981,20 +2325,60 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     x64.mov_imm(&mut atg, true, abi.SCRATCH_A, 8)
     x64.mark(&mut atg, atg_min)
     x64.mov_store(&mut atg, x64.RBP, -40, abi.SCRATCH_A, 8) // new_cap
+    // Check if old_ptr has aligned header [old_ptr - 32] == 0x414C4947; save align (0 if unaligned) at [rbp - 48]
+    x64.mov_load(&mut atg, abi.SCRATCH_B, a0, -32, 8, false)
+    x64.mov_imm(&mut atg, true, x64.RAX, 0)
+    atg_no_al := x64.label(&mut atg)
+    x64.cmp_ri(&mut atg, true, abi.SCRATCH_B, 0x414C4947)
+    _ := x64.jcc_lbl(&mut atg, x64.CC_NE, atg_no_al)
+    x64.mov_load(&mut atg, x64.RAX, a0, -48, 8, false) // align
+    x64.mark(&mut atg, atg_no_al)
+    x64.mov_store(&mut atg, x64.RBP, -48, x64.RAX, 8) // align (0 or >=16)
     x64.mov_load(&mut atg, abi.SCRATCH_B, x64.RBP, -24, 8, false) // stride
     x64.imul_rr(&mut atg, true, abi.SCRATCH_A, abi.SCRATCH_B)
+    atg_add_al := x64.label(&mut atg)
+    atg_do_try := x64.label(&mut atg)
+    x64.test_rr(&mut atg, true, x64.RAX, x64.RAX)
+    _ := x64.jcc_lbl(&mut atg, x64.CC_NE, atg_add_al)
     x64.add_ri(&mut atg, true, abi.SCRATCH_A, 24)
+    _ := x64.jmp_lbl(&mut atg, atg_do_try)
+    x64.mark(&mut atg, atg_add_al)
+    x64.add_rr(&mut atg, true, abi.SCRATCH_A, x64.RAX)
+    x64.add_ri(&mut atg, true, abi.SCRATCH_A, 48)
+    x64.mark(&mut atg, atg_do_try)
     x64.mov_rr(&mut atg, true, a0, abi.SCRATCH_A)
     ac_atg := x64.call_lbl(&mut atg, -1)
     atg_r.push(abi.PendingReloc { local_off: ac_atg, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ALLOC_TRY]), addend: 0 })
     atg_oom := x64.label(&mut atg)
     x64.test_rr(&mut atg, true, x64.RAX, x64.RAX)
     _ := x64.jcc_lbl(&mut atg, x64.CC_E, atg_oom)
+    x64.mov_load(&mut atg, abi.SCRATCH_B, x64.RBP, -48, 8, false) // align
+    atg_hdr_al := x64.label(&mut atg)
+    atg_hdr_done := x64.label(&mut atg)
+    x64.test_rr(&mut atg, true, abi.SCRATCH_B, abi.SCRATCH_B)
+    _ := x64.jcc_lbl(&mut atg, x64.CC_NE, atg_hdr_al)
     x64.mov_imm(&mut atg, true, abi.SCRATCH_B, 1)
     x64.mov_store(&mut atg, x64.RAX, 0, abi.SCRATCH_B, 8) // rc = 1
     x64.mov_load(&mut atg, abi.SCRATCH_B, x64.RBP, -40, 8, false)
     x64.mov_store(&mut atg, x64.RAX, 8, abi.SCRATCH_B, 8) // cap = new_cap
     x64.add_ri(&mut atg, true, x64.RAX, 24)
+    _ := x64.jmp_lbl(&mut atg, atg_hdr_done)
+    x64.mark(&mut atg, atg_hdr_al)
+    x64.lea_disp(&mut atg, abi.SCRATCH_A, x64.RAX, 47)
+    x64.add_rr(&mut atg, true, abi.SCRATCH_A, abi.SCRATCH_B)
+    x64.neg_r(&mut atg, true, abi.SCRATCH_B)
+    x64.and_rr(&mut atg, true, abi.SCRATCH_A, abi.SCRATCH_B) // aligned arr
+    x64.mov_load(&mut atg, abi.SCRATCH_B, x64.RBP, -48, 8, false)
+    x64.mov_store(&mut atg, abi.SCRATCH_A, -48, abi.SCRATCH_B, 8) // align
+    x64.mov_store(&mut atg, abi.SCRATCH_A, -40, x64.RAX, 8)       // raw_base
+    x64.mov_imm(&mut atg, true, abi.SCRATCH_B, 0x414C4947)
+    x64.mov_store(&mut atg, abi.SCRATCH_A, -32, abi.SCRATCH_B, 8) // ALIG magic
+    x64.mov_imm(&mut atg, true, abi.SCRATCH_B, 1)
+    x64.mov_store(&mut atg, abi.SCRATCH_A, -24, abi.SCRATCH_B, 8) // rc = 1
+    x64.mov_load(&mut atg, abi.SCRATCH_B, x64.RBP, -40, 8, false)
+    x64.mov_store(&mut atg, abi.SCRATCH_A, -16, abi.SCRATCH_B, 8) // cap = new_cap
+    x64.mov_rr(&mut atg, true, x64.RAX, abi.SCRATCH_A)
+    x64.mark(&mut atg, atg_hdr_done)
     x64.mov_store(&mut atg, x64.RBP, -32, x64.RAX, 8) // new_ptr
     x64.mov_load(&mut atg, abi.SCRATCH_A, x64.RBP, -8, 8, false) // old_ptr
     x64.mov_load(&mut atg, abi.SCRATCH_B, abi.SCRATCH_A, -8, 8, false) // old_len
@@ -2784,6 +3168,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
     if ctx.bss_tpool_off >= 0 {
         mut pt := x64.new()
         mut pt_imps: []abi.PendingImport = []
+        mut pt_r: []abi.PendingReloc = []
         mut pt_globs: []abi.PendingGlobal = []
         mut ts := x64.new()
         mut ts_r: []abi.PendingReloc = []
@@ -2826,10 +3211,10 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
                 pt_ap_empty := x64.label(&mut pt)
                 x64.test_rr(&mut pt, true, abi.SCRATCH_A, abi.SCRATCH_A)
                 _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_ap_empty)
-                x64.mov_load(&mut pt, abi.SCRATCH_B, abi.SCRATCH_A, 112, 8, false) // next_arena
+                x64.mov_load(&mut pt, abi.SCRATCH_B, abi.SCRATCH_A, 176, 8, false) // next_arena
                 x64.mov_store(&mut pt, x64.RBX, 8, abi.SCRATCH_B, 8)
                 x64.xor_rr(&mut pt, false, abi.SCRATCH_B, abi.SCRATCH_B)
-                x64.mov_store(&mut pt, abi.SCRATCH_A, 112, abi.SCRATCH_B, 8)
+                x64.mov_store(&mut pt, abi.SCRATCH_A, 176, abi.SCRATCH_B, 8)
                 x64.mov_rr(&mut pt, true, abi.ARENA_REG, abi.SCRATCH_A)
                 x64.mark(&mut pt, pt_ap_empty)
                 emit_x86_spin_unlock(&mut pt, x64.RBX, abi.SCRATCH_A)
@@ -3078,7 +3463,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
             x64.mov_store(&mut pt, x64.R14, 8, abi.SCRATCH_A, 8)
             _ := x64.jmp_lbl(&mut pt, pt_wl_run)
 
-            // Pool overflow exit: return warm ThreadArena to global pool and exit cleanly
+            // Pool overflow exit: drain freelists & return warm ThreadArena (at offset 136) to global pool
             x64.mark(&mut pt, pt_exit_unlock)
             emit_x86_spin_unlock(&mut pt, x64.R13, abi.SCRATCH_A)
             if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
@@ -3086,13 +3471,8 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
                 x64.mov_rr(&mut pt, true, abi.SCRATCH_B, abi.ARENA_REG)
                 x64.test_rr(&mut pt, true, abi.SCRATCH_B, abi.SCRATCH_B)
                 _ := x64.jcc_lbl(&mut pt, x64.CC_E, pt_ap_nopush)
-                g_ap_push := x64.lea_rip(&mut pt, x64.RBX, -1)
-                pt_globs.push(abi.PendingGlobal { local_off: g_ap_push, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
-                emit_x86_spin_lock(&mut pt, x64.RBX, abi.SCRATCH_A)
-                x64.mov_load(&mut pt, abi.SCRATCH_A, x64.RBX, 8, 8, false)
-                x64.mov_store(&mut pt, abi.SCRATCH_B, 112, abi.SCRATCH_A, 8)
-                x64.mov_store(&mut pt, x64.RBX, 8, abi.SCRATCH_B, 8)
-                emit_x86_spin_unlock(&mut pt, x64.RBX, abi.SCRATCH_A)
+                c_pt_ar := x64.call_lbl(&mut pt, -1)
+                pt_r.push(abi.PendingReloc { local_off: c_pt_ar, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ARENA_RELEASE]), addend: 0 })
                 x64.mark(&mut pt, pt_ap_nopush)
             }
             x64.xor_rr(&mut pt, false, x64.RAX, x64.RAX)
@@ -3288,10 +3668,10 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
                 wpt_ap_empty := x64.label(&mut pt)
                 x64.test_rr(&mut pt, true, abi.SCRATCH_A, abi.SCRATCH_A)
                 _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_ap_empty)
-                x64.mov_load(&mut pt, abi.SCRATCH_B, abi.SCRATCH_A, 112, 8, false)
+                x64.mov_load(&mut pt, abi.SCRATCH_B, abi.SCRATCH_A, 176, 8, false)
                 x64.mov_store(&mut pt, x64.RBX, 8, abi.SCRATCH_B, 8)
                 x64.xor_rr(&mut pt, false, abi.SCRATCH_B, abi.SCRATCH_B)
-                x64.mov_store(&mut pt, abi.SCRATCH_A, 112, abi.SCRATCH_B, 8)
+                x64.mov_store(&mut pt, abi.SCRATCH_A, 176, abi.SCRATCH_B, 8)
                 x64.mov_rr(&mut pt, true, abi.ARENA_REG, abi.SCRATCH_A)
                 x64.mark(&mut pt, wpt_ap_empty)
                 emit_x86_spin_unlock(&mut pt, x64.RBX, abi.SCRATCH_A)
@@ -3511,7 +3891,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
             x64.mov_store(&mut pt, x64.R14, 8, abi.SCRATCH_A, 8)
             _ := x64.jmp_lbl(&mut pt, wpt_wl_run)
 
-            // Pool overflow exit: return warm ThreadArena and exit worker thread cleanly
+            // Pool overflow exit: drain freelists & return warm ThreadArena (at offset 136) and exit worker thread cleanly
             x64.mark(&mut pt, wpt_exit_unlock)
             emit_x86_spin_unlock(&mut pt, x64.R13, abi.SCRATCH_A)
             if !ctx.is_lib && ctx.bss_alloc_pool_off >= 0 {
@@ -3519,13 +3899,8 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
                 x64.mov_rr(&mut pt, true, abi.SCRATCH_B, abi.ARENA_REG)
                 x64.test_rr(&mut pt, true, abi.SCRATCH_B, abi.SCRATCH_B)
                 _ := x64.jcc_lbl(&mut pt, x64.CC_E, wpt_ap_nopush)
-                g_wap_push := x64.lea_rip(&mut pt, x64.RBX, -1)
-                pt_globs.push(abi.PendingGlobal { local_off: g_wap_push, bss_off: ctx.bss_alloc_pool_off, is_local_bss: false })
-                emit_x86_spin_lock(&mut pt, x64.RBX, abi.SCRATCH_A)
-                x64.mov_load(&mut pt, abi.SCRATCH_A, x64.RBX, 8, 8, false)
-                x64.mov_store(&mut pt, abi.SCRATCH_B, 112, abi.SCRATCH_A, 8)
-                x64.mov_store(&mut pt, x64.RBX, 8, abi.SCRATCH_B, 8)
-                emit_x86_spin_unlock(&mut pt, x64.RBX, abi.SCRATCH_A)
+                c_wpt_ar := x64.call_lbl(&mut pt, -1)
+                pt_r.push(abi.PendingReloc { local_off: c_wpt_ar, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ARENA_RELEASE]), addend: 0 })
                 x64.mark(&mut pt, wpt_ap_nopush)
             }
             x64.xor_rr(&mut pt, false, x64.RAX, x64.RAX)
@@ -3678,7 +4053,7 @@ pub fn emit_start_and_runtime(ctx: &mut abi.EmitCtx, entry_fn_sym: i32, entry_re
             x64.mark(&mut tw, wtw_fast_ret)
             x64.ret(&mut tw)
         }
-        _ := commit_code_block_g(&mut ctx, ctx.rt_syms[abi.RT_PTHREAD_TRAMP], &mut pt, &empty_r, &pt_imps, &pt_globs, 16)
+        _ := commit_code_block_g(&mut ctx, ctx.rt_syms[abi.RT_PTHREAD_TRAMP], &mut pt, &pt_r, &pt_imps, &pt_globs, 16)
         _ := commit_code_block_g(&mut ctx, ctx.rt_syms[abi.RT_TASK_SPAWN], &mut ts, &ts_r, &ts_imps, &ts_globs, 16)
         _ := commit_code_block_g(&mut ctx, ctx.rt_syms[abi.RT_TASK_WAIT], &mut tw, &empty_r, &tw_imps, &tw_globs, 16)
     }

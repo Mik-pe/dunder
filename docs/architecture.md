@@ -60,12 +60,14 @@ inheritance hierarchies. Polymorphism and extensibility are expressed with
 statically known layouts and visible dispatch cost:
 
 - **Flat contiguous storage**: `[]T`, `[T; N]`, SoA-backed generational
-  `std.alloc.Pool<T>` / `Id<T>` (exposing a contiguous `values()` slice),
+  `std.alloc.Pool<T>` / `Id<T>` / `SecondaryMap<T, U>` (exposing contiguous
+  `ids()`, `values()`, and `values_mut()`), 2-level paged
   `std.sparse.SparseSet<T>` (contiguous `ids()` and `values()` columns with O(1)
-  sparse lookup and swap-remove), `std.sparse.BitSet`, `Arena<A>` /
-  `FrozenArena<A>`, lexical `region` scratch arenas, and `std.simd` 128-bit
-  vectors keep hot data packed in cache-friendly arrays rather than scattered
-  behind per-object heap pointers.
+  sparse lookup and swap-remove), `std.sparse.BitSet`, power-of-2 circular
+  `std.deque.{Deque, RingBuf}`, flat `std.intern.{StringInterner, Sym}`,
+  `Arena<A>` / `Sendable + Sync` `FrozenArena<A>`, `FixedBufAllocator`, lexical
+  `region` scratch arenas, and `std.simd` 128-bit vectors keep hot data packed
+  in cache-friendly arrays rather than scattered behind per-object heap pointers.
 - **Closed polymorphism with tagged `enum`s**: variant data lives inline on the
   stack or in contiguous arrays and dispatches through exhaustive `match`
   without heap allocation or indirect virtual calls.
@@ -148,15 +150,18 @@ lexical token scanning during parsing:
   guaranteed initialized, removes dead `Drop`s when the place has been moved,
   and reserves minimal 1-byte drop flags only for conditionally moved paths.
 
-### First-class views (`&[]T`, `&str`) and isolated tasks
+### First-class views (`&[]T`, `&mut [T]`, `&str`) and isolated tasks
 
-`&[]T` and `&str` are represented as first-class 2-word `Copy` values
-`(ptr, len)` (16 bytes on 64-bit native targets, 8 bytes on `wasm32`/`esp32`), without
-48-byte stack-frame descriptors and without hidden `sret` copying. Range
-bounds are checked before UTF-8 boundaries (exit status 103 and 106,
-respectively), and because views are ordinary `Copy` values, `Option<&str>`,
-`Result<&str, E>`, tuples, and user structs containing views can be returned
-freely with `from`.
+`&[]T`, `&mut [T]`, and `&str` are represented as first-class 2-word values
+`(ptr, len)` (16 bytes on 64-bit native targets, 8 bytes on `wasm32`/`esp32`),
+without 48-byte stack-frame descriptors and without hidden `sret` copying.
+`&[]T` and `&str` are `Copy`, while `&mut [T]` is an exclusive non-`Copy`
+mutable slice supporting `&mut arr[lo..hi]`, coercions from `&mut []T`,
+`&mut [T; N]`, and POD `region` slices (and down to `&[]T`), auto-reborrowing,
+and pure-SSA bounds-checked `.split_at_mut(mid) -> (&mut [T], &mut [T])`.
+Range bounds are checked before UTF-8 boundaries (exit status 103 and 106,
+respectively), and views in `Option<&str>`, `Result<&str, E>`, tuples, and user
+structs can be returned freely with `from`.
 
 Verified build receipts do not skip checks when inputs change: every change runs
 full type and borrow checking across the entire source tree.
@@ -166,9 +171,12 @@ full type and borrow checking across the entire source tree.
 On macOS, Linux, and Windows, isolated tasks run across multiple OS threads with
 `Sendable` + `Sync`, per-thread arenas, and lock-free `SyncSlab`-backed
 synchronization primitives (`std.sync` typed inline buffers with a 7-class
-`SyncSlab` up to 4 KiB, plus lint `W1009` warning on redundant `Arc<T>` around
-already-shared primitives like `Mutex`, `RwLock`, `Atomic*`, `Channel`,
-`Condvar`, `Barrier`, `Once`, `Semaphore`, and `WaitGroup`) using a persistent
+`SyncSlab` up to 4 KiB, unified `Arc<T>`/`Published<T>` with 16-stripe padded
+readers, `Mutex<T>`, `RwLock<T>`, `Condvar`, `Barrier`, `WaitGroup`, `Semaphore`,
+`CancelToken`, channels, refcounted `Atomic*`, inline zero-heap `Atomic*Cell`
+with `MemOrder`/`fence`, and 64-byte `CachePadded<T>`, plus lint `W1009` warning
+on redundant `Arc<T>` around already-refcounted primitives while excluding
+inline `Atomic*Cell`/`CachePadded<T>`) using a persistent
 worker thread pool on both ARM64 and x86-64 (Linux `pthread` + Win64
 `SRWLOCK`/`CONDITION_VARIABLE`; native Windows runtime verification is tracked
 in [Next steps](next-steps.md)).

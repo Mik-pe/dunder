@@ -71,20 +71,24 @@ fn main() {
 The standard library's `TcpListener`, `TcpStream`, `StreamSet`, `UdpSocket`, `File`,
 `sqlite.Database`, channels (`Sender`/`Receiver`), `Child`,
 `ChildSet`, `ChildStdin`, `ChildStdout`, `ChildStderr`, `FileReader`,
-`FileWriter`, and the allocator containers `Bump`, `OwnedBuf`, `Arena`, and
-`FrozenArena` are such resources. The allocator and buffer types in `std.alloc`
-(`OwnedBuf<A>`, `Bump<A>`, `Arena<A>`, `FrozenArena<A>`, `Capped<A>`, `Block`,
-and `Layout`) are sealed as `pub opaque struct` so that safe code cannot
-forge internal pointers, lengths, or capacities (read access goes through safe
-methods such as `.len()`, `.cap()`, `.size()`, `.align()`, `.used()`, and `.remaining()`).
+`FileWriter`, and the allocator containers `Bump`, `FixedBufAllocator`, `OwnedBuf`,
+`Arena`, and `FrozenArena` are such resources. The allocator and buffer types in
+`std.alloc` (`OwnedBuf<A>`, `Bump<A>`, `FixedBufAllocator`, `Arena<A>`,
+`FrozenArena<A>`, `Capped<A>`, `Block`, `Layout`, `StrSpan`, `ArenaRef<T>`,
+`ArenaSlice<T>`, `SliceMut<T>`, `Pool<T>`, and `SecondaryMap<T, U>`) are sealed as
+`pub opaque struct` so that safe code cannot forge internal pointers, lengths, or
+capacities (read access goes through safe methods such as `.len()`, `.cap()`,
+`.size()`, `.align()`, `.used()`, and `.remaining()`).
 Raw OS file descriptor calls in `std.sys` (`sys.net_read`, `sys.net_write`,
 `sys.net_close`, `sys.net_poll`, and `sys.fd_*`) are `unsafe fn`; safe code
 instead uses owned `@resource` handles in `std.net` and `std.fs`.
 Handles such as `TcpListener`, `TcpStream`, `UdpSocket`, `File`, and `sqlite.Database`
 implement `unsafe impl Sendable` with strict `move` transfer across threads
-(no cloning; the sender's ownership slot is zeroed), while thread-safe synchronization handles
-such as `Sender<T>`, `Receiver<T>`, `Published<T>`, `Semaphore`, `CancelToken`,
-`AtomicI64`, `AtomicBool`, and `Waker` also declare `unsafe impl Sync`.
+(no cloning; the sender's ownership slot is zeroed), while thread-safe handles
+and containers such as `Sender<T>`, `Receiver<T>`, `Arc<T>`, `Published<T>`,
+`Mutex<T>`, `RwLock<T>`, `Condvar`, `Barrier`, `WaitGroup`, `Semaphore`,
+`CancelToken`, `AtomicI64`, `AtomicU32`, `AtomicBool`, inline `Atomic*Cell`,
+`alloc.FrozenArena<A>`, `fs.Mmap`, and `net.Waker` also declare `unsafe impl Sync`.
 `task scope` workspaces can also own `@resource(dispose)` fields that are closed on
 the owner's thread when the scope exits. File and runtime capabilities that only
 contain a path can, by contrast, be explicitly cloned.
@@ -104,8 +108,9 @@ blocks. The same rule applies at block exit, `return` (including returning an er
 `break`, `continue`, value replacement, and when the owner resides in an aggregate.
 Mutable `dispose(&mut self)` allows resources such as `FileReader`, `Bump`, and
 `OwnedBuf` to also share an explicit `.close()` or `.release()` (while
-`Arena` exposes `.release_all()` and `FrozenArena` is cleaned up via
-`dispose(&mut self)`) and leave the value empty without double freeing.
+`Arena` exposes `.release_all()`, `try_freeze()`, and `freeze()`, and
+`FrozenArena` exposes `.thaw()` alongside `dispose(&mut self)`) and leave the
+value empty without double freeing.
 
 **Destructuring, `dropck`, and panic contract:**
 - **Destructuring and partial move:** both partial field move (`r.field`) and
@@ -182,8 +187,10 @@ dynamic arrays. These values use the same cloning and cleanup rules
 inside a collection as outside it. Finite recursive values, for example
 `Node { children: []Node }`, can be cloned. If any reachable child is a
 `@resource`, cloning and repeated array literals are rejected statically.
-`for element in &values` borrows owned elements; `for element in move values`
-moves them. References and scratch views may not be stored as array elements.
+`for element in values` and `for element in &values` borrow owned elements
+(including `string` elements) directly without refcount retains or clones;
+`for element in move values` moves them (and requires an owned array rather than
+a borrowed slice, `E4001`). References and scratch views may not be stored as array elements.
 Arrays of unmanaged `@repr(C)` structs and of POD values (copyable
 structs, tuples, data enums, and fixed arrays `[T; N]`) store elements
 unboxed and contiguously in the same buffer without separate per-element
@@ -412,23 +419,35 @@ A method that updates its collection can return a shared view with
 and may modify the collection again after the view's last use.
 
 A function can also return an exclusive borrow from a mutable parameter,
-for example `fn first(a: &mut []i32) -> &mut i32 from a { &mut a[0] }`.
+for example `fn first(a: &mut []i32) -> &mut i32 from a { &mut a[0] }` or
+`fn left_half(xs: &mut [i32]) -> &mut [i32] from xs { (lo, _) := xs.split_at_mut(xs.len / 2); lo }`.
+`&mut [T]` is a non-`Copy` exclusive 2-word `(ptr, len)` mutable slice created
+with `&mut values[start..end]` (or coerced from `&mut []T`, `&mut [T; N]`, or
+POD `region` slices, and auto-reborrowed on calls); `.split_at_mut(mid)` splits
+an array or `&mut [T]` into two disjoint mutable halves `(&mut [T], &mut [T])`
+(trapping `103` on OOB) while locking the parent until both halves end.
 The caller can bind the result locally and write through it. Overlapping
 access must wait until the borrow ends. The return contract applies to regular Dunder calls. C calls,
 task results, and references stored in structs or arrays require their own
 lifetime rules and are not included. For low-level containers storing raw pointers
 (for example `OwnedBuf::as_bytes`, `Arena::bytes`, and `FrozenArena::bytes` in
-`std.alloc`), `unsafe bytes_view(&owner, base, length)` creates a borrowed view
-`&[]u8` bound to `&owner`: the compiler keeps the source borrowed as long as
-the view is used; see [FFI and raw memory](ffi.md).
+`std.alloc`), `unsafe bytes_view(&owner, base, length)`,
+`unsafe slice_view(&owner, base, length) -> &[]T`, and
+`unsafe slice_view_mut(&mut owner, base, length) -> &mut [T]` create borrowed
+views bound to `&owner` / `&mut owner`: the compiler keeps the source borrowed
+as long as the view is used; see [FFI and raw memory](ffi.md).
 
 ## Pool and costs
 
 On ARM64 (macOS/Linux/iOS/Android) and x86-64 (Linux/Windows), each thread uses
 a lock-free thread-local `ThreadArena` (held in callee-saved register `X21` on
 ARM64 and `R15` on x86-64) with exact `pow2 + 16B` size classes
-(`(16 << idx) + 16`, so power-of-2 payloads fit without slab waste) and a
-`ThreadArena` recycling pool reused across `task scope` worker threads:
+(`(16 << idx) + 16`, so power-of-2 payloads fit without slab waste), a global
+cross-thread freelist reclamation pool (`global_freelist[0..14]`), and a
+`ThreadArena` recycling pool reused across `task scope` workers, `std.thread`
+threads, and `extern "C" fn` callbacks (`__dunder_rt_arena_release` drains
+local freelists and returns warm arenas on exit, keeping cross-thread
+alloc/free RSS bounded):
 
 - **ARM64**: 15 small/medium size classes (`0..14`, payloads `16 B` to
   `256 KiB`, plus 16-byte header) carved from `4 MiB` `mmap` slabs (with
@@ -439,6 +458,9 @@ ARM64 and `R15` on x86-64) with exact `pow2 + 16B` size classes
   free-lists and slabs (`mmap` on Linux — `64 KiB` initial slab, `4 MiB` on
   refill with `64 KiB` reserved; `VirtualAlloc` on Windows); larger payloads
   `> 32 KiB` use direct OS page allocations and frees.
+- **Over-aligned storage (`align > 16`, e.g. `@repr(align(32/64/128))` / `CachePadded<T>`)**:
+  honored uniformly across stack locals (dynamic frame alignment), `[]T`
+  dynamic arrays, `Box<T>`, and `region` scratch slices across native targets.
 - **Wasm32**: a compact first-fit free list combined with the `$hp` bump
   pointer and 8-byte headers on top of `memory.grow`.
 
@@ -446,9 +468,13 @@ With `--runtime-profile`, the counters are saved in a static 128-byte `.bss` blo
 without any extra heap region at startup.
 
 String and object layouts are backend-internal. Static string literals have
-reference count `0`; dynamic strings have `rc > 0` updated atomically
-on native targets (`ldaxr`/`stlxr` on ARM64, `lock xadd` on x86-64), as well as
-sentinel states (`rc == -1` trap, `rc <= -2` frozen snapshot).
+reference count `0`; dynamic strings (and owned `Fn` `ClosureEnv` headers) have
+`rc > 0` updated atomically on native targets (`ldxr`/`stxr` and `ldaxr`/`stlxr`
+on ARM64, `lock xadd` on x86-64) with a sound non-atomic `rc == 1` fast-path
+drop (plain TSO load on x86-64, `ldar` acquire load on ARM64) that skips the
+atomic RMW when dropping a uniquely owned string or closure, plus zero-retain
+moves when unwrapping owned `Option<string>`/`Result<string, E>` values. The
+sentinel `rc == -1` traps with status `110` on use-after-free/double-free.
 Strings can share data without cycles because their contents contain no references
 to other objects.
 
@@ -459,10 +485,13 @@ An invalid UTF-8 boundary or Unicode code point gives `106`. An invalid array ca
 or insufficient space for an array gives `109`. Wasm aborts the current
 execution with a trap. For explicit block allocation without hidden traps,
 [`std.alloc`](standard.md#general-purpose-allocation) provides `RawAllocator` (`Global`,
-`System`, `Capped<A>`, `Tracking<A>`, `Bump<A>`), `OwnedBuf<A>`,
-`Arena<A>`/`FrozenArena<A>`, and SoA-backed generational `Pool<T>`/`Id<T>`,
-while [`std.sparse`](standard.md#data-oriented-containers) provides dense
-`SparseSet<T>` and `BitSet`.
+`System`, `Capped<A>`, `Tracking<A>`, `Bump<A>` with `mark()`/`rewind()`,
+`@no_alloc FixedBufAllocator`), `OwnedBuf<A>`, `Arena<A>`/`FrozenArena<A>`
+(`Sendable + Sync`, `thaw()`, `StrSpan`, `ArenaRef<T>`, `ArenaSlice<T>`),
+SoA-backed generational `Pool<T>`/`Id<T>`, and `SecondaryMap<T, U>`, while
+[`std.sparse`](standard.md#data-oriented-containers), `std.deque`, and
+`std.intern` provide paged `SparseSet<T>`, `BitSet`, `Deque<T>`/`RingBuf<T>`,
+and `StringInterner`/`Sym`.
 
 ## Data-oriented layout and handles
 
@@ -473,20 +502,27 @@ model relationships with flat contiguous arrays and typed handles:
 
 - **Unboxed POD storage and flat composition**: `Copy` structs, tuples, data
   enums, `[T; N]`, and `using` flat struct composition store inline in `[]T`,
-  `Map`, `Set`, `std.alloc.Pool<T>`, and `std.sparse.SparseSet<T>` with zero
-  per-element heap allocation; when a recursive type needs heap indirection,
-  use explicit `Box<T>`.
-- **Generational and sparse handles**: `std.alloc.Pool<T>` stores live values in
-  a contiguous `[]T` column indexed through generation-checked `Id<T>` handles
-  (preventing ABA reuse bugs while keeping `values()` contiguous for linear and
-  `std.simd` scans), and supports disjoint mutable access to two live elements
-  via `with_pair_mut`. `std.sparse.SparseSet<T>` maps integer entity IDs to
-  densely packed `ids()` / `values()` arrays with O(1) swap-remove, and
-  `std.sparse.BitSet` packs dense boolean masks into `[]u64` words with hardware
-  `count_ones` and `trailing_zeros` scans.
-- **Arena and scratch lifetimes**: `Arena<A>` / `FrozenArena<A>` return stable
-  value `Span` handles backed by chunked buffers, and lexical `region` blocks
-  provide O(1) rewindable scratch storage for per-frame or per-pass work.
+  `Map`, `Set`, `std.alloc.Pool<T>`, `SecondaryMap<T, U>`, `std.sparse.SparseSet<T>`,
+  and `std.deque.{Deque, RingBuf}` with zero per-element heap allocation; when a
+  recursive type needs heap indirection, use explicit `Box<T>`.
+- **Generational, sparse, and interned handles**: `std.alloc.Pool<T>` stores live
+  values in a contiguous `[]T` column alongside `ids()` indexed through
+  generation-checked `Id<T>` handles (preventing ABA reuse bugs while keeping
+  `values()` and `values_mut()` contiguous for linear and `std.simd` scans),
+  supports disjoint mutable access via `with_pair_mut` and in-place filtering via
+  `retain`/`retain_mut`, and pairs with `SecondaryMap<T, U>` for auxiliary
+  per-entity columns. `std.sparse.SparseSet<T>` maps integer entity IDs through
+  2-level 4096-entry sparse pages to densely packed `ids()` / `values()` arrays
+  with O(1) swap-remove, `with_pair_mut`, and `retain`, `std.sparse.BitSet` packs
+  dense boolean masks into `[]u64` words with `ones()`, `next_set`/`prev_set`,
+  and hardware `count_ones`, and `std.intern.StringInterner` interns UTF-8
+  strings into 4-byte `Sym` handles.
+- **Arena and scratch lifetimes**: `Arena<A>` / `Sendable + Sync` `FrozenArena<A>`
+  return stable value `Span`, `StrSpan` (`.str() -> &str from self`),
+  `ArenaRef<T>`, and `ArenaSlice<T>` handles backed by chunked buffers (with
+  `try_freeze()`/`thaw()`), `Bump<A>` and `@no_alloc FixedBufAllocator` support
+  O(1) `mark()`/`rewind()`, and lexical `region` blocks provide O(1) rewindable
+  scratch storage for per-frame or per-pass work.
 - **Explicit dispatch**: combine tagged `enum`s, statically monomorphized
   generics, borrowing structs, and plain `fn(...)` function values to keep
   layouts flat and borrow-checkable without hidden indirection.
@@ -561,28 +597,26 @@ fn frame()->i64 {
 ```
 
 A view has a fixed length. It allows indexing and `len`, and its elements
-can be borrowed during a function call. Elements can be numbers, `bool`, `rune`,
-or structs with corresponding value fields. A copy of a node is a regular
-value. An entire view of scalars can be shared with a function taking `&[]T`;
-a `RegionSlice` of composite elements (`struct`, `enum`, `tuple`) is, by contrast,
-rejected as a whole `&[]T` parameter (`E4005`).
-The compiler rejects assignment, return, and raw addresses of the view itself, while
-out-of-bounds indexing gives status `103` and capacity overflow, negative count, or
-allocation failure gives `109`.
+can be borrowed during a function call. Elements can be scalars or POD/aligned
+structs (`!needs_drop(T)`), including nested value structs and fixed arrays;
+drop-requiring types (`string`, `[]T`, `@resource(dispose)`) are rejected (`E3099`).
+A copy of a node is a regular value. An entire view of scalars or POD structs
+can be shared with functions taking `&[]T` or `&mut [T]` (`&nodes[0..32]` /
+`&mut nodes[0..32]`), while resizable `&mut []T` is rejected (`E4005`).
+The compiler rejects escaping the view (`E4003`/`E4005`) or exposing its raw
+address outside `unsafe`, while out-of-bounds indexing gives status `103` and
+capacity overflow, negative count, or allocation failure gives `109`.
 
 
-The self-host compiler supports marker allocation for scalars, regular flat
-structs with scalar fields, and `@repr(C)` structs with nested value fields
-or fixed arrays of scalars. For a borrow
-to a scalar element or an entire view, self-host requires the elements'
-representation to match the function parameter's storage. A borrow of a single
-field or a C-layout struct uses the region's storage. A mutable borrow
-of an entire regular struct uses an owned temporary copy and writes back
-the field values after the call. The self-host compiler tracks borrows through function calls,
-reborrows, and function pointers, and rejects borrows reaching `addr`. A copy of a
-single element (as well as `.clone()` on an entire scratch view, which creates an owned
-`[]T`) becomes a regular independent value, while direct binding or return
-of the scratch view itself is rejected (`scratch values cannot escape the region`).
+The self-host compiler supports marker allocation for scalars and POD/aligned
+structs (`!needs_drop(T)`), honoring `@repr(align(N))` alignment in region
+allocations. Both read (`&[]T`) and exclusive mutable (`&mut [T]`) sub-slices
+of scalar and POD region arrays borrow the region's storage directly. The
+self-host compiler tracks borrows through function calls, reborrows, and
+function pointers, and rejects borrows escaping the region (`E4003`/`E4005`).
+A copy of a single element (as well as `.clone()` on an entire scratch view,
+which creates an owned `[]T`) becomes a regular independent value, while direct
+binding or return of the scratch view itself is rejected.
 An inner region can shadow an outer one. The region's name and its direct
 declarations belong to the same scope. See `tests/contracts/region_borrows.ddr`
 and the invalid examples under `tests/fixtures/region_errors/`.
