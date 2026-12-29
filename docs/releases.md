@@ -2,6 +2,19 @@
 
 ## Dunder 2.9
 
+### 2.9.1
+
+- **Implicit-hook reachability & direct-call verification (`selfhost/hir/hir_body.ddr`, `selfhost/mir2/mir_check.ddr`, `selfhost/ssa/ssa_verify.ddr`, `selfhost/backend/{ssa_driver,ssa_fragments,arm64_abi,x86_isel}.ddr`, `tests/suites/test_cli.ddr`)**:
+  - Unified implicit compiler hook matching (`eq`, `cmp`, `str`, `hash`, `format_float_bits`) behind a single zero-allocation predicate `hb.is_implicit_synth_hook_name` across test-mode pruning (`mir_check`), MIR/HIR codegen reachability (`ssa_driver`), and incremental fragment roots (`ssa_fragments`), fixing cross-module `@derive(Eq)` and `Ord`/`str` hooks on `Option<T>` / `Result<T, E>` in `dunder test` (#2).
+  - Extended `ssa_verify.verify_program` to verify every reachable direct `.Call` resolves to an emitted function and emitted `TRAP_UNREACHABLE` (`106`) in ARM64 and x86-64 codegen instead of silently omitting unresolved direct calls.
+- **Semantic target predicates & canonical read-only intrinsic borrows (`selfhost/target.ddr`, `selfhost/hir/hir_body.ddr`, `selfhost/mir2/mir_build.ddr`, `selfhost/ssa/{ssa_runtime,ssa_lower,ssa_expand}.ddr`, `selfhost/backend/{xtensa_isel,ssa_fragments}.ddr`, `tests/suites/{test_native_manifest,test_safety_checks}.ddr`)**:
+  - Added `targets.is_x86_64` and `targets.is_32bit` and replaced raw platform-ID comparisons in `ssa_runtime` and `ssa_lower`, restoring identical aligned-`Box`, `exp_drop`/`exp_clone`, and `FnOnce`-free codegen on `arm64-ios`, `arm64-ios-simulator`, `arm64-android`, and `esp32`.
+  - Centralized read-only intrinsic argument borrows in `hb.intrinsic_arg_borrows`, fixed `INTRINSIC_MAP_GET_OR` miss deep-cloning, guarded `custom_str` discovery against `MoveVal` receivers, added `RT_STR_RETAIN` for Xtensa `INTRINSIC_TO_STR(.String)`, and bumped `FRAGMENT_VERSION` to `7`.
+- **Strict `task scope` ownership & DoD memory lifecycle (`selfhost/hir/hir_builtins.ddr`, `selfhost/mir2/mir_build.ddr`, `selfhost/ssa/{ssa_ir,ssa_lower,ssa_runtime,ssa_opt}.ddr`, `selfhost/backend/{arm64,x86}_{abi,runtime,intrinsics,isel}.ddr`, `docs/tasks.md`, `tests/suites/{task_source_cases,test_safety_checks}.ddr`)**:
+  - Enforced `move` on `s.spawn(...)` arguments for `MoveVal` worker parameters and recursive `TF_RESOURCE`/`TF_DISPOSE` inputs (including structs wrapping `@resource` and `&r`), and fixed `mir_build` to borrow temporary `shared` expressions so they drop once after `TaskScopeJoin`.
+  - Packed a 2-owner `u32 rc` + `u32 closed` lifecycle into reserved `TaskNode[0..7]` (`RT_TASK_RELEASE`, `Drop` on `Task<T>`) and stored a flat contiguous N-argument per-task cleanup table in unused `TaskNode[120]` (ARM64) / `[216]` (x86-64) with zero `TaskNode` size growth (368 B / 256 B).
+  - Wired per-argument clone/drop/box-free cleanup, full `drop_syms` lookup for x86-64 unawaited `res_drop_fn`, unconditional freeing of `ScopeHdr`, workspace buffers, `stk_args_ptr`, and `sret_buf`, and `--check-leaks` exemption for persistent `PoolWorker` records — verified with `--check-leaks` (`0` leaks) on macOS ARM64, Linux ARM64, and Linux x86-64.
+
 ### 2.9.0
 
 - **Data-oriented language & compiler upgrades (`selfhost/{frontend,hir,mir2,ssa}/*`, `tests/suites/test_dod_compiler.ddr`)**:
@@ -1002,7 +1015,7 @@ dunder --version
 ```
 
 `--release` selects the latest stable version. For a specific tag, you can run,
-for example, `sh install-dunder.sh --release v2.9.0`. The script verifies the
+for example, `sh install-dunder.sh --release v2.9.1`. The script verifies the
 SHA-256 of the archive and the unpacked binary and checks that the compiler
 reports the right version and host before replacing `dunder` in the
 installation directory.
@@ -1047,10 +1060,10 @@ location of the specified replacement file.
 
 Build the project's release on ARM64/macOS. Specify the version number from
 `compiler_version()` in `selfhost/driver/cli.ddr`. With the following command,
-the built files land in `build/release/v2.9.0/`.
+the built files land in `build/release/v2.9.1/`.
 
 ```sh
-./tools/release.sh v2.9.0
+./tools/release.sh v2.9.1
 ```
 
 With a local version tag, the commit pointed to by the tag is built. Without a
@@ -1082,31 +1095,31 @@ When the build should become available to `dunder upgrade`, use Git with write
 access to the repository and an authenticated GitHub CLI.
 
 ```sh
-./tools/release.sh v2.9.0 --publish
+./tools/release.sh v2.9.1 --publish
 ```
 
 If the tag was missing during the test build, set it on the commit value in
 `release.txt` before running the publish command.
 
 ```sh
-git tag v2.9.0 "$(sed -n 's/^commit=//p' build/release/v2.9.0/release.txt)"
+git tag v2.9.1 "$(sed -n 's/^commit=//p' build/release/v2.9.1/release.txt)"
 ```
 
 An existing tag on GitHub governs the source revision. If the tag is missing,
 the script creates it in `Mik-pe/dunder` at the built revision. Local annotated
 tags keep their annotation. Next, the files are uploaded to a draft release and
 downloaded back for byte comparison before the draft is published. A version
-with a prerelease suffix, such as `v2.9.0-rc.1`, is published as a prerelease.
+with a prerelease suffix, such as `v2.9.1-rc.1`, is published as a prerelease.
 
 After an interruption, the same command can be run again. For a draft, upload
 resumes with the files that are missing or differ. For an already published
 release, the script compares the published files against the local build.
 
 The script writes a short default description. Prepared release notes can be
-placed in `build/release/v2.9.0/notes.md` and updated separately:
+placed in `build/release/v2.9.1/notes.md` and updated separately:
 
 ```sh
-gh release edit v2.9.0 --repo Mik-pe/dunder --notes-file build/release/v2.9.0/notes.md
+gh release edit v2.9.1 --repo Mik-pe/dunder --notes-file build/release/v2.9.1/notes.md
 ```
 
 ## Files read by the upgrader
@@ -1124,7 +1137,7 @@ executable, including the directly downloadable Windows file.
 | x86-64 Windows | `x86_64-windows.exe` | `x86_64-windows.sha256` |
 
 `dunder upgrade` reads the manifest from GitHub's latest stable release.
-`dunder upgrade --version v2.9.0` selects the named release. `--check` checks
+`dunder upgrade --version v2.9.1` selects the named release. `--check` checks
 whether a newer version is available without writing to disk, and `--force`
 installs even when that version is already installed.
 

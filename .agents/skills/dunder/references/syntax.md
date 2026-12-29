@@ -1,4 +1,4 @@
-# Dunder Syntax & Type System Reference (2.9.0)
+# Dunder Syntax & Type System Reference (2.9.1)
 
 ## Declarations, constants, statics & visibility
 
