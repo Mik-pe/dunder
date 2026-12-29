@@ -1168,6 +1168,12 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                     abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_FREE])
                     a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 16)
                     a64.mark(&mut fc.buf, lbl_done)
+                } else if ik == .Task {
+                    if rt_syms[abi.RT_TASK_RELEASE] >= 0 {
+                        abi.load_gp_into(&mut fc, av, a64.X0)
+                        if is_ref { a64.ldr(&mut fc.buf, a64.X0, a64.X0, 0, 8, false) }
+                        abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_TASK_RELEASE])
+                    }
                 } else if ik == .Array {
                     abi.load_gp_into(&mut fc, av, a64.X10)
                     if is_ref { a64.ldr(&mut fc.buf, a64.X10, a64.X10, 0, 8, false) }
@@ -2876,15 +2882,18 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
     // 14. Structured multi-worker concurrency: INTRINSIC_TASK_SPAWN / INTRINSIC_TASK_JOIN / WAIT_ANY
     if id == hb.INTRINSIC_TASK_SPAWN && a_len >= 2 {
         // arg[0] = scope handle slot ptr, arg[1] = worker fn ptr, arg[2..] = worker args
-        // Allocate 368-byte TaskNode ([192]=done, [208..224]=res_q0, [224..352]=q_args Q0..Q7,
-        // [352]=stk_args_ptr, [360]=stk_args_bytes)
+        // Allocate 368-byte TaskNode ([0]=rc(u32), [4]=closed(u32), [120]=cleanup_ptr, [192]=done,
+        // [208..224]=res_q0, [224..352]=q_args Q0..Q7, [352]=stk_args_ptr, [360]=stk_args_bytes)
         a64.imm(&mut fc.buf, a64.X0, 368)
         abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_ALLOC])
         saved_sp_ts := fc.allow_sp_frame
         fc.allow_sp_frame = false
-        a64.stp_pre(&mut fc.buf, a64.X0, a64.XZR, a64.SP, -16) // [sp+0] = TaskNode*
+        a64.stp_pre(&mut fc.buf, a64.X0, a64.XZR, a64.SP, -16) // [sp+0] = TaskNode*, [sp+8] = scratch ptr
         abi.emit_inline_memzero(&mut fc.buf, a64.X0, 368)
         a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false) // x4 = node
+        has_handle := tm.dest_val >= 0 && fc.plan.locs[tm.dest_val].cls != .Void
+        a64.imm(&mut fc.buf, a64.X5, if has_handle { 2 } else { 1 })
+        a64.str(&mut fc.buf, a64.X5, a64.X4, 0, 4) // [node+0] u32 rc; [node+4] u32 closed = 0
         a64.imm(&mut fc.buf, a64.X5, -1)
         a64.str(&mut fc.buf, a64.X5, a64.X4, 136, 8) // ws_arg_idx = -1
         // Store worker_fn_ptr at [node + 16]
@@ -2897,71 +2906,19 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
         fn_pcnt := if fn_pstart >= 0 { ht.callable_param_count(&types, fn_ty) } else { 0 }
         abi.load_gp_into(&mut fc, fn_v, a64.X5)
         a64.str(&mut fc.buf, a64.X5, a64.X4, 16, 8)
-        // Pre-compute AAPCS64 stack overflow bytes for explicit args + optional ws/shared
+        // Pre-compute AAPCS64 stack overflow bytes AND flat per-task cleanup table size
         mut pre_w := 0
         mut pre_fp := 0
         mut pre_stk := 0
+        mut num_cleanups := 0
+        mut num_extra_vals := 0
         for ai in 2..a_len {
             av := f.val_args[a_start + ai]
             aty := f.vals[av].ty
             ak := types.entries[aty].kind
             acls := fc.plan.locs[av].cls
             p_idx := ai - 2
-            mut want_ref := false
-            mut want_fat := false
-            if fn_pstart >= 0 && p_idx < fn_pcnt {
-                pty := types.params[fn_pstart + p_idx].ty
-                if pty >= 0 && pty < types.entries.len {
-                    pk := types.entries[pty].kind
-                    in_ak := if ak == .Ref || ak == .MutRef { types.entries[types.entries[aty].inner_a].kind } else { .Error }
-                    if (pk == .Ref || pk == .MutRef) && ak != .Ref && ak != .MutRef &&
-                        ak != .Array && ak != .String && ht.find_map_inst(&types, aty) < 0 {
-                        want_ref = true
-                    } else if (pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) &&
-                        (ak == .Array || in_ak == .Array || in_ak == .FatSlice || in_ak == .MutSlice || in_ak == .RegionSlice) {
-                        want_fat = true
-                    } else if pk == .FatStr && (ak == .String || in_ak == .String || in_ak == .FatStr) {
-                        want_fat = true
-                    }
-                }
-            }
-            if want_fat || (!want_ref && acls == .Fat) {
-                if pre_w + 2 <= 8 { pre_w += 2 } else { pre_w = 8; pre_stk = abi.align_up_i32(pre_stk, 8) + 16 }
-            } else if want_ref || acls == .Gp {
-                if pre_w < 8 { pre_w += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
-            } else if acls == .Fp {
-                if pre_fp < 8 { pre_fp += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
-            } else if acls == .Vec128 {
-                if pre_fp < 8 { pre_fp += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 16) + 16 }
-            } else if acls == .Agg {
-                asz := abi.type_size(&types, aty)
-                if asz <= 8 || asz > 16 {
-                    if pre_w < 8 { pre_w += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
-                } else {
-                    if pre_w + 2 <= 8 { pre_w += 2 } else { pre_w = 8; pre_stk = abi.align_up_i32(pre_stk, 8) + 16 }
-                }
-            }
-        }
-        if pre_stk > 0 || pre_w >= 7 {
-            aligned_stk := abi.align_up_i32(pre_stk + 16, 16)
-            a64.imm(&mut fc.buf, a64.X0, i64(aligned_stk))
-            abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_ALLOC])
-            a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
-            a64.str(&mut fc.buf, a64.X0, a64.X4, 352, 8)
-            a64.imm(&mut fc.buf, a64.X5, i64(aligned_stk))
-            a64.str(&mut fc.buf, a64.X5, a64.X4, 360, 8)
-            abi.emit_memzero_size(&mut fc, &rt_syms, a64.X0, aligned_stk)
-        }
-        // Store explicit worker args into X0..X7 ([node+24..88]), Q0..Q7 ([node+224..352]), or [stk_args_ptr + stk_off]
-        mut w_slot := 0
-        mut fp_slot := 0
-        mut stk_off := 0
-        for ai in 2..a_len {
-            av := f.val_args[a_start + ai]
-            aty := f.vals[av].ty
-            ak := types.entries[aty].kind
-            acls := fc.plan.locs[av].cls
-            p_idx := ai - 2
+            arg_moved := p_idx < 64 && tm.task_move_mask.bit_and(u64(1).shl(p_idx)) != u64(0)
             mut param_is_move := false
             mut want_ref := false
             mut want_fat_from_arr := false
@@ -2993,9 +2950,141 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                     }
                 }
             }
+            want_fat := want_fat_from_arr || want_fat_from_str || want_fat_from_ref_fat
+            arg_drop_sym := if aty >= 0 && aty < shared.drop_syms.len { shared.drop_syms[aty] } else { -1 }
+            clones := !arg_moved && !param_is_move && !type_has_dispose_rec(&types, aty, 0) &&
+                aty >= 0 && aty < shared.clone_syms.len && shared.clone_syms[aty] >= 0
+            needs_drop := !param_is_move && arg_drop_sym >= 0 && (arg_moved || clones)
+            if want_fat {
+                if (want_fat_from_arr || want_fat_from_str) && !want_fat_deref && needs_drop {
+                    num_cleanups += 1
+                    num_extra_vals += 1
+                }
+                if pre_w + 2 <= 8 { pre_w += 2 } else { pre_w = 8; pre_stk = abi.align_up_i32(pre_stk, 8) + 16 }
+            } else if want_ref {
+                num_cleanups += 1
+                if pre_w < 8 { pre_w += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
+            } else if acls == .Fat {
+                if pre_w + 2 <= 8 { pre_w += 2 } else { pre_w = 8; pre_stk = abi.align_up_i32(pre_stk, 8) + 16 }
+            } else if acls == .Gp {
+                if needs_drop { num_cleanups += 1 }
+                if pre_w < 8 { pre_w += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
+            } else if acls == .Fp {
+                if pre_fp < 8 { pre_fp += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
+            } else if acls == .Vec128 {
+                if pre_fp < 8 { pre_fp += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 16) + 16 }
+            } else if acls == .Agg {
+                asz := abi.type_size(&types, aty)
+                if asz > 16 {
+                    num_cleanups += 1
+                    if pre_w < 8 { pre_w += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
+                } else if asz <= 8 {
+                    if needs_drop { num_cleanups += 1 }
+                    if pre_w < 8 { pre_w += 1 } else { pre_stk = abi.align_up_i32(pre_stk, 8) + 8 }
+                } else {
+                    if needs_drop { num_cleanups += 1 }
+                    if pre_w + 2 <= 8 { pre_w += 2 } else { pre_w = 8; pre_stk = abi.align_up_i32(pre_stk, 8) + 16 }
+                }
+            }
+        }
+        if pre_stk > 0 || pre_w >= 7 {
+            aligned_stk := abi.align_up_i32(pre_stk + 16, 16)
+            a64.imm(&mut fc.buf, a64.X0, i64(aligned_stk))
+            abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_ALLOC])
+            a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+            a64.str(&mut fc.buf, a64.X0, a64.X4, 352, 8)
+            a64.imm(&mut fc.buf, a64.X5, i64(aligned_stk))
+            a64.str(&mut fc.buf, a64.X5, a64.X4, 360, 8)
+            abi.emit_memzero_size(&mut fc, &rt_syms, a64.X0, aligned_stk)
+        }
+        if num_cleanups > 0 {
+            cleanup_bytes := abi.align_up_i32(8 + num_cleanups * 24 + num_extra_vals * 8, 16)
+            a64.imm(&mut fc.buf, a64.X0, i64(cleanup_bytes))
+            abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_ALLOC])
+            a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+            a64.str(&mut fc.buf, a64.X0, a64.X4, 120, 8) // [node + 120] = cleanup_ptr
+            abi.emit_memzero_size(&mut fc, &rt_syms, a64.X0, cleanup_bytes)
+            a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+            a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+            a64.imm(&mut fc.buf, a64.X5, i64(num_cleanups))
+            a64.str(&mut fc.buf, a64.X5, a64.X9, 0, 8) // [cleanup_ptr + 0] = count
+        }
+        // Store explicit worker args into X0..X7 ([node+24..88]), Q0..Q7 ([node+224..352]), or [stk_args_ptr + stk_off]
+        // and populate flat cleanup entries [8 + ci*24] = { drop_fn, drop_ptr, free_ptr }
+        mut w_slot := 0
+        mut fp_slot := 0
+        mut stk_off := 0
+        mut ci := 0
+        mut ei := 0
+        extra_base_off := 8 + num_cleanups * 24
+        for ai in 2..a_len {
+            av := f.val_args[a_start + ai]
+            aty := f.vals[av].ty
+            ak := types.entries[aty].kind
+            acls := fc.plan.locs[av].cls
+            p_idx := ai - 2
+            arg_moved := p_idx < 64 && tm.task_move_mask.bit_and(u64(1).shl(p_idx)) != u64(0)
+            mut param_is_move := false
+            mut want_ref := false
+            mut want_fat_from_arr := false
+            mut want_fat_from_str := false
+            mut want_fat_deref := false
+            mut want_fat_from_ref_fat := false
+            if fn_pstart >= 0 && p_idx < fn_pcnt {
+                param_is_move = types.params[fn_pstart + p_idx].mode == .MoveVal
+                pty := types.params[fn_pstart + p_idx].ty
+                if pty >= 0 && pty < types.entries.len {
+                    pk := types.entries[pty].kind
+                    in_ak := if ak == .Ref || ak == .MutRef { types.entries[types.entries[aty].inner_a].kind } else { .Error }
+                    if (pk == .Ref || pk == .MutRef) && ak != .Ref && ak != .MutRef &&
+                        ak != .Array && ak != .String && ht.find_map_inst(&types, aty) < 0 {
+                        want_ref = true
+                    } else if (pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) && ak == .Array {
+                        want_fat_from_arr = true
+                    } else if (pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) && in_ak == .Array {
+                        want_fat_from_arr = true
+                        want_fat_deref = true
+                    } else if pk == .FatStr && ak == .String {
+                        want_fat_from_str = true
+                    } else if pk == .FatStr && in_ak == .String {
+                        want_fat_from_str = true
+                        want_fat_deref = true
+                    } else if ((pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) && (in_ak == .FatSlice || in_ak == .MutSlice || in_ak == .RegionSlice)) ||
+                        (pk == .FatStr && in_ak == .FatStr) {
+                        want_fat_from_ref_fat = true
+                    }
+                }
+            }
+            arg_drop_sym := if aty >= 0 && aty < shared.drop_syms.len { shared.drop_syms[aty] } else { -1 }
+            clones := !arg_moved && !param_is_move && !type_has_dispose_rec(&types, aty, 0) &&
+                aty >= 0 && aty < shared.clone_syms.len && shared.clone_syms[aty] >= 0
+            needs_drop := !param_is_move && arg_drop_sym >= 0 && (arg_moved || clones)
             if want_fat_from_arr {
                 abi.load_gp_into(&mut fc, av, a64.X5)
-                if want_fat_deref { a64.ldr(&mut fc.buf, a64.X5, a64.X5, 0, 8, false) }
+                if want_fat_deref {
+                    a64.ldr(&mut fc.buf, a64.X5, a64.X5, 0, 8, false)
+                } else if needs_drop {
+                    extra_off := extra_base_off + ei * 8
+                    entry_off := 8 + ci * 24
+                    a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+                    a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                    abi.emit_add_imm_any(&mut fc.buf, a64.X10, a64.X9, i64(extra_off))
+                    a64.str(&mut fc.buf, a64.X5, a64.X10, 0, 8)
+                    if clones {
+                        a64.mov(&mut fc.buf, a64.X0, a64.X10)
+                        abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.clone_syms[aty])
+                        a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+                        a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                        abi.emit_add_imm_any(&mut fc.buf, a64.X10, a64.X9, i64(extra_off))
+                        a64.ldr(&mut fc.buf, a64.X5, a64.X10, 0, 8, false)
+                    }
+                    abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                    abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                    a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                    a64.str(&mut fc.buf, a64.X10, a64.X11, 8, 8)
+                    ci += 1
+                    ei += 1
+                }
                 a64.ldr(&mut fc.buf, a64.X6, a64.X5, 0, 8, false) // data
                 a64.ldr(&mut fc.buf, a64.X7, a64.X5, 8, 8, false) // len
                 a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
@@ -3013,7 +3102,30 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                 }
             } else if want_fat_from_str {
                 abi.load_gp_into(&mut fc, av, a64.X5)
-                if want_fat_deref { a64.ldr(&mut fc.buf, a64.X5, a64.X5, 0, 8, false) }
+                if want_fat_deref {
+                    a64.ldr(&mut fc.buf, a64.X5, a64.X5, 0, 8, false)
+                } else if needs_drop {
+                    extra_off := extra_base_off + ei * 8
+                    entry_off := 8 + ci * 24
+                    a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+                    a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                    abi.emit_add_imm_any(&mut fc.buf, a64.X10, a64.X9, i64(extra_off))
+                    a64.str(&mut fc.buf, a64.X5, a64.X10, 0, 8)
+                    if clones {
+                        a64.mov(&mut fc.buf, a64.X0, a64.X10)
+                        abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.clone_syms[aty])
+                        a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+                        a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                        abi.emit_add_imm_any(&mut fc.buf, a64.X10, a64.X9, i64(extra_off))
+                        a64.ldr(&mut fc.buf, a64.X5, a64.X10, 0, 8, false)
+                    }
+                    abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                    abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                    a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                    a64.str(&mut fc.buf, a64.X10, a64.X11, 8, 8)
+                    ci += 1
+                    ei += 1
+                }
                 a64.add_imm(&mut fc.buf, true, false, a64.X6, a64.X5, 8) // ptr
                 a64.ldr(&mut fc.buf, a64.X7, a64.X5, 0, 8, false) // len
                 a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
@@ -3074,8 +3186,23 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                     abi.emit_sub_imm_any(&mut fc.buf, a64.X7, a64.FP, i64(fc.plan.locs[av].spill_off))
                     abi.emit_memcpy_size(&mut fc, &rt_syms, a64.X6, a64.X7, asz)
                 }
+                if clones {
+                    a64.ldr(&mut fc.buf, a64.X0, a64.SP, 8, 8, false)
+                    abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.clone_syms[aty])
+                }
                 a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
                 a64.ldr(&mut fc.buf, a64.X6, a64.SP, 8, 8, false)
+                // Record cleanup entry for boxed want_ref arg (always frees boxed ptr; drops if owned)
+                entry_off := 8 + ci * 24
+                a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                if needs_drop {
+                    abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                    a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                    a64.str(&mut fc.buf, a64.X6, a64.X11, 8, 8)
+                }
+                a64.str(&mut fc.buf, a64.X6, a64.X11, 16, 8)
+                ci += 1
                 if w_slot < 8 {
                     a64.str(&mut fc.buf, a64.X6, a64.X4, 24 + w_slot * 8, 8)
                     w_slot += 1
@@ -3111,7 +3238,7 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                 }
             } else if acls == .Gp {
                 abi.load_gp_into(&mut fc, av, a64.X5)
-                if !param_is_move && !type_has_dispose_rec(&types, aty, 0) && aty >= 0 && aty < shared.clone_syms.len && shared.clone_syms[aty] >= 0 {
+                if clones {
                     a64.stp_pre(&mut fc.buf, a64.X5, a64.XZR, a64.SP, -16)
                     a64.mov(&mut fc.buf, a64.X0, a64.SP)
                     abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.clone_syms[aty])
@@ -3119,12 +3246,33 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                 }
                 a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
                 if w_slot < 8 {
-                    a64.str(&mut fc.buf, a64.X5, a64.X4, 24 + w_slot * 8, 8)
+                    slot_off := 24 + w_slot * 8
+                    a64.str(&mut fc.buf, a64.X5, a64.X4, slot_off, 8)
+                    if needs_drop {
+                        entry_off := 8 + ci * 24
+                        a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                        abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                        abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                        a64.add_imm(&mut fc.buf, true, false, a64.X13, a64.X4, i64(slot_off))
+                        a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                        a64.str(&mut fc.buf, a64.X13, a64.X11, 8, 8)
+                        ci += 1
+                    }
                     w_slot += 1
                 } else {
                     stk_off = abi.align_up_i32(stk_off, 8)
                     a64.ldr(&mut fc.buf, a64.X10, a64.X4, 352, 8, false)
                     abi.emit_str_off(&mut fc.buf, a64.X5, a64.X10, i64(stk_off), 8)
+                    if needs_drop {
+                        entry_off := 8 + ci * 24
+                        a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                        abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                        abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                        abi.emit_add_imm_any(&mut fc.buf, a64.X13, a64.X10, i64(stk_off))
+                        a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                        a64.str(&mut fc.buf, a64.X13, a64.X11, 8, 8)
+                        ci += 1
+                    }
                     stk_off += 8
                 }
             } else if acls == .Fat {
@@ -3147,17 +3295,45 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                 a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
                 if asz <= 8 {
                     abi.emit_ldr_off(&mut fc.buf, a64.X5, a64.FP, -i64(fc.plan.locs[av].spill_off), 8, false)
+                    if clones {
+                        a64.stp_pre(&mut fc.buf, a64.X5, a64.XZR, a64.SP, -16)
+                        a64.mov(&mut fc.buf, a64.X0, a64.SP)
+                        abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.clone_syms[aty])
+                        a64.ldp_post(&mut fc.buf, a64.X5, a64.X6, a64.SP, 16)
+                        a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+                    }
                     if w_slot < 8 {
-                        a64.str(&mut fc.buf, a64.X5, a64.X4, 24 + w_slot * 8, 8)
+                        slot_off := 24 + w_slot * 8
+                        a64.str(&mut fc.buf, a64.X5, a64.X4, slot_off, 8)
+                        if needs_drop {
+                            entry_off := 8 + ci * 24
+                            a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                            abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                            abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                            a64.add_imm(&mut fc.buf, true, false, a64.X13, a64.X4, i64(slot_off))
+                            a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                            a64.str(&mut fc.buf, a64.X13, a64.X11, 8, 8)
+                            ci += 1
+                        }
                         w_slot += 1
                     } else {
                         stk_off = abi.align_up_i32(stk_off, 8)
                         a64.ldr(&mut fc.buf, a64.X10, a64.X4, 352, 8, false)
                         abi.emit_str_off(&mut fc.buf, a64.X5, a64.X10, i64(stk_off), 8)
+                        if needs_drop {
+                            entry_off := 8 + ci * 24
+                            a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                            abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                            abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                            abi.emit_add_imm_any(&mut fc.buf, a64.X13, a64.X10, i64(stk_off))
+                            a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                            a64.str(&mut fc.buf, a64.X13, a64.X11, 8, 8)
+                            ci += 1
+                        }
                         stk_off += 8
                     }
                 } else if asz <= 16 {
-                    if !param_is_move && !type_has_dispose_rec(&types, aty, 0) && aty >= 0 && aty < shared.clone_syms.len && shared.clone_syms[aty] >= 0 {
+                    if clones {
                         a64.sub_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 16)
                         abi.emit_ldr_off(&mut fc.buf, a64.X5, a64.FP, -i64(fc.plan.locs[av].spill_off), 8, false)
                         abi.emit_ldr_off(&mut fc.buf, a64.X6, a64.FP, -i64(fc.plan.locs[av].spill_off) + 8, 8, false)
@@ -3172,8 +3348,19 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                         abi.emit_ldr_off(&mut fc.buf, a64.X6, a64.FP, -i64(fc.plan.locs[av].spill_off) + 8, 8, false)
                     }
                     if w_slot + 2 <= 8 {
-                        a64.str(&mut fc.buf, a64.X5, a64.X4, 24 + w_slot * 8, 8)
-                        a64.str(&mut fc.buf, a64.X6, a64.X4, 24 + (w_slot + 1) * 8, 8)
+                        slot_off := 24 + w_slot * 8
+                        a64.str(&mut fc.buf, a64.X5, a64.X4, slot_off, 8)
+                        a64.str(&mut fc.buf, a64.X6, a64.X4, slot_off + 8, 8)
+                        if needs_drop {
+                            entry_off := 8 + ci * 24
+                            a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                            abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                            abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                            a64.add_imm(&mut fc.buf, true, false, a64.X13, a64.X4, i64(slot_off))
+                            a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                            a64.str(&mut fc.buf, a64.X13, a64.X11, 8, 8)
+                            ci += 1
+                        }
                         w_slot += 2
                     } else {
                         w_slot = 8
@@ -3181,6 +3368,16 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                         a64.ldr(&mut fc.buf, a64.X10, a64.X4, 352, 8, false)
                         abi.emit_str_off(&mut fc.buf, a64.X5, a64.X10, i64(stk_off), 8)
                         abi.emit_str_off(&mut fc.buf, a64.X6, a64.X10, i64(stk_off + 8), 8)
+                        if needs_drop {
+                            entry_off := 8 + ci * 24
+                            a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                            abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                            abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                            abi.emit_add_imm_any(&mut fc.buf, a64.X13, a64.X10, i64(stk_off))
+                            a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                            a64.str(&mut fc.buf, a64.X13, a64.X11, 8, 8)
+                            ci += 1
+                        }
                         stk_off += 16
                     }
                 } else {
@@ -3190,12 +3387,23 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                     a64.mov(&mut fc.buf, a64.X6, a64.X0)
                     abi.emit_sub_imm_any(&mut fc.buf, a64.X7, a64.FP, i64(fc.plan.locs[av].spill_off))
                     abi.emit_memcpy_size(&mut fc, &rt_syms, a64.X6, a64.X7, asz)
-                    if !param_is_move && !type_has_dispose_rec(&types, aty, 0) && aty >= 0 && aty < shared.clone_syms.len && shared.clone_syms[aty] >= 0 {
+                    if clones {
                         a64.ldr(&mut fc.buf, a64.X0, a64.SP, 8, 8, false)
                         abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, shared.clone_syms[aty])
                     }
                     a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
                     a64.ldr(&mut fc.buf, a64.X6, a64.SP, 8, 8, false)
+                    // Record cleanup entry for boxed Agg > 16B arg (always frees heap buffer; drops if owned)
+                    entry_off := 8 + ci * 24
+                    a64.ldr(&mut fc.buf, a64.X9, a64.X4, 120, 8, false)
+                    abi.emit_add_imm_any(&mut fc.buf, a64.X11, a64.X9, i64(entry_off))
+                    if needs_drop {
+                        abi.emit_adrp_sym(&mut fc.buf, &mut fc.relocs, a64.X12, arg_drop_sym, 0)
+                        a64.str(&mut fc.buf, a64.X12, a64.X11, 0, 8)
+                        a64.str(&mut fc.buf, a64.X6, a64.X11, 8, 8)
+                    }
+                    a64.str(&mut fc.buf, a64.X6, a64.X11, 16, 8)
+                    ci += 1
                     if w_slot < 8 {
                         a64.str(&mut fc.buf, a64.X6, a64.X4, 24 + w_slot * 8, 8)
                         w_slot += 1
@@ -3306,16 +3514,17 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
 
     if id == hb.INTRINSIC_TASK_JOIN && a_len >= 1 {
         abi.load_gp_into(&mut fc, f.val_args[a_start], a64.X4)
-        // Trap 112 if the owning task scope has already exited ([scope_hdr + 72] != 0)
+        // Trap 112 if the owning task scope has already exited ([node + 4] u32 closed != 0)
         lbl_tj_ok := a64.label(&mut fc.buf)
-        a64.ldr(&mut fc.buf, a64.X5, a64.X4, 128, 8, false) // scope_hdr
-        a64.cbz(&mut fc.buf, true, a64.X5, lbl_tj_ok)
-        a64.ldr(&mut fc.buf, a64.X5, a64.X5, 72, 8, false) // closed
-        a64.cbz(&mut fc.buf, true, a64.X5, lbl_tj_ok)
+        a64.ldr(&mut fc.buf, a64.X5, a64.X4, 4, 4, false) // u32 closed
+        a64.cbz(&mut fc.buf, false, a64.X5, lbl_tj_ok)
         a64.imm(&mut fc.buf, a64.X0, 112)
         abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_TRAP])
         a64.mark(&mut fc.buf, lbl_tj_ok)
-        a64.stp_pre(&mut fc.buf, a64.X4, a64.XZR, a64.SP, -16) // save node on stack
+        saved_sp_tj := fc.allow_sp_frame
+        fc.allow_sp_frame = false
+        a64.sub_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32) // [sp+0]=node, [sp+16..31]=result
+        a64.str(&mut fc.buf, a64.X4, a64.SP, 0, 8)
         a64.ldr(&mut fc.buf, a64.X5, a64.X4, 8, 8, false) // joined_flag
         lbl_joined := a64.label(&mut fc.buf)
         a64.cbnz(&mut fc.buf, true, a64.X5, lbl_joined)
@@ -3324,23 +3533,27 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
         a64.mov(&mut fc.buf, a64.X0, a64.X4) // node
         abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_TASK_WAIT])
         a64.mark(&mut fc.buf, lbl_joined)
-        a64.ldp_post(&mut fc.buf, a64.X4, a64.X5, a64.SP, 16)
+        a64.ldr(&mut fc.buf, a64.X4, a64.SP, 0, 8, false)
+        // Extract result from node BEFORE releasing handle refcount (prevents UAF & register clobber)
+        mut d_cls: abi.ValClass = .Void
+        mut d_ty := -1
         if tm.dest_val >= 0 {
-            d_cls := fc.plan.locs[tm.dest_val].cls
-            d_ty := f.vals[tm.dest_val].ty
+            d_cls = fc.plan.locs[tm.dest_val].cls
+            d_ty = f.vals[tm.dest_val].ty
             if d_cls == .Gp {
                 a64.ldr(&mut fc.buf, a64.X0, a64.X4, 88, 8, false)
-                abi.store_gp_val(&mut fc, tm.dest_val, a64.X0)
+                a64.str(&mut fc.buf, a64.X0, a64.SP, 16, 8)
             } else if d_cls == .Fp {
                 a64.ldr_fp(&mut fc.buf, abi.is_f64_ty(&types, d_ty), 16, a64.X4, 208)
-                abi.store_fp_val(&mut fc, tm.dest_val, 16)
+                a64.str_fp(&mut fc.buf, abi.is_f64_ty(&types, d_ty), 16, a64.SP, 16)
             } else if d_cls == .Vec128 {
                 a64.ldr_q(&mut fc.buf, 16, a64.X4, 208)
-                abi.store_vec_val(&mut fc, tm.dest_val, 16)
+                a64.str_q(&mut fc.buf, 16, a64.SP, 16)
             } else if d_cls == .Fat {
                 a64.ldr(&mut fc.buf, a64.X0, a64.X4, 88, 8, false)
                 a64.ldr(&mut fc.buf, a64.X1, a64.X4, 96, 8, false)
-                abi.store_fat_val(&mut fc, tm.dest_val, a64.X0, a64.X1)
+                a64.str(&mut fc.buf, a64.X0, a64.SP, 16, 8)
+                a64.str(&mut fc.buf, a64.X1, a64.SP, 24, 8)
             } else if d_cls == .Agg {
                 dsz := abi.type_size(&types, d_ty)
                 abi.emit_sub_imm_any(&mut fc.buf, a64.X6, a64.FP, i64(fc.plan.locs[tm.dest_val].spill_off))
@@ -3357,6 +3570,34 @@ pub fn emit_intrinsic_call(shared: &abi.IselSharedCtx, f: &ssa.SsaFunc, fc: &mut
                     abi.emit_memcpy_size(&mut fc, &rt_syms, a64.X6, a64.X7, dsz)
                 }
             }
+        }
+        // Consume Task<T> handle reference (rc: 2 -> 1; TaskScopeJoin frees node on 1 -> 0)
+        a64.ldr(&mut fc.buf, a64.X0, a64.SP, 0, 8, false)
+        abi.emit_call_sym(&mut fc.buf, &mut fc.relocs, rt_syms[abi.RT_TASK_RELEASE])
+        if tm.dest_val >= 0 && d_cls == .Gp {
+            a64.ldr(&mut fc.buf, a64.X0, a64.SP, 16, 8, false)
+            a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+            fc.allow_sp_frame = saved_sp_tj
+            abi.store_gp_val(&mut fc, tm.dest_val, a64.X0)
+        } else if tm.dest_val >= 0 && d_cls == .Fp {
+            a64.ldr_fp(&mut fc.buf, abi.is_f64_ty(&types, d_ty), 16, a64.SP, 16)
+            a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+            fc.allow_sp_frame = saved_sp_tj
+            abi.store_fp_val(&mut fc, tm.dest_val, 16)
+        } else if tm.dest_val >= 0 && d_cls == .Vec128 {
+            a64.ldr_q(&mut fc.buf, 16, a64.SP, 16)
+            a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+            fc.allow_sp_frame = saved_sp_tj
+            abi.store_vec_val(&mut fc, tm.dest_val, 16)
+        } else if tm.dest_val >= 0 && d_cls == .Fat {
+            a64.ldr(&mut fc.buf, a64.X0, a64.SP, 16, 8, false)
+            a64.ldr(&mut fc.buf, a64.X1, a64.SP, 24, 8, false)
+            a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+            fc.allow_sp_frame = saved_sp_tj
+            abi.store_fat_val(&mut fc, tm.dest_val, a64.X0, a64.X1)
+        } else {
+            a64.add_imm(&mut fc.buf, true, false, a64.SP, a64.SP, 32)
+            fc.allow_sp_frame = saved_sp_tj
         }
         return
     }

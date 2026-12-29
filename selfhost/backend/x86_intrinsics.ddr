@@ -272,12 +272,12 @@ pub fn emit_drop_resources_at_x86(b: &mut x64.X86Buf, is_win64: bool, fn_id_to_i
 pub fn is_leaf_mem_drop_kind_x86(types: &ht.SealedTypeTable, ty: i32) -> bool {
     if ty < 0 || ty >= types.entries.len { return false }
     k := types.entries[ty].kind
-    k == .String || k == .Array || (k == .ClosureEnv && !ht.is_borrowed_callable_ref(&types, ty)) || k == .FnPtr
+    k == .String || k == .Array || k == .Task || (k == .ClosureEnv && !ht.is_borrowed_callable_ref(&types, ty)) || k == .FnPtr
 }
 
 pub fn emit_drop_leaf_mem_val_x86(b: &mut x64.X86Buf, rt_syms: &[]i32, types: &ht.SealedTypeTable,
     relocs: &mut []abi.PendingReloc, ty: i32) {
-    // Expects a0 (RDI on SysV, RCX on Win64) = leaf heap value itself (s/arr/env). Preserves RSP.
+    // Expects a0 (RDI on SysV, RCX on Win64) = leaf heap value itself (s/arr/env/task). Preserves RSP.
     if ty < 0 || ty >= types.entries.len { return }
     k := types.entries[ty].kind
     mut sym := -1
@@ -287,6 +287,8 @@ pub fn emit_drop_leaf_mem_val_x86(b: &mut x64.X86Buf, rt_syms: &[]i32, types: &h
         sym = rt_syms[abi.RT_CLOSURE_DROP]
     } else if k == .Array {
         sym = rt_syms[abi.RT_ARR_DROP]
+    } else if k == .Task {
+        sym = rt_syms[abi.RT_TASK_RELEASE]
     }
     if sym >= 0 {
         cf := x64.call_lbl(&mut b, -1)
@@ -3729,7 +3731,8 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         // + 16B locals [rsp+48]=node, [rsp+56]=tmp => 64B (16B aligned).
         loc_off := if ctx.is_win64 { 48 } else { 0 }
         frame_pad := if ctx.is_win64 { 64 } else { 16 }
-        // Allocate 256-byte TaskNode ([200]=stack_args_ptr, [208]=stack_args_bytes, [224..255]=SysV xmm4..xmm7 args)
+        // Allocate 256-byte TaskNode ([0]=rc(u32), [4]=closed(u32), [200]=stack_args_ptr,
+        // [208]=stack_args_bytes, [216]=cleanup_ptr, [224..255]=SysV xmm4..xmm7 args)
         x64.mov_imm(&mut b, true, ta0, 256)
         ac_n := x64.call_lbl(&mut b, -1)
         relocs.push(abi.PendingReloc { local_off: ac_n, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ALLOC]), addend: 0 })
@@ -3740,6 +3743,8 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         zc_n := x64.call_lbl(&mut b, -1)
         relocs.push(abi.PendingReloc { local_off: zc_n, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_ZERO]), addend: 0 })
         x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false) // node
+        has_handle := tm.dest_val >= 0 && ra.locs[tm.dest_val].kind != abi.LOC_NONE
+        x64.mov_store_imm(&mut b, abi.SCRATCH_A, 0, if has_handle { 2 } else { 1 }, 4) // [node+0] u32 rc; [node+4] u32 closed = 0
         x64.mov_imm(&mut b, true, abi.SCRATCH_B, -1)
         x64.mov_store(&mut b, abi.SCRATCH_A, 136, abi.SCRATCH_B, 8) // ws_arg_idx = -1
 
@@ -3755,9 +3760,7 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
         x64.mov_store(&mut b, abi.SCRATCH_A, 16, abi.SCRATCH_B, 8)
 
-        // SysV argument placement mirrors a direct call: GP args fill rdi..r9 (rsi..r9 after an sret pointer),
-        // FP args fill xmm0..xmm7, a pair that no longer fits goes to the stack whole, and REPR_MEM always
-        // goes to the stack. Stack words keep argument order in the stack_args_ptr buffer.
+        // Pre-compute SysV stack overflow bytes AND flat per-task cleanup table size
         mut spawn_sret := false
         if fn_ty >= 0 && fn_ty < types.entries.len &&
             (types.entries[fn_ty].kind == .FnPtr || types.entries[fn_ty].kind == .ClosureEnv) {
@@ -3770,22 +3773,105 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         gp_limit := x64.SYSV_GP_ARG_COUNT - sret_gp
         mut total_stk_bytes := 0
         mut extras_stk_off := 0
-        if !ctx.is_win64 {
-            mut sim_gp := 0
-            mut sim_fp := 0
-            for ai in 2..a_len {
-                aty := f.vals[f.val_args[a_start + ai]].ty
-                cls := abi.spawn_arg_class(&types, fn_pstart, fn_pcnt, ai - 2, aty, false)
-                if cls == abi.REPR_FP {
+        mut num_cleanups := 0
+        mut num_extra_vals := 0
+        mut sim_gp := 0
+        mut sim_fp := 0
+        mut sim_w := 0
+        for ai in 2..a_len {
+            av := f.val_args[a_start + ai]
+            aty := f.vals[av].ty
+            ak := types.entries[aty].kind
+            arepr := abi.classify_repr(&types, aty, ctx.is_win64)
+            p_idx := ai - 2
+            if !ctx.is_win64 {
+                cls_s := abi.spawn_arg_class(&types, fn_pstart, fn_pcnt, p_idx, aty, false)
+                if cls_s == abi.REPR_FP {
                     if sim_fp < x64.SYSV_XMM_ARG_COUNT { sim_fp += 1 } else { total_stk_bytes += 8 }
-                } else if cls == abi.REPR_PAIR {
+                } else if cls_s == abi.REPR_PAIR {
                     if sim_gp + 2 <= gp_limit { sim_gp += 2 } else { total_stk_bytes += 16 }
-                } else if cls == abi.REPR_MEM {
+                } else if cls_s == abi.REPR_MEM {
                     total_stk_bytes += abi.align_up_i32(types.entries[aty].size, 8)
-                } else if cls == abi.REPR_GP {
+                } else if cls_s == abi.REPR_GP {
                     if sim_gp < gp_limit { sim_gp += 1 } else { total_stk_bytes += 8 }
                 }
             }
+            if ctx.is_win64 && sim_w >= 8 { continue }
+            arg_moved := p_idx < 64 && tm.task_move_mask.bit_and(u64(1).shl(p_idx)) != u64(0)
+            mut param_is_move := false
+            mut want_ref := false
+            mut want_fat_from_arr := false
+            mut want_fat_from_str := false
+            mut want_fat_deref := false
+            mut want_fat_from_ref_fat := false
+            if fn_pstart >= 0 && p_idx < fn_pcnt {
+                param_is_move = types.params[fn_pstart + p_idx].mode == .MoveVal
+                pty := types.params[fn_pstart + p_idx].ty
+                if pty >= 0 && pty < types.entries.len {
+                    pk := types.entries[pty].kind
+                    in_ak := if ak == .Ref || ak == .MutRef { types.entries[types.entries[aty].inner_a].kind } else { .Error }
+                    if (pk == .Ref || pk == .MutRef) && ak != .Ref && ak != .MutRef &&
+                        ak != .Array && ak != .String && ht.find_map_inst(&types, aty) < 0 {
+                        want_ref = true
+                    } else if (pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) && ak == .Array {
+                        want_fat_from_arr = true
+                    } else if (pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) && in_ak == .Array {
+                        want_fat_from_arr = true
+                        want_fat_deref = true
+                    } else if pk == .FatStr && ak == .String {
+                        want_fat_from_str = true
+                    } else if pk == .FatStr && in_ak == .String {
+                        want_fat_from_str = true
+                        want_fat_deref = true
+                    } else if ((pk == .FatSlice || pk == .MutSlice || pk == .RegionSlice) && (in_ak == .FatSlice || in_ak == .MutSlice || in_ak == .RegionSlice)) ||
+                        (pk == .FatStr && in_ak == .FatStr) {
+                        want_fat_from_ref_fat = true
+                    }
+                }
+            }
+            cls := abi.spawn_arg_class(&types, fn_pstart, fn_pcnt, p_idx, aty, ctx.is_win64)
+            words := if cls == abi.REPR_PAIR { 2 } else { 1 }
+            pair_hi := !ctx.is_win64 || sim_w + 1 < 8
+            mut arg_drop_sym := if aty >= 0 && aty < ctx.drop_syms.len { ctx.drop_syms[aty] } else { -1 }
+            if arg_drop_sym < 0 && aty >= 0 && aty < types.entries.len {
+                dfid_a := ht.dispose_fn(&types, aty)
+                if dfid_a >= 0 && dfid_a < ctx.fn_id_to_idx.len && ctx.fn_id_to_idx[dfid_a] >= 0 {
+                    arg_drop_sym = ctx.fn_syms[ctx.fn_id_to_idx[dfid_a]]
+                }
+            }
+            clones := !arg_moved && !param_is_move && aty >= 0 && aty < ctx.clone_syms.len &&
+                ctx.clone_syms[aty] >= 0 && !type_has_dispose_rec_x86(&types, aty, 0)
+            needs_drop := !param_is_move && arg_drop_sym >= 0 && (arg_moved || clones)
+            if want_fat_from_arr || want_fat_from_str {
+                if !want_fat_deref && needs_drop {
+                    num_cleanups += 1
+                    num_extra_vals += 1
+                }
+            } else if want_fat_from_ref_fat {
+                // borrow only
+            } else if want_ref {
+                num_cleanups += 1
+            } else if arepr == abi.REPR_FP {
+                // primitive float
+            } else if arepr == abi.REPR_GP {
+                if needs_drop { num_cleanups += 1 }
+            } else if arepr == abi.REPR_PAIR {
+                if needs_drop && pair_hi { num_cleanups += 1 }
+            } else if arepr == abi.REPR_MEM {
+                if ctx.is_win64 {
+                    num_cleanups += 1
+                    sim_w += 1
+                    continue
+                } else {
+                    if needs_drop { num_cleanups += 1 }
+                    continue
+                }
+            } else {
+                continue
+            }
+            if ctx.is_win64 { sim_w += words }
+        }
+        if !ctx.is_win64 {
             // Reserve two trailing words for workspace/shared pointers that may overflow the GP registers.
             extras_stk_off = total_stk_bytes
             if sim_gp + 2 > gp_limit { total_stk_bytes += 16 }
@@ -3800,6 +3886,22 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                 x64.mov_store(&mut b, abi.SCRATCH_A, 208, abi.SCRATCH_B, 8) // stack_args_bytes
             }
         }
+        if num_cleanups > 0 {
+            cleanup_bytes := abi.align_up_i32(8 + num_cleanups * 24 + num_extra_vals * 8, 16)
+            x64.mov_imm(&mut b, true, ta0, i64(cleanup_bytes))
+            ac_cl := x64.call_lbl(&mut b, -1)
+            relocs.push(abi.PendingReloc { local_off: ac_cl, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_ALLOC]), addend: 0 })
+            x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+            x64.mov_store(&mut b, abi.SCRATCH_A, 216, x64.RAX, 8) // [node + 216] = cleanup_ptr
+            x64.mov_rr(&mut b, true, ta0, x64.RAX)
+            x64.mov_imm(&mut b, true, ta1, i64(cleanup_bytes))
+            zc_cl := x64.call_lbl(&mut b, -1)
+            relocs.push(abi.PendingReloc { local_off: zc_cl, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_ZERO]), addend: 0 })
+            x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+            x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+            x64.mov_imm(&mut b, true, abi.SCRATCH_B, i64(num_cleanups))
+            x64.mov_store(&mut b, abi.SCRATCH_A, 0, abi.SCRATCH_B, 8) // [cleanup_ptr + 0] = count
+        }
 
         // Store explicit worker args. Win64: unified slots [node + 24 + w_slot*8] (REPR_MEM heap-boxed).
         // SysV: GP register slots [node + 24 + w_slot*8], XMM slots [node + 160 + i*8] (xmm0..3) and
@@ -3807,6 +3909,9 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         mut w_slot := 0
         mut fp_slot := 0
         mut stk_off := 0
+        mut ci := 0
+        mut ei := 0
+        extra_base_off := 8 + num_cleanups * 24
         for ai in 2..a_len {
             av := f.val_args[a_start + ai]
             aty := f.vals[av].ty
@@ -3814,6 +3919,7 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
             arepr := abi.classify_repr(&types, aty, ctx.is_win64)
             if ctx.is_win64 && w_slot >= 8 { continue }
             p_idx := ai - 2
+            arg_moved := p_idx < 64 && tm.task_move_mask.bit_and(u64(1).shl(p_idx)) != u64(0)
             mut param_is_move := false
             mut want_ref := false
             mut want_fat_from_arr := false
@@ -3851,10 +3957,43 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
             dst_off := if to_stack { stk_off } else { 24 + w_slot * 8 }
             words := if cls == abi.REPR_PAIR { 2 } else { 1 }
             pair_hi := !ctx.is_win64 || w_slot + 1 < 8
+            mut arg_drop_sym := if aty >= 0 && aty < ctx.drop_syms.len { ctx.drop_syms[aty] } else { -1 }
+            if arg_drop_sym < 0 && aty >= 0 && aty < types.entries.len {
+                dfid_a := ht.dispose_fn(&types, aty)
+                if dfid_a >= 0 && dfid_a < ctx.fn_id_to_idx.len && ctx.fn_id_to_idx[dfid_a] >= 0 {
+                    arg_drop_sym = ctx.fn_syms[ctx.fn_id_to_idx[dfid_a]]
+                }
+            }
+            clones := !arg_moved && !param_is_move && aty >= 0 && aty < ctx.clone_syms.len &&
+                ctx.clone_syms[aty] >= 0 && !type_has_dispose_rec_x86(&types, aty, 0)
+            needs_drop := !param_is_move && arg_drop_sym >= 0 && (arg_moved || clones)
             if want_fat_from_arr || want_fat_from_str {
                 // x86_isel Array & String: ptr points to data[0], [ptr - 8] == len
                 _ := abi.load_gp_val_into(&mut b, &ra, av, x64.RAX)
-                if want_fat_deref { x64.mov_load(&mut b, x64.RAX, x64.RAX, 0, 8, false) }
+                if want_fat_deref {
+                    x64.mov_load(&mut b, x64.RAX, x64.RAX, 0, 8, false)
+                } else if needs_drop {
+                    extra_off := extra_base_off + ei * 8
+                    entry_off := 8 + ci * 24
+                    x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                    x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false) // cleanup_ptr
+                    x64.mov_store(&mut b, abi.SCRATCH_A, extra_off, x64.RAX, 8)
+                    if clones {
+                        x64.lea_disp(&mut b, ta0, abi.SCRATCH_A, extra_off)
+                        cl_f := x64.call_lbl(&mut b, -1)
+                        relocs.push(abi.PendingReloc { local_off: cl_f, kind: .X86Rel32, target: .Runtime(ctx.clone_syms[aty]), addend: 0 })
+                        x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                        x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+                        x64.mov_load(&mut b, x64.RAX, abi.SCRATCH_A, extra_off, 8, false)
+                    }
+                    r_df := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+                    relocs.push(abi.PendingReloc { local_off: r_df, kind: .X86RipDisp32, target: .Global(arg_drop_sym), addend: 0 })
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off, abi.SCRATCH_B, 8)
+                    x64.lea_disp(&mut b, abi.SCRATCH_B, abi.SCRATCH_A, extra_off)
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 8, abi.SCRATCH_B, 8)
+                    ci += 1
+                    ei += 1
+                }
                 x64.mov_load(&mut b, abi.SCRATCH_B, x64.RAX, -8, 8, false)
                 abi.emit_spawn_arg_base(&mut b, loc_off, to_stack)
                 x64.mov_store(&mut b, abi.SCRATCH_A, dst_off, x64.RAX, 8)
@@ -3894,6 +4033,24 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                     mc_b := x64.call_lbl(&mut b, -1)
                     relocs.push(abi.PendingReloc { local_off: mc_b, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_COPY]), addend: 0 })
                 }
+                if clones {
+                    x64.mov_load(&mut b, ta0, x64.RSP, loc_off + 8, 8, false)
+                    cl_r := x64.call_lbl(&mut b, -1)
+                    relocs.push(abi.PendingReloc { local_off: cl_r, kind: .X86Rel32, target: .Runtime(ctx.clone_syms[aty]), addend: 0 })
+                }
+                // Record cleanup entry for boxed want_ref arg (always frees boxed ptr; drops if owned)
+                entry_off := 8 + ci * 24
+                x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+                x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off + 8, 8, false)
+                if needs_drop {
+                    r_df := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+                    relocs.push(abi.PendingReloc { local_off: r_df, kind: .X86RipDisp32, target: .Global(arg_drop_sym), addend: 0 })
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off, abi.SCRATCH_B, 8)
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 8, x64.RAX, 8)
+                }
+                x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 16, x64.RAX, 8)
+                ci += 1
                 x64.mov_load(&mut b, abi.SCRATCH_B, x64.RSP, loc_off + 8, 8, false)
                 abi.emit_spawn_arg_base(&mut b, loc_off, to_stack)
                 x64.mov_store(&mut b, abi.SCRATCH_A, dst_off, abi.SCRATCH_B, 8)
@@ -3909,7 +4066,7 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                 }
             } else if arepr == abi.REPR_GP {
                 _ := abi.load_gp_val_into(&mut b, &ra, av, abi.SCRATCH_B)
-                if !param_is_move && aty >= 0 && aty < ctx.clone_syms.len && ctx.clone_syms[aty] >= 0 && !type_has_dispose_rec_x86(&types, aty, 0) {
+                if clones {
                     x64.mov_store(&mut b, x64.RSP, loc_off + 8, abi.SCRATCH_B, 8)
                     x64.lea_disp(&mut b, ta0, x64.RSP, loc_off + 8)
                     cl_c := x64.call_lbl(&mut b, -1)
@@ -3918,9 +4075,20 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                 }
                 abi.emit_spawn_arg_base(&mut b, loc_off, to_stack)
                 x64.mov_store(&mut b, abi.SCRATCH_A, dst_off, abi.SCRATCH_B, 8)
+                if needs_drop {
+                    entry_off := 8 + ci * 24
+                    x64.lea_disp(&mut b, x64.RAX, abi.SCRATCH_A, dst_off)
+                    x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                    x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+                    r_df := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+                    relocs.push(abi.PendingReloc { local_off: r_df, kind: .X86RipDisp32, target: .Global(arg_drop_sym), addend: 0 })
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off, abi.SCRATCH_B, 8)
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 8, x64.RAX, 8)
+                    ci += 1
+                }
             } else if arepr == abi.REPR_PAIR {
                 abi.load_pair_halves(&mut b, &ra, av, x64.RAX, abi.SCRATCH_B)
-                if !param_is_move && aty >= 0 && aty < ctx.clone_syms.len && ctx.clone_syms[aty] >= 0 && !type_has_dispose_rec_x86(&types, aty, 0) {
+                if clones {
                     p_off := if ctx.is_win64 { 32 } else { 0 }
                     p_pad := if ctx.is_win64 { 48 } else { 16 }
                     x64.sub_ri(&mut b, true, x64.RSP, i64(p_pad))
@@ -3936,6 +4104,17 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                 abi.emit_spawn_arg_base(&mut b, loc_off, to_stack)
                 x64.mov_store(&mut b, abi.SCRATCH_A, dst_off, x64.RAX, 8)
                 if pair_hi { x64.mov_store(&mut b, abi.SCRATCH_A, dst_off + 8, abi.SCRATCH_B, 8) }
+                if needs_drop && pair_hi {
+                    entry_off := 8 + ci * 24
+                    x64.lea_disp(&mut b, x64.RAX, abi.SCRATCH_A, dst_off)
+                    x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                    x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+                    r_df := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+                    relocs.push(abi.PendingReloc { local_off: r_df, kind: .X86RipDisp32, target: .Global(arg_drop_sym), addend: 0 })
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off, abi.SCRATCH_B, 8)
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 8, x64.RAX, 8)
+                    ci += 1
+                }
             } else if arepr == abi.REPR_MEM {
                 asz := types.entries[aty].size
                 if ctx.is_win64 {
@@ -3949,11 +4128,23 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                     x64.mov_imm(&mut b, true, ta2, i64(asz))
                     mc_m := x64.call_lbl(&mut b, -1)
                     relocs.push(abi.PendingReloc { local_off: mc_m, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_COPY]), addend: 0 })
-                    if !param_is_move && aty >= 0 && aty < ctx.clone_syms.len && ctx.clone_syms[aty] >= 0 && !type_has_dispose_rec_x86(&types, aty, 0) {
+                    if clones {
                         x64.mov_load(&mut b, ta0, x64.RSP, loc_off + 8, 8, false)
                         cl_m := x64.call_lbl(&mut b, -1)
                         relocs.push(abi.PendingReloc { local_off: cl_m, kind: .X86Rel32, target: .Runtime(ctx.clone_syms[aty]), addend: 0 })
                     }
+                    entry_off := 8 + ci * 24
+                    x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                    x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+                    x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off + 8, 8, false)
+                    if needs_drop {
+                        r_df := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+                        relocs.push(abi.PendingReloc { local_off: r_df, kind: .X86RipDisp32, target: .Global(arg_drop_sym), addend: 0 })
+                        x64.mov_store(&mut b, abi.SCRATCH_A, entry_off, abi.SCRATCH_B, 8)
+                        x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 8, x64.RAX, 8)
+                    }
+                    x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 16, x64.RAX, 8)
+                    ci += 1
                     x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
                     x64.mov_load(&mut b, abi.SCRATCH_B, x64.RSP, loc_off + 8, 8, false)
                     x64.mov_store(&mut b, abi.SCRATCH_A, 24 + w_slot * 8, abi.SCRATCH_B, 8)
@@ -3967,10 +4158,21 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                     x64.mov_imm(&mut b, true, ta2, i64(asz))
                     mc_m := x64.call_lbl(&mut b, -1)
                     relocs.push(abi.PendingReloc { local_off: mc_m, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_COPY]), addend: 0 })
-                    if !param_is_move && aty >= 0 && aty < ctx.clone_syms.len && ctx.clone_syms[aty] >= 0 && !type_has_dispose_rec_x86(&types, aty, 0) {
+                    if clones {
                         x64.mov_load(&mut b, ta0, x64.RSP, loc_off + 8, 8, false)
                         cl_m := x64.call_lbl(&mut b, -1)
                         relocs.push(abi.PendingReloc { local_off: cl_m, kind: .X86Rel32, target: .Runtime(ctx.clone_syms[aty]), addend: 0 })
+                    }
+                    if needs_drop {
+                        entry_off := 8 + ci * 24
+                        x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+                        x64.mov_load(&mut b, abi.SCRATCH_A, abi.SCRATCH_A, 216, 8, false)
+                        x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off + 8, 8, false)
+                        r_df := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+                        relocs.push(abi.PendingReloc { local_off: r_df, kind: .X86RipDisp32, target: .Global(arg_drop_sym), addend: 0 })
+                        x64.mov_store(&mut b, abi.SCRATCH_A, entry_off, abi.SCRATCH_B, 8)
+                        x64.mov_store(&mut b, abi.SCRATCH_A, entry_off + 8, x64.RAX, 8)
+                        ci += 1
                     }
                     stk_off += abi.align_up_i32(asz, 8)
                 }
@@ -4062,15 +4264,18 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
             x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
             x64.mov_store(&mut b, abi.SCRATCH_A, 104, x64.RAX, 8) // sret_buf
         }
-        if spawn_ret_ty >= 0 && spawn_ret_ty < types.entries.len && ht.dispose_fn(&types, spawn_ret_ty) >= 0 {
+        mut res_drop_sym := if spawn_ret_ty >= 0 && spawn_ret_ty < ctx.drop_syms.len { ctx.drop_syms[spawn_ret_ty] } else { -1 }
+        if res_drop_sym < 0 && spawn_ret_ty >= 0 && spawn_ret_ty < types.entries.len && ht.dispose_fn(&types, spawn_ret_ty) >= 0 {
             rdf := ht.dispose_fn(&types, spawn_ret_ty)
             if rdf < ctx.fn_id_to_idx.len && ctx.fn_id_to_idx[rdf] >= 0 {
-                rsym := ctx.fn_syms[ctx.fn_id_to_idx[rdf]]
-                x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
-                rrdf := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
-                relocs.push(abi.PendingReloc { local_off: rrdf, kind: .X86RipDisp32, target: .Global(rsym), addend: 0 })
-                x64.mov_store(&mut b, abi.SCRATCH_A, 152, abi.SCRATCH_B, 8) // res_drop_fn
+                res_drop_sym = ctx.fn_syms[ctx.fn_id_to_idx[rdf]]
             }
+        }
+        if res_drop_sym >= 0 {
+            x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
+            rrdf := x64.lea_rip(&mut b, abi.SCRATCH_B, -1)
+            relocs.push(abi.PendingReloc { local_off: rrdf, kind: .X86RipDisp32, target: .Global(res_drop_sym), addend: 0 })
+            x64.mov_store(&mut b, abi.SCRATCH_A, 152, abi.SCRATCH_B, 8) // res_drop_fn
         }
 
         // Link TaskNode onto scope_hdr list: node.next = scope_hdr[0]; scope_hdr[0] = node
@@ -4103,15 +4308,12 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         ta1 := abi.gp_arg_reg(ctx.is_win64, 1)
         ta2 := abi.gp_arg_reg(ctx.is_win64, 2)
         loc_off := if ctx.is_win64 { 32 } else { 0 }
-        frame_pad := if ctx.is_win64 { 48 } else { 16 }
+        frame_pad := if ctx.is_win64 { 64 } else { 32 } // [loc+0]=node, [loc+8]=res_lo, [loc+16]=res_hi
         _ := abi.load_gp_val_into(&mut b, &ra, f.val_args[tm.arg_start], abi.SCRATCH_A) // node
-        // Trap 112 if owning scope already exited ([scope_hdr + 72] != 0)
+        // Trap 112 if owning scope already exited ([node + 4] u32 closed != 0)
         lbl_tj_ok := x64.label(&mut b)
-        x64.mov_load(&mut b, abi.SCRATCH_B, abi.SCRATCH_A, 128, 8, false) // scope_hdr
-        x64.test_rr(&mut b, true, abi.SCRATCH_B, abi.SCRATCH_B)
-        _ := x64.jcc_lbl(&mut b, x64.CC_E, lbl_tj_ok)
-        x64.mov_load(&mut b, abi.SCRATCH_B, abi.SCRATCH_B, 72, 8, false) // closed
-        x64.test_rr(&mut b, true, abi.SCRATCH_B, abi.SCRATCH_B)
+        x64.mov_load(&mut b, abi.SCRATCH_B, abi.SCRATCH_A, 4, 4, false) // u32 closed
+        x64.test_rr(&mut b, false, abi.SCRATCH_B, abi.SCRATCH_B)
         _ := x64.jcc_lbl(&mut b, x64.CC_E, lbl_tj_ok)
         abi.emit_trap_call(&mut b, &ctx, &mut relocs, 112)
         x64.mark(&mut b, lbl_tj_ok)
@@ -4129,22 +4331,26 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
         relocs.push(abi.PendingReloc { local_off: cw_tj, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_TASK_WAIT]), addend: 0 })
         x64.mark(&mut b, lbl_joined)
         x64.mov_load(&mut b, abi.SCRATCH_A, x64.RSP, loc_off, 8, false)
-        x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
 
-        if tm.dest_val >= 0 && ra.locs[tm.dest_val].kind != abi.LOC_NONE {
-            d_ty := f.vals[tm.dest_val].ty
-            drepr := abi.classify_repr(&types, d_ty, ctx.is_win64)
+        // Extract result from node BEFORE releasing handle refcount (prevents UAF & register clobber)
+        mut d_ty := -1
+        mut drepr := -1
+        has_dest := tm.dest_val >= 0 && ra.locs[tm.dest_val].kind != abi.LOC_NONE
+        if has_dest {
+            d_ty = f.vals[tm.dest_val].ty
+            drepr = abi.classify_repr(&types, d_ty, ctx.is_win64)
             if drepr == abi.REPR_GP {
                 x64.mov_load(&mut b, x64.RAX, abi.SCRATCH_A, 88, 8, false)
-                abi.store_gp_val_from(&mut b, &ra, tm.dest_val, x64.RAX)
+                x64.mov_store(&mut b, x64.RSP, loc_off + 8, x64.RAX, 8)
             } else if drepr == abi.REPR_FP {
                 is64 := abi.is_f64_ty(&types, d_ty)
                 x64.movs_load(&mut b, is64, abi.FP_SCRATCH_A, abi.SCRATCH_A, 120)
-                abi.store_fp_val_from(&mut b, &ra, tm.dest_val, is64, abi.FP_SCRATCH_A)
+                x64.movs_store(&mut b, is64, x64.RSP, loc_off + 8, abi.FP_SCRATCH_A)
             } else if drepr == abi.REPR_PAIR {
                 x64.mov_load(&mut b, x64.RAX, abi.SCRATCH_A, 88, 8, false)
                 x64.mov_load(&mut b, abi.SCRATCH_B, abi.SCRATCH_A, 96, 8, false)
-                abi.store_pair_halves(&mut b, &ra, tm.dest_val, x64.RAX, abi.SCRATCH_B)
+                x64.mov_store(&mut b, x64.RSP, loc_off + 8, x64.RAX, 8)
+                x64.mov_store(&mut b, x64.RSP, loc_off + 16, abi.SCRATCH_B, 8)
             } else if drepr == abi.REPR_MEM {
                 dsz := types.entries[d_ty].size
                 x64.lea_disp(&mut b, ta0, x64.RBP, ra.locs[tm.dest_val].rbp_off)
@@ -4153,6 +4359,27 @@ pub fn emit_intrinsic_call(b: &mut x64.X86Buf, ctx: &abi.IselSharedCtx, fc: &mut
                 mc_j := x64.call_lbl(&mut b, -1)
                 relocs.push(abi.PendingReloc { local_off: mc_j, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_MEM_COPY]), addend: 0 })
             }
+        }
+        // Consume Task<T> handle reference (rc: 2 -> 1; TaskScopeJoin frees node on 1 -> 0)
+        x64.mov_load(&mut b, ta0, x64.RSP, loc_off, 8, false)
+        cr_tj := x64.call_lbl(&mut b, -1)
+        relocs.push(abi.PendingReloc { local_off: cr_tj, kind: .X86Rel32, target: .Runtime(ctx.rt_syms[abi.RT_TASK_RELEASE]), addend: 0 })
+        if has_dest && drepr == abi.REPR_GP {
+            x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off + 8, 8, false)
+            x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
+            abi.store_gp_val_from(&mut b, &ra, tm.dest_val, x64.RAX)
+        } else if has_dest && drepr == abi.REPR_FP {
+            is64 := abi.is_f64_ty(&types, d_ty)
+            x64.movs_load(&mut b, is64, abi.FP_SCRATCH_A, x64.RSP, loc_off + 8)
+            x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
+            abi.store_fp_val_from(&mut b, &ra, tm.dest_val, is64, abi.FP_SCRATCH_A)
+        } else if has_dest && drepr == abi.REPR_PAIR {
+            x64.mov_load(&mut b, x64.RAX, x64.RSP, loc_off + 8, 8, false)
+            x64.mov_load(&mut b, abi.SCRATCH_B, x64.RSP, loc_off + 16, 8, false)
+            x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
+            abi.store_pair_halves(&mut b, &ra, tm.dest_val, x64.RAX, abi.SCRATCH_B)
+        } else {
+            x64.add_ri(&mut b, true, x64.RSP, i64(frame_pad))
         }
         return
     }
