@@ -9,10 +9,13 @@ capability process, filesystem
 
 import std.fs as fs
 import std.process as process
+import std.text as text
 import sys
+import ..selfhost.driver.dependencies as dependencies
 import ..selfhost.driver.modules as modules
 import ..selfhost.frontend.diagnostics as diag
 import ..selfhost.hir.hir_body as hb
+import ..selfhost.hir.hir_types as ht
 import ..selfhost.hir.hir_lower as hir_lower
 import ..selfhost.hir.hir_mono as hir_mono
 import ..selfhost.mir2.mir_check as mir_check
@@ -20,6 +23,7 @@ import ..selfhost.ssa.ssa_ir as ssa
 import ..selfhost.ssa.ssa_verify as ssa_verify
 import ..selfhost.ssa.ssa_lower as ssa_lower
 import ..selfhost.ssa.ssa_opt as ssa_opt
+import ..selfhost.backend.wasm_bytes as wb
 import ..selfhost.backend.wasm_isel as wasm_isel
 
 struct WasmBuild {
@@ -32,8 +36,10 @@ struct WasmBuild {
 fn compile_to_wasm(src: string, is_wasi: bool, run_opt: bool) -> WasmBuild {
     platform := if is_wasi { 4 } else { 3 } // 3=wasm32, 4=wasm32-wasi
     files: []modules.FileContent = [modules.FileContent { path: "wasm_unit.ddr", content: src.clone() }]
-    imps: []modules.MemoryImport = []
-    ws := modules.make_memory_workspace(&files, &imps)
+    mut deps := dependencies.empty_graph()
+    mut opts := modules.default_options()
+    opts.platform = platform
+    ws := modules.load_workspace_overlays("wasm_unit.ddr", &mut deps, &files, &opts)
     mut prog := hir_lower.lower_workspace(&ws, platform, 1)
     if !prog.ok {
         return WasmBuild { ok: false, wasm: [], hir: move prog, ssa_prog: ssa.new_program(0, -1) }
@@ -992,4 +998,889 @@ fn wasm_isel_integer_intrinsics_all_widths() {
     r_unopt := run_node_wasm(&b_unopt.wasm, js)
     assert(r_unopt.succeeded() && r_unopt.stdout_text() == "42")
 }
+
+// =========================================================================
+// 12. Wave 1 Correctness & Intrinsics: Option<extern fn>, Result<(),()>,
+//     String/FatStr ordering, Ord::cmp, CStr/WStr UTF-16LE, ARR_POP/SWAP/
+//     TRUNCATE/CLONE, FOR_MOVE_ELEM, FnPtr->fn RC, SIMD128 + CLMUL
+// =========================================================================
+
+@test
+fn wasm_isel_wave1_correctness_and_intrinsics() {
+    src := "capability unsafe\n" +
+        "import std.simd as simd\n" +
+        "struct Big { data: [i64; 10] }\n" +
+        "@repr(i64) enum BigTag { Neg = -5000000000, Pos = 5000000000 }\n" +
+        "@inline(never) extern \"C\" fn cb_add7(x: i32) -> i32 { x + 7 }\n" +
+        "@inline(never) extern \"C\" fn cb_mul3(x: i32) -> i32 { x * 3 }\n" +
+        "@inline(never) fn plain_inc(x: i32) -> i32 { x + 1 }\n" +
+        "@inline(never) fn mk_unit_res(ok_flag: bool) -> Result<(), ()> { if ok_flag { .Ok(()) } else { .Err(()) } }\n" +
+        "@inline(never) fn mk_fn_res(ok_flag: bool) -> Result<extern \"C\" fn(i32) -> i32, i32> {\n" +
+        "    if ok_flag { .Ok(cb_add7) } else { .Err(99) }\n" +
+        "}\n" +
+        "@inline(never) fn mk_opt_fn(flag: bool) -> Option<extern \"C\" fn(i32) -> i32> {\n" +
+        "    if flag { .Some(cb_add7) } else { .None }\n" +
+        "}\n" +
+        "@inline(never) fn mk_none_arr() -> Option<[]i32> { .None }\n" +
+        "@inline(never) fn mk_some_str() -> Option<string> { .Some(\"owned-val\".clone()) }\n" +
+        "@inline(never) fn bb_u32(x: u32) -> u32 { x }\n" +
+        "fn verify_wave1() -> i32 {\n" +
+        "    // 1. Result<(), ()>.ok() / .err() -> fieldless Option<()> (RepI32)\n" +
+        "    assert(mk_unit_res(true).ok().is_some() && mk_unit_res(true).err().is_none())\n" +
+        "    assert(mk_unit_res(false).ok().is_none() && mk_unit_res(false).err().is_some())\n" +
+        "    // 2. Option<extern fn> NPO: Discriminant, match, unwrap, unwrap_or, Result.ok\n" +
+        "    of1 := mk_opt_fn(true); of0 := mk_opt_fn(false)\n" +
+        "    assert(of1.is_some() && of0.is_none())\n" +
+        "    unsafe {\n" +
+        "        assert(match of1 { .Some(f) => f(10), .None => -1 } == 17)\n" +
+        "        assert(match of0 { .Some(f) => f(10), .None => -1 } == -1)\n" +
+        "        assert(mk_opt_fn(true).unwrap()(5) == 12)\n" +
+        "        assert(mk_opt_fn(false).unwrap_or(cb_mul3)(5) == 15)\n" +
+        "        assert(mk_fn_res(true).ok().unwrap()(3) == 10 && mk_fn_res(false).ok().is_none())\n" +
+        "    }\n" +
+        "    // 3. String & &str relational operators (<, <=, >, >=) including >8B 8-byte word path\n" +
+        "    s1 := \"abcdefgh_111\"; s2 := \"abcdefgh_222\"; s3 := \"abcdefgh_111\"\n" +
+        "    assert(s1 < s2 && s1 <= s2 && s1 <= s3 && !(s1 < s3))\n" +
+        "    assert(s2 > s1 && s2 >= s1 && s3 >= s1 && !(s3 > s1))\n" +
+        "    assert(\"abc\" < \"abcd\" && \"abcd\" > \"abc\" && \"\" < \"a\")\n" +
+        "    v1 := &s1[..]; v2 := &s2[..]\n" +
+        "    assert(v1 < v2 && v1 <= v2 && v2 > v1 && v2 >= v1 && v1 == &s3[..])\n" +
+        "    // 4. Ord::cmp on i32, u64, f64, string, &str\n" +
+        "    assert(i32(3).cmp(&5) == Ordering.Less && i32(5).cmp(&5) == Ordering.Equal && i32(7).cmp(&5) == Ordering.Greater)\n" +
+        "    assert(u64(1).cmp(&u64(0xffffffffffffffff)) == Ordering.Less)\n" +
+        "    assert((1.5).cmp(&2.5) == Ordering.Less && (2.5).cmp(&2.5) == Ordering.Equal && (3.5).cmp(&2.5) == Ordering.Greater)\n" +
+        "    assert(s1.cmp(&s2) == Ordering.Less && s1.cmp(&s3) == Ordering.Equal && s2.cmp(&s1) == Ordering.Greater)\n" +
+        "    // 5. CStr & WStr UTF-16LE with surrogate pair\n" +
+        "    cs := c\"hello\"\n" +
+        "    assert(cs.len() == 5 && cs.as_bytes().len == 5 && cs.as_bytes()[0] == u8(104))\n" +
+        "    assert(cs.as_bytes_with_nul().len == 6 && cs.as_bytes_with_nul()[5] == u8(0))\n" +
+        "    ws := w\"Hi😀\"\n" +
+        "    assert(ws.len() == 4 && ws.as_units().len == 4 && ws.as_units_with_nul().len == 5)\n" +
+        "    assert(ws.as_units()[0] == u16(0x0048) && ws.as_units()[1] == u16(0x0069))\n" +
+        "    assert(ws.as_units()[2] == u16(0xD83D) && ws.as_units()[3] == u16(0xDE00) && ws.as_units_with_nul()[4] == u16(0))\n" +
+        "    // 6. Discarded ARR_POP decrements len; cap & as_ptr on refs\n" +
+        "    mut a: []i32 = [10, 20, 30, 40]\n" +
+        "    a.pop()\n" +
+        "    assert(a.len == 3 && a[2] == 30 && a.cap() >= 4)\n" +
+        "    ra := &a; assert(ra.cap() >= 4)\n" +
+        "    unsafe { assert(ra.as_ptr() == a.as_ptr()) }\n" +
+        "    a.truncate(2); assert(a.len == 2)\n" +
+        "    a.push(30); assert(a.len == 3)\n" +
+        "    // 7. Scalar Array.clone() deep copy, swap (1B/2B/4B/80B), and UNWRAP_OR_DEFAULT on Array\n" +
+        "    mut a2 := a.clone(); a2[0] = 999\n" +
+        "    assert(a[0] == 10 && a2[0] == 999 && a2.len == 3)\n" +
+        "    a2.swap(0, 2); assert(a2[0] == 30 && a2[2] == 999)\n" +
+        "    mut b16: []u16 = [u16(11), u16(22), u16(33)]; b16.swap(0, 2); assert(b16[0] == u16(33) && b16[2] == u16(11))\n" +
+        "    mut b8: []u8 = [u8(1), u8(2)]; b8.swap(0, 1); assert(b8[0] == u8(2) && b8[1] == u8(1))\n" +
+        "    mut bigs: []Big = [Big { data: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }, Big { data: [11, 12, 13, 14, 15, 16, 17, 18, 19, 20] }]\n" +
+        "    bigs.swap(0, 1); assert(bigs[0].data[9] == 20 && bigs[1].data[0] == 1)\n" +
+        "    mut def_arr := mk_none_arr().unwrap_or_default()\n" +
+        "    def_arr.push(77); assert(def_arr.len == 1 && def_arr[0] == 77)\n" +
+        "    // 8. Non-Copy Option.unwrap() and FOR_MOVE_ELEM on []() and FixedArr\n" +
+        "    uw := mk_some_str().unwrap(); assert(uw == \"owned-val\")\n" +
+        "    units: []() = [(), (), ()]; mut ucnt := 0\n" +
+        "    for _ in units { ucnt += 1 }\n" +
+        "    assert(ucnt == 3)\n" +
+        "    fx: [string; 2] = [\"p1\".clone(), \"p2\".clone()]; mut fsum := 0\n" +
+        "    for item in fx { fsum += item.len }\n" +
+        "    assert(fsum == 4)\n" +
+        "    // 9. FnPtr -> Fn coercion with RC clone/drop & multi-capture FnMut closure\n" +
+        "    f_coerced: Fn(i32) -> i32 = plain_inc\n" +
+        "    f_clone := f_coerced.clone()\n" +
+        "    assert(f_coerced(40) == 41 && f_clone(41) == 42)\n" +
+        "    c1 := 10; c2 := 20\n" +
+        "    mut mut_cl := fn[mut c1, mut c2](d: i32) -> i32 { c1 += d; c2 += d * 2; c1 + c2 }\n" +
+        "    assert(mut_cl(3) == 39 && mut_cl(2) == 45)\n" +
+        "    // 10. target_is at -O0 & opt, @repr(i64) conversion, unsigned abs\n" +
+        "    assert(target_is(\"wasm\") && !target_is(\"macos\"))\n" +
+        "    bt := BigTag.Neg; assert(f\"{i64(bt)}\" == \"-5000000000\")\n" +
+        "    assert(bb_u32(u32(0xffffffff)).abs() == u32(0xffffffff))\n" +
+        "    // 11. Wasm 2.0 SIMD128 & CLMUL intrinsics (using std.simd TF_SIMD128 types)\n" +
+        "    unsafe {\n" +
+        "        assert(__simd_cpu_caps() == u64(0))\n" +
+        "        fa := simd.F32x4::new(f32(1.0), f32(2.0), f32(3.0), f32(4.0))\n" +
+        "        fb := simd.F32x4::new(f32(10.0), f32(20.0), f32(30.0), f32(40.0))\n" +
+        "        fc: simd.F32x4 = __simd_f32x4_add(fa, fb)\n" +
+        "        assert(fc.get(0) == f32(11.0) && fc.get(3) == f32(44.0))\n" +
+        "        fm: simd.F32x4 = __simd_f32x4_fma(fa, fb, fa)\n" +
+        "        assert(fm.get(1) == f32(42.0))\n" +
+        "        va := simd.V128::new(u32(0x01020304), u32(0), u32(0), u32(0))\n" +
+        "        vb: simd.V128 = __simd_u32x4_swap_bytes(va)\n" +
+        "        assert(vb.lo_u64() == u64(0x04030201))\n" +
+        "        vs: simd.V128 = __simd_u32x4_shl(simd.V128::new(u32(1), u32(2), u32(3), u32(4)), u32(32))\n" +
+        "        assert(vs.lo_u64() == u64(0) && vs.hi_u64() == u64(0))\n" +
+        "        ua := simd.U8x16::from_bytes([u8(0), u8(0x80), u8(0), u8(0x80), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0x80)])\n" +
+        "        assert(__simd_u8x16_any_nonzero(ua) && __simd_u8x16_movemask(ua) == u32(0x800a))\n" +
+        "        // CLMUL: (x^2 + 1) * (x + 1) = x^3 + x^2 + x + 1 -> 0b101 * 0b11 = 0b1111 = 15\n" +
+        "        ca := simd.V128::from_u64x2(u64(5), u64(0))\n" +
+        "        cb := simd.V128::from_u64x2(u64(3), u64(0))\n" +
+        "        cr: simd.V128 = __simd_clmul_lo(ca, cb)\n" +
+        "        assert(cr.lo_u64() == u64(15) && cr.hi_u64() == u64(0))\n" +
+        "    }\n" +
+        "    42\n" +
+        "}\n" +
+        "fn main() -> i32 { verify_wave1() }\n"
+
+    b_opt := compile_to_wasm(src, false, true)
+    assert(b_opt.ok)
+    b_unopt := compile_to_wasm(src, false, false)
+    assert(b_unopt.ok)
+
+    js := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\n" +
+        "(async () => {\n" +
+        "  const { instance } = await WebAssembly.instantiate(bytes);\n" +
+        "  process.stdout.write(String(instance.exports.verify_wave1()));\n" +
+        "})().catch(err => { console.error(err); process.exit(1); });\n"
+
+    r_opt := run_node_wasm(&b_opt.wasm, js)
+    assert(r_opt.succeeded() && r_opt.stdout_text() == "42")
+    r_unopt := run_node_wasm(&b_unopt.wasm, js)
+    assert(r_unopt.succeeded() && r_unopt.stdout_text() == "42")
+}
+
+// =========================================================================
+// 13. Wave 1 Safety Traps, RFC 3629 UTF-8, & Double-Free Detection
+// =========================================================================
+
+@test
+fn wasm_isel_wave1_traps_utf8_and_double_free() {
+    src := "capability unsafe\n" +
+        "import sys\n" +
+        "@inline(never) fn bb_i8(x: i8) -> i8 { x }\n" +
+        "@inline(never) fn bb_i32(x: i32) -> i32 { x }\n" +
+        "@inline(never) fn bb_i64(x: i64) -> i64 { x }\n" +
+        "pub fn trap_abs_i8() -> i32 { i32(bb_i8(i8(-128)).abs()) }\n" +
+        "pub fn trap_abs_i32() -> i32 { bb_i32(-2147483647 - 1).abs() }\n" +
+        "pub fn trap_abs_i64() -> i64 { bb_i64(-9223372036854775807 - 1).abs() }\n" +
+        "pub fn trap_utf8_slice() -> i32 {\n" +
+        "    s := \"aé\"\n" +
+        "    t := s[0..2]\n" +
+        "    t.len\n" +
+        "}\n" +
+        "pub fn trap_remove_oob() -> i32 {\n" +
+        "    mut a: []i32 = [1, 2, 3]\n" +
+        "    a.remove(bb_i32(-1))\n" +
+        "}\n" +
+        "pub fn trap_bytes_extend_oob() -> i32 {\n" +
+        "    mut dst: []u8 = []\n" +
+        "    src: []u8 = [u8(1), u8(2), u8(3)]\n" +
+        "    sys.bytes_extend(&mut dst, &src, 0, bb_i32(99))\n" +
+        "    dst.len\n" +
+        "}\n" +
+        "pub fn trap_double_free() -> i32 {\n" +
+        "    unsafe {\n" +
+        "        p := sys.pool_alloc_try(32)\n" +
+        "        sys.pool_free(p)\n" +
+        "        sys.pool_free(p)\n" +
+        "    }\n" +
+        "    0\n" +
+        "}\n" +
+        "pub fn check_utf8_and_rodata_free() -> i32 {\n" +
+        "    // Freeing rodata pointer must be ignored safely (no trap, no free-list corruption)\n" +
+        "    ro := \"static-rodata-string\"\n" +
+        "    unsafe { sys.pool_free(__ffi_from_addr(usize(ro.as_ptr()))) }\n" +
+        "    p := unsafe { sys.pool_alloc_try(32) }\n" +
+        "    unsafe { sys.pool_free(p) }\n" +
+        "    // Valid >8B ASCII + 2B/3B/4B UTF-8\n" +
+        "    ok_buf: []u8 = [u8(65), u8(66), u8(67), u8(68), u8(69), u8(70), u8(71), u8(72), u8(0xC3), u8(0xA9), u8(0xE2), u8(0x82), u8(0xAC), u8(0xF0), u8(0x9F), u8(0x98), u8(0x80)]\n" +
+        "    r_ok := sys.decode_u8_range(&ok_buf, 0, i64(ok_buf.len))\n" +
+        "    assert(r_ok.ok && r_ok.value == \"ABCDEFGHé€😀\")\n" +
+        "    // Reject overlong 3-byte E0 80 AF\n" +
+        "    b_ov3: []u8 = [u8(0xE0), u8(0x80), u8(0xAF)]\n" +
+        "    r_ov3 := sys.decode_u8_range(&b_ov3, 0, 3)\n" +
+        "    assert(!r_ov3.ok && r_ov3.error == 92)\n" +
+        "    // Reject UTF-16 surrogate ED A0 80\n" +
+        "    b_sur: []u8 = [u8(0xED), u8(0xA0), u8(0x80)]\n" +
+        "    r_sur := sys.decode_u8_range(&b_sur, 0, 3)\n" +
+        "    assert(!r_sur.ok && r_sur.error == 92)\n" +
+        "    // Reject overlong 4-byte F0 80 80 AF\n" +
+        "    b_ov4: []u8 = [u8(0xF0), u8(0x80), u8(0x80), u8(0xAF)]\n" +
+        "    r_ov4 := sys.decode_u8_range(&b_ov4, 0, 4)\n" +
+        "    assert(!r_ov4.ok && r_ov4.error == 92)\n" +
+        "    // Reject > U+10FFFF (F4 90 80 80)\n" +
+        "    b_hi4: []u8 = [u8(0xF4), u8(0x90), u8(0x80), u8(0x80)]\n" +
+        "    r_hi4 := sys.decode_u8_range(&b_hi4, 0, 4)\n" +
+        "    assert(!r_hi4.ok && r_hi4.error == 92)\n" +
+        "    // Reject invalid 4-byte continuation (F0 90 00 80)\n" +
+        "    b_bad4: []u8 = [u8(0xF0), u8(0x90), u8(0x00), u8(0x80)]\n" +
+        "    r_bad4 := sys.decode_u8_range(&b_bad4, 0, 4)\n" +
+        "    assert(!r_bad4.ok && r_bad4.error == 92)\n" +
+        "    // Reject i64::MAX overflow range (start=9223372036854775807, len=1)\n" +
+        "    r_rng := sys.decode_u8_range(&ok_buf, 9223372036854775807, 1)\n" +
+        "    assert(!r_rng.ok && r_rng.error == 22)\n" +
+        "    77\n" +
+        "}\n" +
+        "fn main() -> i32 { check_utf8_and_rodata_free() }\n"
+
+    b := compile_to_wasm(src, false, true)
+    assert(b.ok)
+
+    js := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\n" +
+        "(async () => {\n" +
+        "  const mod = await WebAssembly.compile(bytes);\n" +
+        "  const inst = await WebAssembly.instantiate(mod);\n" +
+        "  const ok = inst.exports.check_utf8_and_rodata_free();\n" +
+        "  const traps = ['trap_abs_i8', 'trap_abs_i32', 'trap_abs_i64', 'trap_utf8_slice', 'trap_remove_oob', 'trap_bytes_extend_oob', 'trap_double_free'];\n" +
+        "  let trapped = 0;\n" +
+        "  for (const name of traps) {\n" +
+        "    const i2 = await WebAssembly.instantiate(mod);\n" +
+        "    let hit = false;\n" +
+        "    try { i2.exports[name](); } catch (e) { hit = (e instanceof WebAssembly.RuntimeError); }\n" +
+        "    if (hit) trapped += 1;\n" +
+        "  }\n" +
+        "  process.stdout.write(ok + ':' + trapped);\n" +
+        "})().catch(err => { console.error(err); process.exit(1); });\n"
+
+    res := run_node_wasm(&b.wasm, js)
+    assert(res.succeeded())
+    assert(res.stdout_text() == "77:7")
+}
+
+// =========================================================================
+// 14. Wave 1 WASI Rune/Assert/Result + Lazy Pruning, BSS, & Compact Sizing
+// =========================================================================
+
+@test
+fn wasm_isel_wave1_wasi_rune_assert_result_and_compact_size() {
+    // A. Minimal bare wasm32: <256 bytes, 0 imports, 1 memory page (64 KiB, zero shadow stack!)
+    min_src := "pub fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() -> i32 { add(1, 2) }\n"
+    b_min := compile_to_wasm(min_src, false, true)
+    assert(b_min.ok)
+    assert(b_min.wasm.len < 256)
+    js_min := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "const mod = new WebAssembly.Module(bytes);\n" +
+        "const inst = new WebAssembly.Instance(mod);\n" +
+        "process.stdout.write(WebAssembly.Module.imports(mod).length + ':' + inst.exports.memory.buffer.byteLength + ':' + inst.exports.add(19, 23));\n"
+    r_min := run_node_wasm(&b_min.wasm, js_min)
+    assert(r_min.succeeded() && r_min.stdout_text() == "0:65536:42")
+
+    // B. Large zero-initialized static placed in BSS -> compact .wasm (<1024 B) & readable/writable
+    bss_src := "capability unsafe\n" +
+        "static mut BIG_BSS: [u8; 65536] = zeroed()\n" +
+        "pub fn touch_bss(idx: i32, v: u8) -> i32 {\n" +
+        "    unsafe {\n" +
+        "        BIG_BSS[idx] = v\n" +
+        "        i32(BIG_BSS[idx]) + i32(BIG_BSS[0])\n" +
+        "    }\n" +
+        "}\n" +
+        "fn main() -> i32 { 0 }\n"
+    b_bss := compile_to_wasm(bss_src, false, true)
+    assert(b_bss.ok)
+    assert(b_bss.wasm.len < 1024)
+    js_bss := "const fs = require('fs');\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])));\n" +
+        "process.stdout.write(String(inst.exports.touch_bss(60000, 55)));\n"
+    r_bss := run_node_wasm(&b_bss.wasm, js_bss)
+    assert(r_bss.succeeded() && r_bss.stdout_text() == "55")
+
+    // C. WASI Rune print ('A' and 4-byte '😀') + compact size (<1024 B)
+    rune_src := "fn main() { print('A'); print('😀') }\n"
+    b_rune := compile_to_wasm(rune_src, true, true)
+    assert(b_rune.ok)
+    assert(b_rune.wasm.len < 1024)
+    js_wasi := "const fs = require('fs');\n" +
+        "const { WASI } = require('node:wasi');\n" +
+        "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])), { wasi_snapshot_preview1: wasi.wasiImport });\n" +
+        "const rc = wasi.start(inst);\n" +
+        "process.exit(rc);\n"
+    r_rune := run_node_wasm(&b_rune.wasm, js_wasi)
+    assert(r_rune.succeeded() && r_rune.stdout_text() == "A\n😀\n")
+
+    // D. WASI assert(false, "custom boom") writes message + trap 104 to stderr and exits 104
+    asrt_src := "fn main() { assert(false, \"custom boom\") }\n"
+    b_asrt := compile_to_wasm(asrt_src, true, true)
+    assert(b_asrt.ok)
+    r_asrt := run_node_wasm(&b_asrt.wasm, js_wasi)
+    assert(r_asrt.code == 104)
+    assert(text.contains(r_asrt.stderr_text(), "custom boom"))
+    assert(text.contains(r_asrt.stderr_text(), "trap 104"))
+
+    // E. WASI fn main() -> Result<(), i32>: Ok -> rc 0, Err -> rc 1
+    res_ok_src := "fn main() -> Result<(), i32> { .Ok(()) }\n"
+    res_err_src := "fn main() -> Result<(), i32> { .Err(7) }\n"
+    b_rok := compile_to_wasm(res_ok_src, true, true)
+    b_rerr := compile_to_wasm(res_err_src, true, true)
+    assert(b_rok.ok && b_rerr.ok)
+    r_rok := run_node_wasm(&b_rok.wasm, js_wasi)
+    r_rerr := run_node_wasm(&b_rerr.wasm, js_wasi)
+    assert(r_rok.code == 0 && r_rerr.code == 1)
+}
+
+// =========================================================================
+// 15. Wave 2: LEB128 (uleb/sleb), Negative Load/Store Offsets & Dense Switch br_table
+// =========================================================================
+
+struct CodeSectionStats {
+    fn_count: i32,
+    total_locals: i32,
+    max_fn_locals: i32,
+    code_bytes: i32,
+    br_table_count: i32,
+}
+
+fn skip_sleb(buf: &[]u8, pos_in: i32) -> i32 {
+    mut p := pos_in
+    while p < buf.len {
+        b0 := i32(buf[p]); p += 1
+        if b0.bit_and(128) == 0 { break }
+    }
+    p
+}
+
+// Exact Section 10 parser: counts declared locals per function & `br_table` (0x0e) instructions.
+fn inspect_code_section(buf: &[]u8) -> CodeSectionStats {
+    mut st := CodeSectionStats { fn_count: 0, total_locals: 0, max_fn_locals: 0, code_bytes: 0, br_table_count: 0 }
+    if buf.len < 8 { return st }
+    mut pos := 8
+    while pos < buf.len {
+        sec_id := i32(buf[pos]); pos += 1
+        sz := read_uleb(&buf, pos)
+        sec_start := sz.next
+        sec_end := sec_start + sz.val
+        if sec_end > buf.len { break }
+        if sec_id == 10 {
+            st.code_bytes = sz.val
+            fc := read_uleb(&buf, sec_start)
+            st.fn_count = fc.val
+            mut p := fc.next
+            for _ in 0..fc.val {
+                bsz := read_uleb(&buf, p)
+                body_end := bsz.next + bsz.val
+                lg := read_uleb(&buf, bsz.next)
+                mut lp := lg.next
+                mut fn_locs := 0
+                for _ in 0..lg.val {
+                    cnt := read_uleb(&buf, lp)
+                    fn_locs += cnt.val
+                    lp = cnt.next + 1 // skip valtype byte
+                }
+                st.total_locals += fn_locs
+                if fn_locs > st.max_fn_locals { st.max_fn_locals = fn_locs }
+                // Walk instructions in body [lp .. body_end) to count exact OP_BR_TABLE (0x0e)
+                mut ip := lp
+                while ip < body_end {
+                    op := i32(buf[ip]); ip += 1
+                    if op == 0x02 || op == 0x03 || op == 0x04 {
+                        ip += 1 // blocktype (0x40 / valtype)
+                    } else if op == 0x0c || op == 0x0d || op == 0x10 || op == 0x20 || op == 0x21 ||
+                        op == 0x22 || op == 0x23 || op == 0x24 {
+                        ip = read_uleb(&buf, ip).next
+                    } else if op == 0x0e {
+                        st.br_table_count += 1
+                        cnt := read_uleb(&buf, ip)
+                        ip = cnt.next
+                        for _ in 0..(cnt.val + 1) { ip = read_uleb(&buf, ip).next }
+                    } else if op == 0x11 {
+                        ip = read_uleb(&buf, ip).next
+                        ip = read_uleb(&buf, ip).next
+                    } else if op >= 0x28 && op <= 0x3e {
+                        ip = read_uleb(&buf, ip).next // align
+                        ip = read_uleb(&buf, ip).next // offset
+                    } else if op == 0x3f || op == 0x40 {
+                        ip += 1 // mem idx
+                    } else if op == 0x41 || op == 0x42 {
+                        ip = skip_sleb(&buf, ip)
+                    } else if op == 0x43 {
+                        ip += 4
+                    } else if op == 0x44 {
+                        ip += 8
+                    } else if op == 0xfc {
+                        sub := read_uleb(&buf, ip); ip = sub.next
+                        if sub.val == 10 { ip += 2 } // memory.copy
+                        else if sub.val == 11 { ip += 1 } // memory.fill
+                    } else if op == 0xfd {
+                        sub := read_uleb(&buf, ip); ip = sub.next
+                        if sub.val <= 11 { ip = read_uleb(&buf, ip).next; ip = read_uleb(&buf, ip).next }
+                        else if sub.val == 12 || sub.val == 13 { ip += 16 }
+                        else if sub.val >= 21 && sub.val <= 34 { ip += 1 }
+                    }
+                }
+                p = body_end
+            }
+            break
+        }
+        pos = sec_end
+    }
+    st
+}
+
+fn check_bytes_eq(got: &[]u8, exp: &[]i32) {
+    assert(got.len == exp.len)
+    for i in 0..exp.len {
+        assert(i32(got[i]) == exp[i])
+    }
+}
+
+@test
+fn wasm_isel_wave2_leb128_and_neg_mem_and_dense_switch() {
+    // A. wasm_bytes uleb (including >= 2^31 / 0x80000000 / -1 unsigned mask) and sleb boundaries
+    mut buf: []u8 = []
+    wb.uleb(&mut buf, 0); check_bytes_eq(&buf, &[0])
+    buf.clear(); wb.uleb(&mut buf, 127); check_bytes_eq(&buf, &[127])
+    buf.clear(); wb.uleb(&mut buf, 128); check_bytes_eq(&buf, &[0x80, 0x01])
+    buf.clear(); wb.uleb(&mut buf, -2147483647 - 1); check_bytes_eq(&buf, &[0x80, 0x80, 0x80, 0x80, 0x08]) // 0x80000000
+    buf.clear(); wb.uleb(&mut buf, -1); check_bytes_eq(&buf, &[0xff, 0xff, 0xff, 0xff, 0x0f]) // 0xffffffff
+
+    // sleb via i32_const (opcode 0x41) and constant (opcode 0x42)
+    buf.clear(); wb.i32_const(&mut buf, 0); check_bytes_eq(&buf, &[65, 0])
+    buf.clear(); wb.i32_const(&mut buf, 63); check_bytes_eq(&buf, &[65, 63])
+    buf.clear(); wb.i32_const(&mut buf, 64); check_bytes_eq(&buf, &[65, 0xc0, 0x00])
+    buf.clear(); wb.i32_const(&mut buf, -1); check_bytes_eq(&buf, &[65, 0x7f])
+    buf.clear(); wb.i32_const(&mut buf, -64); check_bytes_eq(&buf, &[65, 0x40])
+    buf.clear(); wb.i32_const(&mut buf, -65); check_bytes_eq(&buf, &[65, 0xbf, 0x7f])
+    buf.clear(); wb.i32_const(&mut buf, -2147483647 - 1); check_bytes_eq(&buf, &[65, 0x80, 0x80, 0x80, 0x80, 0x78])
+    buf.clear(); wb.constant(&mut buf, 9223372036854775807)
+    check_bytes_eq(&buf, &[66, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00])
+    buf.clear(); wb.constant(&mut buf, -9223372036854775807 - 1)
+    check_bytes_eq(&buf, &[66, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f])
+
+    // B. End-to-end negative displacement in loop + synthetic explicit negative Load/Store (-8, -4)
+    //    AND synthetic dense SSA `.Switch` lowering to native Wasm `br_table` (i32 & i64)!
+    src := "pub fn neg_loop() -> i32 {\n" +
+        "    mut arr: [i32; 16] = [0; 16]\n" +
+        "    for i in 0..16 { arr[i] = i * 3 + 1 }\n" +
+        "    mut sum := 0\n" +
+        "    for i in 1..16 {\n" +
+        "        sum += arr[i] - arr[i - 1]\n" +
+        "        arr[i - 1] = arr[i] + 1\n" +
+        "    }\n" +
+        "    sum * 100 + arr[0] * 10 + arr[14]\n" +
+        "}\n" +
+        "pub fn neg_ssa(x: i32) -> i32 { x }\n" +
+        "pub fn dense_sw32(x: i32) -> i32 { x }\n" +
+        "pub fn dense_sw64(x: i64) -> i32 { i32(x) }\n" +
+        "fn main() -> i32 { 0 }\n"
+
+    mut b := compile_to_wasm(src, false, true)
+    assert(b.ok)
+
+    // Replace `neg_ssa`, `dense_sw32`, and `dense_sw64` bodies directly with synthetic SSA exercising:
+    //  - explicit negative Store(-8) / Load(-8) and Store(-4) / Load(-4) on a stack slot
+    //  - explicit dense .Switch (cases -2,-1,0,1,3,5 -> span 8) for i32 and (cases 10..14 -> span 5) for i64
+    for fi in 0..b.ssa_prog.funcs.len {
+        fname := b.ssa_prog.funcs[fi].name.clone()
+        if fname == "neg_ssa" {
+            mut nf := ssa.new_func(b.ssa_prog.funcs[fi].fn_id, 0, "neg_ssa", "neg_ssa", b.ssa_prog.funcs[fi].sig_ty, ht.TY_I32, 1, false)
+            bb0 := ssa.add_block(&mut nf)
+            px := ssa.add_fn_param_val(&mut nf, ht.TY_I32)
+            sl := ssa.add_slot(&mut nf, ht.TY_I64, 8, 8, false, false, false, "buf")
+            p0 := ssa.emit_slot_addr(&mut nf, bb0, ht.TY_PTR, sl, 0, 0, 0)
+            c1 := ssa.emit_const_int(&mut nf, bb0, ht.TY_I32, 1, 0, 0)
+            ia := ssa.SsaInst { kind: .IndexAddr, res: -1, ty: ht.TY_PTR, op_a: p0, op_b: c1, aux: 0, imm_or_aux_ty: 8 }
+            p_hi := ssa.emit_inst(&mut nf, bb0, ia)
+            ssa.emit_store(&mut nf, bb0, ht.TY_I32, p_hi, px, -8, -1, 0, 0)
+            c7 := ssa.emit_const_int(&mut nf, bb0, ht.TY_I32, 7, 0, 0)
+            ssa.emit_store(&mut nf, bb0, ht.TY_I32, p_hi, c7, -4, -1, 0, 0)
+            v1 := ssa.emit_load(&mut nf, bb0, ht.TY_I32, p_hi, -8, -1, 0, 0)
+            v2 := ssa.emit_load(&mut nf, bb0, ht.TY_I32, p_hi, -4, -1, 0, 0)
+            sum := ssa.emit_binary(&mut nf, bb0, ht.TY_I32, hb.BINOP_ADD, v1, v2, 0, 0)
+            _ := ssa.set_return(&mut nf, bb0, sum, 0, 0)
+            ssa.compute_preds(&mut nf)
+            b.ssa_prog.funcs[fi] = move nf
+        } else if fname == "dense_sw32" {
+            mut nf := ssa.new_func(b.ssa_prog.funcs[fi].fn_id, 0, "dense_sw32", "dense_sw32", b.ssa_prog.funcs[fi].sig_ty, ht.TY_I32, 1, false)
+            bb0 := ssa.add_block(&mut nf)
+            px := ssa.add_fn_param_val(&mut nf, ht.TY_I32)
+            cvals: []i64 = [-2, -1, 0, 1, 3, 5]
+            rets: []i64 = [100, 200, 300, 400, 500, 600]
+            mut cbbs: []i32 = []
+            for ci in 0..cvals.len {
+                cbb := ssa.add_block(&mut nf)
+                rv := ssa.emit_const_int(&mut nf, cbb, ht.TY_I32, rets[ci], 0, 0)
+                _ := ssa.set_return(&mut nf, cbb, rv, 0, 0)
+                cbbs.push(cbb)
+            }
+            dbb := ssa.add_block(&mut nf)
+            drv := ssa.emit_const_int(&mut nf, dbb, ht.TY_I32, -1, 0, 0)
+            _ := ssa.set_return(&mut nf, dbb, drv, 0, 0)
+            cs := ssa.push_switch_cases(&mut nf, &cvals, &cbbs)
+            mut stm := ssa.make_term(.Switch)
+            stm.cond_val = px; stm.case_start = cs; stm.case_len = cvals.len; stm.target_a = dbb
+            _ := ssa.set_term(&mut nf, bb0, stm)
+            ssa.compute_preds(&mut nf)
+            b.ssa_prog.funcs[fi] = move nf
+        } else if fname == "dense_sw64" {
+            mut nf := ssa.new_func(b.ssa_prog.funcs[fi].fn_id, 0, "dense_sw64", "dense_sw64", b.ssa_prog.funcs[fi].sig_ty, ht.TY_I32, 1, false)
+            bb0 := ssa.add_block(&mut nf)
+            px := ssa.add_fn_param_val(&mut nf, ht.TY_I64)
+            cvals: []i64 = [10, 11, 12, 13, 14]
+            mut cbbs: []i32 = []
+            for ci in 0..cvals.len {
+                cbb := ssa.add_block(&mut nf)
+                rv := ssa.emit_const_int(&mut nf, cbb, ht.TY_I32, i64(ci + 1), 0, 0)
+                _ := ssa.set_return(&mut nf, cbb, rv, 0, 0)
+                cbbs.push(cbb)
+            }
+            dbb := ssa.add_block(&mut nf)
+            drv := ssa.emit_const_int(&mut nf, dbb, ht.TY_I32, 99, 0, 0)
+            _ := ssa.set_return(&mut nf, dbb, drv, 0, 0)
+            cs := ssa.push_switch_cases(&mut nf, &cvals, &cbbs)
+            mut stm := ssa.make_term(.Switch)
+            stm.cond_val = px; stm.case_start = cs; stm.case_len = cvals.len; stm.target_a = dbb
+            _ := ssa.set_term(&mut nf, bb0, stm)
+            ssa.compute_preds(&mut nf)
+            b.ssa_prog.funcs[fi] = move nf
+        }
+    }
+
+    mut vdiags: []diag.Diagnostic = []
+    assert(ssa_verify.verify_program(&b.hir.types, &b.ssa_prog, &mut vdiags) && vdiags.len == 0)
+    wasm2 := wasm_isel.emit_wasm(&b.ssa_prog, &b.hir, false)
+    cs := inspect_code_section(&wasm2)
+    // Verify BOTH dense_sw32 and dense_sw64 lowered to native Wasm `br_table`!
+    assert(cs.br_table_count == 2)
+
+    js := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\n" +
+        "const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\n" +
+        "const out = [\n" +
+        "  e.neg_loop(),\n" +
+        "  e.neg_ssa(35),\n" +
+        "  e.dense_sw32(-2), e.dense_sw32(0), e.dense_sw32(2), e.dense_sw32(5), e.dense_sw32(-3), e.dense_sw32(-2147483648), e.dense_sw32(2147483647),\n" +
+        "  e.dense_sw64(10n), e.dense_sw64(14n), e.dense_sw64(9n), e.dense_sw64(15n), e.dense_sw64(1n << 40n), e.dense_sw64(-(1n << 63n))\n" +
+        "];\n" +
+        "process.stdout.write(out.join(','));\n"
+    res := run_node_wasm(&wasm2, js)
+    assert(res.succeeded())
+    // neg_loop: 45*100 + 5*10 + 47 = 4597; neg_ssa(35) = 42
+    assert(res.stdout_text() == "4597,42,100,300,-1,600,-1,-1,-1,1,5,99,99,99,99")
+}
+
+// =========================================================================
+// 16. Wave 2: RepAgg Loops/Swap/Select, Discarded Calls & Over-Aligned Locals
+// =========================================================================
+
+@test
+fn wasm_isel_wave2_repagg_loops_discard_and_align() {
+    src := "capability unsafe\n" +
+        "@repr(align(64)) struct Aligned64 { a: i64, b: i64 }\n" +
+        "@repr(align(32)) struct Aligned32 { x: i32, y: i32 }\n" +
+        "struct Big { a: i64, b: i64, c: i64, d: i64 }\n" +
+        "@inline(never) fn make_big(k: i64) -> Big { Big { a: k, b: k * 2, c: k * 3, d: k * 4 } }\n" +
+        "@inline(never) fn step_big(x: Big) -> Big { Big { a: x.a + 1, b: x.b + x.a, c: x.c + 2, d: x.d + x.c } }\n" +
+        "@inline(never) fn ret_i32(x: i32) -> i32 { x + 13 }\n" +
+        "@inline(never) fn ret_fat(s: &str) -> &str { s }\n" +
+        "@inline(never) fn ret_big(k: i64) -> Big { make_big(k) }\n" +
+        "pub fn run_all() -> i32 {\n" +
+        "    // 1. Loop-carried RepAgg prev/cur + sret call step_big(cur)\n" +
+        "    mut prev := make_big(1)\n" +
+        "    mut cur := make_big(2)\n" +
+        "    for i in 0..8 {\n" +
+        "        next := step_big(cur)\n" +
+        "        assert(prev.a == i64(i + 1))\n" +
+        "        assert(cur.a == i64(i + 2))\n" +
+        "        assert(next.a == i64(i + 3))\n" +
+        "        prev = cur\n" +
+        "        cur = next\n" +
+        "    }\n" +
+        "    assert(prev.a == 9 && cur.a == 10)\n" +
+        "    // 2. 2-way RepAgg swap cycle + RepAgg Select across loop iterations\n" +
+        "    mut p := make_big(10)\n" +
+        "    mut q := make_big(20)\n" +
+        "    for i in 0..5 {\n" +
+        "        tmp := p\n" +
+        "        p = q\n" +
+        "        q = tmp\n" +
+        "        picked := if i % 2 == 0 { p } else { q }\n" +
+        "        assert(picked.a == 20 && picked.d == 80)\n" +
+        "    }\n" +
+        "    assert(p.a == 20 && q.a == 10)\n" +
+        "    // 3. Discarded call results: i32, &str (RepFat), and Big (RepAgg)\n" +
+        "    ret_i32(7)\n" +
+        "    ret_fat(\"discarded\")\n" +
+        "    ret_big(42)\n" +
+        "    // 4. Over-aligned @repr(align(32)) & @repr(align(64)) stack locals\n" +
+        "    a64 := Aligned64 { a: 11, b: 22 }\n" +
+        "    a32 := Aligned32 { x: 33, y: 44 }\n" +
+        "    p64 := unsafe { usize(addr_of(&a64)) }\n" +
+        "    p32 := unsafe { usize(addr_of(&a32)) }\n" +
+        "    assert(p64 % usize(64) == usize(0))\n" +
+        "    assert(p32 % usize(32) == usize(0))\n" +
+        "    i32(p.a + q.a + a64.a + a64.b) + a32.x + a32.y\n" +
+        "}\n" +
+        "fn main() -> i32 { run_all() }\n"
+
+    js := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));\n" +
+        "// Call twice to verify $sp restore on over-aligned frames!\n" +
+        "const a = inst.exports.run_all();\n" +
+        "const b = inst.exports.run_all();\n" +
+        "process.stdout.write(a + ':' + b);\n"
+
+    // Test BOTH optimized (run_opt=true) AND unoptimized (run_opt=false)!
+    for opt_i in 0..2 {
+        b := compile_to_wasm(src, false, opt_i == 0)
+        assert(b.ok)
+        info := inspect_wasm(&b.wasm)
+        assert(info.valid_header && info.sections_ordered && info.global_count == 2)
+        res := run_node_wasm(&b.wasm, js)
+        assert(res.succeeded())
+        // 20 + 10 + 11 + 22 + 33 + 44 = 140
+        assert(res.stdout_text() == "140:140")
+    }
+}
+
+// =========================================================================
+// 17. Wave 2: Runtime i64 -> i32 / isize Narrowing Traps & Stack-First OOB
+// =========================================================================
+
+@test
+fn wasm_isel_wave2_i64_narrow_traps_and_stack_first_oob() {
+    src := "pub fn narrow_i32(v: i64) -> i32 { i32(v) }\n" +
+        "pub fn narrow_isize(v: i64) -> isize { isize(v) }\n" +
+        "pub fn recurse_stack(n: i32) -> i32 {\n" +
+        "    mut buf: [u8; 4096] = [u8(0); 4096]\n" +
+        "    buf[0] = u8(n.bit_and(255))\n" +
+        "    if n <= 0 { return i32(buf[0]) }\n" +
+        "    i32(buf[0]) + recurse_stack(n - 1)\n" +
+        "}\n" +
+        "fn main() -> i32 { 0 }\n"
+
+    b := compile_to_wasm(src, false, true)
+    assert(b.ok)
+    js := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\n" +
+        "const mod = new WebAssembly.Module(bytes);\n" +
+        "const e = new WebAssembly.Instance(mod).exports;\n" +
+        "if (e.narrow_i32(2147483647n) !== 2147483647) throw new Error('max i32');\n" +
+        "if (e.narrow_i32(-2147483648n) !== -2147483648) throw new Error('min i32');\n" +
+        "if (e.narrow_isize(2147483647n) !== 2147483647) throw new Error('max isize');\n" +
+        "if (e.narrow_isize(-2147483648n) !== -2147483648) throw new Error('min isize');\n" +
+        "const cases = [\n" +
+        "  () => e.narrow_i32(2147483648n),\n" +
+        "  () => e.narrow_i32(-2147483649n),\n" +
+        "  () => e.narrow_isize(2147483648n),\n" +
+        "  () => e.narrow_isize(-2147483649n)\n" +
+        "];\n" +
+        "let trapped = 0;\n" +
+        "for (const fn of cases) {\n" +
+        "  try { fn(); } catch (err) { if (err instanceof WebAssembly.RuntimeError) trapped += 1; }\n" +
+        "}\n" +
+        "let stack_oob = 0;\n" +
+        "try { new WebAssembly.Instance(mod).exports.recurse_stack(400); } catch (err) {\n" +
+        "  if (err instanceof WebAssembly.RuntimeError && String(err.message).includes('out of bounds')) stack_oob = 1;\n" +
+        "}\n" +
+        "process.stdout.write(trapped + ':' + stack_oob);\n"
+    res := run_node_wasm(&b.wasm, js)
+    assert(res.succeeded() && res.stdout_text() == "4:1")
+
+    // Verify exact WASI exit code 101 (TRAP_OVERFLOW) on runtime i64 -> isize overflow
+    wasi_src := "@inline(never) fn sink_i64(x: i64) -> i64 { x }\n" +
+        "fn main() {\n" +
+        "    v := sink_i64(2147483648)\n" +
+        "    print(i32(isize(v)))\n" +
+        "}\n"
+    bw := compile_to_wasm(wasi_src, true, true)
+    assert(bw.ok)
+    js_wasi := "const fs = require('fs');\n" +
+        "const { WASI } = require('node:wasi');\n" +
+        "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])), { wasi_snapshot_preview1: wasi.wasiImport });\n" +
+        "process.exit(wasi.start(inst));\n"
+    rw := run_node_wasm(&bw.wasm, js_wasi)
+    assert(rw.code == 101)
+    assert(text.contains(rw.stderr_text(), "trap 101"))
+}
+
+// =========================================================================
+// 18. Wave 2: Stackifier >1,000-Block CFG & Loop Compactness Regressions
+// =========================================================================
+
+@test
+fn wasm_isel_wave2_stackifier_large_cfg_and_compactness() {
+    // A. >1,200-block function (400 sequential if/else diamonds): must validate & execute in V8
+    //    without hitting Wasm's 1,000-block nesting limit, with tiny local count & 0 dispatch br_table!
+    mut big_src := "pub fn big_cfg(x: i32) -> i32 {\n    mut s := x\n"
+    for i in 0..400 {
+        rem := i % 3
+        big_src += "    if s % 3 == " + rem.str() + " { s += " + (i + 1).str() + " } else { s -= 1 }\n"
+    }
+    big_src += "    s\n}\nfn main() -> i32 { 0 }\n"
+
+    b_big := compile_to_wasm(big_src, false, true)
+    assert(b_big.ok)
+    cs_big := inspect_code_section(&b_big.wasm)
+    assert(cs_big.br_table_count == 0)
+    assert(cs_big.max_fn_locals <= 12)
+    js_big := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid >1000-block wasm');\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));\n" +
+        "process.stdout.write(String(inst.exports.big_cfg(7)));\n"
+    r_big := run_node_wasm(&b_big.wasm, js_big)
+    assert(r_big.succeeded() && r_big.stdout_text() == "26341")
+
+    // B. Multi-block loop with call + continue + break: Stackifier must emit 0 dispatch br_table & <= 10 locals!
+    loop_src := "@inline(never) fn step(x: i32) -> i32 { x * 2 + 1 }\n" +
+        "pub fn sum_loop(n: i32) -> i32 {\n" +
+        "    mut s := 0\n" +
+        "    for i in 0..n {\n" +
+        "        if i % 3 == 0 { continue }\n" +
+        "        s += step(i)\n" +
+        "        if s > 500 { break }\n" +
+        "    }\n" +
+        "    s\n" +
+        "}\n" +
+        "fn main() -> i32 { 0 }\n"
+
+    b_loop := compile_to_wasm(loop_src, false, true)
+    assert(b_loop.ok)
+    cs_loop := inspect_code_section(&b_loop.wasm)
+    assert(cs_loop.br_table_count == 0)
+    assert(cs_loop.max_fn_locals <= 10)
+    assert(b_loop.wasm.len < 512)
+    js_loop := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid loop wasm');\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));\n" +
+        "process.stdout.write(String(inst.exports.sum_loop(100)));\n"
+    r_loop := run_node_wasm(&b_loop.wasm, js_loop)
+    // i=1(+3=3), 2(+5=8), 4(+9=17), 5(+11=28), 7(+15=43), 8(+17=60), 10(+21=81), 11(+23=104),
+    // 13(+27=131), 14(+29=160), 16(+33=193), 17(+35=228), 19(+39=267), 20(+41=308),
+    // 22(+45=353), 23(+47=400), 25(+51=451), 26(+53=504 > 500 break!) => 504
+    assert(r_loop.succeeded() && r_loop.stdout_text() == "504")
+}
+
+// =========================================================================
+// 19. Wave 2 Code-Review Must-Fix Regressions
+// =========================================================================
+
+@test
+fn wasm_isel_wave2_review_must_fix_regressions() {
+    // A. Unused checked overflow (`_ := a + b`) MUST still trap 101 (never dropped by dead-pure DCE),
+    //    unused Cast results (FnPtr -> ClosureEnv, RegionSlice -> Array) must validate cleanly,
+    //    and frameless borrowed RepI32 handle clone (`(&b).clone()`) must initialize shadow stack!
+    src := "pub fn unused_ovf(a: i32, b: i32) -> i32 {\n" +
+        "    _ := a + b\n" +
+        "    1\n" +
+        "}\n" +
+        "fn add1(x: i32) -> i32 { x + 1 }\n" +
+        "pub fn unused_casts() -> i32 {\n" +
+        "    _ : Fn(i32) -> i32 = add1\n" +
+        "    region r(256) {\n" +
+        "        buf := r.alloc(4)\n" +
+        "        _ := (&buf[0..4]).clone()\n" +
+        "    }\n" +
+        "    9\n" +
+        "}\n" +
+        "pub fn clone_borrowed_box(v: i32) -> i32 {\n" +
+        "    b := Box::new(v)\n" +
+        "    c := (&b).clone()\n" +
+        "    Box::into_inner(move c)\n" +
+        "}\n" +
+        "pub fn wide_sw64(x: i64) -> i32 { i32(x) }\n" +
+        "fn main() -> i32 { 0 }\n"
+
+    mut b := compile_to_wasm(src, false, true)
+    assert(b.ok)
+
+    // Replace `wide_sw64` with a synthetic SSA `.Switch` spanning [i64::MIN, 0, 1] (diff > i64::MAX!)
+    for fi in 0..b.ssa_prog.funcs.len {
+        if b.ssa_prog.funcs[fi].name == "wide_sw64" {
+            mut nf := ssa.new_func(b.ssa_prog.funcs[fi].fn_id, 0, "wide_sw64", "wide_sw64", b.ssa_prog.funcs[fi].sig_ty, ht.TY_I32, 1, false)
+            bb0 := ssa.add_block(&mut nf)
+            px := ssa.add_fn_param_val(&mut nf, ht.TY_I64)
+            cvals: []i64 = [-9223372036854775807 - 1, 0, 1]
+            rets: []i64 = [11, 22, 33]
+            mut cbbs: []i32 = []
+            for ci in 0..cvals.len {
+                cbb := ssa.add_block(&mut nf)
+                rv := ssa.emit_const_int(&mut nf, cbb, ht.TY_I32, rets[ci], 0, 0)
+                _ := ssa.set_return(&mut nf, cbb, rv, 0, 0)
+                cbbs.push(cbb)
+            }
+            dbb := ssa.add_block(&mut nf)
+            drv := ssa.emit_const_int(&mut nf, dbb, ht.TY_I32, 44, 0, 0)
+            _ := ssa.set_return(&mut nf, dbb, drv, 0, 0)
+            cs := ssa.push_switch_cases(&mut nf, &cvals, &cbbs)
+            mut stm := ssa.make_term(.Switch)
+            stm.cond_val = px; stm.case_start = cs; stm.case_len = cvals.len; stm.target_a = dbb
+            _ := ssa.set_term(&mut nf, bb0, stm)
+            ssa.compute_preds(&mut nf)
+            b.ssa_prog.funcs[fi] = move nf
+        }
+    }
+    mut vdiags: []diag.Diagnostic = []
+    assert(ssa_verify.verify_program(&b.hir.types, &b.ssa_prog, &mut vdiags) && vdiags.len == 0)
+    wasm2 := wasm_isel.emit_wasm(&b.ssa_prog, &b.hir, false)
+
+    js := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\n" +
+        "const mod = new WebAssembly.Module(bytes);\n" +
+        "const e = new WebAssembly.Instance(mod).exports;\n" +
+        "let ovf_trapped = 0;\n" +
+        "try { e.unused_ovf(2147483647, 1); } catch (err) { if (err instanceof WebAssembly.RuntimeError) ovf_trapped = 1; }\n" +
+        "const out = [\n" +
+        "  e.unused_ovf(10, 20), ovf_trapped,\n" +
+        "  e.unused_casts(),\n" +
+        "  e.clone_borrowed_box(55),\n" +
+        "  e.wide_sw64(-(1n << 63n)), e.wide_sw64(0n), e.wide_sw64(1n), e.wide_sw64(99n)\n" +
+        "];\n" +
+        "process.stdout.write(out.join(','));\n"
+    res := run_node_wasm(&wasm2, js)
+    assert(res.succeeded() && res.stdout_text() == "1,1,9,55,11,22,33,44")
+
+    // B. Standalone frameless modules whose ONLY stack use is `(&x).clone()` on a RepI32 handle (Box & Map)!
+    box_only_src := "pub fn clone_only(v: i32) -> i32 {\n" +
+        "    b := Box::new(v)\n" +
+        "    c := (&b).clone()\n" +
+        "    Box::into_inner(move c)\n" +
+        "}\n" +
+        "pub fn clone_map(v: i32) -> i32 {\n" +
+        "    mut m := Map<i32, i32>::new()\n" +
+        "    m.put(1, v)\n" +
+        "    m2 := (&m).clone()\n" +
+        "    m2.get(1).unwrap_or(-1)\n" +
+        "}\n" +
+        "fn main() -> i32 { clone_only(77) }\n"
+    b_box := compile_to_wasm(box_only_src, false, true)
+    assert(b_box.ok)
+    js_box := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid box/map wasm');\n" +
+        "const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\n" +
+        "process.stdout.write(e.clone_only(88) + ':' + e.clone_map(99));\n"
+    r_box := run_node_wasm(&b_box.wasm, js_box)
+    assert(r_box.succeeded() && r_box.stdout_text() == "88:99")
+
+    // B2. Unoptimized (run_opt=false) check on unused_ovf + unused_casts + clone_borrowed_box
+    b_o0 := compile_to_wasm(src, false, false)
+    assert(b_o0.ok)
+    js_o0 := "const fs = require('fs');\n" +
+        "const bytes = fs.readFileSync(process.argv[1]);\n" +
+        "if (!WebAssembly.validate(bytes)) throw new Error('invalid o0 wasm');\n" +
+        "const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\n" +
+        "let trapped = 0;\n" +
+        "try { e.unused_ovf(2147483647, 1); } catch (err) { if (err instanceof WebAssembly.RuntimeError) trapped = 1; }\n" +
+        "process.stdout.write(e.unused_ovf(1, 2) + ':' + trapped + ':' + e.unused_casts() + ':' + e.clone_borrowed_box(33));\n"
+    r_o0 := run_node_wasm(&b_o0.wasm, js_o0)
+    assert(r_o0.succeeded() && r_o0.stdout_text() == "1:1:9:33")
+
+    // C. Verify WASI exit code 101 on unused checked overflow `_ := a + b`!
+    wasi_ovf := "@inline(never) fn boom(a: i32, b: i32) { _ := a + b }\n" +
+        "fn main() { boom(2147483647, 1) }\n"
+    bw := compile_to_wasm(wasi_ovf, true, true)
+    assert(bw.ok)
+    js_wasi := "const fs = require('fs');\n" +
+        "const { WASI } = require('node:wasi');\n" +
+        "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n" +
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])), { wasi_snapshot_preview1: wasi.wasiImport });\n" +
+        "process.exit(wasi.start(inst));\n"
+    rw := run_node_wasm(&bw.wasm, js_wasi)
+    assert(rw.code == 101)
+}
+
+
+
 

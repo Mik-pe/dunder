@@ -37,6 +37,7 @@ import ..mir2.mir_drop_elab as mir_drop_elab
 import ..ssa.ssa_ir as ssa
 import ..ssa.ssa_lower as ssa_lower
 import ..ssa.ssa_opt as ssa_opt
+import ..ssa.ssa_opt_mem2reg as m2r
 import ..ssa.ssa_verify as ssa_verify
 import ..ssa.ssa_expand as ssa_expand
 import ..ssa.ssa_runtime as rt
@@ -4529,6 +4530,48 @@ fn trace_const_str_frag(f: &ssa.SsaFunc, val_id: i32) -> (bool, string) {
     (false, "")
 }
 
+fn find_slot_store_val_frag(f: &ssa.SsaFunc, slot: i32, lbb: i32, stop_iid: i32,
+    slot_store_cnt: &[]i32, slot_unique_val: &[]i32) -> i32 {
+    if lbb < 0 || lbb >= f.blocks.len { return -1 }
+    escaped := slot < 0 || slot >= f.slots.len || f.slots[slot].addr_taken
+    s0 := f.blocks[lbb].inst_start
+    n0 := f.blocks[lbb].inst_len
+    mut fv := -1
+    for k in 0..n0 {
+        iid := f.block_insts[s0 + k]
+        if iid == stop_iid { break }
+        si := f.insts[iid]
+        if si.kind == .Store && si.aux == slot && si.imm_or_aux_ty == 0 {
+            fv = si.op_b
+        } else if escaped && ((si.kind == .Store && si.aux < 0) || si.kind == .MemCopy || si.kind == .MemZero) {
+            fv = -1
+        }
+    }
+    if fv >= 0 { return fv }
+    if escaped || f.slots[slot].is_param || f.slots[slot].ty != ht.TY_BOOL {
+        return -1
+    }
+    mut cur := lbb
+    mut hops := 0
+    while cur > 0 && cur < f.blocks.len && f.blocks[cur].pred_len == 1 && hops < 16 {
+        pbb := f.preds[f.blocks[cur].pred_start]
+        if pbb < 0 || pbb >= f.blocks.len || pbb == cur { break }
+        ps0 := f.blocks[pbb].inst_start
+        pn0 := f.blocks[pbb].inst_len
+        for k in 0..pn0 {
+            si := f.insts[f.block_insts[ps0 + k]]
+            if si.kind == .Store && si.aux == slot && si.imm_or_aux_ty == 0 { fv = si.op_b }
+        }
+        if fv >= 0 { return fv }
+        cur = pbb
+        hops += 1
+    }
+    if slot < slot_store_cnt.len && slot_store_cnt[slot] == 1 {
+        return slot_unique_val[slot]
+    }
+    -1
+}
+
 fn fold_target_is_func_frag(f: &mut ssa.SsaFunc, platform: i32) {
     mut folded_any := false
     for bb in 0..f.blocks.len {
@@ -4569,66 +4612,87 @@ fn fold_target_is_func_frag(f: &mut ssa.SsaFunc, platform: i32) {
         f.terms[tid].arg_len = 0
         f.terms[tid].dest_val = -1
     }
-    mut cfg_changed := false
     if folded_any {
-        for bb in 0..f.blocks.len {
-            tid := f.blocks[bb].term_id
-            if tid < 0 { continue }
-            tm := f.terms[tid]
-            if tm.kind == .Branch && tm.cond_val >= 0 && tm.cond_val < f.vals.len {
-                mut cv := tm.cond_val
-                mut is_const := false
-                mut cval: i64 = 0
-                mut invert := false
-                mut csteps := 0
-                while cv >= 0 && cv < f.vals.len && csteps < 12 {
-                    csteps += 1
-                    di := f.vals[cv].def_inst
-                    if di < 0 || di >= f.insts.len { break }
-                    ins := f.insts[di]
-                    if ins.kind == .ConstInt { is_const = true; cval = ssa.inst_imm(&ins); break }
-                    if ins.kind == .Copy { cv = ins.op_a; continue }
-                    if ins.kind == .Unary && ins.aux == hb.UNOP_NOT { invert = !invert; cv = ins.op_a; continue }
-                    if ins.kind == .Load && ins.aux >= 0 {
-                        slot := ins.aux
-                        lbb := f.vals[cv].def_bb
-                        if lbb >= 0 && lbb < f.blocks.len {
-                            s0 := f.blocks[lbb].inst_start
-                            n0 := f.blocks[lbb].inst_len
-                            mut fv := -1
-                            for k in 0..n0 {
-                                iid := f.block_insts[s0 + k]
-                                if iid == di { break }
-                                si := f.insts[iid]
-                                if si.kind == .Store && si.aux == slot { fv = si.op_b }
-                            }
-                            if fv >= 0 { cv = fv; continue }
-                        }
+        mut reach: []bool = []
+        mut q: []i32 = []
+        mut bb_map: []i32 = []
+        mut cfg_changed := m2r.remove_unreachable_blocks_scratch(&mut f, &mut reach, &mut q, &mut bb_map)
+        ssa.ensure_preds(&mut f)
+        mut round := 0
+        while round < 8 {
+            round += 1
+            n_slots := f.slots.len
+            mut slot_store_cnt: []i32 = []
+            mut slot_unique_val: []i32 = []
+            slot_store_cnt.reserve(n_slots)
+            slot_unique_val.reserve(n_slots)
+            for _ in 0..n_slots {
+                slot_store_cnt.push(0)
+                slot_unique_val.push(-1)
+            }
+            for bb in 0..f.blocks.len {
+                is0 := f.blocks[bb].inst_start
+                in0 := f.blocks[bb].inst_len
+                for k in 0..in0 {
+                    si := f.insts[f.block_insts[is0 + k]]
+                    if si.kind == .Store && si.aux >= 0 && si.aux < n_slots {
+                        slot_store_cnt[si.aux] += 1
+                        slot_unique_val[si.aux] = if si.imm_or_aux_ty == 0 { si.op_b } else { -1 }
                     }
-                    break
-                }
-                if is_const {
-                    take_a := if invert { cval == 0 } else { cval != 0 }
-                    f.terms[tid].kind = .Goto
-                    f.terms[tid].cond_val = -1
-                    if take_a {
-                        f.terms[tid].target_b = -1
-                        f.terms[tid].arg2_start = 0
-                        f.terms[tid].arg2_len = 0
-                    } else {
-                        f.terms[tid].target_a = tm.target_b
-                        f.terms[tid].arg_start = tm.arg2_start
-                        f.terms[tid].arg_len = tm.arg2_len
-                        f.terms[tid].target_b = -1
-                        f.terms[tid].arg2_start = 0
-                        f.terms[tid].arg2_len = 0
-                    }
-                    cfg_changed = true
                 }
             }
+            mut round_changed := false
+            for bb in 0..f.blocks.len {
+                tid := f.blocks[bb].term_id
+                if tid < 0 { continue }
+                tm := f.terms[tid]
+                if tm.kind == .Branch && tm.cond_val >= 0 && tm.cond_val < f.vals.len {
+                    mut cv := tm.cond_val
+                    mut is_const := false
+                    mut cval: i64 = 0
+                    mut invert := false
+                    mut csteps := 0
+                    while cv >= 0 && cv < f.vals.len && csteps < 16 {
+                        csteps += 1
+                        di := f.vals[cv].def_inst
+                        if di < 0 || di >= f.insts.len { break }
+                        ins := f.insts[di]
+                        if ins.kind == .ConstInt { is_const = true; cval = ssa.inst_imm(&ins); break }
+                        if ins.kind == .Copy { cv = ins.op_a; continue }
+                        if ins.kind == .Unary && ins.aux == hb.UNOP_NOT { invert = !invert; cv = ins.op_a; continue }
+                        if ins.kind == .Load && ins.aux >= 0 && ins.imm_or_aux_ty == 0 {
+                            fv := find_slot_store_val_frag(&f, ins.aux, f.vals[cv].def_bb, di, &slot_store_cnt, &slot_unique_val)
+                            if fv >= 0 { cv = fv; continue }
+                        }
+                        break
+                    }
+                    if is_const {
+                        take_a := if invert { cval == 0 } else { cval != 0 }
+                        f.terms[tid].kind = .Goto
+                        f.terms[tid].cond_val = -1
+                        if take_a {
+                            f.terms[tid].target_b = -1
+                            f.terms[tid].arg2_start = 0
+                            f.terms[tid].arg2_len = 0
+                        } else {
+                            f.terms[tid].target_a = tm.target_b
+                            f.terms[tid].arg_start = tm.arg2_start
+                            f.terms[tid].arg_len = tm.arg2_len
+                            f.terms[tid].target_b = -1
+                            f.terms[tid].arg2_start = 0
+                            f.terms[tid].arg2_len = 0
+                        }
+                        round_changed = true
+                        cfg_changed = true
+                    }
+                }
+            }
+            if !round_changed { break }
+            _ := m2r.remove_unreachable_blocks_scratch(&mut f, &mut reach, &mut q, &mut bb_map)
+            ssa.compute_preds(&mut f)
         }
+        if cfg_changed { ssa.ensure_preds(&mut f) }
     }
-    if cfg_changed { ssa.compute_preds(&mut f) }
 }
 
 // =========================================================================
@@ -5143,7 +5207,7 @@ fn compile_misses_parallel(hir: &hb.HirProgram, sh_addr: i64, sym_idx: &SymCanon
 // Single-Fn Compilation Helper (for `compile_program_cached` WASM & small tests)
 // =========================================================================
 
-fn compile_single_fn_ssa_expanded(hir: &hb.HirProgram, fn_id: i32, run_opt: bool,
+fn compile_single_fn_ssa_expanded(hir: &hb.HirProgram, fn_id: i32, platform: i32, run_opt: bool,
     synth_name_to_fid: &Map<string, i32>, diags: &mut []diag.Diagnostic) -> (bool, string, ssa.SsaFunc) {
     mut body := mir_build.build_body(&hir, fn_id, &mut diags)
     if !mir_verify.verify_body(&hir.types, &body, &mut diags) {
@@ -5161,6 +5225,7 @@ fn compile_single_fn_ssa_expanded(hir: &hb.HirProgram, fn_id: i32, run_opt: bool
         return (false, "mir_verify_post_drop", make_stub_ssa_func(&hir, fn_id))
     }
     mut sf := ssa_lower.lower_body(&hir, &body, &mut diags)
+    fold_target_is_func_frag(&mut sf, platform)
     if !ssa_verify.verify_func(&hir.types, &sf, &mut diags) {
         return (false, "ssa_verify_pre", move sf)
     }
@@ -5184,10 +5249,12 @@ fn compile_single_fn_ssa_expanded(hir: &hb.HirProgram, fn_id: i32, run_opt: bool
     }
     if run_opt {
         _ := ssa_opt.optimize_func(&hir.types, &mut out_sf, true, &mut diags)
+        ssa.ensure_preds(&mut out_sf)
         if !ssa_verify.verify_func(&hir.types, &out_sf, &mut diags) {
             return (false, "ssa_verify_post_opt", move out_sf)
         }
     }
+    ssa.ensure_preds(&mut out_sf)
     (true, "", move out_sf)
 }
 
@@ -5229,6 +5296,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
         return empty_failed_result(target, "HirProgram is not ok", 0, 0, 0, move recompiled, move fn_hashes, move diags, false, 0)
     }
 
+    platform := obj.target_to_platform(target)
     ctx := precompute_hash_ctx(&hir, target, run_opt, emit_debug, cache.compiler_id.as_str())
 
     mut synth_prog := ssa.new_program(hir.fns.len, hir.entry_fn)
@@ -5261,6 +5329,11 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
     // WASM path
     if target == .Wasm32 || target == .Wasm32Wasi {
         mut ssa_prog := ssa.new_program(hir.fns.len + synth_prog.funcs.len, hir.entry_fn)
+        if hir.embed_starts.len > 0 {
+            ssa_prog.rodata_blobs = hir.embed_blobs.clone()
+            ssa_prog.rodata_starts = hir.embed_starts.clone()
+            ssa_prog.rodata_counts = hir.embed_counts.clone()
+        }
         for fi in 0..hir.fns.len {
             hf := &hir.fns[fi]
             if hf.is_extern || hf.is_generic_template || hf.body_stmt < 0 {
@@ -5279,7 +5352,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
             } else {
                 misses += 1
                 recompiled.push(fi)
-                (ok_fn, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, run_opt, &synth_name_to_fid, &mut diags)
+                (ok_fn, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, platform, run_opt, &synth_name_to_fid, &mut diags)
                 if !ok_fn {
                     return empty_failed_result(target, "WASM per-function compilation failed for " + hf.name + ": " + fail_stage,
                         total_fns, hits, misses, move recompiled, move fn_hashes, move diags, false, 0)
@@ -5294,6 +5367,9 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
         ssa_prog.exp_drop_fns = synth_prog.exp_drop_fns.clone()
         for si in hir.fns.len..synth_prog.funcs.len {
             _ := ssa.add_program_func(&mut ssa_prog, clone_ssa_func(&synth_prog.funcs[si]))
+        }
+        for fi_p in 0..ssa_prog.funcs.len {
+            ssa.ensure_preds(&mut ssa_prog.funcs[fi_p])
         }
         wasm_bin := wasm_isel.emit_wasm(&ssa_prog, &hir, target == .Wasm32Wasi)
         mut wmod := obj.new(target)
@@ -5331,7 +5407,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
             } else {
                 misses += 1
                 recompiled.push(fi)
-                (ssa_ok, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, run_opt, &synth_name_to_fid, &mut diags)
+                (ssa_ok, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, platform, run_opt, &synth_name_to_fid, &mut diags)
                 if !ssa_ok {
                     return empty_failed_result(target, "per-function MIR/SSA lowering failed for " + hf.name + ": " + fail_stage,
                         total_fns, hits, misses, move recompiled, move fn_hashes, move diags, false, 0)
@@ -5377,7 +5453,7 @@ pub fn compile_program_cached_with_sources(cache: &mut FragmentCache, hir: &hb.H
             } else {
                 misses += 1
                 recompiled.push(fi)
-                (ssa_ok, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, run_opt, &synth_name_to_fid, &mut diags)
+                (ssa_ok, fail_stage, sf) := compile_single_fn_ssa_expanded(&hir, fi, platform, run_opt, &synth_name_to_fid, &mut diags)
                 if !ssa_ok {
                     return empty_failed_result(target, "per-function MIR/SSA lowering failed for " + hf.name + ": " + fail_stage,
                         total_fns, hits, misses, move recompiled, move fn_hashes, move diags, false, 0)

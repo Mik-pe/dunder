@@ -35,6 +35,7 @@ import ..ssa.ssa_ir as ssa
 import ..ssa.ssa_verify as ssa_verify
 import ..ssa.ssa_lower as ssa_lower
 import ..ssa.ssa_opt as ssa_opt
+import ..ssa.ssa_opt_mem2reg as m2r
 import ..ssa.ssa_expand as ssa_expand
 import ..ssa.ssa_fuzz_cov as ssa_fuzz_cov
 import object_module as obj
@@ -342,6 +343,60 @@ fn trace_const_str_ssa(f: &ssa.SsaFunc, v_in: i32) -> (bool, string) {
     (false, "")
 }
 
+fn copy_hir_rodata(hir: &hb.HirProgram, sp: &mut ssa.SsaProgram) {
+    if hir.embed_starts.len > 0 {
+        sp.rodata_blobs = hir.embed_blobs.clone()
+        sp.rodata_starts = hir.embed_starts.clone()
+        sp.rodata_counts = hir.embed_counts.clone()
+    }
+}
+
+fn find_slot_store_val(f: &ssa.SsaFunc, slot: i32, lbb: i32, stop_iid: i32,
+    slot_store_cnt: &[]i32, slot_unique_val: &[]i32) -> i32 {
+    if lbb < 0 || lbb >= f.blocks.len { return -1 }
+    escaped := slot < 0 || slot >= f.slots.len || f.slots[slot].addr_taken
+    // 1. Scan current block before `stop_iid`
+    s0 := f.blocks[lbb].inst_start
+    n0 := f.blocks[lbb].inst_len
+    mut fv := -1
+    for k in 0..n0 {
+        iid := f.block_insts[s0 + k]
+        if iid == stop_iid { break }
+        si := f.insts[iid]
+        if si.kind == .Store && si.aux == slot && si.imm_or_aux_ty == 0 {
+            fv = si.op_b
+        } else if escaped && ((si.kind == .Store && si.aux < 0) || si.kind == .MemCopy || si.kind == .MemZero) {
+            fv = -1
+        }
+    }
+    if fv >= 0 { return fv }
+    // Only trace cross-block for non-escaped, non-param bool slots
+    if escaped || f.slots[slot].is_param || f.slots[slot].ty != ht.TY_BOOL {
+        return -1
+    }
+    // 2. Walk single-predecessor chain backwards (short-circuit joins & straight-line blocks)
+    mut cur := lbb
+    mut hops := 0
+    while cur > 0 && cur < f.blocks.len && f.blocks[cur].pred_len == 1 && hops < 16 {
+        pbb := f.preds[f.blocks[cur].pred_start]
+        if pbb < 0 || pbb >= f.blocks.len || pbb == cur { break }
+        ps0 := f.blocks[pbb].inst_start
+        pn0 := f.blocks[pbb].inst_len
+        for k in 0..pn0 {
+            si := f.insts[f.block_insts[ps0 + k]]
+            if si.kind == .Store && si.aux == slot && si.imm_or_aux_ty == 0 { fv = si.op_b }
+        }
+        if fv >= 0 { return fv }
+        cur = pbb
+        hops += 1
+    }
+    // 3. Unique-store non-escaped bool slot (`is_win := target_is(...)` across joins)
+    if slot < slot_store_cnt.len && slot_store_cnt[slot] == 1 {
+        return slot_unique_val[slot]
+    }
+    -1
+}
+
 fn fold_target_is_func(f: &mut ssa.SsaFunc, platform: i32) {
     mut folded_any := false
     for bb in 0..f.blocks.len {
@@ -387,68 +442,90 @@ fn fold_target_is_func(f: &mut ssa.SsaFunc, platform: i32) {
         f.terms[tid].arg_len = 0
         f.terms[tid].dest_val = -1
     }
-    // Fold any Branch whose cond_val traces to a ConstInt (including via pre-Mem2Reg Store/Load of dest_val!)
-    mut cfg_changed := false
+    // Fold any Branch whose cond_val traces to a ConstInt (including via pre-Mem2Reg Store/Load
+    // across short-circuit ||/&& blocks or local bools) and trim dead blocks even under --mir=off.
     if folded_any {
-        for bb in 0..f.blocks.len {
-            tid := f.blocks[bb].term_id
-            if tid < 0 { continue }
-            tm := f.terms[tid]
-            if tm.kind == .Branch && tm.cond_val >= 0 && tm.cond_val < f.vals.len {
-                // Trace cond_val through Copy / Unary(NOT) / single-pred Store->Load
-                mut cv := tm.cond_val
-                mut is_const := false
-                mut cval: i64 = 0
-                mut invert := false
-                mut csteps := 0
-                while cv >= 0 && cv < f.vals.len && csteps < 12 {
-                    csteps += 1
-                    di := f.vals[cv].def_inst
-                    if di < 0 || di >= f.insts.len { break }
-                    ins := f.insts[di]
-                    if ins.kind == .ConstInt { is_const = true; cval = ssa.inst_imm(&ins); break }
-                    if ins.kind == .Copy { cv = ins.op_a; continue }
-                    if ins.kind == .Unary && ins.aux == hb.UNOP_NOT { invert = !invert; cv = ins.op_a; continue }
-                    if ins.kind == .Load && ins.aux >= 0 {
-                        slot := ins.aux
-                        lbb := f.vals[cv].def_bb
-                        if lbb >= 0 && lbb < f.blocks.len {
-                            s0 := f.blocks[lbb].inst_start
-                            n0 := f.blocks[lbb].inst_len
-                            mut fv := -1
-                            for k in 0..n0 {
-                                iid := f.block_insts[s0 + k]
-                                if iid == di { break }
-                                si := f.insts[iid]
-                                if si.kind == .Store && si.aux == slot { fv = si.op_b }
-                            }
-                            if fv >= 0 { cv = fv; continue }
-                        }
+        mut reach: []bool = []
+        mut q: []i32 = []
+        mut bb_map: []i32 = []
+        mut cfg_changed := m2r.remove_unreachable_blocks_scratch(&mut f, &mut reach, &mut q, &mut bb_map)
+        ssa.ensure_preds(&mut f)
+        mut round := 0
+        while round < 8 {
+            round += 1
+            n_slots := f.slots.len
+            mut slot_store_cnt: []i32 = []
+            mut slot_unique_val: []i32 = []
+            slot_store_cnt.reserve(n_slots)
+            slot_unique_val.reserve(n_slots)
+            for _ in 0..n_slots {
+                slot_store_cnt.push(0)
+                slot_unique_val.push(-1)
+            }
+            for bb in 0..f.blocks.len {
+                is0 := f.blocks[bb].inst_start
+                in0 := f.blocks[bb].inst_len
+                for k in 0..in0 {
+                    si := f.insts[f.block_insts[is0 + k]]
+                    if si.kind == .Store && si.aux >= 0 && si.aux < n_slots {
+                        slot_store_cnt[si.aux] += 1
+                        slot_unique_val[si.aux] = if si.imm_or_aux_ty == 0 { si.op_b } else { -1 }
                     }
-                    break
-                }
-                if is_const {
-                    take_a := if invert { cval == 0 } else { cval != 0 }
-                    f.terms[tid].kind = .Goto
-                    f.terms[tid].cond_val = -1
-                    if take_a {
-                        f.terms[tid].target_b = -1
-                        f.terms[tid].arg2_start = 0
-                        f.terms[tid].arg2_len = 0
-                    } else {
-                        f.terms[tid].target_a = tm.target_b
-                        f.terms[tid].arg_start = tm.arg2_start
-                        f.terms[tid].arg_len = tm.arg2_len
-                        f.terms[tid].target_b = -1
-                        f.terms[tid].arg2_start = 0
-                        f.terms[tid].arg2_len = 0
-                    }
-                    cfg_changed = true
                 }
             }
+            mut round_changed := false
+            for bb in 0..f.blocks.len {
+                tid := f.blocks[bb].term_id
+                if tid < 0 { continue }
+                tm := f.terms[tid]
+                if tm.kind == .Branch && tm.cond_val >= 0 && tm.cond_val < f.vals.len {
+                    // Trace cond_val through Copy / Unary(NOT) / Store->Load
+                    mut cv := tm.cond_val
+                    mut is_const := false
+                    mut cval: i64 = 0
+                    mut invert := false
+                    mut csteps := 0
+                    while cv >= 0 && cv < f.vals.len && csteps < 16 {
+                        csteps += 1
+                        di := f.vals[cv].def_inst
+                        if di < 0 || di >= f.insts.len { break }
+                        ins := f.insts[di]
+                        if ins.kind == .ConstInt { is_const = true; cval = ssa.inst_imm(&ins); break }
+                        if ins.kind == .Copy { cv = ins.op_a; continue }
+                        if ins.kind == .Unary && ins.aux == hb.UNOP_NOT { invert = !invert; cv = ins.op_a; continue }
+                        if ins.kind == .Load && ins.aux >= 0 && ins.imm_or_aux_ty == 0 {
+                            fv := find_slot_store_val(&f, ins.aux, f.vals[cv].def_bb, di, &slot_store_cnt, &slot_unique_val)
+                            if fv >= 0 { cv = fv; continue }
+                        }
+                        break
+                    }
+                    if is_const {
+                        take_a := if invert { cval == 0 } else { cval != 0 }
+                        f.terms[tid].kind = .Goto
+                        f.terms[tid].cond_val = -1
+                        if take_a {
+                            f.terms[tid].target_b = -1
+                            f.terms[tid].arg2_start = 0
+                            f.terms[tid].arg2_len = 0
+                        } else {
+                            f.terms[tid].target_a = tm.target_b
+                            f.terms[tid].arg_start = tm.arg2_start
+                            f.terms[tid].arg_len = tm.arg2_len
+                            f.terms[tid].target_b = -1
+                            f.terms[tid].arg2_start = 0
+                            f.terms[tid].arg2_len = 0
+                        }
+                        round_changed = true
+                        cfg_changed = true
+                    }
+                }
+            }
+            if !round_changed { break }
+            _ := m2r.remove_unreachable_blocks_scratch(&mut f, &mut reach, &mut q, &mut bb_map)
+            ssa.compute_preds(&mut f)
         }
+        if cfg_changed { ssa.ensure_preds(&mut f) }
     }
-    if cfg_changed { ssa.compute_preds(&mut f) }
 }
 
 // Fold `target_is("...")` IntrinsicCalls to constant bools before SSA optimization so
@@ -507,7 +584,7 @@ fn enqueue_function_root(fid: i32, map: &[]i32, visited: &mut []bool, queue: &mu
 }
 
 fn is_unqualified_root_fn(hf: &hb.HirFn) -> bool {
-    if hf.owner_mod != 0 || hf.is_extern || hf.is_closure_body || hf.is_generic_template || hf.is_test {
+    if hf.owner_mod != 0 || !hf.is_pub || hf.is_extern || hf.is_closure_body || hf.is_generic_template || hf.is_test {
         return false
     }
     if hf.name == "format_float_bits" { return false }
@@ -535,7 +612,7 @@ fn seed_function_roots(hir: &hb.HirProgram, target: obj.TargetKind, is_lib: bool
 fn collect_reachable_mir_bodies(hir: &hb.HirProgram, bodies: &[]mb.MirBody, target: obj.TargetKind, is_lib: bool) -> []i32 {
     n := bodies.len
     mut all: []i32 = []
-    if (hir.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32) || n == 0 {
+    if (hir.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 && target != .Wasm32Wasi) || n == 0 {
         all.reserve(n)
         for bi in 0..n { all.push(bi) }
         return all
@@ -940,6 +1017,7 @@ fn lower_fold_mem2reg_jobs_mut(hir: &mut hb.HirProgram, bodies: &mut []mb.MirBod
     platform := obj.target_to_platform(target)
     mut masks := ssa_lower.compute_struct_pass_masks(&hir)
     mut sp := ssa.new_program(hir.fns.len, hir.entry_fn)
+    copy_hir_rodata(&hir, &mut sp)
     sp.funcs.reserve(n)
 
     mut maybe_mask: []bool = []
@@ -1120,6 +1198,7 @@ fn lower_fold_mem2reg_jobs(hir: &hb.HirProgram, bodies: &[]mb.MirBody, target: o
     platform := obj.target_to_platform(target)
     masks := ssa_lower.compute_struct_pass_masks(&hir)
     mut sp := ssa.new_program(hir.fns.len, hir.entry_fn)
+    copy_hir_rodata(&hir, &mut sp)
     sp.funcs.reserve(n)
 
     mut maybe_mask: []bool = []
@@ -1262,7 +1341,7 @@ fn prune_compact_funcs(sp: &mut ssa.SsaProgram, visited: &[]bool, live_count: i3
 
 fn prune_unreachable_fns_from_edges(sp: &mut ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, is_lib: bool, edges: &PruneEdgeTable) {
-    if sp.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 { return }
+    if sp.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 && target != .Wasm32Wasi { return }
     types := &hir.types
     nf := sp.funcs.len
     mut visited: []bool = []
@@ -1315,7 +1394,7 @@ fn prune_unreachable_fns_from_edges(sp: &mut ssa.SsaProgram, hir: &hb.HirProgram
 fn prune_unreachable_fns_from_summary(sp: &mut ssa.SsaProgram, hir: &hb.HirProgram,
     target: obj.TargetKind, is_lib: bool, sum: &ssa_opt.PostOptSummary) {
     nf := sp.funcs.len
-    if sp.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 {
+    if sp.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 && target != .Wasm32Wasi {
         return
     }
     types := &hir.types
@@ -1380,7 +1459,7 @@ fn prune_unreachable_fns(sp: &mut ssa.SsaProgram, hir: &hb.HirProgram, target: o
 }
 
 fn prune_unreachable_fns_opts(sp: &mut ssa.SsaProgram, hir: &hb.HirProgram, target: obj.TargetKind, is_lib: bool, all_blocks_live: bool) {
-    if sp.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 { return }
+    if sp.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 && target != .Wasm32Wasi { return }
     types := &hir.types
 
     mut visited: []bool = []
@@ -2151,6 +2230,7 @@ pub fn compile_hir_bodies_detailed_with_signer_mut(hir: &mut hb.HirProgram, bodi
         prof.enabled = true
         t_low0 := time.monotonic_ns()
         mut s0 := ssa.new_program(hir.fns.len, hir.entry_fn)
+        copy_hir_rodata(&hir, &mut s0)
         n := bodies.len
         masks := ssa_lower.compute_struct_pass_masks(&hir)
         s0.funcs.reserve(n)
@@ -2291,7 +2371,7 @@ fn compute_hir_codegen_reachable(hir: &hb.HirProgram, target: obj.TargetKind, is
     mut reach: []bool = []
     if n == 0 { return reach }
     reach.reserve(n)
-    if hir.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 {
+    if hir.entry_fn < 0 && !is_lib && target != .Arm64Android && target != .Wasm32 && target != .Wasm32Wasi {
         for _ in 0..n { reach.push(true) }
         return reach
     }
@@ -2576,6 +2656,7 @@ pub fn compile_hir_fused_mir_ssa_native_with_signer_mut(hir: &mut hb.HirProgram,
     track_spans := opts.debug_info || opts.verify_ssa
     mut masks := ssa_lower.compute_struct_pass_masks(&hir)
     mut sp := ssa.new_program(hir.fns.len, hir.entry_fn)
+    copy_hir_rodata(&hir, &mut sp)
     mut lower_edges := empty_prune_edge_table()
     mut maybe_mask: []bool = []
     maybe_mask.reserve(n_reach)
